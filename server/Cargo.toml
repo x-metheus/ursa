@@ -1,0 +1,23 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+# crates.io publishes 0.1.0 only; 0.1.1 is the git tag.
+flowcat-core = { git = "https://github.com/AreevAI/flowcat", tag = "v0.1.1", default-features = false }
+futures = "0.3"
+protocol = { path = "../protocol" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
+rig-core = { version = "0.44", features = ["reqwest"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.26"
+tokio-util = "0.7"
+
+[dev-dependencies]
+futures = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio-tungstenite = "0.26"
