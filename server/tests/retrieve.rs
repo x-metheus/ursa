@@ -76,7 +76,7 @@ fn fetching_at(next_heard: usize) -> SessionDoubles {
             MISSED => vec![0x1111; 320],
             _ => vec![0x2222; 320],
         }),
-        summarize: Arc::new(|_previous, _fallen| "folded".to_string()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| "folded".to_string()),
         embed: Arc::new(embed),
     }
 }
@@ -161,7 +161,7 @@ fn capping() -> SessionDoubles {
             MISSED => vec![0x1111; 320],
             _ => vec![0x2222; 320],
         }),
-        summarize: Arc::new(|_previous, _fallen| "folded".to_string()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| "folded".to_string()),
         embed: Arc::new(|text| {
             if text == RELATED_HEARD || MATCHES.contains(&text) {
                 Ok(vec![1.0, 0.0])
@@ -215,10 +215,13 @@ async fn next_binary(socket: &mut Socket) -> Option<Vec<u8>> {
 }
 
 async fn playback(socket: &mut Socket) -> Vec<u8> {
-    timeout(Duration::from_secs(3), next_binary(socket))
+    let pcm = timeout(Duration::from_secs(3), next_binary(socket))
         .await
         .expect("timed out waiting for playback")
-        .expect("session closed before playback")
+        .expect("session closed before playback");
+    // One frame is 20 ms. The next 听写 has to start after that playback, or it is 打断.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    pcm
 }
 
 #[tokio::test]
@@ -275,7 +278,7 @@ async fn lost_index_still_fetches_the_evicted_reply_once() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     bound.shutdown().await;
 
-    std::fs::remove_dir_all(dir.join("lancedb")).unwrap();
+    std::fs::remove_file(dir.join("index.sqlite")).unwrap();
 
     let bound = server::bind(fetching_at(TURNS_THAT_OVERFLOW), &dir)
         .await
@@ -351,7 +354,7 @@ fn leaving_recent() -> SessionDoubles {
             MISSED => vec![0x1111; 320],
             _ => vec![0x2222; 320],
         }),
-        summarize: Arc::new(|_previous, _fallen| "folded".to_string()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| "folded".to_string()),
         embed: Arc::new(|text| {
             if text == STILL_HERE || text == OLD_FOUNTAIN || text == ASK_FOUNTAIN {
                 Ok(vec![1.0, 0.0])

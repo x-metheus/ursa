@@ -54,12 +54,66 @@ pub struct FinishedTurn {
     pub reply: String,
 }
 
+/// 人格 and 档案, in characters. A longer tool call does not write.
+pub const TEXT_CHAR_LIMIT: usize = 1000;
+
+/// Which text a tool call replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextTarget {
+    Persona,
+    Profile,
+}
+
+/// What a tool call did with one whole-text replace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// Held until playback finishes without 打断.
+    Staged,
+    /// Longer than the limit. `current` is the text still in effect.
+    OverLimit { current: String },
+}
+
+/// Handle the 应答 tool uses to replace 人格 or 档案.
+#[derive(Clone)]
+pub struct TextWriter(Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>);
+
+impl Default for TextWriter {
+    fn default() -> Self {
+        Self(Arc::new(|_target, _body| WriteOutcome::Staged))
+    }
+}
+
+impl std::fmt::Debug for TextWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextWriter")
+    }
+}
+
+impl PartialEq for TextWriter {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TextWriter {}
+
+impl TextWriter {
+    pub fn write(&self, target: TextTarget, body: &str) -> WriteOutcome {
+        (self.0)(target, body)
+    }
+}
+
 /// What the text model sees besides the new 听写.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptView {
     pub summary: Option<String>,
     pub recent: Vec<FinishedTurn>,
     pub retrieved: Vec<String>,
+    /// 人格 text, or empty when that file is missing.
+    pub persona: String,
+    /// 档案 text, or empty when that file is missing.
+    pub profile: String,
+    writer: TextWriter,
 }
 
 /// In-process doubles for 听写, completion, and 合成. They do not open sockets.
@@ -72,60 +126,142 @@ pub struct SessionDoubles {
     pub complete: Arc<dyn Fn(&str, &PromptView) -> CompletionStream + Send + Sync>,
     /// One sentence → 16 kHz mono PCM.
     pub synthesize: Arc<dyn Fn(&str) -> Vec<i16> + Send + Sync>,
-    /// Previous summary and the 听写 and 应答 that just fell out of the latest
-    /// 20 messages → the one summary to store. Not called when nothing fell out.
-    pub summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn]) -> String + Send + Sync>,
+    /// Previous summary, the 听写 and 应答 that just fell out of the latest
+    /// 20 messages, and the current 人格 and 档案 → the one summary to store.
+    /// Not called when nothing fell out. This call cannot write those texts.
+    pub summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> String + Send + Sync>,
     /// 应答 or 听写 text → a vector, or an error. Tests supply this; it does not
     /// call the network.
     pub embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
 }
 
-/// The 应答 in flight on one connection. Staged when its text ends, kept when
-/// playback finishes, dropped on 打断.
+impl PromptView {
+    /// Replace 人格 or 档案. The server keeps the new text until playback
+    /// finishes without 打断.
+    pub fn write(&self, target: TextTarget, body: &str) -> WriteOutcome {
+        self.writer.write(target, body)
+    }
+
+    pub fn writer(&self) -> TextWriter {
+        self.writer.clone()
+    }
+
+    pub(crate) fn with_writer(
+        mut self,
+        writer: Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>,
+    ) -> Self {
+        self.writer = TextWriter(writer);
+        self
+    }
+}
+
+/// The 应答 in flight on one connection. Staged when its text ends, taken when
+/// that text is ready to wait out playback, dropped on 打断.
 pub(crate) struct TurnSlot {
-    state: Mutex<TurnState>,
+    inner: Mutex<TurnInner>,
+}
+
+struct TurnInner {
+    state: TurnState,
+    texts: StagedTexts,
+    /// File contents when this 应答 started, so a later edit is kept.
+    origins: [String; 2],
 }
 
 enum TurnState {
     Idle,
     Staged(FinishedTurn),
-    Kept(FinishedTurn),
+}
+
+/// 人格 and 档案 writes held for one 应答.
+#[derive(Default)]
+pub(crate) struct StagedTexts {
+    pub(crate) persona: Option<StagedText>,
+    pub(crate) profile: Option<StagedText>,
+}
+
+pub(crate) struct StagedText {
+    pub(crate) body: String,
+    pub(crate) origin: String,
+}
+
+/// A finished 应答, if it said anything, plus the text writes that commit with it.
+pub(crate) struct PendingPlayback {
+    pub(crate) turn: Option<FinishedTurn>,
+    pub(crate) texts: StagedTexts,
 }
 
 impl TurnSlot {
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new(TurnState::Idle),
+            inner: Mutex::new(TurnInner {
+                state: TurnState::Idle,
+                texts: StagedTexts::default(),
+                origins: [String::new(), String::new()],
+            }),
         }
+    }
+
+    /// Remember the files as they are at the start of this 应答.
+    pub(crate) fn begin(&self, persona: String, profile: String) {
+        self.inner.lock().expect("文本").origins = [persona, profile];
     }
 
     pub(crate) fn stage(&self, turn: FinishedTurn) {
-        *self.state.lock().expect("记忆") = TurnState::Staged(turn);
+        self.inner.lock().expect("记忆").state = TurnState::Staged(turn);
     }
 
-    /// Playback of the staged 应答 finished. The caller writes it into 记忆.
-    pub(crate) fn keep(&self) -> Option<FinishedTurn> {
-        let mut state = self.state.lock().expect("记忆");
-        match std::mem::replace(&mut *state, TurnState::Idle) {
-            TurnState::Staged(turn) => {
-                *state = TurnState::Kept(turn.clone());
-                Some(turn)
-            }
-            other => {
-                *state = other;
-                None
-            }
+    /// Last successful write for `target` this turn replaces the body.
+    /// The origin stays the file from [`begin`](Self::begin).
+    pub(crate) fn stage_text(&self, target: TextTarget, body: String) {
+        let mut inner = self.inner.lock().expect("文本");
+        let origin = match target {
+            TextTarget::Persona => inner.origins[0].clone(),
+            TextTarget::Profile => inner.origins[1].clone(),
+        };
+        let slot = match target {
+            TextTarget::Persona => &mut inner.texts.persona,
+            TextTarget::Profile => &mut inner.texts.profile,
+        };
+        match slot {
+            Some(existing) => existing.body = body,
+            None => *slot = Some(StagedText { body, origin }),
         }
     }
 
-    /// 打断. A staged 应答 is discarded. A kept 应答 is returned so the caller
-    /// can take it back out of 记忆.
+    /// Body staged this turn, if a write already succeeded.
+    pub(crate) fn staged_body(&self, target: TextTarget) -> Option<String> {
+        let inner = self.inner.lock().expect("文本");
+        let staged = match target {
+            TextTarget::Persona => &inner.texts.persona,
+            TextTarget::Profile => &inner.texts.profile,
+        };
+        staged.as_ref().map(|text| text.body.clone())
+    }
+
+    /// The 应答 text has ended. The caller holds it until playback finishes.
+    /// A write still commits when the spoken 应答 was empty.
+    pub(crate) fn take(&self) -> Option<PendingPlayback> {
+        let mut inner = self.inner.lock().expect("记忆");
+        let texts = std::mem::take(&mut inner.texts);
+        let turn = match std::mem::replace(&mut inner.state, TurnState::Idle) {
+            TurnState::Staged(turn) => Some(turn),
+            TurnState::Idle => None,
+        };
+        let wrote = texts.persona.is_some() || texts.profile.is_some();
+        if turn.is_none() && !wrote {
+            None
+        } else {
+            Some(PendingPlayback { turn, texts })
+        }
+    }
+
+    /// 打断. A staged 应答 and its text writes are discarded.
     pub(crate) fn cancel(&self) -> Option<FinishedTurn> {
-        let mut state = self.state.lock().expect("记忆");
-        match std::mem::replace(&mut *state, TurnState::Idle) {
-            TurnState::Kept(turn) => Some(turn),
-            TurnState::Staged(_) | TurnState::Idle => None,
-        }
+        let mut inner = self.inner.lock().expect("记忆");
+        inner.state = TurnState::Idle;
+        inner.texts = StagedTexts::default();
+        None
     }
 }
 
@@ -266,6 +402,13 @@ fn decode_frame(bytes: &[u8]) -> Option<Vec<i16>> {
     )
 }
 
+async fn commit_playback(memory: &memory::MemoryStore, pending: PendingPlayback) {
+    if let Some(turn) = pending.turn {
+        memory.append(turn).await;
+    }
+    memory.commit_texts(pending.texts);
+}
+
 async fn session(
     socket: TcpStream,
     doubles: SessionDoubles,
@@ -286,7 +429,7 @@ async fn session(
     let task = PipelineTask::new(
         build_pipeline(
             doubles,
-            memory,
+            Arc::clone(&memory),
             down_tx.clone(),
             Arc::clone(&interrupt),
             Arc::clone(&interrupt_notify),
@@ -321,7 +464,20 @@ async fn session(
     let (mut write, mut read) = ws.split();
     let mut bot_playback = false;
     let mut hearing = false;
+    let mut playback_started: Option<tokio::time::Instant> = None;
+    let mut playback_samples: usize = 0;
+    let mut pending_turn: Option<PendingPlayback> = None;
     loop {
+        let playback_deadline = pending_turn.as_ref().and_then(|_| {
+            playback_started
+                .filter(|_| playback_samples > 0)
+                .map(|started| {
+                    started
+                        + std::time::Duration::from_secs_f64(
+                            playback_samples as f64 / f64::from(protocol::SAMPLE_RATE_HZ),
+                        )
+                })
+        });
         tokio::select! {
             _ = cancel.cancelled() => break,
             incoming = read.next() => {
@@ -375,12 +531,19 @@ async fn session(
                                 break;
                             }
                         }
-                        if write.send(Message::Binary(frame.into())).await.is_err() {
+                        if write.send(Message::Binary(frame.clone().into())).await.is_err() {
                             break;
+                        }
+                        playback_samples += frame.len() / 2;
+                        if playback_started.is_none() {
+                            playback_started = Some(tokio::time::Instant::now());
                         }
                     }
                     Some(processors::DownlinkMessage::Clear) => {
                         tracing::info!(?peer, "清空播放");
+                        pending_turn = None;
+                        playback_started = None;
+                        playback_samples = 0;
                         bot_playback = false;
                         let _ = queue.send(Frame::BotStoppedSpeaking);
                         if write
@@ -391,14 +554,33 @@ async fn session(
                             break;
                         }
                     }
-                    Some(processors::DownlinkMessage::ReplyFinished) => {
-                        tracing::info!(?peer, "应答播完");
-                        if bot_playback {
-                            bot_playback = false;
-                            let _ = queue.send(Frame::BotStoppedSpeaking);
+                    Some(processors::DownlinkMessage::AudioEnded(turn)) => {
+                        if suppress.load(Ordering::SeqCst) {
+                            tracing::info!(?peer, "打断已发生，应答不记入记忆");
+                        } else if let Some(turn) = turn {
+                            pending_turn = Some(turn);
+                            if playback_samples == 0 {
+                                if let Some(pending) = pending_turn.take() {
+                                    commit_playback(&memory, pending).await;
+                                }
+                            }
                         }
                     }
                     None => break,
+                }
+            }
+            _ = tokio::time::sleep_until(
+                playback_deadline.unwrap_or_else(tokio::time::Instant::now),
+            ), if playback_deadline.is_some() => {
+                tracing::info!(?peer, "应答播完");
+                if let Some(pending) = pending_turn.take() {
+                    commit_playback(&memory, pending).await;
+                }
+                playback_started = None;
+                playback_samples = 0;
+                if bot_playback {
+                    bot_playback = false;
+                    let _ = queue.send(Frame::BotStoppedSpeaking);
                 }
             }
         }

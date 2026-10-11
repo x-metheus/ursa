@@ -21,22 +21,27 @@ use rig::providers::openai::wire::OpenAIConfig;
 use rig::streaming::{Item, StreamEvent};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::ToolServer;
+use rig::tool::{Tool, ToolContext};
 use rmcp::model::{ClientCapabilities, ClientInfo, Implementation};
 use rmcp::service::RunningService;
 use rmcp::transport::StreamableHttpClientTransport;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
-use server::{CompletionStream, FinishedTurn, PromptView};
+use server::{
+    CompletionStream, FinishedTurn, PromptView, TEXT_CHAR_LIMIT, TextTarget, TextWriter,
+    WriteOutcome,
+};
 
 use crate::config::{Config, Endpoint};
 
-/// Spoken 应答. The text is read aloud, so a written article is the wrong shape.
-const SPOKEN: &str = "你在和人说话，这句话会直接被念出来。用对方刚才那句话的语言，只说一两句口语。不要标题，不要列表，不要加粗，不要表情符号，不要星号，不要括号说明。要天气时先用工具查，再说结果。";
 const WEATHER_MCP_URL: &str = "https://nws.caseyjhand.com/mcp";
 
 struct AgentSession {
-    agent: Agent,
+    /// 应答. Has the write tool.
+    reply: Agent,
+    /// 摘要. Same model, no write tool.
+    summary: Agent,
     _mcp: RunningService<
         rmcp::service::RoleClient,
         McpClientHandler<rig::tool::server::ToolServerHandle>,
@@ -65,7 +70,7 @@ pub async fn doubles(config: &Config) -> Result<server::SessionDoubles, String> 
 async fn agent_session(config: &Config) -> Result<AgentSession, String> {
     let mcp_url = std::env::var("WEATHER_MCP_URL").unwrap_or_else(|_| WEATHER_MCP_URL.to_string());
     tracing::info!(url = %mcp_url, "天气");
-    let tools = ToolServer::new().run();
+    let tools = ToolServer::new().tool(WriteText).run();
     let client_info = ClientInfo::new(
         ClientCapabilities::default(),
         Implementation::new("ursa", "0.1.0"),
@@ -82,23 +87,33 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
     tracing::info!(tools = %names.join(", "), "天气工具");
 
     let endpoint = &config.text;
-    let model = OpenAIConfig::new(endpoint.api_key.clone())
-        .with_base_url(endpoint.base_url.clone())
-        .client()
-        .chat(endpoint.model.clone());
-    let mut agent = AgentBuilder::new(model)
-        .preamble(SPOKEN)
-        .default_max_turns(4)
-        .tool_server_handle(tools);
+    let mut reply = AgentBuilder::new(
+        OpenAIConfig::new(endpoint.api_key.clone())
+            .with_base_url(endpoint.base_url.clone())
+            .client()
+            .chat(endpoint.model.clone()),
+    )
+    .default_max_turns(4)
+    .tool_server_handle(tools);
+    let mut summary = AgentBuilder::new(
+        OpenAIConfig::new(endpoint.api_key.clone())
+            .with_base_url(endpoint.base_url.clone())
+            .client()
+            .chat(endpoint.model.clone()),
+    )
+    .default_max_turns(1);
     if config.disable_thinking {
-        agent = agent.additional_params(serde_json::json!({
+        let params = serde_json::json!({
             "chat_template_kwargs": {"enable_thinking": false},
             "reasoning_effort": "none",
             "thinking": {"type": "disabled"}
-        }));
+        });
+        reply = reply.additional_params(params.clone());
+        summary = summary.additional_params(params);
     }
     Ok(AgentSession {
-        agent: agent.build(),
+        reply: reply.build(),
+        summary: summary.build(),
         _mcp: mcp,
     })
 }
@@ -180,17 +195,28 @@ fn complete(
                 view.retrieved.join("\n")
             );
         }
-        if let Some(summary) = view.summary.as_deref().filter(|summary| !summary.is_empty()) {
+        if let Some(summary) = view
+            .summary
+            .as_deref()
+            .filter(|summary| !summary.is_empty())
+        {
             prompt = format!("更早的对话已经收成摘要：{summary}\n\n{prompt}");
         }
+        let writer = view.writer();
+        let preamble = system_prompt(&view.persona, &view.profile);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            let mut streamed = session
-                .agent
+            let context = ToolContext::new().with_scope(Arc::new(writer));
+            let mut run = session
+                .reply
                 .prompt(prompt)
                 .history(history)
                 .max_turns(4)
-                .stream();
+                .tool_context(context);
+            if let Some(preamble) = preamble {
+                run = run.preamble(preamble);
+            }
+            let mut streamed = run.stream();
             while let Some(item) = streamed.next().await {
                 match item {
                     Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(
@@ -217,8 +243,9 @@ fn complete(
 
 fn summarize(
     session: Arc<AgentSession>,
-) -> Arc<dyn Fn(Option<&str>, &[FinishedTurn]) -> String + Send + Sync> {
-    Arc::new(move |previous, fallen| {
+) -> Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> String + Send + Sync> {
+    Arc::new(move |previous, fallen, persona, profile| {
+        let preamble = system_prompt(persona, profile);
         let mut prompt = String::from(
             "把下面挤出最近对话的听写和应答折成一条摘要。保留稳定事实和还没说完的话题。只写摘要本身。\n",
         );
@@ -236,7 +263,11 @@ fn summarize(
         }
         let session = Arc::clone(&session);
         wait(async move {
-            let mut streamed = session.agent.prompt(prompt).max_turns(1).stream();
+            let mut run = session.summary.prompt(prompt).max_turns(1);
+            if let Some(preamble) = preamble {
+                run = run.preamble(preamble);
+            }
+            let mut streamed = run.stream();
             let mut summary = String::new();
             while let Some(item) = streamed.next().await {
                 match item {
@@ -434,6 +465,83 @@ fn decode_wav(bytes: &[u8]) -> Result<(u32, Vec<i16>), String> {
             .collect()
     };
     Ok((rate, mono))
+}
+
+/// Hermes order: 人格 verbatim, then 档案 with its character count.
+/// Empty slots are omitted. Usage notes stay empty until the wording is settled.
+fn system_prompt(persona: &str, profile: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    if !persona.is_empty() {
+        parts.push(persona.to_string());
+    }
+    if !profile.is_empty() {
+        let used = profile.chars().count();
+        parts.push(format!("档案 {used}/{TEXT_CHAR_LIMIT}\n{profile}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+struct WriteText;
+
+#[derive(Debug)]
+struct WriteTextError(String);
+
+impl std::fmt::Display for WriteTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WriteTextError {}
+
+impl Tool for WriteText {
+    const NAME: &'static str = "write_text";
+    type Args = Value;
+    type Output = Value;
+    type Error = WriteTextError;
+
+    fn description(&self) -> String {
+        "整份替换人格或档案。超过字数上限则不写入，并返回当前正文。".to_string()
+    }
+
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "target": { "type": "string", "enum": ["人格", "档案"] },
+                "text": { "type": "string" }
+            },
+            "required": ["target", "text"]
+        })
+    }
+
+    async fn call(
+        &self,
+        context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let Some(writer) = context.scope::<TextWriter>() else {
+            return Err(WriteTextError("这次调用不能写人格或档案".into()));
+        };
+        let target = match args.get("target").and_then(Value::as_str) {
+            Some("人格") => TextTarget::Persona,
+            Some("档案") => TextTarget::Profile,
+            _ => return Err(WriteTextError("目标只能是人格或档案".into())),
+        };
+        let Some(text) = args.get("text").and_then(Value::as_str) else {
+            return Err(WriteTextError("缺少正文".into()));
+        };
+        Ok(match writer.write(target, text) {
+            WriteOutcome::Staged => serde_json::json!({ "ok": true }),
+            WriteOutcome::OverLimit { current } => {
+                serde_json::json!({ "ok": false, "current": current })
+            }
+        })
+    }
 }
 
 fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {

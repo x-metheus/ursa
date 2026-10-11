@@ -14,7 +14,7 @@ use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
 use crate::memory::MemoryStore;
-use crate::{CompletionStream, FinishedTurn, PromptView, SessionDoubles, TurnSlot};
+use crate::{CompletionStream, FinishedTurn, PromptView, SessionDoubles, TurnSlot, WriteOutcome};
 
 pub(crate) struct TranscriptService {
     transcribe: Arc<dyn Fn(&[i16]) -> String + Send + Sync>,
@@ -56,6 +56,23 @@ impl SessionDoubles {
             synthesize: Arc::clone(&self.synthesize),
         }
     }
+}
+
+fn install_writer(view: PromptView, turns: Arc<TurnSlot>, memory: Arc<MemoryStore>) -> PromptView {
+    turns.begin(
+        memory.read_companion(crate::TextTarget::Persona),
+        memory.read_companion(crate::TextTarget::Profile),
+    );
+    view.with_writer(Arc::new(move |target, body| {
+        if body.chars().count() > crate::TEXT_CHAR_LIMIT {
+            let current = turns
+                .staged_body(target)
+                .unwrap_or_else(|| memory.read_companion(target));
+            return WriteOutcome::OverLimit { current };
+        }
+        turns.stage_text(target, body.to_string());
+        WriteOutcome::Staged
+    }))
 }
 
 fn current_transcript(ctx: &LlmContext) -> String {
@@ -135,7 +152,11 @@ impl LlmService for CompletionService {
     async fn run_llm<'a>(&'a mut self, ctx: &'a LlmContext) -> Result<BoxStream<'a, Frame>> {
         let heard = current_transcript(ctx);
         tracing::info!(%heard, "开始应答");
-        let view = self.memory.view(&heard).await;
+        let view = install_writer(
+            self.memory.view(&heard).await,
+            Arc::clone(&self.turns),
+            Arc::clone(&self.memory),
+        );
         let chunks = (self.complete)(&heard, &view);
         let turns = Arc::clone(&self.turns);
         let frames = stream::unfold(CompletionPhase::Start { chunks, heard }, move |phase| {

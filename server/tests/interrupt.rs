@@ -80,7 +80,7 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
             REMEMBERED_REPLY => vec![0x4D4D; 320],
             _ => Vec::new(),
         }),
-        summarize: Arc::new(|_previous, _fallen| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -296,7 +296,7 @@ fn finished_text(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
             REMEMBERED_REPLY => vec![0x4D4D; 320],
             _ => Vec::new(),
         }),
-        summarize: Arc::new(|_previous, _fallen| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -421,9 +421,126 @@ fn absent_after_restart(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubl
             LATER_REPLY => vec![0x5E5E; 320],
             _ => Vec::new(),
         }),
-        summarize: Arc::new(|_previous, _fallen| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
+}
+
+/// One second of the same 应答. The bytes are already on the socket while that
+/// second of playback is still open, so speech then is still 打断.
+const PLAYBACK_FRAMES: usize = 50;
+
+fn already_sent() -> SessionDoubles {
+    SessionDoubles {
+        transcribe: Arc::new(|pcm| {
+            if pcm.contains(&FIRST_SAMPLE) {
+                FIRST_TRANSCRIPT.to_string()
+            } else if pcm.contains(&NEXT_SAMPLE) {
+                NEXT_TRANSCRIPT.to_string()
+            } else if pcm.contains(&LATER_SAMPLE) {
+                LATER_TRANSCRIPT.to_string()
+            } else {
+                String::new()
+            }
+        }),
+        complete: Arc::new(|transcript, view| {
+            let kept_interrupted = view
+                .recent
+                .iter()
+                .any(|turn| turn.reply.contains(PLAYING_REPLY));
+            let reply = if kept_interrupted {
+                REMEMBERED_REPLY.to_string()
+            } else if transcript == LATER_TRANSCRIPT {
+                LATER_REPLY.to_string()
+            } else if transcript == NEXT_TRANSCRIPT {
+                FRESH_REPLY.to_string()
+            } else {
+                PLAYING_REPLY.to_string()
+            };
+            Box::pin(futures::stream::iter(std::iter::once(reply))) as CompletionStream
+        }),
+        synthesize: Arc::new(|text| match text {
+            PLAYING_REPLY => vec![0x1E61; 320 * PLAYBACK_FRAMES],
+            FRESH_REPLY => vec![0x3C3C; 320],
+            REMEMBERED_REPLY => vec![0x4D4D; 320],
+            LATER_REPLY => vec![0x5E5E; 320],
+            _ => Vec::new(),
+        }),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+    }
+}
+
+/// The whole 应答 has already been sent when the user speaks. Playback of those
+/// bytes is still open, so the 应答 is 打断 and stays absent after a restart.
+#[tokio::test]
+async fn audio_already_sent_is_still_interruptible_and_absent_after_restart() {
+    let dir = restart_dir();
+    let doubles = already_sent();
+    let bound = server::bind(doubles.clone(), &dir).await.unwrap();
+    let mut socket = open_session(&bound).await;
+
+    send_frames(&mut socket, FIRST_SAMPLE, 3).await;
+    send_frames(&mut socket, 0, stop_frames()).await;
+
+    let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for playback")
+        .expect("session closed before playback");
+    assert_eq!(playing, Message::Binary(playing_pcm().into()));
+
+    send_frames(&mut socket, NEXT_SAMPLE, 1).await;
+
+    let mut saw_clear = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let message = timeout(Duration::from_millis(200), next_message(&mut socket)).await;
+        let Ok(Some(message)) = message else {
+            continue;
+        };
+        if message == Message::Text(r#"{"type":"clear"}"#.into()) {
+            saw_clear = true;
+            break;
+        }
+        if message == Message::Binary(fresh_pcm().into())
+            || message == Message::Binary(remembered_pcm().into())
+        {
+            break;
+        }
+    }
+    assert!(
+        saw_clear,
+        "speech while the sent audio is still playing did not clear"
+    );
+
+    send_frames(&mut socket, 0, stop_frames()).await;
+
+    let fresh = next_reply(&mut socket).await;
+    assert_eq!(
+        fresh,
+        Message::Binary(fresh_pcm().into()),
+        "next playback treated the interrupted 应答 as finished"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    bound.shutdown().await;
+
+    let bound = server::bind(doubles, &dir).await.unwrap();
+    let mut later = open_session(&bound).await;
+    send_frames(&mut later, LATER_SAMPLE, 3).await;
+    send_frames(&mut later, 0, stop_frames()).await;
+
+    let onward = timeout(Duration::from_secs(3), next_message(&mut later))
+        .await
+        .expect("timed out waiting for the reply after restart")
+        .expect("session closed before the reply after restart");
+    assert_eq!(
+        onward,
+        Message::Binary(later_pcm().into()),
+        "reply after restart reflected the interrupted 应答"
+    );
+
+    bound.shutdown().await;
 }
 
 fn restart_dir() -> std::path::PathBuf {
@@ -435,6 +552,26 @@ fn restart_dir() -> std::path::PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+async fn next_reply(socket: &mut Socket) -> Message {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, next_message(socket))
+            .await
+            .expect("timed out waiting for the reply after 停说")
+            .expect("session closed before the next reply");
+        if message == Message::Text(r#"{"type":"clear"}"#.into()) {
+            continue;
+        }
+        if let Message::Binary(payload) = &message {
+            if payload.as_ref() == playing_pcm().as_slice() {
+                continue;
+            }
+        }
+        return message;
+    }
 }
 
 async fn open_session(bound: &server::BoundSession) -> Socket {

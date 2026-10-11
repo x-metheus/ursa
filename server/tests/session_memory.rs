@@ -53,7 +53,7 @@ fn remembering() -> SessionDoubles {
             NO_MEMORY_REPLY => vec![0x1111; 320],
             _ => vec![0x2222; 320],
         }),
-        summarize: Arc::new(|_previous, _fallen| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -119,10 +119,13 @@ async fn next_binary(socket: &mut Socket) -> Option<Vec<u8>> {
 }
 
 async fn playback(socket: &mut Socket) -> Vec<u8> {
-    timeout(Duration::from_secs(3), next_binary(socket))
+    let pcm = timeout(Duration::from_secs(3), next_binary(socket))
         .await
         .expect("timed out waiting for playback")
-        .expect("session closed before playback")
+        .expect("session closed before playback");
+    // One frame is 20 ms. The next 听写 has to start after that playback, or it is 打断.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    pcm
 }
 
 #[tokio::test]
@@ -251,7 +254,7 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
             MISSED_SUMMARY => vec![0x1111; 320],
             _ => vec![0x2222; 320],
         }),
-        summarize: Arc::new(move |_previous, _fallen| {
+        summarize: Arc::new(move |_previous, _fallen, _persona, _profile| {
             if summaries.fetch_add(1, Ordering::SeqCst) == 0 {
                 SUMMARY_ONCE.to_string()
             } else {
@@ -334,7 +337,7 @@ fn rewriting() -> SessionDoubles {
             FOLLOWS_SUMMARY => vec![0x6B6B; 320],
             _ => vec![0x1111; 320],
         }),
-        summarize: Arc::new(|_previous, _fallen| SUMMARY_AGAIN.to_string()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| SUMMARY_AGAIN.to_string()),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }

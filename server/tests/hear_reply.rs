@@ -24,7 +24,7 @@ fn answering() -> SessionDoubles {
                 vec![1; 320]
             }
         }),
-        summarize: Arc::new(|_previous, _fallen| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -61,7 +61,7 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
                 vec![1; 320]
             }
         }),
-        summarize: Arc::new(|_previous, _fallen| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }

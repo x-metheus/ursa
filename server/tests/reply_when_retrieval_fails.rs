@@ -36,7 +36,7 @@ fn embedding_refuses() -> SessionDoubles {
                 vec![1; 320]
             }
         }),
-        summarize: Arc::new(|_previous, _fallen| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
         embed: Arc::new(|_text| Err("embedding refused".to_string())),
     }
 }
@@ -60,7 +60,7 @@ fn embedding_works() -> SessionDoubles {
                 vec![1; 320]
             }
         }),
-        summarize: Arc::new(|_previous, _fallen| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
         embed: Arc::new(|_text| Ok(vec![1.0, 0.0])),
     }
 }
@@ -144,7 +144,7 @@ async fn embedding_failure_still_plays_after_stop() {
     let dir = memory_dir();
     let bound = server::bind(embedding_refuses(), &dir).await.unwrap();
     // The index is present so this 听写 is embedded. The double refuses.
-    std::fs::create_dir_all(dir.join("lancedb")).unwrap();
+    std::fs::write(dir.join("index.sqlite"), b"").unwrap();
     let mut socket = open(bound.local_addr).await;
 
     say(&mut socket).await;
@@ -158,8 +158,8 @@ async fn embedding_failure_still_plays_after_stop() {
 async fn index_that_will_not_open_still_plays_after_stop() {
     let dir = memory_dir();
     let bound = server::bind(embedding_works(), &dir).await.unwrap();
-    // A file where the index directory should be, so this turn cannot open it.
-    std::fs::write(dir.join("lancedb"), b"not an index").unwrap();
+    // Not a database, so this turn cannot open the index.
+    std::fs::write(dir.join("index.sqlite"), b"not an index").unwrap();
     let mut socket = open(bound.local_addr).await;
 
     say(&mut socket).await;

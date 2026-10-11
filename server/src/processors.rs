@@ -28,8 +28,9 @@ pub(crate) enum DownlinkMessage {
     Pcm(Vec<u8>),
     /// `{"type":"clear"}` — drop audio the client has not played.
     Clear,
-    /// This 应答 has finished sending. The socket task clears bot-speaking.
-    ReplyFinished,
+    /// The 应答 text has ended. The socket remembers it after that audio
+    /// has finished playing, and not before.
+    AudioEnded(Option<crate::PendingPlayback>),
 }
 
 struct UtteranceGate {
@@ -137,10 +138,6 @@ impl Downlink {
         }
     }
 
-    async fn remember(&self, turn: FinishedTurn) {
-        self.memory.append(turn).await;
-    }
-
     async fn forget(&self, turn: FinishedTurn) {
         self.memory.forget(&turn).await;
     }
@@ -211,10 +208,11 @@ impl FrameProcessor for Downlink {
                         tracing::info!(heard = %turn.heard, reply = %turn.reply, "打断，应答不记入记忆");
                         self.forget(turn).await;
                     }
-                } else if let Some(turn) = self.turns.keep() {
-                    tracing::info!(heard = %turn.heard, reply = %turn.reply, "记住");
-                    self.remember(turn).await;
-                    let _ = self.tx.send(DownlinkMessage::ReplyFinished);
+                } else if let Some(pending) = self.turns.take() {
+                    if let Some(turn) = &pending.turn {
+                        tracing::info!(heard = %turn.heard, reply = %turn.reply, "应答文本结束，等播放完");
+                    }
+                    let _ = self.tx.send(DownlinkMessage::AudioEnded(Some(pending)));
                 }
             }
             _ => {}

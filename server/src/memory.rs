@@ -1,22 +1,14 @@
 //! 记忆 on disk: the 听写 and 应答 that finished playing, and one summary of
 //! what has fallen out of the latest 20 messages.
 //!
-//! The JSON document is the authority. A LanceDB directory beside it indexes
+//! The JSON document is the authority. A SQLite file beside it indexes
 //! 应答 texts after they leave that window, so a later 听写 can fetch them.
-//! If that directory is missing, those texts are embedded again from the JSON.
+//! If that file is missing, those texts are embedded again from the JSON.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow_array::types::Float32Type;
-use arrow_array::{
-    Array, FixedSizeListArray, Float32Array, Float64Array, LargeStringArray, RecordBatch,
-    RecordBatchIterator, StringArray,
-};
-use arrow_schema::{DataType, Field, Schema};
-use futures::TryStreamExt;
-use lancedb::query::{ExecutableQuery, QueryBase};
 use serde_json::json;
 use tokio::sync::Mutex;
 
@@ -28,8 +20,6 @@ const RECENT_MESSAGES: usize = 20;
 /// Cosine distance at which an earlier 应答 still counts as the same topic.
 /// Identical directions are 0; orthogonal directions are 1.
 const MATCH_DISTANCE: f32 = 0.5;
-
-const INDEX_TABLE: &str = "replies";
 
 /// One 听写 brings back at most this many earlier 应答 texts.
 const MAX_RETRIEVED: usize = 5;
@@ -49,18 +39,18 @@ struct IndexedReply {
 
 pub(crate) struct MemoryStore {
     path: PathBuf,
-    index_dir: PathBuf,
+    index_path: PathBuf,
     doc: Mutex<Document>,
-    /// Lance writes and searches share this so a fetch waits for the rows just evicted.
+    /// Writes and searches share this so a fetch waits for the rows just evicted.
     index: Mutex<()>,
-    summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn]) -> String + Send + Sync>,
+    summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> String + Send + Sync>,
     embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
 }
 
 impl MemoryStore {
     pub(crate) fn open(
         dir: &Path,
-        summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn]) -> String + Send + Sync>,
+        summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> String + Send + Sync>,
         embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
@@ -76,7 +66,7 @@ impl MemoryStore {
         };
         Ok(Self {
             path,
-            index_dir: dir.join("lancedb"),
+            index_path: dir.join("index.sqlite"),
             doc: Mutex::new(doc),
             index: Mutex::new(()),
             summarize,
@@ -89,7 +79,9 @@ impl MemoryStore {
             let mut doc = self.doc.lock().await;
             let fallen = drain_fallen(&mut doc);
             if !fallen.is_empty() {
-                let summary = (self.summarize)(doc.summary.as_deref(), &fallen);
+                let persona = self.read_companion(crate::TextTarget::Persona);
+                let profile = self.read_companion(crate::TextTarget::Profile);
+                let summary = (self.summarize)(doc.summary.as_deref(), &fallen, &persona, &profile);
                 doc.summary = Some(summary);
                 if let Err(err) = save(&self.path, &doc) {
                     tracing::error!(%err, "记忆没有写下");
@@ -99,11 +91,49 @@ impl MemoryStore {
         };
         self.index_replies(&fallen).await;
         let retrieved = self.retrieve(heard, &recent).await;
+        let persona = self.read_companion(crate::TextTarget::Persona);
+        let profile = self.read_companion(crate::TextTarget::Profile);
         PromptView {
             summary,
             recent,
             retrieved,
+            persona,
+            profile,
+            ..Default::default()
         }
+    }
+
+    pub(crate) fn read_companion(&self, target: crate::TextTarget) -> String {
+        read_text(&self.text_path(target))
+    }
+
+    /// Write staged 人格 and 档案 when playback finished without 打断.
+    /// A file the user changed since the turn started is left as they left it.
+    pub(crate) fn commit_texts(&self, texts: crate::StagedTexts) {
+        self.commit_one(crate::TextTarget::Persona, texts.persona);
+        self.commit_one(crate::TextTarget::Profile, texts.profile);
+    }
+
+    fn commit_one(&self, target: crate::TextTarget, staged: Option<crate::StagedText>) {
+        let Some(staged) = staged else {
+            return;
+        };
+        let path = self.text_path(target);
+        if read_text(&path) != staged.origin {
+            tracing::info!("落盘前文件已改，保留人的版本");
+            return;
+        }
+        if let Err(err) = fs::write(&path, staged.body) {
+            tracing::error!(%err, "文本没有写下");
+        }
+    }
+
+    fn text_path(&self, target: crate::TextTarget) -> PathBuf {
+        let name = match target {
+            crate::TextTarget::Persona => "人格",
+            crate::TextTarget::Profile => "档案",
+        };
+        self.path.with_file_name(name)
     }
 
     pub(crate) async fn append(&self, turn: FinishedTurn) {
@@ -112,7 +142,9 @@ impl MemoryStore {
             doc.turns.push(turn);
             let fallen = drain_fallen(&mut doc);
             if !fallen.is_empty() {
-                let summary = (self.summarize)(doc.summary.as_deref(), &fallen);
+                let persona = self.read_companion(crate::TextTarget::Persona);
+                let profile = self.read_companion(crate::TextTarget::Profile);
+                let summary = (self.summarize)(doc.summary.as_deref(), &fallen, &persona, &profile);
                 doc.summary = Some(summary);
             }
             if let Err(err) = save(&self.path, &doc) {
@@ -146,7 +178,7 @@ impl MemoryStore {
     }
 
     async fn retrieve(&self, heard: &str, recent: &[FinishedTurn]) -> Vec<String> {
-        if !self.index_dir.exists() {
+        if !self.index_path.exists() {
             let evicted = self.evicted_turns().await;
             if evicted.is_empty() {
                 return Vec::new();
@@ -218,86 +250,58 @@ impl MemoryStore {
         rows.retain(|row| row.vector.len() == dim);
         let mut seen = std::collections::HashSet::new();
         rows.retain(|row| seen.insert(row.id.clone()));
-        let batch = reply_batch(&rows)?;
-        let db = self.connect().await?;
-        let names = db
-            .table_names()
-            .execute()
-            .await
+        let db = self.connect()?;
+        let tx = db.unchecked_transaction().map_err(|err| err.to_string())?;
+        for row in &rows {
+            tx.execute(
+                "INSERT INTO replies (id, reply, vector) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET reply = excluded.reply, vector = excluded.vector",
+                rusqlite::params![row.id, row.reply, vector_bytes(&row.vector)],
+            )
             .map_err(|err| err.to_string())?;
-        if names.iter().any(|name| name == INDEX_TABLE) {
-            let table = db
-                .open_table(INDEX_TABLE)
-                .execute()
-                .await
-                .map_err(|err| err.to_string())?;
-            let schema = batch.schema();
-            let reader = RecordBatchIterator::new(std::iter::once(Ok(batch)), schema);
-            let mut merge = table.merge_insert(&["id"]);
-            merge
-                .when_matched_update_all(None)
-                .when_not_matched_insert_all();
-            merge
-                .execute(Box::new(reader))
-                .await
-                .map_err(|err| err.to_string())?;
-        } else {
-            db.create_table(INDEX_TABLE, batch)
-                .execute()
-                .await
-                .map_err(|err| err.to_string())?;
         }
+        tx.commit().map_err(|err| err.to_string())?;
         Ok(())
     }
 
     async fn search(&self, vector: &[f32], limit: usize) -> Result<Vec<String>, String> {
-        let db = self.connect().await?;
-        let names = db
-            .table_names()
-            .execute()
-            .await
+        let db = self.connect()?;
+        let mut statement = db
+            .prepare("SELECT reply, vector FROM replies")
             .map_err(|err| err.to_string())?;
-        if !names.iter().any(|name| name == INDEX_TABLE) {
-            return Ok(Vec::new());
-        }
-        let table = db
-            .open_table(INDEX_TABLE)
-            .execute()
-            .await
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
             .map_err(|err| err.to_string())?;
-        let stream = table
-            .query()
-            .nearest_to(vector)
-            .map_err(|err| err.to_string())?
-            .distance_type(lancedb::DistanceType::Cosine)
-            .limit(limit)
-            .execute()
-            .await
-            .map_err(|err| err.to_string())?;
-        let batches: Vec<RecordBatch> =
-            stream.try_collect().await.map_err(|err| err.to_string())?;
         let mut found = Vec::new();
-        for batch in batches {
-            let replies = string_column(&batch, "reply")?;
-            let distances = distance_column(&batch)?;
-            for (reply, distance) in replies.into_iter().zip(distances) {
-                if distance < MATCH_DISTANCE {
-                    found.push(reply);
-                }
+        for row in rows {
+            let (reply, bytes) = row.map_err(|err| err.to_string())?;
+            let stored = vector_from_bytes(&bytes);
+            let distance = cosine_distance(vector, &stored);
+            if distance < MATCH_DISTANCE {
+                found.push((distance, reply));
             }
         }
-        Ok(found)
+        found.sort_by(|left, right| left.0.total_cmp(&right.0));
+        Ok(found
+            .into_iter()
+            .take(limit)
+            .map(|(_, reply)| reply)
+            .collect())
     }
 
-    async fn connect(&self) -> Result<lancedb::Connection, String> {
-        let uri = self
-            .index_dir
-            .to_str()
-            .ok_or_else(|| "索引路径".to_string())?;
-        lancedb::connect(uri)
-            .execute()
-            .await
-            .map_err(|err| err.to_string())
+    fn connect(&self) -> Result<rusqlite::Connection, String> {
+        let db = rusqlite::Connection::open(&self.index_path).map_err(|err| err.to_string())?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS replies (
+                id TEXT PRIMARY KEY,
+                reply TEXT NOT NULL,
+                vector BLOB NOT NULL
+            )",
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(db)
     }
 }
 
@@ -322,83 +326,42 @@ fn drain_fallen(doc: &mut Document) -> Vec<FinishedTurn> {
     fallen
 }
 
-fn reply_batch(rows: &[IndexedReply]) -> Result<RecordBatch, String> {
-    let dim = i32::try_from(rows[0].vector.len()).map_err(|err| err.to_string())?;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
-        Field::new("reply", DataType::Utf8, false),
-        Field::new(
-            "vector",
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
-            false,
-        ),
-    ]));
-    let ids = StringArray::from_iter_values(rows.iter().map(|row| row.id.as_str()));
-    let replies = StringArray::from_iter_values(rows.iter().map(|row| row.reply.as_str()));
-    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
-        rows.iter()
-            .map(|row| Some(row.vector.iter().copied().map(Some).collect::<Vec<_>>())),
-        dim,
-    );
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(ids) as arrow_array::ArrayRef,
-            Arc::new(replies),
-            Arc::new(vectors),
-        ],
-    )
-    .map_err(|err| err.to_string())
+fn vector_bytes(vector: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vector.len() * 4);
+    for value in vector {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
 }
 
-fn string_column(batch: &RecordBatch, name: &str) -> Result<Vec<String>, String> {
-    let column = batch.column_by_name(name).ok_or_else(|| {
-        let names: Vec<_> = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
-        format!("索引没有 {name}，列是 {names:?}")
-    })?;
-    if let Some(array) = column.as_any().downcast_ref::<StringArray>() {
-        return Ok(array
-            .iter()
-            .map(|value| value.unwrap_or("").to_owned())
-            .collect());
-    }
-    if let Some(array) = column.as_any().downcast_ref::<LargeStringArray>() {
-        return Ok(array
-            .iter()
-            .map(|value| value.unwrap_or("").to_owned())
-            .collect());
-    }
-    Err(format!("{name} 不是字符串"))
+fn vector_from_bytes(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
 }
 
-fn distance_column(batch: &RecordBatch) -> Result<Vec<f32>, String> {
-    let column = batch.column_by_name("_distance").ok_or_else(|| {
-        let names: Vec<_> = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
-        format!("索引没有 _distance，列是 {names:?}")
-    })?;
-    if let Some(array) = column.as_any().downcast_ref::<Float32Array>() {
-        return Ok(array
-            .iter()
-            .map(|value| value.unwrap_or(f32::MAX))
-            .collect());
+/// Identical directions are 0. Orthogonal directions are 1.
+fn cosine_distance(left: &[f32], right: &[f32]) -> f32 {
+    if left.len() != right.len() || left.is_empty() {
+        return f32::MAX;
     }
-    if let Some(array) = column.as_any().downcast_ref::<Float64Array>() {
-        return Ok(array
-            .iter()
-            .map(|value| value.map(|distance| distance as f32).unwrap_or(f32::MAX))
-            .collect());
+    let mut dot = 0.0;
+    let mut left_norm = 0.0;
+    let mut right_norm = 0.0;
+    for (a, b) in left.iter().zip(right) {
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
     }
-    Err("_distance 不是浮点".to_string())
+    if left_norm == 0.0 || right_norm == 0.0 {
+        return f32::MAX;
+    }
+    1.0 - dot / (left_norm.sqrt() * right_norm.sqrt())
+}
+
+fn read_text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
 }
 
 fn load(path: &Path) -> std::io::Result<Document> {
