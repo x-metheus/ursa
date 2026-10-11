@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -18,10 +19,16 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const FIRST_TRANSCRIPT: &str = "where";
 const NEXT_TRANSCRIPT: &str = "east";
+const LATER_TRANSCRIPT: &str = "north";
 const PLAYING_REPLY: &str = "Alpha.";
 const CANCELLED_REPLY: &str = "Beta.";
 const FRESH_REPLY: &str = "Gamma.";
 const REMEMBERED_REPLY: &str = "Kept.";
+const LATER_REPLY: &str = "Onward.";
+
+const FIRST_SAMPLE: i16 = 8_000;
+const NEXT_SAMPLE: i16 = 9_000;
+const LATER_SAMPLE: i16 = 12_000;
 
 fn interruptible(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -36,16 +43,20 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 NEXT_TRANSCRIPT.to_string()
             }
         }),
-        complete: Arc::new(move |dialogue| {
+        complete: Arc::new(move |transcript, view| {
+            let kept_cancelled = view.recent.iter().any(|turn| {
+                turn.reply.contains(PLAYING_REPLY) || turn.reply.contains(CANCELLED_REPLY)
+            });
+            if kept_cancelled || transcript.contains(NEXT_TRANSCRIPT) {
+                let reply = if kept_cancelled {
+                    REMEMBERED_REPLY
+                } else {
+                    FRESH_REPLY
+                };
+                return Box::pin(futures::stream::iter(std::iter::once(reply.to_string())))
+                    as CompletionStream;
+            }
             let wait = Arc::clone(&release);
-            if dialogue.contains(PLAYING_REPLY) || dialogue.contains(CANCELLED_REPLY) {
-                let reply = REMEMBERED_REPLY.to_string();
-                return Box::pin(futures::stream::iter(std::iter::once(reply))) as CompletionStream;
-            }
-            if dialogue.contains(NEXT_TRANSCRIPT) {
-                let reply = FRESH_REPLY.to_string();
-                return Box::pin(futures::stream::iter(std::iter::once(reply))) as CompletionStream;
-            }
             let stream = futures::stream::unfold(0u8, move |step| {
                 let wait = Arc::clone(&wait);
                 async move {
@@ -69,6 +80,8 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
             REMEMBERED_REPLY => vec![0x4D4D; 320],
             _ => Vec::new(),
         }),
+        summarize: Arc::new(|_previous, _fallen| String::new()),
+        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -107,6 +120,10 @@ fn remembered_pcm() -> Vec<u8> {
     repeated_pcm(0x4D, 0x4D)
 }
 
+fn later_pcm() -> Vec<u8> {
+    repeated_pcm(0x5E, 0x5E)
+}
+
 fn stop_frames() -> usize {
     (STOP_SILENCE.as_millis() as usize) / 20
 }
@@ -114,7 +131,13 @@ fn stop_frames() -> usize {
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect(doubles: SessionDoubles) -> (server::BoundSession, Socket) {
-    let bound = server::bind(doubles).await.unwrap();
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-interrupt-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let bound = server::bind(doubles, dir).await.unwrap();
     assert_eq!(bound.local_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     let url = format!("ws://{}", bound.local_addr);
     let (socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
@@ -187,4 +210,235 @@ async fn speech_during_playback_clears_before_stop_and_answers_after_the_next_st
     assert_ne!(fresh, Message::Binary(remembered_pcm().into()));
 
     bound.shutdown().await;
+}
+
+/// The 应答 text has already ended, and the first sentence is playing, when the
+/// user speaks. 合成 of the tail holds the rest of the reply so playback is still
+/// open. That 应答 must not stay in 记忆.
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_text_interrupted_during_playback_is_not_remembered() {
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let (bound, mut socket) = connect(finished_text(Arc::clone(&release))).await;
+
+    send_frames(&mut socket, 8_000, 3).await;
+    send_frames(&mut socket, 0, stop_frames()).await;
+
+    let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for playback")
+        .expect("session closed before playback");
+    assert_eq!(playing, Message::Binary(playing_pcm().into()));
+
+    send_frames(&mut socket, 8_000, 1).await;
+
+    let clear = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for clear")
+        .expect("session closed before clear");
+    assert_eq!(clear, Message::Text(r#"{"type":"clear"}"#.into()));
+
+    let (lock, condvar) = &*release;
+    *lock.lock().expect("合成") = true;
+    condvar.notify_one();
+
+    send_frames(&mut socket, 0, stop_frames()).await;
+
+    let fresh = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for the reply after the next 停说")
+        .expect("session closed before the next reply");
+    assert_eq!(fresh, Message::Binary(fresh_pcm().into()));
+
+    bound.shutdown().await;
+}
+
+fn finished_text(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
+    let calls = Arc::new(AtomicUsize::new(0));
+    SessionDoubles {
+        transcribe: Arc::new(move |pcm| {
+            if pcm.iter().all(|sample| *sample == 0) {
+                return String::new();
+            }
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                FIRST_TRANSCRIPT.to_string()
+            } else {
+                NEXT_TRANSCRIPT.to_string()
+            }
+        }),
+        complete: Arc::new(move |transcript, view| {
+            let kept_cancelled = view
+                .recent
+                .iter()
+                .any(|turn| turn.reply.contains(PLAYING_REPLY));
+            let reply = if kept_cancelled {
+                REMEMBERED_REPLY.to_string()
+            } else if transcript.contains(NEXT_TRANSCRIPT) {
+                FRESH_REPLY.to_string()
+            } else {
+                format!("{PLAYING_REPLY} More")
+            };
+            Box::pin(futures::stream::iter(std::iter::once(reply))) as CompletionStream
+        }),
+        synthesize: Arc::new(move |text| match text {
+            PLAYING_REPLY => vec![0x1E61; 320],
+            "More" => {
+                let release = Arc::clone(&release);
+                tokio::task::block_in_place(|| {
+                    let (lock, condvar) = &*release;
+                    let mut go = lock.lock().expect("合成");
+                    while !*go {
+                        go = condvar.wait(go).expect("合成");
+                    }
+                });
+                vec![0x2B2B; 320]
+            }
+            FRESH_REPLY => vec![0x3C3C; 320],
+            REMEMBERED_REPLY => vec![0x4D4D; 320],
+            _ => Vec::new(),
+        }),
+        summarize: Arc::new(|_previous, _fallen| String::new()),
+        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+    }
+}
+
+/// The 应答 text has already ended, and playback is still open, when the user
+/// speaks. After that 服务端 process exits, the next 会话 must not treat the
+/// interrupted 应答 as something that finished playing.
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_reply_stays_absent_after_the_server_restarts() {
+    let dir = restart_dir();
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let doubles = absent_after_restart(Arc::clone(&release));
+    let bound = server::bind(doubles.clone(), &dir).await.unwrap();
+    let mut socket = open_session(&bound).await;
+
+    send_frames(&mut socket, FIRST_SAMPLE, 3).await;
+    send_frames(&mut socket, 0, stop_frames()).await;
+
+    let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for playback")
+        .expect("session closed before playback");
+    assert_eq!(playing, Message::Binary(playing_pcm().into()));
+
+    // Onset only. 停说 is 300 ms of zeros, and those frames are not sent yet.
+    send_frames(&mut socket, NEXT_SAMPLE, 1).await;
+
+    let clear = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for clear before 停说")
+        .expect("session closed before clear");
+    assert_eq!(clear, Message::Text(r#"{"type":"clear"}"#.into()));
+
+    let (lock, condvar) = &*release;
+    *lock.lock().expect("合成") = true;
+    condvar.notify_one();
+
+    let leaked = timeout(Duration::from_millis(400), next_message(&mut socket)).await;
+    assert!(
+        leaked.is_err(),
+        "cancelled 应答 continued after clear: {leaked:?}"
+    );
+
+    send_frames(&mut socket, 0, stop_frames()).await;
+
+    let fresh = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for the reply after the next 停说")
+        .expect("session closed before the next reply");
+    assert_eq!(fresh, Message::Binary(fresh_pcm().into()));
+    assert_ne!(fresh, Message::Binary(cancelled_pcm().into()));
+    assert_ne!(fresh, Message::Binary(remembered_pcm().into()));
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    bound.shutdown().await;
+
+    let bound = server::bind(doubles, &dir).await.unwrap();
+    let mut later = open_session(&bound).await;
+    send_frames(&mut later, LATER_SAMPLE, 3).await;
+    send_frames(&mut later, 0, stop_frames()).await;
+
+    let onward = timeout(Duration::from_secs(3), next_message(&mut later))
+        .await
+        .expect("timed out waiting for the reply after restart")
+        .expect("session closed before the reply after restart");
+    assert_eq!(
+        onward,
+        Message::Binary(later_pcm().into()),
+        "reply after restart reflected the interrupted 应答"
+    );
+    assert_ne!(onward, Message::Binary(remembered_pcm().into()));
+    assert_ne!(onward, Message::Binary(playing_pcm().into()));
+    assert_ne!(onward, Message::Binary(cancelled_pcm().into()));
+
+    bound.shutdown().await;
+}
+
+fn absent_after_restart(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
+    SessionDoubles {
+        transcribe: Arc::new(|pcm| {
+            if pcm.contains(&FIRST_SAMPLE) {
+                FIRST_TRANSCRIPT.to_string()
+            } else if pcm.contains(&NEXT_SAMPLE) {
+                NEXT_TRANSCRIPT.to_string()
+            } else if pcm.contains(&LATER_SAMPLE) {
+                LATER_TRANSCRIPT.to_string()
+            } else {
+                String::new()
+            }
+        }),
+        complete: Arc::new(|transcript, view| {
+            let kept_interrupted = view
+                .recent
+                .iter()
+                .any(|turn| turn.reply.contains(PLAYING_REPLY));
+            let reply = if kept_interrupted {
+                REMEMBERED_REPLY.to_string()
+            } else if transcript == LATER_TRANSCRIPT {
+                LATER_REPLY.to_string()
+            } else if transcript == NEXT_TRANSCRIPT {
+                FRESH_REPLY.to_string()
+            } else {
+                format!("{PLAYING_REPLY} More")
+            };
+            Box::pin(futures::stream::iter(std::iter::once(reply))) as CompletionStream
+        }),
+        synthesize: Arc::new(move |text| match text {
+            PLAYING_REPLY => vec![0x1E61; 320],
+            "More" => {
+                let release = Arc::clone(&release);
+                tokio::task::block_in_place(|| {
+                    let (lock, condvar) = &*release;
+                    let mut go = lock.lock().expect("合成");
+                    while !*go {
+                        go = condvar.wait(go).expect("合成");
+                    }
+                });
+                vec![0x2B2B; 320]
+            }
+            FRESH_REPLY => vec![0x3C3C; 320],
+            REMEMBERED_REPLY => vec![0x4D4D; 320],
+            LATER_REPLY => vec![0x5E5E; 320],
+            _ => Vec::new(),
+        }),
+        summarize: Arc::new(|_previous, _fallen| String::new()),
+        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+    }
+}
+
+fn restart_dir() -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-interrupt-restart-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+async fn open_session(bound: &server::BoundSession) -> Socket {
+    let url = format!("ws://{}", bound.local_addr);
+    let (socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    socket
 }

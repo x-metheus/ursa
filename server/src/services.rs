@@ -1,11 +1,10 @@
 //! Flowcat `SttService`, `LlmService`, and `TtsService` backed by injected doubles.
 //!
 //! Rig's role on this path is `LlmService::run_llm`: stream a completion of the
-//! context Flowcat already holds. Prior 听写 and 应答 stay on this service, which
-//! is created once per connection. The first turn passes exactly the current
-//! 听写; later turns pass the whole dialogue.
+//! new 听写. When the text ends, the 应答 is staged. 记忆 is written only after
+//! playback finishes without 打断.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use flowcat_core::Result;
@@ -14,7 +13,8 @@ use flowcat_core::service::{LlmService, SttService, Tool, TtsService};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
-use crate::{CompletionStream, SessionDoubles};
+use crate::memory::MemoryStore;
+use crate::{CompletionStream, FinishedTurn, PromptView, SessionDoubles, TurnSlot};
 
 pub(crate) struct TranscriptService {
     transcribe: Arc<dyn Fn(&[i16]) -> String + Send + Sync>,
@@ -22,9 +22,9 @@ pub(crate) struct TranscriptService {
 }
 
 pub(crate) struct CompletionService {
-    complete: Arc<dyn Fn(&str) -> CompletionStream + Send + Sync>,
-    /// Completed turns on this connection: (听写, 应答).
-    turns: Arc<Mutex<Vec<(String, String)>>>,
+    complete: Arc<dyn Fn(&str, &PromptView) -> CompletionStream + Send + Sync>,
+    turns: Arc<TurnSlot>,
+    memory: Arc<MemoryStore>,
 }
 
 pub(crate) struct SynthesisService {
@@ -39,10 +39,15 @@ impl SessionDoubles {
         }
     }
 
-    pub(crate) fn completion(&self) -> CompletionService {
+    pub(crate) fn completion(
+        &self,
+        turns: Arc<TurnSlot>,
+        memory: Arc<MemoryStore>,
+    ) -> CompletionService {
         CompletionService {
             complete: Arc::clone(&self.complete),
-            turns: Arc::new(Mutex::new(Vec::new())),
+            turns,
+            memory,
         }
     }
 
@@ -69,23 +74,6 @@ fn current_transcript(ctx: &LlmContext) -> String {
         .unwrap_or_default()
 }
 
-/// First turn is exactly `transcript`. Later turns are each prior 听写, its 应答,
-/// and the current 听写, separated by newlines.
-fn dialogue(turns: &[(String, String)], transcript: &str) -> String {
-    if turns.is_empty() {
-        return transcript.to_owned();
-    }
-    let mut prompt = String::new();
-    for (heard, reply) in turns {
-        prompt.push_str(heard);
-        prompt.push('\n');
-        prompt.push_str(reply);
-        prompt.push('\n');
-    }
-    prompt.push_str(transcript);
-    prompt
-}
-
 #[async_trait]
 impl SttService for TranscriptService {
     fn name(&self) -> &str {
@@ -98,12 +86,16 @@ impl SttService for TranscriptService {
 
     async fn run_stt(&mut self, audio: Arc<AudioFrame>) -> Result<Vec<Frame>> {
         if self.muted {
+            tracing::debug!(samples = audio.pcm.len(), "听写已静音");
             return Ok(Vec::new());
         }
+        tracing::info!(samples = audio.pcm.len(), "开始听写");
         let text = (self.transcribe)(&audio.pcm);
         if text.is_empty() {
+            tracing::info!("听写为空");
             return Ok(Vec::new());
         }
+        tracing::info!(%text, "听写");
         Ok(vec![Frame::Transcription {
             text,
             user_id: Arc::from("user"),
@@ -120,12 +112,11 @@ impl SttService for TranscriptService {
 enum CompletionPhase {
     Start {
         chunks: CompletionStream,
-        transcript: String,
-        reply: String,
+        heard: String,
     },
     Text {
         chunks: CompletionStream,
-        transcript: String,
+        heard: String,
         reply: String,
     },
     Done,
@@ -142,64 +133,60 @@ impl LlmService for CompletionService {
     }
 
     async fn run_llm<'a>(&'a mut self, ctx: &'a LlmContext) -> Result<BoxStream<'a, Frame>> {
-        let transcript = current_transcript(ctx);
-        let prompt = {
-            let turns = self.turns.lock().expect("session turns");
-            dialogue(&turns, &transcript)
-        };
-        let chunks = (self.complete)(&prompt);
+        let heard = current_transcript(ctx);
+        tracing::info!(%heard, "开始应答");
+        let view = self.memory.view(&heard).await;
+        let chunks = (self.complete)(&heard, &view);
         let turns = Arc::clone(&self.turns);
-        let frames = stream::unfold(
-            CompletionPhase::Start {
-                chunks,
-                transcript,
-                reply: String::new(),
-            },
-            move |phase| {
-                let turns = Arc::clone(&turns);
-                async move {
-                    match phase {
-                        CompletionPhase::Start {
-                            chunks,
-                            transcript,
-                            reply,
-                        } => Some((
-                            Frame::LlmResponseStart,
-                            CompletionPhase::Text {
-                                chunks,
-                                transcript,
-                                reply,
-                            },
-                        )),
+        let frames = stream::unfold(CompletionPhase::Start { chunks, heard }, move |phase| {
+            let turns = Arc::clone(&turns);
+            async move {
+                match phase {
+                    CompletionPhase::Start { chunks, heard } => Some((
+                        Frame::LlmResponseStart,
                         CompletionPhase::Text {
-                            mut chunks,
-                            transcript,
-                            mut reply,
-                        } => match chunks.next().await {
+                            chunks,
+                            heard,
+                            reply: String::new(),
+                        },
+                    )),
+                    CompletionPhase::Text {
+                        mut chunks,
+                        heard,
+                        mut reply,
+                    } => loop {
+                        match chunks.next().await {
                             Some(text) => {
+                                let text = spoken_chars(&text);
+                                if text.is_empty() {
+                                    continue;
+                                }
                                 reply.push_str(&text);
-                                Some((
+                                break Some((
                                     Frame::LlmText(text),
                                     CompletionPhase::Text {
                                         chunks,
-                                        transcript,
+                                        heard,
                                         reply,
                                     },
-                                ))
+                                ));
                             }
                             None => {
-                                turns
-                                    .lock()
-                                    .expect("session turns")
-                                    .push((transcript, reply));
-                                Some((Frame::LlmResponseEnd, CompletionPhase::Done))
+                                let reply = spoken_reply(&reply);
+                                if reply.is_empty() {
+                                    tracing::info!(%heard, "应答为空");
+                                } else {
+                                    tracing::info!(%heard, %reply, "应答结束");
+                                    turns.stage(FinishedTurn { heard, reply });
+                                }
+                                break Some((Frame::LlmResponseEnd, CompletionPhase::Done));
                             }
-                        },
-                        CompletionPhase::Done => None,
-                    }
+                        }
+                    },
+                    CompletionPhase::Done => None,
                 }
-            },
-        );
+            }
+        });
         Ok(frames.boxed())
     }
 
@@ -221,10 +208,17 @@ impl TtsService for SynthesisService {
     }
 
     async fn run_tts(&mut self, text: &str) -> Result<Vec<Frame>> {
-        let pcm = (self.synthesize)(text);
-        if pcm.is_empty() {
+        let text = spoken_reply(text);
+        if text.is_empty() {
             return Ok(Vec::new());
         }
+        tracing::info!(%text, "开始合成");
+        let pcm = (self.synthesize)(&text);
+        if pcm.is_empty() {
+            tracing::info!(%text, "合成结果为空");
+            return Ok(Vec::new());
+        }
+        tracing::info!(%text, samples = pcm.len(), "合成完成");
         let audio = Arc::new(AudioFrame::mono(pcm, protocol::SAMPLE_RATE_HZ));
         Ok(vec![
             Frame::TtsStarted { context_id: None },
@@ -234,5 +228,53 @@ impl TtsService for SynthesisService {
             },
             Frame::TtsStopped { context_id: None },
         ])
+    }
+}
+
+/// Letters, numbers, and spoken punctuation. Markdown marks and emoji are not read aloud.
+fn spoken_chars(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            ch.is_alphanumeric()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '，' | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '；'
+                        | '：'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | '\''
+                        | '"'
+                        | '-'
+                        | '—'
+                        | '…'
+                )
+        })
+        .collect()
+}
+
+fn spoken_reply(text: &str) -> String {
+    spoken_chars(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spoken_reply;
+
+    #[test]
+    fn spoken_reply_drops_markdown_and_emoji() {
+        assert_eq!(spoken_reply("哈喽！👋 你好呀。"), "哈喽！ 你好呀。");
+        assert_eq!(spoken_reply("**Good morning.**"), "Good morning.");
+        assert_eq!(spoken_reply("### 1."), "1.");
+        assert_eq!(spoken_reply("😊"), "");
     }
 }

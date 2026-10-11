@@ -1,37 +1,106 @@
-//! OpenAI-compatible 听写 and 合成, and a Rig streaming completion.
+//! OpenAI-compatible 听写, 合成, and embedding, and a Rig agent that streams the 应答.
 //!
 //! `SessionDoubles` calls these closures synchronously from the pipeline.
 //! 听写 and 合成 therefore block the worker until the HTTP call finishes.
 //! The text model returns a stream immediately and lets Rig pull chat-completion
-//! chunks. Rig is not used for transcription or audio generation.
+//! chunks. 记忆 lives in the server data directory. This module only turns the
+//! loaded view into a Rig prompt. A 应答 is stored after playback, and removed
+//! if that playback is 打断. Rig is not used for transcription or audio generation.
+//! Embedding uses the same OpenAI client as the text model.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::StreamExt;
-use rig_core::completion::CompletionRequest;
-use rig_core::providers::openai::wire::OpenAIConfig;
-use rig_core::streaming::{Item, StreamEvent};
+use rig::agent::{Agent, AgentBuilder, MultiTurnStreamItem};
+use rig::completion::Message;
+use rig::providers::openai::wire::OpenAIConfig;
+use rig::streaming::{Item, StreamEvent};
+use rig::tool::rmcp::McpClientHandler;
+use rig::tool::server::ToolServer;
+use rmcp::model::{ClientCapabilities, ClientInfo, Implementation};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
 use serde_json::Value;
+use tokio::task::JoinHandle;
 
-use server::CompletionStream;
+use server::{CompletionStream, FinishedTurn, PromptView};
 
 use crate::config::{Config, Endpoint};
 
-pub fn doubles(config: &Config) -> server::SessionDoubles {
+/// Spoken 应答. The text is read aloud, so a written article is the wrong shape.
+const SPOKEN: &str = "你在和人说话，这句话会直接被念出来。用对方刚才那句话的语言，只说一两句口语。不要标题，不要列表，不要加粗，不要表情符号，不要星号，不要括号说明。要天气时先用工具查，再说结果。";
+const WEATHER_MCP_URL: &str = "https://nws.caseyjhand.com/mcp";
+
+struct AgentSession {
+    agent: Agent,
+    _mcp: RunningService<
+        rmcp::service::RoleClient,
+        McpClientHandler<rig::tool::server::ToolServerHandle>,
+    >,
+}
+
+pub async fn doubles(config: &Config) -> Result<server::SessionDoubles, String> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_else(|err| refuse(format!("http client: {err}")));
-    server::SessionDoubles {
+    let session = Arc::new(agent_session(config).await?);
+    Ok(server::SessionDoubles {
         transcribe: transcribe(http.clone(), config.transcribe.clone()),
-        complete: complete(config.text.clone()),
+        complete: complete(Arc::clone(&session)),
         synthesize: synthesize(
             http,
             config.synthesize.clone(),
             config.synthesize_voice.clone(),
         ),
+        summarize: summarize(Arc::clone(&session)),
+        embed: embed(config.embed.clone()),
+    })
+}
+
+async fn agent_session(config: &Config) -> Result<AgentSession, String> {
+    let mcp_url = std::env::var("WEATHER_MCP_URL").unwrap_or_else(|_| WEATHER_MCP_URL.to_string());
+    tracing::info!(url = %mcp_url, "天气");
+    let tools = ToolServer::new().run();
+    let client_info = ClientInfo::new(
+        ClientCapabilities::default(),
+        Implementation::new("ursa", "0.1.0"),
+    );
+    let mcp = McpClientHandler::new(client_info, tools.clone())
+        .connect(StreamableHttpClientTransport::from_uri(mcp_url))
+        .await
+        .map_err(|err| format!("weather mcp: {err}"))?;
+    let names: Vec<_> = tools
+        .static_tool_defs()
+        .into_iter()
+        .map(|def| def.name)
+        .collect();
+    tracing::info!(tools = %names.join(", "), "天气工具");
+
+    let endpoint = &config.text;
+    let model = OpenAIConfig::new(endpoint.api_key.clone())
+        .with_base_url(endpoint.base_url.clone())
+        .client()
+        .chat(endpoint.model.clone());
+    let mut agent = AgentBuilder::new(model)
+        .preamble(SPOKEN)
+        .default_max_turns(4)
+        .tool_server_handle(tools);
+    if config.disable_thinking {
+        agent = agent.additional_params(serde_json::json!({
+            "chat_template_kwargs": {"enable_thinking": false},
+            "reasoning_effort": "none",
+            "thinking": {"type": "disabled"}
+        }));
     }
+    Ok(AgentSession {
+        agent: agent.build(),
+        _mcp: mcp,
+    })
 }
 
 fn transcribe(
@@ -52,56 +121,155 @@ fn transcribe(
 fn synthesize(
     http: reqwest::Client,
     endpoint: Endpoint,
-    voice: String,
+    voice: Option<String>,
 ) -> Arc<dyn Fn(&str) -> Vec<i16> + Send + Sync> {
     Arc::new(move |text| {
         if text.is_empty() {
             return Vec::new();
         }
-        match wait(synthesize_http(&http, &endpoint, &voice, text)) {
+        match wait(synthesize_http(&http, &endpoint, voice.as_deref(), text)) {
             Ok(pcm) => pcm,
             Err(err) => refuse(err),
         }
     })
 }
 
-fn complete(endpoint: Endpoint) -> Arc<dyn Fn(&str) -> CompletionStream + Send + Sync> {
-    let model = OpenAIConfig::new(endpoint.api_key.clone())
-        .with_base_url(endpoint.base_url.clone())
+fn embed(endpoint: Endpoint) -> Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync> {
+    let model = OpenAIConfig::new(endpoint.api_key)
+        .with_base_url(endpoint.base_url)
         .client()
-        .chat(endpoint.model.clone());
-    Arc::new(move |transcript| {
+        .embedding(endpoint.model, None);
+    Arc::new(move |text| {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        match wait(model.embed_text(text)) {
+            Ok(embedding) => Ok(embedding
+                .vec
+                .into_iter()
+                .map(|value| value as f32)
+                .collect()),
+            Err(err) => Err(format!("embedding failed: {err}")),
+        }
+    })
+}
+
+fn complete(
+    session: Arc<AgentSession>,
+) -> Arc<dyn Fn(&str, &PromptView) -> CompletionStream + Send + Sync> {
+    Arc::new(move |transcript, view| {
         if transcript.is_empty() {
             return Box::pin(futures::stream::empty()) as CompletionStream;
         }
-        let model = model.clone();
+        let session = Arc::clone(&session);
+        let history: Vec<Message> = view
+            .recent
+            .iter()
+            .flat_map(|turn| {
+                [
+                    Message::user(turn.heard.clone()),
+                    Message::assistant(turn.reply.clone()),
+                ]
+            })
+            .collect();
         let transcript = transcript.to_string();
+        let mut prompt = transcript;
+        if !view.retrieved.is_empty() {
+            prompt = format!(
+                "和这句话相关的更早应答：\n{}\n\n{prompt}",
+                view.retrieved.join("\n")
+            );
+        }
+        if let Some(summary) = view.summary.as_deref().filter(|summary| !summary.is_empty()) {
+            prompt = format!("更早的对话已经收成摘要：{summary}\n\n{prompt}");
+        }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut streamed = match model.stream(CompletionRequest::new(transcript)) {
-                Ok(streamed) => streamed,
-                Err(err) => refuse(format!("text model refused the completion: {err}")),
-            };
+        let task = tokio::spawn(async move {
+            let mut streamed = session
+                .agent
+                .prompt(prompt)
+                .history(history)
+                .max_turns(4)
+                .stream();
             while let Some(item) = streamed.next().await {
                 match item {
-                    Ok(Item::Event(StreamEvent::Text { text, .. })) => {
+                    Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(
+                        StreamEvent::Text { text, .. },
+                    ))) => {
                         if text.is_empty() {
                             continue;
                         }
                         if tx.send(text).is_err() {
-                            break;
+                            return;
                         }
+                    }
+                    Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
+                        tracing::info!(tool = %tool_call.function.name, "调用工具");
                     }
                     Ok(_) => {}
                     Err(err) => refuse(format!("text model refused the completion: {err}")),
                 }
             }
         });
-        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-            let text = rx.recv().await?;
-            Some((text, rx))
-        })) as CompletionStream
+        Box::pin(AbortOnDrop { rx, task }) as CompletionStream
     })
+}
+
+fn summarize(
+    session: Arc<AgentSession>,
+) -> Arc<dyn Fn(Option<&str>, &[FinishedTurn]) -> String + Send + Sync> {
+    Arc::new(move |previous, fallen| {
+        let mut prompt = String::from(
+            "把下面挤出最近对话的听写和应答折成一条摘要。保留稳定事实和还没说完的话题。只写摘要本身。\n",
+        );
+        if let Some(previous) = previous.filter(|text| !text.is_empty()) {
+            prompt.push_str("已有摘要：");
+            prompt.push_str(previous);
+            prompt.push('\n');
+        }
+        for turn in fallen {
+            prompt.push_str("听写：");
+            prompt.push_str(&turn.heard);
+            prompt.push_str("\n应答：");
+            prompt.push_str(&turn.reply);
+            prompt.push('\n');
+        }
+        let session = Arc::clone(&session);
+        wait(async move {
+            let mut streamed = session.agent.prompt(prompt).max_turns(1).stream();
+            let mut summary = String::new();
+            while let Some(item) = streamed.next().await {
+                match item {
+                    Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(
+                        StreamEvent::Text { text, .. },
+                    ))) => summary.push_str(&text),
+                    Ok(_) => {}
+                    Err(err) => refuse(format!("text model refused the summary: {err}")),
+                }
+            }
+            summary
+        })
+    })
+}
+
+/// Dropping the stream aborts the provider task, so a 打断 does not leave it running.
+struct AbortOnDrop {
+    rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl futures::Stream for AbortOnDrop {
+    type Item = String;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
 }
 
 async fn transcribe_http(
@@ -146,19 +314,22 @@ async fn transcribe_http(
 async fn synthesize_http(
     http: &reqwest::Client,
     endpoint: &Endpoint,
-    voice: &str,
+    voice: Option<&str>,
     text: &str,
 ) -> Result<Vec<i16>, String> {
     let url = format!("{}/audio/speech", endpoint.base_url);
+    let mut body = serde_json::json!({
+        "model": endpoint.model,
+        "input": text,
+        "response_format": "wav",
+    });
+    if let Some(voice) = voice {
+        body["voice"] = serde_json::Value::String(voice.to_string());
+    }
     let response = http
         .post(url)
         .bearer_auth(&endpoint.api_key)
-        .json(&serde_json::json!({
-            "model": endpoint.model,
-            "input": text,
-            "voice": voice,
-            "response_format": "wav",
-        }))
+        .json(&body)
         .send()
         .await
         .map_err(|err| format!("合成 request failed: {err}"))?;
@@ -180,7 +351,7 @@ fn wait<T>(future: impl Future<Output = T>) -> T {
 }
 
 fn refuse(message: impl std::fmt::Display) -> ! {
-    eprintln!("{message}");
+    tracing::error!("{message}");
     std::process::exit(1);
 }
 

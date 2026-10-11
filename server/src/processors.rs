@@ -18,7 +18,9 @@ use flowcat_core::processor::frame::{AudioFrame, Frame};
 use flowcat_core::processor::{Envelope, FrameProcessor, Link};
 use tokio::sync::mpsc;
 
+use crate::memory::MemoryStore;
 use crate::protocol_frame;
+use crate::{FinishedTurn, TurnSlot};
 
 /// What the socket task should send for one pipeline event.
 pub(crate) enum DownlinkMessage {
@@ -115,15 +117,32 @@ struct Downlink {
     /// Set at 打断. Further PCM of the cancelled 应答 is not sent. Cleared when
     /// the next 应答 starts (`LlmResponseStart`), so that reply can play.
     suppress: Arc<AtomicBool>,
+    turns: Arc<TurnSlot>,
+    memory: Arc<MemoryStore>,
 }
 
 impl Downlink {
-    fn new(tx: mpsc::UnboundedSender<DownlinkMessage>, suppress: Arc<AtomicBool>) -> Self {
+    fn new(
+        tx: mpsc::UnboundedSender<DownlinkMessage>,
+        suppress: Arc<AtomicBool>,
+        turns: Arc<TurnSlot>,
+        memory: Arc<MemoryStore>,
+    ) -> Self {
         Self {
             pending: Vec::new(),
             tx,
             suppress,
+            turns,
+            memory,
         }
+    }
+
+    async fn remember(&self, turn: FinishedTurn) {
+        self.memory.append(turn).await;
+    }
+
+    async fn forget(&self, turn: FinishedTurn) {
+        self.memory.forget(&turn).await;
     }
 
     fn push_pcm(&mut self, pcm: &[i16]) {
@@ -163,8 +182,13 @@ impl FrameProcessor for Downlink {
     }
 
     async fn on_interruption(&mut self) -> Result<()> {
+        tracing::info!("打断");
         self.suppress.store(true, Ordering::SeqCst);
         self.pending.clear();
+        if let Some(turn) = self.turns.cancel() {
+            tracing::info!(heard = %turn.heard, reply = %turn.reply, "打断，应答不记入记忆");
+            self.forget(turn).await;
+        }
         Ok(())
     }
 
@@ -182,7 +206,14 @@ impl FrameProcessor for Downlink {
                 }
             }
             Frame::LlmResponseEnd => {
-                if !self.suppress.load(Ordering::SeqCst) {
+                if self.suppress.load(Ordering::SeqCst) {
+                    if let Some(turn) = self.turns.cancel() {
+                        tracing::info!(heard = %turn.heard, reply = %turn.reply, "打断，应答不记入记忆");
+                        self.forget(turn).await;
+                    }
+                } else if let Some(turn) = self.turns.keep() {
+                    tracing::info!(heard = %turn.heard, reply = %turn.reply, "记住");
+                    self.remember(turn).await;
                     let _ = self.tx.send(DownlinkMessage::ReplyFinished);
                 }
             }
@@ -204,6 +235,8 @@ pub(crate) fn speak_sentence() -> Box<dyn FrameProcessor> {
 pub(crate) fn downlink(
     tx: mpsc::UnboundedSender<DownlinkMessage>,
     suppress: Arc<AtomicBool>,
+    turns: Arc<TurnSlot>,
+    memory: Arc<MemoryStore>,
 ) -> Box<dyn FrameProcessor> {
-    Box::new(Downlink::new(tx, suppress))
+    Box::new(Downlink::new(tx, suppress, turns, memory))
 }

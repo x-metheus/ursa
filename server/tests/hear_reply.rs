@@ -14,7 +14,7 @@ use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
 fn answering() -> SessionDoubles {
     SessionDoubles {
         transcribe: Arc::new(|_| "hello".to_string()),
-        complete: Arc::new(|_| {
+        complete: Arc::new(|_, _| {
             Box::pin(futures::stream::iter(std::iter::once("Yes.".to_string()))) as CompletionStream
         }),
         synthesize: Arc::new(|text| {
@@ -24,6 +24,8 @@ fn answering() -> SessionDoubles {
                 vec![1; 320]
             }
         }),
+        summarize: Arc::new(|_previous, _fallen| String::new()),
+        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -34,7 +36,7 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
     let wait = Arc::clone(&release);
     SessionDoubles {
         transcribe: Arc::new(|_| "hello".to_string()),
-        complete: Arc::new(move |_| {
+        complete: Arc::new(move |_, _| {
             let wait = Arc::clone(&wait);
             let stream = futures::stream::unfold(0u8, move |step| {
                 let wait = Arc::clone(&wait);
@@ -59,6 +61,8 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
                 vec![1; 320]
             }
         }),
+        summarize: Arc::new(|_previous, _fallen| String::new()),
+        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -99,7 +103,13 @@ async fn connect(
     server::BoundSession,
     WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 ) {
-    let bound = server::bind(doubles).await.unwrap();
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-hear-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let bound = server::bind(doubles, dir).await.unwrap();
     assert_eq!(bound.local_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     let url = format!("ws://{}", bound.local_addr);
     let (socket, _) = connect_async(&url).await.unwrap();

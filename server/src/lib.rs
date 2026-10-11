@@ -14,12 +14,15 @@
 //! [`protocol::clear_text`] before 停说 and drops the rest of that playback. The
 //! in-flight completion is cancelled, so it is not stored as a finished turn.
 
+mod memory;
 mod processors;
 mod services;
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use flowcat_core::agent::text_filter::{SimpleTextAggregator, TextAggregatorProcessor};
@@ -44,15 +47,86 @@ pub const STOP_SILENCE: std::time::Duration = std::time::Duration::from_millis(3
 /// Stream of 应答 text chunks from the completion double.
 pub type CompletionStream = Pin<Box<dyn Stream<Item = String> + Send>>;
 
+/// One 听写 and the 应答 that followed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedTurn {
+    pub heard: String,
+    pub reply: String,
+}
+
+/// What the text model sees besides the new 听写.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptView {
+    pub summary: Option<String>,
+    pub recent: Vec<FinishedTurn>,
+    pub retrieved: Vec<String>,
+}
+
 /// In-process doubles for 听写, completion, and 合成. They do not open sockets.
+/// 记忆 is the server's, loaded from the directory passed to [`bind`].
 #[derive(Clone)]
 pub struct SessionDoubles {
     /// PCM of one utterance → 听写 text.
     pub transcribe: Arc<dyn Fn(&[i16]) -> String + Send + Sync>,
-    /// Current 听写 → streamed 应答 text.
-    pub complete: Arc<dyn Fn(&str) -> CompletionStream + Send + Sync>,
+    /// New 听写 and the loaded 记忆 → streamed 应答. Does not write 记忆.
+    pub complete: Arc<dyn Fn(&str, &PromptView) -> CompletionStream + Send + Sync>,
     /// One sentence → 16 kHz mono PCM.
     pub synthesize: Arc<dyn Fn(&str) -> Vec<i16> + Send + Sync>,
+    /// Previous summary and the 听写 and 应答 that just fell out of the latest
+    /// 20 messages → the one summary to store. Not called when nothing fell out.
+    pub summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn]) -> String + Send + Sync>,
+    /// 应答 or 听写 text → a vector, or an error. Tests supply this; it does not
+    /// call the network.
+    pub embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
+}
+
+/// The 应答 in flight on one connection. Staged when its text ends, kept when
+/// playback finishes, dropped on 打断.
+pub(crate) struct TurnSlot {
+    state: Mutex<TurnState>,
+}
+
+enum TurnState {
+    Idle,
+    Staged(FinishedTurn),
+    Kept(FinishedTurn),
+}
+
+impl TurnSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(TurnState::Idle),
+        }
+    }
+
+    pub(crate) fn stage(&self, turn: FinishedTurn) {
+        *self.state.lock().expect("记忆") = TurnState::Staged(turn);
+    }
+
+    /// Playback of the staged 应答 finished. The caller writes it into 记忆.
+    pub(crate) fn keep(&self) -> Option<FinishedTurn> {
+        let mut state = self.state.lock().expect("记忆");
+        match std::mem::replace(&mut *state, TurnState::Idle) {
+            TurnState::Staged(turn) => {
+                *state = TurnState::Kept(turn.clone());
+                Some(turn)
+            }
+            other => {
+                *state = other;
+                None
+            }
+        }
+    }
+
+    /// 打断. A staged 应答 is discarded. A kept 应答 is returned so the caller
+    /// can take it back out of 记忆.
+    pub(crate) fn cancel(&self) -> Option<FinishedTurn> {
+        let mut state = self.state.lock().expect("记忆");
+        match std::mem::replace(&mut *state, TurnState::Idle) {
+            TurnState::Kept(turn) => Some(turn),
+            TurnState::Staged(_) | TurnState::Idle => None,
+        }
+    }
 }
 
 /// Server bound on 127.0.0.1 with an ephemeral port.
@@ -82,7 +156,17 @@ impl Drop for BoundSession {
 }
 
 /// Bind the session server and return its local address plus a shutdown handle.
-pub async fn bind(doubles: SessionDoubles) -> std::io::Result<BoundSession> {
+///
+/// `memory_dir` is created if needed. 记忆 is read and written there.
+pub async fn bind(
+    doubles: SessionDoubles,
+    memory_dir: impl AsRef<Path>,
+) -> std::io::Result<BoundSession> {
+    let memory = Arc::new(memory::MemoryStore::open(
+        memory_dir.as_ref(),
+        Arc::clone(&doubles.summarize),
+        Arc::clone(&doubles.embed),
+    )?);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
@@ -94,9 +178,10 @@ pub async fn bind(doubles: SessionDoubles) -> std::io::Result<BoundSession> {
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { break };
                     let doubles = doubles.clone();
+                    let memory = Arc::clone(&memory);
                     let cancel = cancel_loop.clone();
                     tokio::spawn(async move {
-                        session(socket, doubles, cancel).await;
+                        session(socket, doubles, memory, cancel).await;
                     });
                 }
             }
@@ -121,10 +206,12 @@ fn pipeline_params() -> PipelineTaskParams {
 
 fn build_pipeline(
     doubles: SessionDoubles,
+    memory: Arc<memory::MemoryStore>,
     downlink: mpsc::UnboundedSender<processors::DownlinkMessage>,
     interrupt: Arc<AtomicU64>,
     interrupt_notify: Arc<Notify>,
     suppress: Arc<AtomicBool>,
+    turns: Arc<TurnSlot>,
 ) -> Pipeline {
     let mut vad_params = VadParams::default();
     vad_params.start_secs = protocol::FRAME_MS as f32 / 1_000.0;
@@ -144,14 +231,17 @@ fn build_pipeline(
         ),
         processors::utterance_gate(),
         Box::new(SttProcessor::new(doubles.transcript())),
-        Box::new(LlmProcessor::new(doubles.completion()).with_interrupt_flag(interrupt)),
+        Box::new(
+            LlmProcessor::new(doubles.completion(Arc::clone(&turns), Arc::clone(&memory)))
+                .with_interrupt_flag(interrupt),
+        ),
         Box::new(TextAggregatorProcessor::new(
             "sentences",
             SimpleTextAggregator::new(),
         )),
         processors::speak_sentence(),
         Box::new(TtsProcessor::new(doubles.synthesis())),
-        processors::downlink(downlink, suppress),
+        processors::downlink(downlink, suppress, turns, memory),
     ];
     Pipeline::new(processors)
 }
@@ -176,21 +266,32 @@ fn decode_frame(bytes: &[u8]) -> Option<Vec<i16>> {
     )
 }
 
-async fn session(socket: TcpStream, doubles: SessionDoubles, cancel: CancellationToken) {
+async fn session(
+    socket: TcpStream,
+    doubles: SessionDoubles,
+    memory: Arc<memory::MemoryStore>,
+    cancel: CancellationToken,
+) {
+    let peer = socket.peer_addr().ok();
     let Ok(ws) = tokio_tungstenite::accept_async(socket).await else {
+        tracing::warn!(?peer, "会话握手失败");
         return;
     };
+    tracing::info!(?peer, "会话接入");
     let (down_tx, mut down_rx) = mpsc::unbounded_channel();
     let interrupt = Arc::new(AtomicU64::new(0));
     let interrupt_notify = Arc::new(Notify::new());
     let suppress = Arc::new(AtomicBool::new(false));
+    let turns = Arc::new(TurnSlot::new());
     let task = PipelineTask::new(
         build_pipeline(
             doubles,
+            memory,
             down_tx.clone(),
             Arc::clone(&interrupt),
             Arc::clone(&interrupt_notify),
             Arc::clone(&suppress),
+            turns,
         ),
         pipeline_params(),
         vec![],
@@ -199,7 +300,7 @@ async fn session(socket: TcpStream, doubles: SessionDoubles, cancel: Cancellatio
     let pipe_cancel = task.cancel_token();
     let pipe = tokio::spawn(async move {
         if let Err(err) = task.run().await {
-            eprintln!("voice pipeline: {err}");
+            tracing::error!(%err, "voice pipeline");
         }
     });
 
@@ -219,13 +320,22 @@ async fn session(socket: TcpStream, doubles: SessionDoubles, cancel: Cancellatio
 
     let (mut write, mut read) = ws.split();
     let mut bot_playback = false;
+    let mut hearing = false;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             incoming = read.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(payload))) => {
-                        let Some(pcm) = decode_frame(&payload) else { continue };
+                        let Some(pcm) = decode_frame(&payload) else {
+                            tracing::warn!(bytes = payload.len(), "上行帧长度不对");
+                            continue;
+                        };
+                        let speech = pcm.iter().any(|sample| sample.unsigned_abs() > 800);
+                        if speech && !hearing {
+                            tracing::info!(?peer, "收到语音");
+                        }
+                        hearing = speech;
                         let frame = Frame::InputAudio(Arc::new(AudioFrame::mono(
                             pcm,
                             protocol::SAMPLE_RATE_HZ,
@@ -240,8 +350,13 @@ async fn session(socket: TcpStream, doubles: SessionDoubles, cancel: Cancellatio
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
+                    Some(Ok(other)) => {
+                        tracing::debug!(?other, "忽略上行消息");
+                    }
+                    Some(Err(err)) => {
+                        tracing::warn!(%err, "上行读取失败");
+                        break;
+                    }
                 }
             }
             outgoing = down_rx.recv() => {
@@ -252,6 +367,7 @@ async fn session(socket: TcpStream, doubles: SessionDoubles, cancel: Cancellatio
                         }
                         if !bot_playback {
                             bot_playback = true;
+                            tracing::info!(?peer, "开始播放");
                             // Arm Vad's barge-in gate before the client can answer
                             // this frame with speech. The head queue is ordered, so
                             // this lands before that speech.
@@ -264,6 +380,7 @@ async fn session(socket: TcpStream, doubles: SessionDoubles, cancel: Cancellatio
                         }
                     }
                     Some(processors::DownlinkMessage::Clear) => {
+                        tracing::info!(?peer, "清空播放");
                         bot_playback = false;
                         let _ = queue.send(Frame::BotStoppedSpeaking);
                         if write
@@ -275,6 +392,7 @@ async fn session(socket: TcpStream, doubles: SessionDoubles, cancel: Cancellatio
                         }
                     }
                     Some(processors::DownlinkMessage::ReplyFinished) => {
+                        tracing::info!(?peer, "应答播完");
                         if bot_playback {
                             bot_playback = false;
                             let _ = queue.send(Frame::BotStoppedSpeaking);
@@ -286,6 +404,7 @@ async fn session(socket: TcpStream, doubles: SessionDoubles, cancel: Cancellatio
         }
     }
 
+    tracing::info!(?peer, "会话结束");
     reactor.abort();
     pipe_cancel.cancel();
     pipe.abort();

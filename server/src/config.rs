@@ -1,8 +1,8 @@
-//! Operator configuration for 听写, the text model, and 合成.
+//! Operator configuration for 听写, the text model, 合成, and embedding.
 //!
 //! Each one needs a base URL, an API key, and a model name. The base URL is
 //! the OpenAI-compatible root those calls are appended to (`/audio/transcriptions`,
-//! `/chat/completions`, `/audio/speech`). No vendor hostname is built in.
+//! `/chat/completions`, `/audio/speech`, `/embeddings`). No vendor hostname is built in.
 
 use std::env;
 
@@ -19,8 +19,11 @@ pub struct Config {
     pub transcribe: Endpoint,
     pub text: Endpoint,
     pub synthesize: Endpoint,
-    /// Voice name sent with 合成. Optional; defaults when unset.
-    pub synthesize_voice: String,
+    pub embed: Endpoint,
+    /// Voice name sent with 合成. Unset means the request omits it.
+    pub synthesize_voice: Option<String>,
+    /// Ask the text model not to spend the reply on a hidden thinking trace.
+    pub disable_thinking: bool,
 }
 
 const REQUIRED: &[(&str, &str, &str)] = &[
@@ -35,6 +38,11 @@ const REQUIRED: &[(&str, &str, &str)] = &[
         "URSA_SYNTHESIZE_API_KEY",
         "URSA_SYNTHESIZE_MODEL",
     ),
+    (
+        "URSA_EMBED_BASE_URL",
+        "URSA_EMBED_API_KEY",
+        "URSA_EMBED_MODEL",
+    ),
 ];
 
 /// Read configuration from the environment.
@@ -45,18 +53,28 @@ pub fn load() -> Result<Config, String> {
     let transcribe = endpoint(REQUIRED[0], &mut missing);
     let text = endpoint(REQUIRED[1], &mut missing);
     let synthesize = endpoint(REQUIRED[2], &mut missing);
+    let embed = endpoint(REQUIRED[3], &mut missing);
     if !missing.is_empty() {
         return Err(format!("missing configuration: {}", missing.join(", ")));
     }
     let synthesize_voice = match env::var("URSA_SYNTHESIZE_VOICE") {
-        Ok(voice) if !voice.trim().is_empty() => voice,
-        _ => "alloy".to_string(),
+        Ok(voice) if !voice.trim().is_empty() => Some(voice.trim().to_string()),
+        _ => None,
     };
+    let disable_thinking = matches!(
+        env::var("URSA_TEXT_DISABLE_THINKING")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "yes")
+    );
     Ok(Config {
         transcribe: transcribe.unwrap(),
         text: text.unwrap(),
         synthesize: synthesize.unwrap(),
+        embed: embed.unwrap(),
         synthesize_voice,
+        disable_thinking,
     })
 }
 
