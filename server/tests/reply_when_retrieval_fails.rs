@@ -142,7 +142,9 @@ async fn playback(socket: &mut Socket) -> Vec<u8> {
 #[tokio::test]
 async fn embedding_failure_still_plays_after_stop() {
     let dir = memory_dir();
-    let bound = server::bind(embedding_refuses(), &dir).await.unwrap();
+    let bound = server::bind(embedding_refuses(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     // The index is present so this 听写 is embedded. The double refuses.
     std::fs::write(dir.join("index.sqlite"), b"").unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -157,7 +159,9 @@ async fn embedding_failure_still_plays_after_stop() {
 #[tokio::test]
 async fn index_that_will_not_open_still_plays_after_stop() {
     let dir = memory_dir();
-    let bound = server::bind(embedding_works(), &dir).await.unwrap();
+    let bound = server::bind(embedding_works(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     // Not a database, so this turn cannot open the index.
     std::fs::write(dir.join("index.sqlite"), b"not an index").unwrap();
     let mut socket = open(bound.local_addr).await;

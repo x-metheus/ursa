@@ -226,7 +226,9 @@ async fn playback(socket: &mut Socket) -> Vec<u8> {
 
 #[tokio::test]
 async fn dictation_about_an_evicted_reply_hears_that_it_was_fetched() {
-    let bound = server::bind(fetching(), memory_dir()).await.unwrap();
+    let bound = server::bind(fetching(), memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
 
     for _ in 0..TURNS_THAT_OVERFLOW {
@@ -244,7 +246,7 @@ async fn dictation_about_an_evicted_reply_hears_that_it_was_fetched() {
 #[tokio::test]
 async fn restarted_server_still_fetches_the_evicted_reply() {
     let dir = memory_dir();
-    let bound = server::bind(fetching(), &dir).await.unwrap();
+    let bound = server::bind(fetching(), &dir, "127.0.0.1:0").await.unwrap();
     let mut socket = open(bound.local_addr).await;
 
     for _ in 0..TURNS_THAT_OVERFLOW {
@@ -254,7 +256,7 @@ async fn restarted_server_still_fetches_the_evicted_reply() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     bound.shutdown().await;
 
-    let bound = server::bind(fetching_at(TURNS_THAT_OVERFLOW), &dir)
+    let bound = server::bind(fetching_at(TURNS_THAT_OVERFLOW), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -268,7 +270,7 @@ async fn restarted_server_still_fetches_the_evicted_reply() {
 #[tokio::test]
 async fn lost_index_still_fetches_the_evicted_reply_once() {
     let dir = memory_dir();
-    let bound = server::bind(fetching(), &dir).await.unwrap();
+    let bound = server::bind(fetching(), &dir, "127.0.0.1:0").await.unwrap();
     let mut socket = open(bound.local_addr).await;
 
     for _ in 0..TURNS_THAT_OVERFLOW {
@@ -280,7 +282,7 @@ async fn lost_index_still_fetches_the_evicted_reply_once() {
 
     std::fs::remove_file(dir.join("index.sqlite")).unwrap();
 
-    let bound = server::bind(fetching_at(TURNS_THAT_OVERFLOW), &dir)
+    let bound = server::bind(fetching_at(TURNS_THAT_OVERFLOW), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -293,7 +295,9 @@ async fn lost_index_still_fetches_the_evicted_reply_once() {
 
 #[tokio::test]
 async fn one_fetch_returns_at_most_five_earlier_replies() {
-    let bound = server::bind(capping(), memory_dir()).await.unwrap();
+    let bound = server::bind(capping(), memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
 
     for _ in 0..TURNS_BEFORE_CAP {
@@ -371,7 +375,9 @@ fn left_recent_pcm() -> Vec<u8> {
 
 #[tokio::test]
 async fn a_reply_still_in_the_latest_twenty_is_not_fetched_again() {
-    let bound = server::bind(leaving_recent(), memory_dir()).await.unwrap();
+    let bound = server::bind(leaving_recent(), memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
 
     for _ in 0..TURNS_BEFORE_RECENT {
