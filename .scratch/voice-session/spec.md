@@ -6,7 +6,7 @@ Status: ready-for-agent
 
 ## Solution
 
-同时启动服务端和客户端。客户端启动后连上一条会话并一直保持，用本机麦克风采集、用本机扬声器播放。人停说之后听见应答。播放期间再开口，未播完的声音立刻停止。新的一句要等再次停说才得到下一次应答。断开再连是一次没有记忆的新会话。线上只有 16 kHz PCM 和一种清空播放缓冲的文本消息，以便以后把同一套会话行为装到 ESP32 上。
+同时启动服务端和客户端。客户端启动后连上一条会话并一直保持，用本机麦克风采集、用本机扬声器播放。人停说之后听见应答。播放期间再开口，未播完的声音立刻停止。新的一句要等再次停说才得到下一次应答。断开再连是一次新会话，记忆仍在，直到服务端进程退出。线上只有 16 kHz PCM 和一种清空播放缓冲的文本消息，以便以后把同一套会话行为装到 ESP32 上。
 
 ## User Stories
 
@@ -25,11 +25,11 @@ Status: ready-for-agent
 13. As a person, I want 打断 as soon as I start speaking during playback, so that I do not have to finish the new sentence before the old 应答 stops.
 14. As a person, I want 打断 not to wait for 停说, so that opening my mouth is enough to cut the playback.
 15. As a person, I want unplayed 合成 audio to be discarded on 打断, so that the speaker does not keep talking over me.
-16. As a person, I want the 应答 that was interrupted not to keep playing and not to count as a finished 应答 in the 会话, so that the next reply follows what I actually said next.
+16. As a person, I want the 应答 that was interrupted not to keep playing and not to count as a finished 应答 in the 记忆, so that the next reply follows what I actually said next.
 17. As a person, I want the words I speak after 打断 to become a 听写 only after the next 停说, so that a half-said phrase is not answered.
 18. As a person, I want that new 听写 to produce a new 应答, so that the interruption leads into another turn instead of dead air.
-19. As a person, I want closing the client or losing the connection to end the 会话, so that its memory does not linger.
-20. As a person, I want a new connection to start with no 听写 and no 应答 remembered, so that a reconnect is a fresh conversation.
+19. As a person, I want closing the client or losing the connection to end the 会话, so that the socket is gone while the 记忆 stays.
+20. As a person, I want a new connection to the same server to still have the earlier 听写 and 应答, so that reconnecting continues the conversation until the server process exits.
 21. As a client, I want to send 16 kHz, 16-bit, mono PCM in 20 ms frames, so that an ESP32 can later send the same bytes.
 22. As a client, I want 合成 audio to arrive as that same PCM, so that I can play it without knowing the cloud sample rate.
 23. As a client, I want a text frame `{"type":"clear"}` to mean drop the playback buffer, so that 打断 has one visible effect on the wire.
@@ -46,12 +46,12 @@ Status: ready-for-agent
 - The client connects at process start to the server's WebSocket and keeps that socket until the process exits or the socket drops. Reconnect is a new 会话.
 - The client's 会话 loop is platform-agnostic. The host platform implements microphone capture, speaker playback, and the socket. Playback honors `clear` by discarding queued PCM. This version ships only the host platform.
 - The server embeds Flowcat's cascaded pipeline (听写, text model, 合成), including Flowcat's VAD and turn detection. 停说 is that turn boundary. The server does not vendor the Flowcat repository.
-- 听写 and 合成 use Flowcat's OpenAI-compatible connectors. The text model is reached only by a Rig streaming completion that implements Flowcat's `LlmService`. `run_llm` completes the `LlmContext` Flowcat already holds. Rig does not keep a second copy of the 会话, and Rig's transcription and audio-generation calls are not used.
+- 听写 and 合成 use Flowcat's OpenAI-compatible connectors. The text model is reached only by a Rig streaming completion that implements Flowcat's `LlmService`. `run_llm` passes the new 听写 to that agent. The agent's 记忆 holds prior 听写 and 应答 for every connection until the server process exits. Rig's transcription and audio-generation calls are not used.
 - `AgentBrain` is present only as the empty implementation the cascaded pipeline requires. It does not change prompts, register tools, or decide turns.
 - Streamed 应答 text is split on `。！？.!?` before 合成, using Flowcat's sentence aggregator, so the first sentence can be synthesized before the 应答 ends. A trailing fragment without punctuation is still synthesized when the completion ends.
 - If 合成 audio is not 16 kHz PCM, the server converts it to the wire format before sending.
 - During playback the uplink stays open. Speech onset is 打断: Flowcat's `Interruption` cancels the in-flight Rig stream and the in-flight 合成, and the server sends `clear`. Audio gathered after onset is not transcribed until the next 停说.
-- A 应答 cancelled by 打断 is not stored as a completed turn in the 会话. The next model input is the new 听写.
+- A 应答 cancelled by 打断 is not stored in the 记忆. The next model input is the new 听写.
 - Configuration supplies the base URL, API key, and model name for 听写, the text model, and 合成. The demo does not hard-code a vendor hostname.
 - No acoustic echo cancellation.
 
@@ -59,8 +59,8 @@ Status: ready-for-agent
 
 - One seam: a WebSocket 会话. A test acts as the client, sends timed PCM, and observes downlink PCM and `clear`. That is the only behavior under test.
 - Cloud 听写, completion, and 合成 are test doubles inside the server. Tests do not call the network and do not assert Flowcat frame types or Rig types.
-- A good test checks what a client can see: whether playback bytes arrive, whether they match the double's 合成 audio after any required resample, whether `clear` arrives when speech starts during playback, whether a second turn on the same socket sees prior 听写 and 应答, and whether a new socket does not.
-- Cover at least: silence produces no playback; 停说 produces playback; a second turn on the same 会话 is answered with memory of the first; 打断 yields `clear` and stops further audio of the cancelled 应答; the following 停说 yields a new 应答; a new connection has empty memory; downlink frames are 20 ms 16 kHz PCM; `clear` is the text frame above.
+- A good test checks what a client can see: whether playback bytes arrive, whether they match the double's 合成 audio after any required resample, whether `clear` arrives when speech starts during playback, whether a second turn on the same socket sees prior 听写 and 应答, and whether a new socket to the same server still does.
+- Cover at least: silence produces no playback; 停说 produces playback; a second turn on the same 会话 is answered with memory of the first; 打断 yields `clear` and stops further audio of the cancelled 应答; the following 停说 yields a new 应答; a new connection to the same server still has that 记忆; downlink frames are 20 ms 16 kHz PCM; `clear` is the text frame above.
 - The repository has no prior tests of this behavior. These session tests are the first ones.
 - The host microphone and speaker are not part of the automated seam. A person wearing headphones checks that path by ear.
 
@@ -70,7 +70,7 @@ Status: ready-for-agent
 - Acoustic echo cancellation.
 - Tools, and any conversation policy inside `AgentBrain`.
 - A realtime speech-to-speech model.
-- Rig transcription, Rig audio generation, and a second memory store inside Rig.
+- Rig transcription and Rig audio generation.
 - Opus, a new socket per utterance, and push-to-talk.
 - Copying the Flowcat repository into this workspace.
 - Choosing the concrete cloud hosts and keys. Configuration must accept them; provisioning them is separate.

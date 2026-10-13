@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "ursa-firmware"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "ursa-firmware"
+path = "src/main.rs"
+harness = false
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[profile.dev]
+opt-level = "z"
+debug = 2
+
+[dependencies]
+esp-idf-svc = { version = "0.53", features = ["critical-section"] }
+heapless = "0.9"
+log = "0.4"
+qrcode = "0.14"
+slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
+
+[build-dependencies]
+embuild = "0.33"
+slint-build = "1.18"
+
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["components/panel"]

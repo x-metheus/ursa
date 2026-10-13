@@ -62,10 +62,6 @@ fn pcm_frame(sample: i16) -> Vec<u8> {
     bytes
 }
 
-fn repeated_pcm(sample: i16) -> Vec<u8> {
-    pcm_frame(sample)
-}
-
 fn stop_frames() -> usize {
     (STOP_SILENCE.as_millis() as usize) / 20
 }
@@ -134,7 +130,7 @@ async fn planted_persona_changes_playback() {
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     let played = playback(&mut socket).await;
-    assert_eq!(played, repeated_pcm(0x5A5A));
+    assert_eq!(played, pcm_frame(0x5A5A));
     bound.shutdown().await;
 }
 
@@ -148,7 +144,7 @@ async fn planted_profile_changes_playback() {
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     let played = playback(&mut socket).await;
-    assert_eq!(played, repeated_pcm(0x3C3C));
+    assert_eq!(played, pcm_frame(0x3C3C));
     bound.shutdown().await;
 }
 
@@ -191,7 +187,7 @@ async fn persona_write_is_heard_on_the_next_connection() {
     let mut second = open(bound.local_addr).await;
     say(&mut second).await;
     let played = playback(&mut second).await;
-    assert_eq!(played, repeated_pcm(0x7777));
+    assert_eq!(played, pcm_frame(0x7777));
     bound.shutdown().await;
 }
 
@@ -260,7 +256,7 @@ async fn interrupt_drops_the_persona_write() {
         .await
         .expect("timed out waiting for playback")
         .expect("session closed before playback");
-    assert_eq!(playing, repeated_pcm(0x1E61));
+    assert_eq!(playing, pcm_frame(0x1E61));
 
     socket
         .send(Message::Binary(pcm_frame(SPEECH).into()))
@@ -285,7 +281,7 @@ async fn interrupt_drops_the_persona_write() {
     }
 
     let played = playback(&mut socket).await;
-    assert_eq!(played, repeated_pcm(0x2222));
+    assert_eq!(played, pcm_frame(0x2222));
     bound.shutdown().await;
 }
 
@@ -335,13 +331,13 @@ async fn over_limit_write_leaves_the_next_playback_unchanged() {
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
     let returned = playback(&mut first).await;
-    assert_eq!(returned, repeated_pcm(0x5A5A));
+    assert_eq!(returned, pcm_frame(0x5A5A));
     first.close(None).await.unwrap();
 
     let mut second = open(bound.local_addr).await;
     say(&mut second).await;
     let played = playback(&mut second).await;
-    assert_eq!(played, repeated_pcm(0x3C3C));
+    assert_eq!(played, pcm_frame(0x3C3C));
     bound.shutdown().await;
 }
 
@@ -390,7 +386,7 @@ async fn empty_write_clears_persona_for_the_next_playback() {
     let mut second = open(bound.local_addr).await;
     say(&mut second).await;
     let played = playback(&mut second).await;
-    assert_eq!(played, repeated_pcm(0x5A5A));
+    assert_eq!(played, pcm_frame(0x5A5A));
     bound.shutdown().await;
 }
 
@@ -432,7 +428,7 @@ async fn profile_write_is_heard_on_the_next_connection() {
     let mut second = open(bound.local_addr).await;
     say(&mut second).await;
     let played = playback(&mut second).await;
-    assert_eq!(played, repeated_pcm(0x7777));
+    assert_eq!(played, pcm_frame(0x7777));
     bound.shutdown().await;
 }
 
@@ -478,7 +474,7 @@ async fn last_write_in_the_turn_is_what_the_next_playback_hears() {
     let mut second = open(bound.local_addr).await;
     say(&mut second).await;
     let played = playback(&mut second).await;
-    assert_eq!(played, repeated_pcm(0x5A5A));
+    assert_eq!(played, pcm_frame(0x5A5A));
     bound.shutdown().await;
 }
 
@@ -527,7 +523,7 @@ async fn user_edit_during_playback_is_what_the_next_playback_hears() {
             .await
             .expect("timed out waiting for playback")
             .expect("session closed before playback");
-        assert_eq!(frame, repeated_pcm(0x1E61));
+        assert_eq!(frame, pcm_frame(0x1E61));
     }
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     first.close(None).await.unwrap();
@@ -535,7 +531,7 @@ async fn user_edit_during_playback_is_what_the_next_playback_hears() {
     let mut second = open(bound.local_addr).await;
     say(&mut second).await;
     let played = playback(&mut second).await;
-    assert_eq!(played, repeated_pcm(0x5A5A));
+    assert_eq!(played, pcm_frame(0x5A5A));
     bound.shutdown().await;
 }
 
@@ -584,7 +580,7 @@ async fn write_commits_when_the_reply_says_nothing() {
     let mut second = open(bound.local_addr).await;
     say(&mut second).await;
     let played = playback(&mut second).await;
-    assert_eq!(played, repeated_pcm(0x5A5A));
+    assert_eq!(played, pcm_frame(0x5A5A));
     bound.shutdown().await;
 }
 
@@ -633,7 +629,7 @@ async fn user_edit_before_the_tool_call_is_what_the_next_playback_hears() {
     let mut second = open(bound.local_addr).await;
     say(&mut second).await;
     let played = playback(&mut second).await;
-    assert_eq!(played, repeated_pcm(0x5A5A));
+    assert_eq!(played, pcm_frame(0x5A5A));
     bound.shutdown().await;
 }
 
@@ -683,7 +679,7 @@ async fn summary_sees_the_planted_persona() {
     }
     say(&mut socket).await;
     let played = playback(&mut socket).await;
-    assert_eq!(played, repeated_pcm(0x6B6B));
+    assert_eq!(played, pcm_frame(0x6B6B));
     bound.shutdown().await;
 }
 

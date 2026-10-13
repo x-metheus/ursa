@@ -1,1 +1,8 @@
 /target
+/firmware/target
+/firmware/.embuild
+/firmware/managed_components
+/firmware/sdkconfig
+/firmware/sdkconfig.old
+/data
+.env

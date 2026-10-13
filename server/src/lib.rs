@@ -64,6 +64,33 @@ pub enum TextTarget {
     Profile,
 }
 
+const TEXT_FILES: [(TextTarget, &str); 2] =
+    [(TextTarget::Persona, "人格"), (TextTarget::Profile, "档案")];
+
+impl TextTarget {
+    pub fn name(self) -> &'static str {
+        TEXT_FILES
+            .iter()
+            .find(|(target, _)| *target == self)
+            .map(|(_, name)| *name)
+            .expect("文本")
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        TEXT_FILES
+            .iter()
+            .find(|(_, known)| *known == name)
+            .map(|(target, _)| *target)
+    }
+
+    pub(crate) fn index(self) -> usize {
+        TEXT_FILES
+            .iter()
+            .position(|(target, _)| *target == self)
+            .expect("文本")
+    }
+}
+
 /// What a tool call did with one whole-text replace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOutcome {
@@ -176,8 +203,17 @@ enum TurnState {
 /// 人格 and 档案 writes held for one 应答.
 #[derive(Default)]
 pub(crate) struct StagedTexts {
-    pub(crate) persona: Option<StagedText>,
-    pub(crate) profile: Option<StagedText>,
+    slots: [Option<StagedText>; 2],
+}
+
+impl StagedTexts {
+    pub(crate) fn take(&mut self, target: TextTarget) -> Option<StagedText> {
+        self.slots[target.index()].take()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
 }
 
 pub(crate) struct StagedText {
@@ -215,28 +251,19 @@ impl TurnSlot {
     /// The origin stays the file from [`begin`](Self::begin).
     pub(crate) fn stage_text(&self, target: TextTarget, body: String) {
         let mut inner = self.inner.lock().expect("文本");
-        let origin = match target {
-            TextTarget::Persona => inner.origins[0].clone(),
-            TextTarget::Profile => inner.origins[1].clone(),
-        };
-        let slot = match target {
-            TextTarget::Persona => &mut inner.texts.persona,
-            TextTarget::Profile => &mut inner.texts.profile,
-        };
-        match slot {
+        let origin = inner.origins[target.index()].clone();
+        match &mut inner.texts.slots[target.index()] {
             Some(existing) => existing.body = body,
-            None => *slot = Some(StagedText { body, origin }),
+            empty => *empty = Some(StagedText { body, origin }),
         }
     }
 
     /// Body staged this turn, if a write already succeeded.
     pub(crate) fn staged_body(&self, target: TextTarget) -> Option<String> {
         let inner = self.inner.lock().expect("文本");
-        let staged = match target {
-            TextTarget::Persona => &inner.texts.persona,
-            TextTarget::Profile => &inner.texts.profile,
-        };
-        staged.as_ref().map(|text| text.body.clone())
+        inner.texts.slots[target.index()]
+            .as_ref()
+            .map(|text| text.body.clone())
     }
 
     /// The 应答 text has ended. The caller holds it until playback finishes.
@@ -248,7 +275,7 @@ impl TurnSlot {
             TurnState::Staged(turn) => Some(turn),
             TurnState::Idle => None,
         };
-        let wrote = texts.persona.is_some() || texts.profile.is_some();
+        let wrote = !texts.is_empty();
         if turn.is_none() && !wrote {
             None
         } else {

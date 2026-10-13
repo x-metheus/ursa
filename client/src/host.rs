@@ -21,10 +21,12 @@ pub struct HostCapture {
     samples: Arc<Mutex<VecDeque<i16>>>,
     notify: Arc<Notify>,
     failed: Arc<Mutex<Option<String>>>,
+    announced: bool,
 }
 
 pub struct HostPlayback {
     state: Arc<Mutex<PlaybackState>>,
+    announced: bool,
 }
 
 struct PlaybackState {
@@ -49,6 +51,7 @@ impl HostCapture {
         let device_rate = supported.sample_rate().0;
         let format = supported.sample_format();
         let config: StreamConfig = supported.into();
+        tracing::info!(device = %device_name(&device), rate = device_rate, "麦克风");
         let samples = Arc::new(Mutex::new(VecDeque::new()));
         let notify = Arc::new(Notify::new());
         let failed = Arc::new(Mutex::new(None));
@@ -95,6 +98,7 @@ impl HostCapture {
             samples,
             notify,
             failed,
+            announced: false,
         })
     }
 }
@@ -108,6 +112,10 @@ impl crate::platform::Capture for HostCapture {
                 return Err(io::Error::other(err));
             }
             if let Some(frame) = take_frame(&self.samples) {
+                if !self.announced {
+                    self.announced = true;
+                    tracing::info!("正在采集");
+                }
                 return Ok(Some(frame));
             }
             notified.await;
@@ -128,6 +136,11 @@ impl HostPlayback {
         let device_rate = supported.sample_rate().0;
         let format = supported.sample_format();
         let config: StreamConfig = supported.into();
+        tracing::info!(
+            device = %device_name(&device),
+            rate = device_rate,
+            "扬声器"
+        );
         let state = Arc::new(Mutex::new(PlaybackState {
             resampler: LinearResampler::new(protocol::SAMPLE_RATE_HZ, device_rate),
         }));
@@ -151,17 +164,25 @@ impl HostPlayback {
             .play()
             .map_err(|err| io::Error::other(format!("speaker: {err}")))?;
         std::mem::forget(stream);
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            announced: false,
+        })
     }
 }
 
 impl crate::platform::Playback for HostPlayback {
     fn enqueue(&mut self, pcm: &[i16]) {
+        if !self.announced {
+            self.announced = true;
+            tracing::info!("正在播放");
+        }
         let mut state = self.state.lock().expect("playback");
         state.resampler.push(pcm.iter().copied().map(i16_to_unit));
     }
 
     fn clear(&mut self) {
+        tracing::info!("清空播放");
         self.state.lock().expect("playback").resampler.clear();
     }
 }
@@ -218,6 +239,10 @@ impl crate::platform::Socket for HostSocket {
     async fn recv(&mut self) -> io::Result<Inbound> {
         Ok(self.inbound.recv().await.unwrap_or(Inbound::Closed))
     }
+}
+
+fn device_name(device: &cpal::Device) -> String {
+    device.name().unwrap_or_else(|_| "default".to_string())
 }
 
 fn take_frame(samples: &Mutex<VecDeque<i16>>) -> Option<Vec<i16>> {
@@ -299,7 +324,7 @@ where
                     }
                 }
             },
-            |err| eprintln!("speaker: {err}"),
+            |err| tracing::error!(%err, "扬声器"),
             None,
         )
         .map_err(|err| io::Error::other(format!("speaker: {err}")))

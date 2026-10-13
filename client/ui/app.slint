@@ -1,0 +1,451 @@
+import { Palette } from "std-widgets.slint";
+import "./fonts/NotoSansSC-subset.otf";
+
+export struct SettingItem {
+    title: string,
+    detail: string,
+}
+
+component RoundPage inherits Rectangle {
+    in property <string> title;
+    background: Palette.background;
+
+    VerticalLayout {
+        padding-top: 36px;
+        padding-bottom: 64px;
+        spacing: 8px;
+
+        Text {
+            text: root.title;
+            height: 28px;
+            font-size: 1.15rem;
+            font-weight: 600;
+            color: Palette.foreground;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        @children
+    }
+}
+
+component ChatPage inherits RoundPage {
+    title: "聊天";
+
+    Rectangle {
+        vertical-stretch: 1;
+
+        Text {
+            text: "还没有对话";
+            font-size: 1rem;
+            color: Palette.foreground.transparentize(0.4);
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component SettingRow inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> pressed: false;
+    in property <bool> show-chevron: false;
+    width: 240px;
+    height: 44px;
+    border-radius: 16px;
+    background: root.pressed ? Palette.alternate-background : Palette.control-background;
+    animate background { duration: 150ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+
+        Text {
+            text: root.title;
+            font-size: 1rem;
+            color: Palette.foreground;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        Text {
+            text: root.detail;
+            font-size: 0.85rem;
+            color: Palette.foreground.transparentize(0.4);
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        if root.show-chevron: Text {
+            text: "›";
+            font-size: 1.15rem;
+            color: Palette.foreground.transparentize(0.4);
+            vertical-alignment: center;
+        }
+    }
+}
+
+component SettingsPage inherits RoundPage {
+    title: "设置";
+    in property <[SettingItem]> items;
+    in property <string> wifi-detail: "未接上";
+    in property <bool> wifi-pressed: false;
+    in-out property <length> scroll-y <=> flick.content-y;
+    out property <length> content-height <=> flick.content-height;
+    out property <length> viewport-height <=> flick.height;
+
+    flick := Flickable {
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: self.preferred-height;
+            spacing: 8px;
+
+            for item[index] in root.items: HorizontalLayout {
+                alignment: center;
+
+                SettingRow {
+                    title: item.title;
+                    detail: index == 0 ? root.wifi-detail : item.detail;
+                    show-chevron: index == 0;
+                    pressed: index == 0 && root.wifi-pressed;
+                }
+            }
+        }
+    }
+}
+
+component WifiPage inherits Rectangle {
+    background: Palette.background;
+    in property <image> qr;
+    in property <bool> qr-ready: false;
+    in property <string> network-name: "未接上";
+    in property <string> network-signal: "未接上";
+    out property <length> back-x: back-mark.absolute-position.x;
+    out property <length> back-y: back-mark.absolute-position.y;
+    out property <length> back-w: back-mark.width;
+    out property <length> back-h: back-mark.height;
+
+    VerticalLayout {
+        padding-top: 28px;
+        padding-bottom: 36px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            alignment: center;
+            height: 36px;
+
+            back-mark := Rectangle {
+                width: 72px;
+                height: 36px;
+                border-radius: 18px;
+
+                Text {
+                    text: "返回";
+                    font-size: 1rem;
+                    color: Palette.accent-background;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: "Wi-Fi";
+            height: 28px;
+            font-size: 1.15rem;
+            font-weight: 600;
+            color: Palette.foreground;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+
+            Rectangle {
+                width: 128px;
+                height: 128px;
+                border-radius: 16px;
+                background: Palette.control-background;
+
+                if root.qr-ready: Image {
+                    x: 8px;
+                    y: 8px;
+                    source: root.qr;
+                    width: 112px;
+                    height: 112px;
+                    image-fit: contain;
+                }
+                if !root.qr-ready: Text {
+                    text: "配网\n未接上";
+                    font-size: 0.85rem;
+                    color: Palette.foreground.transparentize(0.4);
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: "打开 192.168.4.1";
+            height: 20px;
+            font-size: 0.85rem;
+            color: Palette.foreground;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: "名字  " + root.network-name;
+            height: 20px;
+            font-size: 0.85rem;
+            color: Palette.foreground.transparentize(0.4);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: "信号  " + root.network-signal;
+            height: 20px;
+            font-size: 0.85rem;
+            color: Palette.foreground.transparentize(0.4);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "客户端";
+    default-font-family: "Noto Sans CJK SC";
+    width: 360px;
+    height: 360px;
+    background: Palette.background.darker(0.55);
+    in-out property <int> page: 0;
+    in-out property <bool> wifi-open: false;
+    in-out property <string> wifi-name: "未接上";
+    in-out property <string> wifi-signal: "未接上";
+    in-out property <image> wifi-qr;
+    in-out property <bool> qr-ready: false;
+    callback wifi-opened();
+    callback wifi-closed();
+    in-out property <length> settings-scroll <=> settings-page.scroll-y;
+    in-out property <[SettingItem]> settings: [
+        { title: "Wi-Fi", detail: "未接上" },
+        { title: "服务端地址", detail: "未接上" },
+        { title: "喇叭音量", detail: "未接上" },
+        { title: "麦克风增益", detail: "未接上" },
+        { title: "喇叭静音", detail: "未接上" },
+        { title: "麦克风静音", detail: "未接上" },
+        { title: "屏幕开关", detail: "未接上" },
+        { title: "屏幕亮度", detail: "未接上" },
+        { title: "时钟", detail: "未接上" },
+        { title: "蓝牙", detail: "未接上" },
+        { title: "电池", detail: "未接上" },
+        { title: "陀螺仪", detail: "未接上" },
+        { title: "触摸", detail: "未接上" },
+        { title: "BOOT 键", detail: "未接上" },
+        { title: "SD 卡", detail: "未接上" },
+        { title: "片内存储", detail: "未接上" },
+    ];
+
+    private property <length> press-x;
+    private property <length> press-y;
+    private property <length> press-scroll;
+    private property <length> drag-x: 0px;
+    private property <length> wifi-drag: 0px;
+    private property <bool> dragging: false;
+    private property <bool> wifi-dragging: false;
+    private property <bool> wifi-pressed: false;
+    private property <bool> axis-chosen;
+    private property <bool> vertical-drag;
+
+    function choose-axis(dx: length, dy: length) {
+        if !root.axis-chosen && (abs(dx) > 12px || abs(dy) > 12px) {
+            root.axis-chosen = true;
+            root.vertical-drag = abs(dy) > abs(dx);
+        }
+    }
+
+    pure function hits(x: length, y: length, bx: length, by: length, bw: length, bh: length) -> bool {
+        x >= bx && x < bx + bw && y >= by && y < by + bh
+    }
+
+    private property <length> wifi-row-x: 60px;
+    private property <length> wifi-row-y: 72px + settings-page.scroll-y;
+    private property <length> wifi-row-w: 240px;
+    private property <length> wifi-row-h: 44px;
+    private property <length> list-top: 72px;
+    private property <length> list-bottom: 296px;
+
+    function open-wifi() {
+        if root.page == 1 && !root.wifi-open && root.hits(gesture.mouse-x, gesture.mouse-y, root.wifi-row-x, root.wifi-row-y, root.wifi-row-w, root.wifi-row-h) && gesture.mouse-y >= root.list-top && gesture.mouse-y < root.list-bottom {
+            root.wifi-open = true;
+            root.wifi-opened();
+        }
+    }
+
+    face := Rectangle {
+        width: 360px;
+        height: 360px;
+        border-radius: 180px;
+        clip: true;
+        background: Palette.background;
+
+        Rectangle {
+            width: 720px;
+            height: 100%;
+            x: -root.page * 360px + root.drag-x;
+            animate x {
+                duration: root.dragging ? 0ms : 180ms;
+                easing: ease-out;
+            }
+
+            ChatPage {
+                x: 0px;
+                width: 360px;
+                height: 100%;
+            }
+
+            settings-page := SettingsPage {
+                x: 360px;
+                width: 360px;
+                height: 100%;
+                items: root.settings;
+                wifi-detail: root.wifi-name;
+                wifi-pressed: root.wifi-pressed;
+            }
+        }
+
+        wifi-page := WifiPage {
+            qr: root.wifi-qr;
+            qr-ready: root.qr-ready;
+            network-name: root.wifi-name;
+            network-signal: root.wifi-signal;
+            x: (root.wifi-open ? 0px : 360px) + root.wifi-drag;
+            width: 360px;
+            height: 100%;
+            animate x {
+                duration: root.wifi-dragging ? 0ms : 180ms;
+                easing: ease-out;
+            }
+        }
+
+        HorizontalLayout {
+            y: parent.height - 52px;
+            width: 100%;
+            height: 16px;
+            visible: !root.wifi-open;
+            alignment: center;
+            spacing: 8px;
+
+            Rectangle {
+                width: root.page == 0 ? 16px : 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.page == 0 ? Palette.accent-background : Palette.border;
+                animate width { duration: 180ms; easing: ease-out; }
+                animate background { duration: 180ms; easing: ease-out; }
+            }
+
+            Rectangle {
+                width: root.page == 1 ? 16px : 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.page == 1 ? Palette.accent-background : Palette.border;
+                animate width { duration: 180ms; easing: ease-out; }
+                animate background { duration: 180ms; easing: ease-out; }
+            }
+        }
+    }
+
+    gesture := TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.press-x = self.mouse-x;
+                root.press-y = self.mouse-y;
+                root.press-scroll = settings-page.scroll-y;
+                root.axis-chosen = false;
+                root.vertical-drag = false;
+                root.wifi-pressed = root.page == 1 && !root.wifi-open && root.hits(self.mouse-x, self.mouse-y, root.wifi-row-x, root.wifi-row-y, root.wifi-row-w, root.wifi-row-h);
+            }
+            if event.kind == PointerEventKind.up {
+                root.dragging = false;
+                root.wifi-dragging = false;
+                root.wifi-pressed = false;
+                if !root.axis-chosen {
+                    if root.wifi-open && root.hits(self.mouse-x, self.mouse-y, wifi-page.back-x, wifi-page.back-y, wifi-page.back-w, wifi-page.back-h) {
+                        root.wifi-open = false;
+                        root.wifi-closed();
+                    } else {
+                        root.open-wifi();
+                    }
+                } else if root.wifi-open && !root.vertical-drag && root.wifi-drag >= 48px {
+                    root.wifi-open = false;
+                    root.wifi-closed();
+                } else if !root.wifi-open && !root.vertical-drag {
+                    if root.page == 0 && root.drag-x <= -48px {
+                        root.page = 1;
+                    }
+                    if root.page == 1 && root.drag-x >= 48px {
+                        root.page = 0;
+                    }
+                }
+                root.drag-x = 0px;
+                root.wifi-drag = 0px;
+            }
+        }
+        moved => {
+            if !self.pressed {
+                return;
+            }
+            let dx = self.mouse-x - root.press-x;
+            let dy = self.mouse-y - root.press-y;
+            root.choose-axis(dx, dy);
+            if root.axis-chosen {
+                root.wifi-pressed = false;
+            }
+            if root.wifi-open && root.axis-chosen && !root.vertical-drag {
+                root.wifi-dragging = true;
+                root.wifi-drag = max(0px, min(360px, dx));
+            } else if root.vertical-drag && root.page == 1 && !root.wifi-open {
+                let next = root.press-scroll + dy;
+                let limit = min(0px, settings-page.viewport-height - settings-page.content-height);
+                settings-page.scroll-y = max(limit, min(0px, next));
+            } else if root.axis-chosen && !root.vertical-drag && !root.wifi-open {
+                root.dragging = true;
+                root.drag-x = root.page == 0 ? min(0px, max(-360px, dx)) : max(0px, min(360px, dx));
+            }
+        }
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.RightArrow && !root.wifi-open {
+                root.page = 1;
+                accept
+            } else if event.text == Key.LeftArrow && root.wifi-open {
+                root.wifi-open = false;
+                root.wifi-closed();
+                accept
+            } else if event.text == Key.LeftArrow {
+                root.page = 0;
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+
+    init => {
+        Palette.color-scheme = ColorScheme.light;
+        keys.focus();
+    }
+}

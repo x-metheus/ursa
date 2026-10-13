@@ -79,9 +79,7 @@ impl MemoryStore {
             let mut doc = self.doc.lock().await;
             let fallen = drain_fallen(&mut doc);
             if !fallen.is_empty() {
-                let persona = self.read_companion(crate::TextTarget::Persona);
-                let profile = self.read_companion(crate::TextTarget::Profile);
-                let summary = (self.summarize)(doc.summary.as_deref(), &fallen, &persona, &profile);
+                let summary = self.fold(doc.summary.as_deref(), &fallen);
                 doc.summary = Some(summary);
                 if let Err(err) = save(&self.path, &doc) {
                     tracing::error!(%err, "记忆没有写下");
@@ -91,8 +89,8 @@ impl MemoryStore {
         };
         self.index_replies(&fallen).await;
         let retrieved = self.retrieve(heard, &recent).await;
-        let persona = self.read_companion(crate::TextTarget::Persona);
-        let profile = self.read_companion(crate::TextTarget::Profile);
+        let persona = self.contents(crate::TextTarget::Persona);
+        let profile = self.contents(crate::TextTarget::Profile);
         PromptView {
             summary,
             recent,
@@ -103,15 +101,22 @@ impl MemoryStore {
         }
     }
 
-    pub(crate) fn read_companion(&self, target: crate::TextTarget) -> String {
+    pub(crate) fn contents(&self, target: crate::TextTarget) -> String {
         read_text(&self.text_path(target))
+    }
+
+    fn fold(&self, previous: Option<&str>, fallen: &[FinishedTurn]) -> String {
+        let persona = self.contents(crate::TextTarget::Persona);
+        let profile = self.contents(crate::TextTarget::Profile);
+        (self.summarize)(previous, fallen, &persona, &profile)
     }
 
     /// Write staged 人格 and 档案 when playback finished without 打断.
     /// A file the user changed since the turn started is left as they left it.
-    pub(crate) fn commit_texts(&self, texts: crate::StagedTexts) {
-        self.commit_one(crate::TextTarget::Persona, texts.persona);
-        self.commit_one(crate::TextTarget::Profile, texts.profile);
+    pub(crate) fn commit_texts(&self, mut texts: crate::StagedTexts) {
+        for target in [crate::TextTarget::Persona, crate::TextTarget::Profile] {
+            self.commit_one(target, texts.take(target));
+        }
     }
 
     fn commit_one(&self, target: crate::TextTarget, staged: Option<crate::StagedText>) {
@@ -129,11 +134,7 @@ impl MemoryStore {
     }
 
     fn text_path(&self, target: crate::TextTarget) -> PathBuf {
-        let name = match target {
-            crate::TextTarget::Persona => "人格",
-            crate::TextTarget::Profile => "档案",
-        };
-        self.path.with_file_name(name)
+        self.path.with_file_name(target.name())
     }
 
     pub(crate) async fn append(&self, turn: FinishedTurn) {
@@ -142,9 +143,7 @@ impl MemoryStore {
             doc.turns.push(turn);
             let fallen = drain_fallen(&mut doc);
             if !fallen.is_empty() {
-                let persona = self.read_companion(crate::TextTarget::Persona);
-                let profile = self.read_companion(crate::TextTarget::Profile);
-                let summary = (self.summarize)(doc.summary.as_deref(), &fallen, &persona, &profile);
+                let summary = self.fold(doc.summary.as_deref(), &fallen);
                 doc.summary = Some(summary);
             }
             if let Err(err) = save(&self.path, &doc) {

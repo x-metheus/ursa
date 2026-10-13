@@ -4,9 +4,24 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+ui = ["dep:slint", "dep:image"]
+
+[[bin]]
+name = "ui"
+path = "src/bin/ui.rs"
+required-features = ["ui"]
+
 [dependencies]
+slint = { version = "1.18", optional = true, features = ["renderer-software"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 cpal = "0.15"
 futures = "0.3"
 protocol = { path = "../protocol" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+slint-build = "1.18"

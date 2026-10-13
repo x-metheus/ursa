@@ -9,8 +9,12 @@ mod session;
 
 /// Connect to `url`, then capture and play on this computer until the socket drops.
 pub async fn run(url: &str) -> std::io::Result<()> {
+    tracing::info!(%url, "连接");
     let socket = host::HostSocket::connect(url).await?;
+    tracing::info!("会话已连接");
     let capture = host::HostCapture::open()?;
     let playback = host::HostPlayback::open()?;
-    session::run(capture, playback, socket).await
+    let result = session::run(capture, playback, socket).await;
+    tracing::info!("会话结束");
+    result
 }

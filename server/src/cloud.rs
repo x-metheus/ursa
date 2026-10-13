@@ -87,21 +87,16 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
     tracing::info!(tools = %names.join(", "), "天气工具");
 
     let endpoint = &config.text;
-    let mut reply = AgentBuilder::new(
+    let chat = |endpoint: &Endpoint| {
         OpenAIConfig::new(endpoint.api_key.clone())
             .with_base_url(endpoint.base_url.clone())
             .client()
-            .chat(endpoint.model.clone()),
-    )
-    .default_max_turns(4)
-    .tool_server_handle(tools);
-    let mut summary = AgentBuilder::new(
-        OpenAIConfig::new(endpoint.api_key.clone())
-            .with_base_url(endpoint.base_url.clone())
-            .client()
-            .chat(endpoint.model.clone()),
-    )
-    .default_max_turns(1);
+            .chat(endpoint.model.clone())
+    };
+    let mut reply = AgentBuilder::new(chat(endpoint))
+        .default_max_turns(4)
+        .tool_server_handle(tools);
+    let mut summary = AgentBuilder::new(chat(endpoint)).default_max_turns(1);
     if config.disable_thinking {
         let params = serde_json::json!({
             "chat_template_kwargs": {"enable_thinking": false},
@@ -527,10 +522,12 @@ impl Tool for WriteText {
         let Some(writer) = context.scope::<TextWriter>() else {
             return Err(WriteTextError("这次调用不能写人格或档案".into()));
         };
-        let target = match args.get("target").and_then(Value::as_str) {
-            Some("人格") => TextTarget::Persona,
-            Some("档案") => TextTarget::Profile,
-            _ => return Err(WriteTextError("目标只能是人格或档案".into())),
+        let Some(target) = args
+            .get("target")
+            .and_then(Value::as_str)
+            .and_then(TextTarget::parse)
+        else {
+            return Err(WriteTextError("目标只能是人格或档案".into()));
         };
         let Some(text) = args.get("text").and_then(Value::as_str) else {
             return Err(WriteTextError("缺少正文".into()));

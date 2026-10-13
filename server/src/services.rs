@@ -60,14 +60,14 @@ impl SessionDoubles {
 
 fn install_writer(view: PromptView, turns: Arc<TurnSlot>, memory: Arc<MemoryStore>) -> PromptView {
     turns.begin(
-        memory.read_companion(crate::TextTarget::Persona),
-        memory.read_companion(crate::TextTarget::Profile),
+        memory.contents(crate::TextTarget::Persona),
+        memory.contents(crate::TextTarget::Profile),
     );
     view.with_writer(Arc::new(move |target, body| {
         if body.chars().count() > crate::TEXT_CHAR_LIMIT {
             let current = turns
                 .staged_body(target)
-                .unwrap_or_else(|| memory.read_companion(target));
+                .unwrap_or_else(|| memory.contents(target));
             return WriteOutcome::OverLimit { current };
         }
         turns.stage_text(target, body.to_string());
