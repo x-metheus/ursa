@@ -274,7 +274,7 @@ mod tests {
         let memory = Arc::new(
             MemoryStore::open(
                 &dir,
-                Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+                Arc::new(|_previous, _fallen, _persona, _profile| Ok(String::new())),
                 Arc::new(|_text| Ok(vec![1.0])),
             )
             .expect("memory"),
