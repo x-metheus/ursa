@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use flowcat_core::Result;
 use flowcat_core::processor::frame::{AudioFrame, Frame, LlmContext, StartParams};
 use flowcat_core::service::{LlmService, SttService, Tool, TtsService};
+use flowcat_core::{FlowcatError, Result};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
@@ -17,7 +17,7 @@ use crate::memory::MemoryStore;
 use crate::{CompletionStream, FinishedTurn, PromptView, SessionDoubles, TurnSlot, WriteOutcome};
 
 pub(crate) struct TranscriptService {
-    transcribe: Arc<dyn Fn(&[i16]) -> String + Send + Sync>,
+    transcribe: Arc<dyn Fn(&[i16]) -> std::result::Result<String, String> + Send + Sync>,
     muted: bool,
 }
 
@@ -28,7 +28,7 @@ pub(crate) struct CompletionService {
 }
 
 pub(crate) struct SynthesisService {
-    synthesize: Arc<dyn Fn(&str) -> Vec<i16> + Send + Sync>,
+    synthesize: Arc<dyn Fn(&str) -> std::result::Result<Vec<i16>, String> + Send + Sync>,
 }
 
 impl SessionDoubles {
@@ -107,7 +107,7 @@ impl SttService for TranscriptService {
             return Ok(Vec::new());
         }
         tracing::info!(samples = audio.pcm.len(), "开始听写");
-        let text = (self.transcribe)(&audio.pcm);
+        let text = (self.transcribe)(&audio.pcm).map_err(FlowcatError::Network)?;
         if text.is_empty() {
             tracing::info!("听写为空");
             return Ok(Vec::new());
@@ -130,13 +130,32 @@ enum CompletionPhase {
     Start {
         chunks: CompletionStream,
         heard: String,
+        pending: Option<String>,
     },
     Text {
         chunks: CompletionStream,
         heard: String,
         reply: String,
+        pending: Option<String>,
     },
     Done,
+}
+
+/// Next spoken chunk. Empty model text is skipped. A cloud failure is `Err`.
+async fn next_spoken(chunks: &mut CompletionStream) -> std::result::Result<Option<String>, String> {
+    loop {
+        match chunks.next().await {
+            Some(Ok(text)) => {
+                let text = spoken_chars(&text);
+                if text.is_empty() {
+                    continue;
+                }
+                return Ok(Some(text));
+            }
+            Some(Err(err)) => return Err(err),
+            None => return Ok(None),
+        }
+    }
 }
 
 #[async_trait]
@@ -157,57 +176,87 @@ impl LlmService for CompletionService {
             Arc::clone(&self.turns),
             Arc::clone(&self.memory),
         );
-        let chunks = (self.complete)(&heard, &view);
+        let mut chunks = (self.complete)(&heard, &view);
+        // A failure before any spoken text is the caller's error. The pipeline
+        // records it and keeps the session.
+        let pending = match next_spoken(&mut chunks).await {
+            Ok(text) => text,
+            Err(err) => return Err(FlowcatError::Network(err)),
+        };
         let turns = Arc::clone(&self.turns);
-        let frames = stream::unfold(CompletionPhase::Start { chunks, heard }, move |phase| {
-            let turns = Arc::clone(&turns);
-            async move {
-                match phase {
-                    CompletionPhase::Start { chunks, heard } => Some((
-                        Frame::LlmResponseStart,
-                        CompletionPhase::Text {
+        let frames = stream::unfold(
+            CompletionPhase::Start {
+                chunks,
+                heard,
+                pending,
+            },
+            move |phase| {
+                let turns = Arc::clone(&turns);
+                async move {
+                    match phase {
+                        CompletionPhase::Start {
                             chunks,
                             heard,
-                            reply: String::new(),
-                        },
-                    )),
-                    CompletionPhase::Text {
-                        mut chunks,
-                        heard,
-                        mut reply,
-                    } => loop {
-                        match chunks.next().await {
-                            Some(text) => {
-                                let text = spoken_chars(&text);
-                                if text.is_empty() {
-                                    continue;
+                            pending,
+                        } => Some((
+                            Frame::LlmResponseStart,
+                            CompletionPhase::Text {
+                                chunks,
+                                heard,
+                                reply: String::new(),
+                                pending,
+                            },
+                        )),
+                        CompletionPhase::Text {
+                            mut chunks,
+                            heard,
+                            mut reply,
+                            pending,
+                        } => {
+                            let spoken = if let Some(text) = pending {
+                                Some(text)
+                            } else {
+                                match next_spoken(&mut chunks).await {
+                                    Ok(text) => text,
+                                    Err(err) => {
+                                        tracing::error!(%err, "应答中断");
+                                        return Some((
+                                            Frame::LlmResponseEnd,
+                                            CompletionPhase::Done,
+                                        ));
+                                    }
                                 }
-                                reply.push_str(&text);
-                                break Some((
-                                    Frame::LlmText(text),
-                                    CompletionPhase::Text {
-                                        chunks,
-                                        heard,
-                                        reply,
-                                    },
-                                ));
-                            }
-                            None => {
-                                let reply = spoken_reply(&reply);
-                                if reply.is_empty() {
-                                    tracing::info!(%heard, "应答为空");
-                                } else {
-                                    tracing::info!(%heard, %reply, "应答结束");
-                                    turns.stage(FinishedTurn { heard, reply });
+                            };
+                            match spoken {
+                                Some(text) => {
+                                    reply.push_str(&text);
+                                    Some((
+                                        Frame::LlmText(text),
+                                        CompletionPhase::Text {
+                                            chunks,
+                                            heard,
+                                            reply,
+                                            pending: None,
+                                        },
+                                    ))
                                 }
-                                break Some((Frame::LlmResponseEnd, CompletionPhase::Done));
+                                None => {
+                                    let reply = spoken_reply(&reply);
+                                    if reply.is_empty() {
+                                        tracing::info!(%heard, "应答为空");
+                                    } else {
+                                        tracing::info!(%heard, %reply, "应答结束");
+                                        turns.stage(FinishedTurn { heard, reply });
+                                    }
+                                    Some((Frame::LlmResponseEnd, CompletionPhase::Done))
+                                }
                             }
                         }
-                    },
-                    CompletionPhase::Done => None,
+                        CompletionPhase::Done => None,
+                    }
                 }
-            }
-        });
+            },
+        );
         Ok(frames.boxed())
     }
 
@@ -234,7 +283,7 @@ impl TtsService for SynthesisService {
             return Ok(Vec::new());
         }
         tracing::info!(%text, "开始合成");
-        let pcm = (self.synthesize)(&text);
+        let pcm = (self.synthesize)(&text).map_err(FlowcatError::Network)?;
         if pcm.is_empty() {
             tracing::info!(%text, "合成结果为空");
             return Ok(Vec::new());

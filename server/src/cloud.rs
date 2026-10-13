@@ -52,7 +52,7 @@ pub async fn doubles(config: &Config) -> Result<server::SessionDoubles, String> 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
-        .unwrap_or_else(|err| refuse(format!("http client: {err}")));
+        .map_err(|err| format!("http client: {err}"))?;
     let session = Arc::new(agent_session(config).await?);
     Ok(server::SessionDoubles {
         transcribe: transcribe(http.clone(), config.transcribe.clone()),
@@ -116,15 +116,12 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
 fn transcribe(
     http: reqwest::Client,
     endpoint: Endpoint,
-) -> Arc<dyn Fn(&[i16]) -> String + Send + Sync> {
+) -> Arc<dyn Fn(&[i16]) -> Result<String, String> + Send + Sync> {
     Arc::new(move |pcm| {
         if pcm.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
-        match wait(transcribe_http(&http, &endpoint, pcm)) {
-            Ok(text) => text,
-            Err(err) => refuse(err),
-        }
+        wait(transcribe_http(&http, &endpoint, pcm))
     })
 }
 
@@ -132,15 +129,12 @@ fn synthesize(
     http: reqwest::Client,
     endpoint: Endpoint,
     voice: Option<String>,
-) -> Arc<dyn Fn(&str) -> Vec<i16> + Send + Sync> {
+) -> Arc<dyn Fn(&str) -> Result<Vec<i16>, String> + Send + Sync> {
     Arc::new(move |text| {
         if text.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        match wait(synthesize_http(&http, &endpoint, voice.as_deref(), text)) {
-            Ok(pcm) => pcm,
-            Err(err) => refuse(err),
-        }
+        wait(synthesize_http(&http, &endpoint, voice.as_deref(), text))
     })
 }
 
@@ -201,36 +195,7 @@ fn complete(
         let preamble = system_prompt(&view.persona, &view.profile);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            let context = ToolContext::new().with_scope(Arc::new(writer));
-            let mut run = session
-                .reply
-                .prompt(prompt)
-                .history(history)
-                .max_turns(4)
-                .tool_context(context);
-            if let Some(preamble) = preamble {
-                run = run.preamble(preamble);
-            }
-            let mut streamed = run.stream();
-            while let Some(item) = streamed.next().await {
-                match item {
-                    Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(
-                        StreamEvent::Text { text, .. },
-                    ))) => {
-                        if text.is_empty() {
-                            continue;
-                        }
-                        if tx.send(text).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
-                        tracing::info!(tool = %tool_call.function.name, "调用工具");
-                    }
-                    Ok(_) => {}
-                    Err(err) => refuse(format!("text model refused the completion: {err}")),
-                }
-            }
+            push_completion(&session.reply, prompt, history, preamble, writer, tx).await;
         });
         Box::pin(AbortOnDrop { rx, task }) as CompletionStream
     })
@@ -238,49 +203,106 @@ fn complete(
 
 fn summarize(
     session: Arc<AgentSession>,
-) -> Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> String + Send + Sync> {
+) -> Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> Result<String, String> + Send + Sync>
+{
     Arc::new(move |previous, fallen, persona, profile| {
         let preamble = system_prompt(persona, profile);
-        let mut prompt = String::from(
-            "把下面挤出最近对话的听写和应答折成一条摘要。保留稳定事实和还没说完的话题。只写摘要本身。\n",
-        );
-        if let Some(previous) = previous.filter(|text| !text.is_empty()) {
-            prompt.push_str("已有摘要：");
-            prompt.push_str(previous);
-            prompt.push('\n');
-        }
-        for turn in fallen {
-            prompt.push_str("听写：");
-            prompt.push_str(&turn.heard);
-            prompt.push_str("\n应答：");
-            prompt.push_str(&turn.reply);
-            prompt.push('\n');
-        }
+        let prompt = summary_prompt(previous, fallen);
         let session = Arc::clone(&session);
-        wait(async move {
-            let mut run = session.summary.prompt(prompt).max_turns(1);
-            if let Some(preamble) = preamble {
-                run = run.preamble(preamble);
-            }
-            let mut streamed = run.stream();
-            let mut summary = String::new();
-            while let Some(item) = streamed.next().await {
-                match item {
-                    Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(
-                        StreamEvent::Text { text, .. },
-                    ))) => summary.push_str(&text),
-                    Ok(_) => {}
-                    Err(err) => refuse(format!("text model refused the summary: {err}")),
+        wait(async move { collect_summary(&session.summary, prompt, preamble).await })
+    })
+}
+
+fn summary_prompt(previous: Option<&str>, fallen: &[FinishedTurn]) -> String {
+    let mut prompt = String::from(
+        "把下面挤出最近对话的听写和应答折成一条摘要。保留稳定事实和还没说完的话题。只写摘要本身。\n",
+    );
+    if let Some(previous) = previous.filter(|text| !text.is_empty()) {
+        prompt.push_str("已有摘要：");
+        prompt.push_str(previous);
+        prompt.push('\n');
+    }
+    for turn in fallen {
+        prompt.push_str("听写：");
+        prompt.push_str(&turn.heard);
+        prompt.push_str("\n应答：");
+        prompt.push_str(&turn.reply);
+        prompt.push('\n');
+    }
+    prompt
+}
+
+/// Stream one 应答. A provider error is sent to the caller and the task returns.
+async fn push_completion(
+    agent: &Agent,
+    prompt: String,
+    history: Vec<Message>,
+    preamble: Option<String>,
+    writer: TextWriter,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<String, String>>,
+) {
+    let context = ToolContext::new().with_scope(Arc::new(writer));
+    let mut run = agent
+        .prompt(prompt)
+        .history(history)
+        .max_turns(4)
+        .tool_context(context);
+    if let Some(preamble) = preamble {
+        run = run.preamble(preamble);
+    }
+    let mut streamed = run.stream();
+    while let Some(item) = streamed.next().await {
+        match item {
+            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
+                text,
+                ..
+            }))) => {
+                if text.is_empty() {
+                    continue;
+                }
+                if tx.send(Ok(text)).is_err() {
+                    return;
                 }
             }
-            summary
-        })
-    })
+            Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
+                tracing::info!(tool = %tool_call.function.name, "调用工具");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let _ = tx.send(Err(format!("text model refused the completion: {err}")));
+                return;
+            }
+        }
+    }
+}
+
+async fn collect_summary(
+    agent: &Agent,
+    prompt: String,
+    preamble: Option<String>,
+) -> Result<String, String> {
+    let mut run = agent.prompt(prompt).max_turns(1);
+    if let Some(preamble) = preamble {
+        run = run.preamble(preamble);
+    }
+    let mut streamed = run.stream();
+    let mut summary = String::new();
+    while let Some(item) = streamed.next().await {
+        match item {
+            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
+                text,
+                ..
+            }))) => summary.push_str(&text),
+            Ok(_) => {}
+            Err(err) => return Err(format!("text model refused the summary: {err}")),
+        }
+    }
+    Ok(summary)
 }
 
 /// Dropping the stream aborts the provider task, so a 打断 does not leave it running.
 struct AbortOnDrop {
-    rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
     task: JoinHandle<()>,
 }
 
@@ -291,7 +313,7 @@ impl Drop for AbortOnDrop {
 }
 
 impl futures::Stream for AbortOnDrop {
-    type Item = String;
+    type Item = Result<String, String>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.rx.poll_recv(cx)
@@ -374,11 +396,6 @@ async fn synthesize_http(
 
 fn wait<T>(future: impl Future<Output = T>) -> T {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
-}
-
-fn refuse(message: impl std::fmt::Display) -> ! {
-    tracing::error!("{message}");
-    std::process::exit(1);
 }
 
 fn wav_bytes(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
@@ -561,4 +578,196 @@ fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rig::agent::AgentBuilder;
+    use rig::providers::openai::wire::OpenAIConfig;
+    use server::TextWriter;
+
+    use super::{Endpoint, synthesize, synthesize_http, transcribe, transcribe_http};
+
+    fn endpoint(addr: std::net::SocketAddr) -> Endpoint {
+        Endpoint {
+            base_url: format!("http://{addr}"),
+            api_key: "test-key".into(),
+            model: "test-model".into(),
+        }
+    }
+
+    fn http(timeout: Duration) -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("http client")
+    }
+
+    /// Accept one request and answer with a fixed status. Any path is fine:
+    /// 听写, 合成, and the text model all land here.
+    async fn answer(status: &str, body: &str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let raw = raw.clone();
+                tokio::spawn(async move {
+                    let _ = read_http(&socket).await;
+                    let bytes = raw.into_bytes();
+                    let mut sent = 0;
+                    while sent < bytes.len() {
+                        if socket.writable().await.is_err() {
+                            return;
+                        }
+                        match socket.try_write(&bytes[sent..]) {
+                            Ok(0) => return,
+                            Ok(n) => sent += n,
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => return,
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Accept the connection and never answer, so the client hits its timeout.
+    async fn hold_open() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_http(&socket).await;
+            std::future::pending::<()>().await;
+        });
+        addr
+    }
+
+    async fn read_http(socket: &tokio::net::TcpStream) -> std::io::Result<()> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            socket.readable().await?;
+            match socket.try_read(&mut tmp) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(end) = buf.windows(4).position(|mark| mark == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        let length = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        });
+                        if buf.len() >= end + 4 + length.unwrap_or(0) {
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn text_agent(base_url: String) -> rig::agent::Agent {
+        let chat = OpenAIConfig::new("test-key")
+            .with_base_url(base_url)
+            .client()
+            .chat("test-model");
+        AgentBuilder::new(chat).default_max_turns(1).build()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transcribe_http_error_returns_and_stays_alive() {
+        let addr = answer("500 Internal Server Error", r#"{"error":"down"}"#).await;
+        let client = http(Duration::from_secs(2));
+        let endpoint = endpoint(addr);
+        let err = transcribe_http(&client, &endpoint, &[1, -1, 2])
+            .await
+            .expect_err("http error");
+        assert!(err.contains("听写 refused") && err.contains("500"), "{err}");
+        // A second failure still returns. The process did not exit on the first one.
+        let again = transcribe(client.clone(), endpoint)(&[1, -1, 2]).expect_err("still alive");
+        assert!(again.contains("500"), "{again}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transcribe_timeout_returns_and_stays_alive() {
+        let addr = hold_open().await;
+        let client = http(Duration::from_millis(200));
+        let err = transcribe(client, endpoint(addr))(&[1, -1, 2]).expect_err("timeout");
+        assert!(err.contains("听写 request failed"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn synthesize_http_error_returns_and_stays_alive() {
+        let addr = answer("429 Too Many Requests", r#"{"error":"slow down"}"#).await;
+        let client = http(Duration::from_secs(2));
+        let endpoint = endpoint(addr);
+        let err = synthesize_http(&client, &endpoint, Some("verse"), "hello")
+            .await
+            .expect_err("http error");
+        assert!(err.contains("合成 refused") && err.contains("429"), "{err}");
+        let again = synthesize(client.clone(), endpoint, Some("verse".into()))("hello")
+            .expect_err("still alive");
+        assert!(again.contains("429"), "{again}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn synthesize_timeout_returns_and_stays_alive() {
+        let addr = hold_open().await;
+        let client = http(Duration::from_millis(200));
+        let err = synthesize(client, endpoint(addr), None)("hello").expect_err("timeout");
+        assert!(err.contains("合成 request failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn completion_http_error_is_a_stream_item() {
+        let addr = answer("500 Internal Server Error", r#"{"error":"down"}"#).await;
+        let agent = text_agent(format!("http://{addr}/v1"));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        super::push_completion(
+            &agent,
+            "hello".into(),
+            Vec::new(),
+            None,
+            TextWriter::default(),
+            tx,
+        )
+        .await;
+        let err = rx.recv().await.expect("a chunk").expect_err("cloud error");
+        assert!(err.contains("text model refused the completion"), "{err}");
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn summary_http_error_is_a_result() {
+        let addr = answer("503 Service Unavailable", r#"{"error":"down"}"#).await;
+        let agent = text_agent(format!("http://{addr}/v1"));
+        let err = super::collect_summary(&agent, "fold this".into(), None)
+            .await
+            .expect_err("cloud error");
+        assert!(err.contains("text model refused the summary"), "{err}");
+        // The same agent can fail again. Nothing called process::exit.
+        let again = super::collect_summary(&agent, "fold again".into(), None)
+            .await
+            .expect_err("still alive");
+        assert!(again.contains("text model refused the summary"), "{again}");
+    }
 }

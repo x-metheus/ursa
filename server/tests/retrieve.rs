@@ -40,14 +40,16 @@ fn fetching_at(next_heard: usize) -> SessionDoubles {
     let heard = Arc::new(AtomicUsize::new(next_heard));
     SessionDoubles {
         transcribe: Arc::new(move |pcm| {
-            if !pcm.contains(&FILL_SAMPLE) {
-                return String::new();
-            }
-            match heard.fetch_add(1, Ordering::SeqCst) {
-                0 => "gate zero".to_string(),
-                11 => RELATED_HEARD.to_string(),
-                n => format!("turn {n}"),
-            }
+            Ok((|| {
+                if !pcm.contains(&FILL_SAMPLE) {
+                    return String::new();
+                }
+                match heard.fetch_add(1, Ordering::SeqCst) {
+                    0 => "gate zero".to_string(),
+                    11 => RELATED_HEARD.to_string(),
+                    n => format!("turn {n}"),
+                }
+            })())
         }),
         complete: Arc::new(|transcript, view| {
             let copies = view
@@ -68,15 +70,21 @@ fn fetching_at(next_heard: usize) -> SessionDoubles {
             } else {
                 "Noted."
             };
-            Box::pin(futures::stream::iter(std::iter::once(reply.to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(
+                Ok(reply.to_string()),
+            ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| match text {
-            FETCHED => vec![0x7C7C; 320],
-            FETCHED_TWICE => vec![0x5A5A; 320],
-            MISSED => vec![0x1111; 320],
-            _ => vec![0x2222; 320],
+        synthesize: Arc::new(|text| {
+            Ok((|| match text {
+                FETCHED => vec![0x7C7C; 320],
+                FETCHED_TWICE => vec![0x5A5A; 320],
+                MISSED => vec![0x1111; 320],
+                _ => vec![0x2222; 320],
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| "folded".to_string()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| {
+            Ok((|| "folded".to_string())())
+        }),
         embed: Arc::new(embed),
     }
 }
@@ -127,15 +135,17 @@ fn capping() -> SessionDoubles {
     let heard = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: Arc::new(move |pcm| {
-            if !pcm.contains(&FILL_SAMPLE) {
-                return String::new();
-            }
-            let n = heard.fetch_add(1, Ordering::SeqCst);
-            if n == TURNS_BEFORE_CAP {
-                RELATED_HEARD.to_string()
-            } else {
-                format!("turn {n}")
-            }
+            Ok((|| {
+                if !pcm.contains(&FILL_SAMPLE) {
+                    return String::new();
+                }
+                let n = heard.fetch_add(1, Ordering::SeqCst);
+                if n == TURNS_BEFORE_CAP {
+                    RELATED_HEARD.to_string()
+                } else {
+                    format!("turn {n}")
+                }
+            })())
         }),
         complete: Arc::new(|transcript, view| {
             let reply = if transcript == RELATED_HEARD && capped(&view.retrieved) {
@@ -154,14 +164,20 @@ fn capping() -> SessionDoubles {
             } else {
                 "Noted.".to_string()
             };
-            Box::pin(futures::stream::iter(std::iter::once(reply.to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(
+                Ok(reply.to_string()),
+            ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| match text {
-            CAPPED => vec![0x4E4E; 320],
-            MISSED => vec![0x1111; 320],
-            _ => vec![0x2222; 320],
+        synthesize: Arc::new(|text| {
+            Ok((|| match text {
+                CAPPED => vec![0x4E4E; 320],
+                MISSED => vec![0x1111; 320],
+                _ => vec![0x2222; 320],
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| "folded".to_string()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| {
+            Ok((|| "folded".to_string())())
+        }),
         embed: Arc::new(|text| {
             if text == RELATED_HEARD || MATCHES.contains(&text) {
                 Ok(vec![1.0, 0.0])
@@ -322,15 +338,17 @@ fn leaving_recent() -> SessionDoubles {
     let heard = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: Arc::new(move |pcm| {
-            if !pcm.contains(&FILL_SAMPLE) {
-                return String::new();
-            }
-            let n = heard.fetch_add(1, Ordering::SeqCst);
-            if n == TURNS_BEFORE_RECENT {
-                ASK_FOUNTAIN.to_string()
-            } else {
-                format!("turn {n}")
-            }
+            Ok((|| {
+                if !pcm.contains(&FILL_SAMPLE) {
+                    return String::new();
+                }
+                let n = heard.fetch_add(1, Ordering::SeqCst);
+                if n == TURNS_BEFORE_RECENT {
+                    ASK_FOUNTAIN.to_string()
+                } else {
+                    format!("turn {n}")
+                }
+            })())
         }),
         complete: Arc::new(|transcript, view| {
             let reply = if transcript == ASK_FOUNTAIN
@@ -347,14 +365,20 @@ fn leaving_recent() -> SessionDoubles {
             } else {
                 "Noted.".to_string()
             };
-            Box::pin(futures::stream::iter(std::iter::once(reply.to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(
+                Ok(reply.to_string()),
+            ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| match text {
-            LEFT_RECENT => vec![0x3D3D; 320],
-            MISSED => vec![0x1111; 320],
-            _ => vec![0x2222; 320],
+        synthesize: Arc::new(|text| {
+            Ok((|| match text {
+                LEFT_RECENT => vec![0x3D3D; 320],
+                MISSED => vec![0x1111; 320],
+                _ => vec![0x2222; 320],
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| "folded".to_string()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| {
+            Ok((|| "folded".to_string())())
+        }),
         embed: Arc::new(|text| {
             if text == STILL_HERE || text == OLD_FOUNTAIN || text == ASK_FOUNTAIN {
                 Ok(vec![1.0, 0.0])
