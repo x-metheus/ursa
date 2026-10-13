@@ -429,6 +429,47 @@ fn decode_frame(bytes: &[u8]) -> Option<Vec<i16>> {
     )
 }
 
+/// When audio already sent to the client finishes playing.
+///
+/// Frames that arrive while earlier audio is still queued extend that end.
+/// A frame that arrives after the queue would have drained is measured from
+/// its own send time. Anchoring the whole utterance on the first frame makes
+/// a slow synthesis look already finished, so memory would be written while
+/// the speaker is still playing.
+struct PlaybackClock {
+    ends_at: Option<tokio::time::Instant>,
+}
+
+impl PlaybackClock {
+    fn new() -> Self {
+        Self { ends_at: None }
+    }
+
+    fn clear(&mut self) {
+        self.ends_at = None;
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.ends_at
+    }
+
+    /// `now` is when this frame is written to the socket.
+    fn note_frame(&mut self, now: tokio::time::Instant, samples: usize) {
+        if samples == 0 {
+            return;
+        }
+        let duration = samples_duration(samples);
+        let base = self.ends_at.filter(|end| *end > now).unwrap_or(now);
+        self.ends_at = Some(base + duration);
+    }
+}
+
+fn samples_duration(samples: usize) -> std::time::Duration {
+    let nanos =
+        (samples as u128).saturating_mul(1_000_000_000) / u128::from(protocol::SAMPLE_RATE_HZ);
+    std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
 async fn commit_playback(memory: &memory::MemoryStore, pending: PendingPlayback) {
     if let Some(turn) = pending.turn {
         memory.append(turn).await;
@@ -491,20 +532,12 @@ async fn session(
     let (mut write, mut read) = ws.split();
     let mut bot_playback = false;
     let mut hearing = false;
-    let mut playback_started: Option<tokio::time::Instant> = None;
-    let mut playback_samples: usize = 0;
+    let mut playback = PlaybackClock::new();
     let mut pending_turn: Option<PendingPlayback> = None;
     loop {
-        let playback_deadline = pending_turn.as_ref().and_then(|_| {
-            playback_started
-                .filter(|_| playback_samples > 0)
-                .map(|started| {
-                    started
-                        + std::time::Duration::from_secs_f64(
-                            playback_samples as f64 / f64::from(protocol::SAMPLE_RATE_HZ),
-                        )
-                })
-        });
+        // Rebased onto the last frame when a later chunk arrives after the
+        // client would have underrun.
+        let playback_deadline = pending_turn.as_ref().and_then(|_| playback.deadline());
         tokio::select! {
             _ = cancel.cancelled() => break,
             incoming = read.next() => {
@@ -561,16 +594,12 @@ async fn session(
                         if write.send(Message::Binary(frame.clone().into())).await.is_err() {
                             break;
                         }
-                        playback_samples += frame.len() / 2;
-                        if playback_started.is_none() {
-                            playback_started = Some(tokio::time::Instant::now());
-                        }
+                        playback.note_frame(tokio::time::Instant::now(), frame.len() / 2);
                     }
                     Some(processors::DownlinkMessage::Clear) => {
                         tracing::info!(?peer, "清空播放");
                         pending_turn = None;
-                        playback_started = None;
-                        playback_samples = 0;
+                        playback.clear();
                         bot_playback = false;
                         let _ = queue.send(Frame::BotStoppedSpeaking);
                         if write
@@ -586,7 +615,7 @@ async fn session(
                             tracing::info!(?peer, "打断已发生，应答不记入记忆");
                         } else if let Some(turn) = turn {
                             pending_turn = Some(turn);
-                            if playback_samples == 0 {
+                            if playback.deadline().is_none() {
                                 if let Some(pending) = pending_turn.take() {
                                     commit_playback(&memory, pending).await;
                                 }
@@ -603,8 +632,7 @@ async fn session(
                 if let Some(pending) = pending_turn.take() {
                     commit_playback(&memory, pending).await;
                 }
-                playback_started = None;
-                playback_samples = 0;
+                playback.clear();
                 if bot_playback {
                     bot_playback = false;
                     let _ = queue.send(Frame::BotStoppedSpeaking);
@@ -617,4 +645,51 @@ async fn session(
     reactor.abort();
     pipe_cancel.cancel();
     pipe.abort();
+}
+
+#[cfg(test)]
+mod playback_deadline_tests {
+    use super::{PlaybackClock, samples_duration};
+
+    fn frame() -> usize {
+        protocol::SAMPLES_PER_FRAME
+    }
+
+    #[test]
+    fn late_frame_is_measured_from_its_own_send_time() {
+        let mut clock = PlaybackClock::new();
+        let first = tokio::time::Instant::now();
+        clock.note_frame(first, frame());
+
+        // The next chunk arrives after the audio already sent would have ended.
+        let last = first + std::time::Duration::from_millis(500);
+        clock.note_frame(last, frame());
+        let deadline = clock.deadline().expect("deadline");
+
+        let anchored_on_first = first + samples_duration(frame() * 2);
+        assert!(
+            anchored_on_first < last,
+            "fixture: the old first-frame deadline would already have passed"
+        );
+        assert_eq!(deadline, last + samples_duration(frame()));
+        assert!(
+            deadline > last,
+            "the last frame is still playing, so memory must not be committed yet"
+        );
+    }
+
+    #[test]
+    fn burst_frames_extend_the_queue_instead_of_restarting() {
+        let mut clock = PlaybackClock::new();
+        let first = tokio::time::Instant::now();
+        clock.note_frame(first, frame());
+        let second = first + std::time::Duration::from_millis(1);
+        clock.note_frame(second, frame());
+
+        assert_eq!(
+            clock.deadline().expect("deadline"),
+            first + samples_duration(frame() * 2),
+            "frames sent while the client is still buffered play out from the first"
+        );
+    }
 }

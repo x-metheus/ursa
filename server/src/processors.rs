@@ -148,6 +148,20 @@ impl Downlink {
             return;
         }
         self.pending.extend_from_slice(pcm);
+        // A short tail stays buffered and joins the next chunk.
+        self.emit_frames(false);
+    }
+
+    /// Zero-pad leftover samples. Only `LlmResponseEnd` calls this.
+    fn flush_tail(&mut self) {
+        if self.suppress.load(Ordering::SeqCst) {
+            self.pending.clear();
+            return;
+        }
+        self.emit_frames(true);
+    }
+
+    fn emit_frames(&mut self, align_tail: bool) {
         while self.pending.len() >= protocol::SAMPLES_PER_FRAME {
             if self.suppress.load(Ordering::SeqCst) {
                 self.pending.clear();
@@ -156,15 +170,16 @@ impl Downlink {
             let frame: Vec<i16> = self.pending.drain(..protocol::SAMPLES_PER_FRAME).collect();
             self.send(&frame);
         }
+        if !align_tail || self.pending.is_empty() {
+            return;
+        }
         if self.suppress.load(Ordering::SeqCst) {
             self.pending.clear();
             return;
         }
-        if !self.pending.is_empty() {
-            self.pending.resize(protocol::SAMPLES_PER_FRAME, 0);
-            let frame: Vec<i16> = self.pending.drain(..).collect();
-            self.send(&frame);
-        }
+        self.pending.resize(protocol::SAMPLES_PER_FRAME, 0);
+        let frame: Vec<i16> = self.pending.drain(..).collect();
+        self.send(&frame);
     }
 
     fn send(&self, samples: &[i16]) {
@@ -204,15 +219,19 @@ impl FrameProcessor for Downlink {
             }
             Frame::LlmResponseEnd => {
                 if self.suppress.load(Ordering::SeqCst) {
+                    self.pending.clear();
                     if let Some(turn) = self.turns.cancel() {
                         tracing::info!(heard = %turn.heard, reply = %turn.reply, "打断，应答不记入记忆");
                         self.forget(turn).await;
                     }
-                } else if let Some(pending) = self.turns.take() {
-                    if let Some(turn) = &pending.turn {
-                        tracing::info!(heard = %turn.heard, reply = %turn.reply, "应答文本结束，等播放完");
+                } else {
+                    self.flush_tail();
+                    if let Some(pending) = self.turns.take() {
+                        if let Some(turn) = &pending.turn {
+                            tracing::info!(heard = %turn.heard, reply = %turn.reply, "应答文本结束，等播放完");
+                        }
+                        let _ = self.tx.send(DownlinkMessage::AudioEnded(Some(pending)));
                     }
-                    let _ = self.tx.send(DownlinkMessage::AudioEnded(Some(pending)));
                 }
             }
             _ => {}
@@ -237,4 +256,105 @@ pub(crate) fn downlink(
     memory: Arc<MemoryStore>,
 ) -> Box<dyn FrameProcessor> {
     Box::new(Downlink::new(tx, suppress, turns, memory))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_downlink() -> (Downlink, mpsc::UnboundedReceiver<DownlinkMessage>) {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-downlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+                Arc::new(|_text| Ok(vec![1.0])),
+            )
+            .expect("memory"),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let downlink = Downlink::new(
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(TurnSlot::new()),
+            memory,
+        );
+        (downlink, rx)
+    }
+
+    fn drain_pcm(rx: &mut mpsc::UnboundedReceiver<DownlinkMessage>) -> Vec<Vec<i16>> {
+        let mut frames = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                DownlinkMessage::Pcm(bytes) => frames.push(decode_pcm(&bytes)),
+                DownlinkMessage::Clear | DownlinkMessage::AudioEnded(_) => {
+                    panic!("framing emitted a non-pcm message");
+                }
+            }
+        }
+        frames
+    }
+
+    fn decode_pcm(bytes: &[u8]) -> Vec<i16> {
+        bytes
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn streaming_chunks_join_without_padding_until_response_end() {
+        let (mut downlink, mut rx) = test_downlink();
+        let ones = vec![1i16; 100];
+        let twos = vec![2i16; 50];
+        downlink.push_pcm(&ones);
+        downlink.push_pcm(&twos);
+        assert!(
+            drain_pcm(&mut rx).is_empty(),
+            "a short chunk must stay buffered, not be padded with silence"
+        );
+
+        let threes = vec![3i16; 200];
+        downlink.push_pcm(&threes);
+        let frames = drain_pcm(&mut rx);
+        assert_eq!(frames.len(), 1);
+        let mut joined = ones.clone();
+        joined.extend_from_slice(&twos);
+        joined.extend_from_slice(&threes[..170]);
+        assert_eq!(frames[0], joined);
+        assert!(
+            frames[0].iter().all(|sample| *sample != 0),
+            "the joined frame must not contain a silence pad"
+        );
+
+        // Same call `LlmResponseEnd` makes: align only the final leftover.
+        downlink.flush_tail();
+        let frames = drain_pcm(&mut rx);
+        assert_eq!(frames.len(), 1);
+        let mut tail = vec![3i16; 30];
+        tail.resize(protocol::SAMPLES_PER_FRAME, 0);
+        assert_eq!(frames[0], tail);
+        assert!(downlink.pending.is_empty());
+    }
+
+    #[test]
+    fn exact_frame_is_not_padded_again_when_the_response_ends() {
+        let (mut downlink, mut rx) = test_downlink();
+        downlink.push_pcm(&vec![7i16; protocol::SAMPLES_PER_FRAME]);
+        let frames = drain_pcm(&mut rx);
+        assert_eq!(frames, vec![vec![7i16; protocol::SAMPLES_PER_FRAME]]);
+
+        downlink.flush_tail();
+        assert!(
+            drain_pcm(&mut rx).is_empty(),
+            "an exact frame has no tail to pad"
+        );
+    }
 }
