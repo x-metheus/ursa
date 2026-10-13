@@ -115,7 +115,7 @@ async fn connect(
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let bound = server::bind(doubles, dir).await.unwrap();
+    let bound = server::bind(doubles, dir, "127.0.0.1:0").await.unwrap();
     assert_eq!(bound.local_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     let url = format!("ws://{}", bound.local_addr);
     let (socket, _) = connect_async(&url).await.unwrap();

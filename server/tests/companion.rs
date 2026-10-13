@@ -132,7 +132,7 @@ async fn planted_persona_changes_playback() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("人格"), "说话很短").unwrap();
 
-    let bound = server::bind(doubles(), &dir).await.unwrap();
+    let bound = server::bind(doubles(), &dir, "127.0.0.1:0").await.unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     let played = playback(&mut socket).await;
@@ -146,7 +146,7 @@ async fn planted_profile_changes_playback() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("档案"), "喜欢短句").unwrap();
 
-    let bound = server::bind(doubles(), &dir).await.unwrap();
+    let bound = server::bind(doubles(), &dir, "127.0.0.1:0").await.unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     let played = playback(&mut socket).await;
@@ -190,7 +190,7 @@ fn writing() -> SessionDoubles {
 #[tokio::test]
 async fn persona_write_is_heard_on_the_next_connection() {
     let dir = memory_dir();
-    let bound = server::bind(writing(), &dir).await.unwrap();
+    let bound = server::bind(writing(), &dir, "127.0.0.1:0").await.unwrap();
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
     let _played = playback(&mut first).await;
@@ -263,9 +263,13 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
 #[tokio::test]
 async fn interrupt_drops_the_persona_write() {
     let release = Arc::new(Notify::new());
-    let bound = server::bind(interrupted_write(Arc::clone(&release)), memory_dir())
-        .await
-        .unwrap();
+    let bound = server::bind(
+        interrupted_write(Arc::clone(&release)),
+        memory_dir(),
+        "127.0.0.1:0",
+    )
+    .await
+    .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
 
@@ -350,7 +354,9 @@ async fn over_limit_write_leaves_the_next_playback_unchanged() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("人格"), "原有").unwrap();
 
-    let bound = server::bind(over_limit(), &dir).await.unwrap();
+    let bound = server::bind(over_limit(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
     let returned = playback(&mut first).await;
@@ -406,7 +412,7 @@ async fn empty_write_clears_persona_for_the_next_playback() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("人格"), "说话很短").unwrap();
 
-    let bound = server::bind(clearing(), &dir).await.unwrap();
+    let bound = server::bind(clearing(), &dir, "127.0.0.1:0").await.unwrap();
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
     let _played = playback(&mut first).await;
@@ -454,7 +460,9 @@ fn profile_write() -> SessionDoubles {
 
 #[tokio::test]
 async fn profile_write_is_heard_on_the_next_connection() {
-    let bound = server::bind(profile_write(), memory_dir()).await.unwrap();
+    let bound = server::bind(profile_write(), memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
     let _played = playback(&mut first).await;
@@ -506,7 +514,9 @@ fn last_write() -> SessionDoubles {
 
 #[tokio::test]
 async fn last_write_in_the_turn_is_what_the_next_playback_hears() {
-    let bound = server::bind(last_write(), memory_dir()).await.unwrap();
+    let bound = server::bind(last_write(), memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
     let _played = playback(&mut first).await;
@@ -562,7 +572,9 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
 #[tokio::test]
 async fn user_edit_during_playback_is_what_the_next_playback_hears() {
     let dir = memory_dir();
-    let bound = server::bind(user_edit(dir.clone()), &dir).await.unwrap();
+    let bound = server::bind(user_edit(dir.clone()), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
     for _ in 0..50 {
@@ -618,7 +630,7 @@ fn write_without_speech() -> SessionDoubles {
 
 #[tokio::test]
 async fn write_commits_when_the_reply_says_nothing() {
-    let bound = server::bind(write_without_speech(), memory_dir())
+    let bound = server::bind(write_without_speech(), memory_dir(), "127.0.0.1:0")
         .await
         .unwrap();
     let mut first = open(bound.local_addr).await;
@@ -675,7 +687,7 @@ fn edit_before_write(dir: PathBuf) -> SessionDoubles {
 #[tokio::test]
 async fn user_edit_before_the_tool_call_is_what_the_next_playback_hears() {
     let dir = memory_dir();
-    let bound = server::bind(edit_before_write(dir.clone()), &dir)
+    let bound = server::bind(edit_before_write(dir.clone()), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut first = open(bound.local_addr).await;
@@ -736,7 +748,9 @@ async fn summary_sees_the_planted_persona() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("人格"), "说话很短").unwrap();
 
-    let bound = server::bind(summary_sees_persona(), &dir).await.unwrap();
+    let bound = server::bind(summary_sees_persona(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
     for _ in 0..11 {
         say(&mut socket).await;

@@ -142,7 +142,7 @@ async fn connect(doubles: SessionDoubles) -> (server::BoundSession, Socket) {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
-    let bound = server::bind(doubles, dir).await.unwrap();
+    let bound = server::bind(doubles, dir, "127.0.0.1:0").await.unwrap();
     assert_eq!(bound.local_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     let url = format!("ws://{}", bound.local_addr);
     let (socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
@@ -318,7 +318,9 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
     let dir = restart_dir();
     let release = Arc::new((StdMutex::new(false), Condvar::new()));
     let doubles = absent_after_restart(Arc::clone(&release));
-    let bound = server::bind(doubles.clone(), &dir).await.unwrap();
+    let bound = server::bind(doubles.clone(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open_session(&bound).await;
 
     send_frames(&mut socket, FIRST_SAMPLE, 3).await;
@@ -362,7 +364,7 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     bound.shutdown().await;
 
-    let bound = server::bind(doubles, &dir).await.unwrap();
+    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let mut later = open_session(&bound).await;
     send_frames(&mut later, LATER_SAMPLE, 3).await;
     send_frames(&mut later, 0, stop_frames()).await;
@@ -494,7 +496,9 @@ fn already_sent() -> SessionDoubles {
 async fn audio_already_sent_is_still_interruptible_and_absent_after_restart() {
     let dir = restart_dir();
     let doubles = already_sent();
-    let bound = server::bind(doubles.clone(), &dir).await.unwrap();
+    let bound = server::bind(doubles.clone(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open_session(&bound).await;
 
     send_frames(&mut socket, FIRST_SAMPLE, 3).await;
@@ -542,7 +546,7 @@ async fn audio_already_sent_is_still_interruptible_and_absent_after_restart() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     bound.shutdown().await;
 
-    let bound = server::bind(doubles, &dir).await.unwrap();
+    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let mut later = open_session(&bound).await;
     send_frames(&mut later, LATER_SAMPLE, 3).await;
     send_frames(&mut later, 0, stop_frames()).await;

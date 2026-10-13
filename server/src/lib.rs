@@ -297,7 +297,7 @@ impl TurnSlot {
     }
 }
 
-/// Server bound on 127.0.0.1 with an ephemeral port.
+/// Server bound on the address passed to [`bind`].
 pub struct BoundSession {
     pub local_addr: SocketAddr,
     cancel: CancellationToken,
@@ -326,16 +326,18 @@ impl Drop for BoundSession {
 /// Bind the session server and return its local address plus a shutdown handle.
 ///
 /// `memory_dir` is created if needed. 记忆 is read and written there.
+/// `bind_addr` is the numeric `ip:port` to listen on. Port `0` is ephemeral.
 pub async fn bind(
     doubles: SessionDoubles,
     memory_dir: impl AsRef<Path>,
+    bind_addr: &str,
 ) -> std::io::Result<BoundSession> {
     let memory = Arc::new(memory::MemoryStore::open(
         memory_dir.as_ref(),
         Arc::clone(&doubles.summarize),
         Arc::clone(&doubles.embed),
     )?);
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let cancel_loop = cancel.clone();

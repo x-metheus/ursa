@@ -42,7 +42,7 @@ async fn run(config: config::Config) -> Result<(), String> {
     let doubles = cloud::doubles(&config).await?;
     let memory_dir = std::path::PathBuf::from("data");
     std::fs::create_dir_all(&memory_dir).map_err(|err| format!("记忆目录: {err}"))?;
-    let bound = server::bind(doubles, &memory_dir)
+    let bound = server::bind(doubles, &memory_dir, &config.bind_addr)
         .await
         .map_err(|err| format!("session socket failed: {err}"))?;
     tracing::info!(addr = %bound.local_addr, "listening");

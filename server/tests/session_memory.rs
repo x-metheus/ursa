@@ -136,7 +136,9 @@ async fn playback(socket: &mut Socket) -> Vec<u8> {
 
 #[tokio::test]
 async fn same_session_second_utterance_uses_the_prior_turn() {
-    let bound = server::bind(remembering(), memory_dir()).await.unwrap();
+    let bound = server::bind(remembering(), memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
 
     say(&mut socket, FIRST_SAMPLE).await;
@@ -151,7 +153,9 @@ async fn same_session_second_utterance_uses_the_prior_turn() {
 
 #[tokio::test]
 async fn new_connection_still_remembers_the_previous_session() {
-    let bound = server::bind(remembering(), memory_dir()).await.unwrap();
+    let bound = server::bind(remembering(), memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut first = open(bound.local_addr).await;
 
     say(&mut first, FIRST_SAMPLE).await;
@@ -172,7 +176,9 @@ async fn new_connection_still_remembers_the_previous_session() {
 #[tokio::test]
 async fn restarted_server_still_remembers_the_previous_session() {
     let dir = memory_dir();
-    let bound = server::bind(remembering(), &dir).await.unwrap();
+    let bound = server::bind(remembering(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut first = open(bound.local_addr).await;
 
     say(&mut first, FIRST_SAMPLE).await;
@@ -180,7 +186,9 @@ async fn restarted_server_still_remembers_the_previous_session() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     bound.shutdown().await;
 
-    let bound = server::bind(remembering(), &dir).await.unwrap();
+    let bound = server::bind(remembering(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut second = open(bound.local_addr).await;
     say(&mut second, SECOND_SAMPLE).await;
     let fresh = playback(&mut second).await;
@@ -285,7 +293,9 @@ fn follows_summary_pcm() -> Vec<u8> {
 
 #[tokio::test]
 async fn reply_after_twenty_messages_follows_the_summary_not_the_evicted_transcript() {
-    let bound = server::bind(windowed(None), memory_dir()).await.unwrap();
+    let bound = server::bind(windowed(None), memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
 
     for _ in 0..TURNS_THAT_OVERFLOW {
@@ -305,9 +315,13 @@ async fn reply_after_twenty_messages_follows_the_summary_not_the_evicted_transcr
 #[tokio::test]
 async fn next_reply_still_follows_the_same_summary() {
     let release = Arc::new(Notify::new());
-    let bound = server::bind(windowed(Some(Arc::clone(&release))), memory_dir())
-        .await
-        .unwrap();
+    let bound = server::bind(
+        windowed(Some(Arc::clone(&release))),
+        memory_dir(),
+        "127.0.0.1:0",
+    )
+    .await
+    .unwrap();
     let mut first = open(bound.local_addr).await;
 
     for _ in 0..TURNS_THAT_OVERFLOW {
@@ -367,7 +381,9 @@ fn rewriting() -> SessionDoubles {
 #[tokio::test]
 async fn restarted_server_still_follows_the_written_summary() {
     let dir = memory_dir();
-    let bound = server::bind(windowed(None), &dir).await.unwrap();
+    let bound = server::bind(windowed(None), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
 
     for _ in 0..TURNS_THAT_OVERFLOW {
@@ -377,7 +393,9 @@ async fn restarted_server_still_follows_the_written_summary() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     bound.shutdown().await;
 
-    let bound = server::bind(rewriting(), &dir).await.unwrap();
+    let bound = server::bind(rewriting(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket, FILL_SAMPLE).await;
     let followed = playback(&mut socket).await;
