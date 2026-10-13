@@ -25,6 +25,7 @@ esp-idf-svc = { version = "0.53", features = ["critical-section"] }
 heapless = "0.9"
 log = "0.4"
 qrcode = "0.14"
+ursa-provision = { path = "../provision" }
 slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
 
 [build-dependencies]

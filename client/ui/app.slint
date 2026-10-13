@@ -125,6 +125,7 @@ component WifiPage inherits Rectangle {
     in property <bool> qr-ready: false;
     in property <string> network-name: "未接上";
     in property <string> network-signal: "未接上";
+    in property <string> portal-line: "打开";
     out property <length> back-x: back-mark.absolute-position.x;
     out property <length> back-y: back-mark.absolute-position.y;
     out property <length> back-w: back-mark.width;
@@ -192,7 +193,7 @@ component WifiPage inherits Rectangle {
         }
 
         Text {
-            text: "打开 192.168.4.1";
+            text: root.portal-line;
             height: 20px;
             font-size: 0.85rem;
             color: Palette.foreground;
@@ -230,6 +231,7 @@ export component AppWindow inherits Window {
     in-out property <bool> wifi-open: false;
     in-out property <string> wifi-name: "未接上";
     in-out property <string> wifi-signal: "未接上";
+    in-out property <string> wifi-portal: "打开";
     in-out property <image> wifi-qr;
     in-out property <bool> qr-ready: false;
     callback wifi-opened();
@@ -327,6 +329,7 @@ export component AppWindow inherits Window {
             qr-ready: root.qr-ready;
             network-name: root.wifi-name;
             network-signal: root.wifi-signal;
+            portal-line: root.wifi-portal;
             x: (root.wifi-open ? 0px : 360px) + root.wifi-drag;
             width: 360px;
             height: 100%;

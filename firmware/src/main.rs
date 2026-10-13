@@ -35,6 +35,9 @@ fn main() {
             if let Some(signal) = refresh.signal {
                 ui.set_wifi_signal(signal.into());
             }
+            if let Some(portal) = refresh.portal {
+                ui.set_wifi_portal(portal.into());
+            }
         },
     );
 

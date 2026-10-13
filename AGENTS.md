@@ -2,7 +2,9 @@
 
 装在语音板上的语音客户端，以及接待它、连接云端语音模型的服务端。在这台电脑上跑的是同一份客户端。术语以 `GLOSSARY.md` 为准。
 
-根 workspace 的成员是 `protocol`、`server`、`client`。`firmware/` 被排除在外，规则在 `firmware/AGENTS.md`。服务端的运行和测试在 `server/AGENTS.md`。
+根 workspace 的成员是 `protocol`、`server`、`client`、`provision`。`firmware/` 被排除在外，规则在 `firmware/AGENTS.md`。服务端的运行和测试在 `server/AGENTS.md`。
+
+`provision` 是配网里不依赖板子的部分：热点地址、DNS 回答、拿到地址之前的信号。固件调用它。
 
 ## 构建、测试、lint
 
