@@ -34,14 +34,16 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: Arc::new(move |pcm| {
-            if pcm.iter().all(|sample| *sample == 0) {
-                return String::new();
-            }
-            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                FIRST_TRANSCRIPT.to_string()
-            } else {
-                NEXT_TRANSCRIPT.to_string()
-            }
+            Ok((|| {
+                if pcm.iter().all(|sample| *sample == 0) {
+                    return String::new();
+                }
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    FIRST_TRANSCRIPT.to_string()
+                } else {
+                    NEXT_TRANSCRIPT.to_string()
+                }
+            })())
         }),
         complete: Arc::new(move |transcript, view| {
             let kept_cancelled = view.recent.iter().any(|turn| {
@@ -53,19 +55,20 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 } else {
                     FRESH_REPLY
                 };
-                return Box::pin(futures::stream::iter(std::iter::once(reply.to_string())))
-                    as CompletionStream;
+                return Box::pin(futures::stream::iter(std::iter::once(
+                    Ok(reply.to_string()),
+                ))) as CompletionStream;
             }
             let wait = Arc::clone(&release);
             let stream = futures::stream::unfold(0u8, move |step| {
                 let wait = Arc::clone(&wait);
                 async move {
                     match step {
-                        0 => Some((PLAYING_REPLY.to_string(), 1u8)),
-                        1 => Some(("B".to_string(), 2u8)),
+                        0 => Some((Ok(PLAYING_REPLY.to_string()), 1u8)),
+                        1 => Some((Ok("B".to_string()), 2u8)),
                         2 => {
                             wait.notified().await;
-                            Some(("eta.".to_string(), 3u8))
+                            Some((Ok("eta.".to_string()), 3u8))
                         }
                         _ => None,
                     }
@@ -73,14 +76,16 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: Arc::new(|text| match text {
-            PLAYING_REPLY => vec![0x1E61; 320],
-            CANCELLED_REPLY => vec![0x2B2B; 320],
-            FRESH_REPLY => vec![0x3C3C; 320],
-            REMEMBERED_REPLY => vec![0x4D4D; 320],
-            _ => Vec::new(),
+        synthesize: Arc::new(|text| {
+            Ok((|| match text {
+                PLAYING_REPLY => vec![0x1E61; 320],
+                CANCELLED_REPLY => vec![0x2B2B; 320],
+                FRESH_REPLY => vec![0x3C3C; 320],
+                REMEMBERED_REPLY => vec![0x4D4D; 320],
+                _ => Vec::new(),
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -256,14 +261,16 @@ fn finished_text(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: Arc::new(move |pcm| {
-            if pcm.iter().all(|sample| *sample == 0) {
-                return String::new();
-            }
-            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                FIRST_TRANSCRIPT.to_string()
-            } else {
-                NEXT_TRANSCRIPT.to_string()
-            }
+            Ok((|| {
+                if pcm.iter().all(|sample| *sample == 0) {
+                    return String::new();
+                }
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    FIRST_TRANSCRIPT.to_string()
+                } else {
+                    NEXT_TRANSCRIPT.to_string()
+                }
+            })())
         }),
         complete: Arc::new(move |transcript, view| {
             let kept_cancelled = view
@@ -277,26 +284,28 @@ fn finished_text(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
             } else {
                 format!("{PLAYING_REPLY} More")
             };
-            Box::pin(futures::stream::iter(std::iter::once(reply))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: Arc::new(move |text| match text {
-            PLAYING_REPLY => vec![0x1E61; 320],
-            "More" => {
-                let release = Arc::clone(&release);
-                tokio::task::block_in_place(|| {
-                    let (lock, condvar) = &*release;
-                    let mut go = lock.lock().expect("合成");
-                    while !*go {
-                        go = condvar.wait(go).expect("合成");
-                    }
-                });
-                vec![0x2B2B; 320]
-            }
-            FRESH_REPLY => vec![0x3C3C; 320],
-            REMEMBERED_REPLY => vec![0x4D4D; 320],
-            _ => Vec::new(),
+        synthesize: Arc::new(move |text| {
+            Ok((|| match text {
+                PLAYING_REPLY => vec![0x1E61; 320],
+                "More" => {
+                    let release = Arc::clone(&release);
+                    tokio::task::block_in_place(|| {
+                        let (lock, condvar) = &*release;
+                        let mut go = lock.lock().expect("合成");
+                        while !*go {
+                            go = condvar.wait(go).expect("合成");
+                        }
+                    });
+                    vec![0x2B2B; 320]
+                }
+                FRESH_REPLY => vec![0x3C3C; 320],
+                REMEMBERED_REPLY => vec![0x4D4D; 320],
+                _ => Vec::new(),
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -377,15 +386,17 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
 fn absent_after_restart(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
     SessionDoubles {
         transcribe: Arc::new(|pcm| {
-            if pcm.contains(&FIRST_SAMPLE) {
-                FIRST_TRANSCRIPT.to_string()
-            } else if pcm.contains(&NEXT_SAMPLE) {
-                NEXT_TRANSCRIPT.to_string()
-            } else if pcm.contains(&LATER_SAMPLE) {
-                LATER_TRANSCRIPT.to_string()
-            } else {
-                String::new()
-            }
+            Ok((|| {
+                if pcm.contains(&FIRST_SAMPLE) {
+                    FIRST_TRANSCRIPT.to_string()
+                } else if pcm.contains(&NEXT_SAMPLE) {
+                    NEXT_TRANSCRIPT.to_string()
+                } else if pcm.contains(&LATER_SAMPLE) {
+                    LATER_TRANSCRIPT.to_string()
+                } else {
+                    String::new()
+                }
+            })())
         }),
         complete: Arc::new(|transcript, view| {
             let kept_interrupted = view
@@ -401,27 +412,29 @@ fn absent_after_restart(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubl
             } else {
                 format!("{PLAYING_REPLY} More")
             };
-            Box::pin(futures::stream::iter(std::iter::once(reply))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: Arc::new(move |text| match text {
-            PLAYING_REPLY => vec![0x1E61; 320],
-            "More" => {
-                let release = Arc::clone(&release);
-                tokio::task::block_in_place(|| {
-                    let (lock, condvar) = &*release;
-                    let mut go = lock.lock().expect("合成");
-                    while !*go {
-                        go = condvar.wait(go).expect("合成");
-                    }
-                });
-                vec![0x2B2B; 320]
-            }
-            FRESH_REPLY => vec![0x3C3C; 320],
-            REMEMBERED_REPLY => vec![0x4D4D; 320],
-            LATER_REPLY => vec![0x5E5E; 320],
-            _ => Vec::new(),
+        synthesize: Arc::new(move |text| {
+            Ok((|| match text {
+                PLAYING_REPLY => vec![0x1E61; 320],
+                "More" => {
+                    let release = Arc::clone(&release);
+                    tokio::task::block_in_place(|| {
+                        let (lock, condvar) = &*release;
+                        let mut go = lock.lock().expect("合成");
+                        while !*go {
+                            go = condvar.wait(go).expect("合成");
+                        }
+                    });
+                    vec![0x2B2B; 320]
+                }
+                FRESH_REPLY => vec![0x3C3C; 320],
+                REMEMBERED_REPLY => vec![0x4D4D; 320],
+                LATER_REPLY => vec![0x5E5E; 320],
+                _ => Vec::new(),
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -433,15 +446,17 @@ const PLAYBACK_FRAMES: usize = 50;
 fn already_sent() -> SessionDoubles {
     SessionDoubles {
         transcribe: Arc::new(|pcm| {
-            if pcm.contains(&FIRST_SAMPLE) {
-                FIRST_TRANSCRIPT.to_string()
-            } else if pcm.contains(&NEXT_SAMPLE) {
-                NEXT_TRANSCRIPT.to_string()
-            } else if pcm.contains(&LATER_SAMPLE) {
-                LATER_TRANSCRIPT.to_string()
-            } else {
-                String::new()
-            }
+            Ok((|| {
+                if pcm.contains(&FIRST_SAMPLE) {
+                    FIRST_TRANSCRIPT.to_string()
+                } else if pcm.contains(&NEXT_SAMPLE) {
+                    NEXT_TRANSCRIPT.to_string()
+                } else if pcm.contains(&LATER_SAMPLE) {
+                    LATER_TRANSCRIPT.to_string()
+                } else {
+                    String::new()
+                }
+            })())
         }),
         complete: Arc::new(|transcript, view| {
             let kept_interrupted = view
@@ -457,16 +472,18 @@ fn already_sent() -> SessionDoubles {
             } else {
                 PLAYING_REPLY.to_string()
             };
-            Box::pin(futures::stream::iter(std::iter::once(reply))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| match text {
-            PLAYING_REPLY => vec![0x1E61; 320 * PLAYBACK_FRAMES],
-            FRESH_REPLY => vec![0x3C3C; 320],
-            REMEMBERED_REPLY => vec![0x4D4D; 320],
-            LATER_REPLY => vec![0x5E5E; 320],
-            _ => Vec::new(),
+        synthesize: Arc::new(|text| {
+            Ok((|| match text {
+                PLAYING_REPLY => vec![0x1E61; 320 * PLAYBACK_FRAMES],
+                FRESH_REPLY => vec![0x3C3C; 320],
+                REMEMBERED_REPLY => vec![0x4D4D; 320],
+                LATER_REPLY => vec![0x5E5E; 320],
+                _ => Vec::new(),
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }

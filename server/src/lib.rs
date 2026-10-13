@@ -45,7 +45,8 @@ use tokio_util::sync::CancellationToken;
 pub const STOP_SILENCE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Stream of 应答 text chunks from the completion double.
-pub type CompletionStream = Pin<Box<dyn Stream<Item = String> + Send>>;
+/// `Err` is a cloud failure. The session stays up and reports that error.
+pub type CompletionStream = Pin<Box<dyn Stream<Item = Result<String, String>> + Send>>;
 
 /// One 听写 and the 应答 that followed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,16 +148,20 @@ pub struct PromptView {
 /// 记忆 is the server's, loaded from the directory passed to [`bind`].
 #[derive(Clone)]
 pub struct SessionDoubles {
-    /// PCM of one utterance → 听写 text.
-    pub transcribe: Arc<dyn Fn(&[i16]) -> String + Send + Sync>,
+    /// PCM of one utterance → 听写 text, or the cloud error. Does not stop the process.
+    pub transcribe: Arc<dyn Fn(&[i16]) -> Result<String, String> + Send + Sync>,
     /// New 听写 and the loaded 记忆 → streamed 应答. Does not write 记忆.
+    /// A chunk `Err` is a cloud failure.
     pub complete: Arc<dyn Fn(&str, &PromptView) -> CompletionStream + Send + Sync>,
-    /// One sentence → 16 kHz mono PCM.
-    pub synthesize: Arc<dyn Fn(&str) -> Vec<i16> + Send + Sync>,
+    /// One sentence → 16 kHz mono PCM, or the cloud error. Does not stop the process.
+    pub synthesize: Arc<dyn Fn(&str) -> Result<Vec<i16>, String> + Send + Sync>,
     /// Previous summary, the 听写 and 应答 that just fell out of the latest
     /// 20 messages, and the current 人格 and 档案 → the one summary to store.
     /// Not called when nothing fell out. This call cannot write those texts.
-    pub summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> String + Send + Sync>,
+    /// A cloud failure leaves the previous summary in place.
+    pub summarize: Arc<
+        dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> Result<String, String> + Send + Sync,
+    >,
     /// 应答 or 听写 text → a vector, or an error. Tests supply this; it does not
     /// call the network.
     pub embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,

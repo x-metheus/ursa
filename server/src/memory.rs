@@ -43,14 +43,20 @@ pub(crate) struct MemoryStore {
     doc: Mutex<Document>,
     /// Writes and searches share this so a fetch waits for the rows just evicted.
     index: Mutex<()>,
-    summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> String + Send + Sync>,
+    summarize: Arc<
+        dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> Result<String, String> + Send + Sync,
+    >,
     embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
 }
 
 impl MemoryStore {
     pub(crate) fn open(
         dir: &Path,
-        summarize: Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> String + Send + Sync>,
+        summarize: Arc<
+            dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> Result<String, String>
+                + Send
+                + Sync,
+        >,
         embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
@@ -79,8 +85,10 @@ impl MemoryStore {
             let mut doc = self.doc.lock().await;
             let fallen = drain_fallen(&mut doc);
             if !fallen.is_empty() {
-                let summary = self.fold(doc.summary.as_deref(), &fallen);
-                doc.summary = Some(summary);
+                match self.fold(doc.summary.as_deref(), &fallen) {
+                    Ok(summary) => doc.summary = Some(summary),
+                    Err(err) => tracing::error!(%err, "摘要失败，保留已有摘要"),
+                }
                 if let Err(err) = save(&self.path, &doc) {
                     tracing::error!(%err, "记忆没有写下");
                 }
@@ -105,7 +113,7 @@ impl MemoryStore {
         read_text(&self.text_path(target))
     }
 
-    fn fold(&self, previous: Option<&str>, fallen: &[FinishedTurn]) -> String {
+    fn fold(&self, previous: Option<&str>, fallen: &[FinishedTurn]) -> Result<String, String> {
         let persona = self.contents(crate::TextTarget::Persona);
         let profile = self.contents(crate::TextTarget::Profile);
         (self.summarize)(previous, fallen, &persona, &profile)
@@ -143,8 +151,10 @@ impl MemoryStore {
             doc.turns.push(turn);
             let fallen = drain_fallen(&mut doc);
             if !fallen.is_empty() {
-                let summary = self.fold(doc.summary.as_deref(), &fallen);
-                doc.summary = Some(summary);
+                match self.fold(doc.summary.as_deref(), &fallen) {
+                    Ok(summary) => doc.summary = Some(summary),
+                    Err(err) => tracing::error!(%err, "摘要失败，保留已有摘要"),
+                }
             }
             if let Err(err) = save(&self.path, &doc) {
                 tracing::error!(%err, "记忆没有写下");

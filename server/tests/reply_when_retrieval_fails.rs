@@ -20,23 +20,29 @@ const REPLY: &str = "Yes.";
 fn embedding_refuses() -> SessionDoubles {
     SessionDoubles {
         transcribe: Arc::new(|pcm| {
-            if pcm.iter().any(|sample| *sample != 0) {
-                "hello".to_string()
-            } else {
-                String::new()
-            }
+            Ok((|| {
+                if pcm.iter().any(|sample| *sample != 0) {
+                    "hello".to_string()
+                } else {
+                    String::new()
+                }
+            })())
         }),
         complete: Arc::new(|_transcript, _view| {
-            Box::pin(futures::stream::iter(std::iter::once(REPLY.to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(
+                Ok(REPLY.to_string()),
+            ))) as CompletionStream
         }),
         synthesize: Arc::new(|text| {
-            if text == REPLY {
-                vec![0x5A5A; 320]
-            } else {
-                vec![1; 320]
-            }
+            Ok((|| {
+                if text == REPLY {
+                    vec![0x5A5A; 320]
+                } else {
+                    vec![1; 320]
+                }
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_text| Err("embedding refused".to_string())),
     }
 }
@@ -44,23 +50,29 @@ fn embedding_refuses() -> SessionDoubles {
 fn embedding_works() -> SessionDoubles {
     SessionDoubles {
         transcribe: Arc::new(|pcm| {
-            if pcm.iter().any(|sample| *sample != 0) {
-                "hello".to_string()
-            } else {
-                String::new()
-            }
+            Ok((|| {
+                if pcm.iter().any(|sample| *sample != 0) {
+                    "hello".to_string()
+                } else {
+                    String::new()
+                }
+            })())
         }),
         complete: Arc::new(|_transcript, _view| {
-            Box::pin(futures::stream::iter(std::iter::once(REPLY.to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(
+                Ok(REPLY.to_string()),
+            ))) as CompletionStream
         }),
         synthesize: Arc::new(|text| {
-            if text == REPLY {
-                vec![0x5A5A; 320]
-            } else {
-                vec![1; 320]
-            }
+            Ok((|| {
+                if text == REPLY {
+                    vec![0x5A5A; 320]
+                } else {
+                    vec![1; 320]
+                }
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_text| Ok(vec![1.0, 0.0])),
     }
 }

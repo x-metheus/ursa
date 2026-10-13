@@ -25,13 +25,15 @@ const SECOND_SAMPLE: i16 = 12_000;
 fn remembering() -> SessionDoubles {
     SessionDoubles {
         transcribe: Arc::new(|pcm| {
-            if pcm.contains(&FIRST_SAMPLE) {
-                FIRST_TRANSCRIPT.to_string()
-            } else if pcm.contains(&SECOND_SAMPLE) {
-                SECOND_TRANSCRIPT.to_string()
-            } else {
-                String::new()
-            }
+            Ok((|| {
+                if pcm.contains(&FIRST_SAMPLE) {
+                    FIRST_TRANSCRIPT.to_string()
+                } else if pcm.contains(&SECOND_SAMPLE) {
+                    SECOND_TRANSCRIPT.to_string()
+                } else {
+                    String::new()
+                }
+            })())
         }),
         complete: Arc::new(|transcript, view| {
             let reply = if view
@@ -46,14 +48,18 @@ fn remembering() -> SessionDoubles {
             } else {
                 NO_MEMORY_REPLY
             };
-            Box::pin(futures::stream::iter(std::iter::once(reply.to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(
+                Ok(reply.to_string()),
+            ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| match text {
-            MEMORY_REPLY => vec![0x5A5A; 320],
-            NO_MEMORY_REPLY => vec![0x1111; 320],
-            _ => vec![0x2222; 320],
+        synthesize: Arc::new(|text| {
+            Ok((|| match text {
+                MEMORY_REPLY => vec![0x5A5A; 320],
+                NO_MEMORY_REPLY => vec![0x1111; 320],
+                _ => vec![0x2222; 320],
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -209,15 +215,17 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
     let summaries = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: Arc::new(move |pcm| {
-            if !pcm.contains(&FILL_SAMPLE) {
-                return String::new();
-            }
-            match heard.fetch_add(1, Ordering::SeqCst) {
-                0 => EVICTED_TRANSCRIPT.to_string(),
-                11 => PROBE_TRANSCRIPT.to_string(),
-                12 => NEXT_PROBE_TRANSCRIPT.to_string(),
-                n => format!("turn {n}"),
-            }
+            Ok((|| {
+                if !pcm.contains(&FILL_SAMPLE) {
+                    return String::new();
+                }
+                match heard.fetch_add(1, Ordering::SeqCst) {
+                    0 => EVICTED_TRANSCRIPT.to_string(),
+                    11 => PROBE_TRANSCRIPT.to_string(),
+                    12 => NEXT_PROBE_TRANSCRIPT.to_string(),
+                    n => format!("turn {n}"),
+                }
+            })())
         }),
         complete: Arc::new(move |transcript, view| {
             let reply = if follows_summary(transcript, view) {
@@ -235,8 +243,8 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
                         let reply = reply.clone();
                         async move {
                             match step {
-                                0 => Some((reply, 1u8)),
-                                1 => Some(("N".to_string(), 2u8)),
+                                0 => Some((Ok(reply), 1u8)),
+                                1 => Some((Ok("N".to_string()), 2u8)),
                                 _ => {
                                     release.notified().await;
                                     None
@@ -247,19 +255,25 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
                     return Box::pin(stream) as CompletionStream;
                 }
             }
-            Box::pin(futures::stream::iter(std::iter::once(reply.to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(
+                Ok(reply.to_string()),
+            ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| match text {
-            FOLLOWS_SUMMARY => vec![0x6B6B; 320],
-            MISSED_SUMMARY => vec![0x1111; 320],
-            _ => vec![0x2222; 320],
+        synthesize: Arc::new(|text| {
+            Ok((|| match text {
+                FOLLOWS_SUMMARY => vec![0x6B6B; 320],
+                MISSED_SUMMARY => vec![0x1111; 320],
+                _ => vec![0x2222; 320],
+            })())
         }),
         summarize: Arc::new(move |_previous, _fallen, _persona, _profile| {
-            if summaries.fetch_add(1, Ordering::SeqCst) == 0 {
-                SUMMARY_ONCE.to_string()
-            } else {
-                SUMMARY_AGAIN.to_string()
-            }
+            Ok((|| {
+                if summaries.fetch_add(1, Ordering::SeqCst) == 0 {
+                    SUMMARY_ONCE.to_string()
+                } else {
+                    SUMMARY_AGAIN.to_string()
+                }
+            })())
         }),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
@@ -319,11 +333,13 @@ async fn next_reply_still_follows_the_same_summary() {
 fn rewriting() -> SessionDoubles {
     SessionDoubles {
         transcribe: Arc::new(|pcm| {
-            if pcm.contains(&FILL_SAMPLE) {
-                PROBE_TRANSCRIPT.to_string()
-            } else {
-                String::new()
-            }
+            Ok((|| {
+                if pcm.contains(&FILL_SAMPLE) {
+                    PROBE_TRANSCRIPT.to_string()
+                } else {
+                    String::new()
+                }
+            })())
         }),
         complete: Arc::new(|transcript, view| {
             let reply = if follows_summary(transcript, view) {
@@ -331,13 +347,19 @@ fn rewriting() -> SessionDoubles {
             } else {
                 MISSED_SUMMARY
             };
-            Box::pin(futures::stream::iter(std::iter::once(reply.to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(
+                Ok(reply.to_string()),
+            ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| match text {
-            FOLLOWS_SUMMARY => vec![0x6B6B; 320],
-            _ => vec![0x1111; 320],
+        synthesize: Arc::new(|text| {
+            Ok((|| match text {
+                FOLLOWS_SUMMARY => vec![0x6B6B; 320],
+                _ => vec![0x1111; 320],
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| SUMMARY_AGAIN.to_string()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| {
+            Ok((|| SUMMARY_AGAIN.to_string())())
+        }),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }

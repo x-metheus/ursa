@@ -13,18 +13,22 @@ use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
 
 fn answering() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|_| "hello".to_string()),
+        transcribe: Arc::new(|_| Ok((|| "hello".to_string())())),
         complete: Arc::new(|_, _| {
-            Box::pin(futures::stream::iter(std::iter::once("Yes.".to_string()))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(
+                "Yes.".to_string()
+            )))) as CompletionStream
         }),
         synthesize: Arc::new(|text| {
-            if text == "Yes." {
-                vec![0x1E61; 320]
-            } else {
-                vec![1; 320]
-            }
+            Ok((|| {
+                if text == "Yes." {
+                    vec![0x1E61; 320]
+                } else {
+                    vec![1; 320]
+                }
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
@@ -35,18 +39,18 @@ fn answering() -> SessionDoubles {
 fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
     let wait = Arc::clone(&release);
     SessionDoubles {
-        transcribe: Arc::new(|_| "hello".to_string()),
+        transcribe: Arc::new(|_| Ok((|| "hello".to_string())())),
         complete: Arc::new(move |_, _| {
             let wait = Arc::clone(&wait);
             let stream = futures::stream::unfold(0u8, move |step| {
                 let wait = Arc::clone(&wait);
                 async move {
                     match step {
-                        0 => Some(("Yes.".to_string(), 1u8)),
-                        1 => Some(("N".to_string(), 2u8)),
+                        0 => Some((Ok("Yes.".to_string()), 1u8)),
+                        1 => Some((Ok("N".to_string()), 2u8)),
                         2 => {
                             wait.notified().await;
-                            Some(("ext.".to_string(), 3u8))
+                            Some((Ok("ext.".to_string()), 3u8))
                         }
                         _ => None,
                     }
@@ -55,13 +59,15 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
             Box::pin(stream) as CompletionStream
         }),
         synthesize: Arc::new(|text| {
-            if text == "Yes." {
-                vec![0x1E61; 320]
-            } else {
-                vec![1; 320]
-            }
+            Ok((|| {
+                if text == "Yes." {
+                    vec![0x1E61; 320]
+                } else {
+                    vec![1; 320]
+                }
+            })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| String::new()),
+        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
         embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
     }
 }
