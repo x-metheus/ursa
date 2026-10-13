@@ -1,5 +1,6 @@
 mod platform;
 mod provision;
+mod talk;
 
 slint::include_modules!();
 
@@ -15,6 +16,7 @@ fn main() {
     ui.on_wifi_opened(move || provision::request_open());
 
     provision::start();
+    talk::start();
 
     let timer = slint::Timer::default();
     timer.start(
@@ -35,6 +37,10 @@ fn main() {
             if let Some(signal) = refresh.signal {
                 ui.set_wifi_signal(signal.into());
             }
+            if let Some(url) = provision::saved_server() {
+                ui.set_server_address(protocol::session_address_label(&url).into());
+            }
+            ui.set_talk_status(talk::status().into());
         },
     );
 

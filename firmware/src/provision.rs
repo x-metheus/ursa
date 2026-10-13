@@ -43,8 +43,7 @@ pub fn start() {
         .unwrap_or([0; 6]);
     let ap_ssid = format!("Ursa-{:02X}{:02X}{:02X}", mac[3], mac[4], mac[5]);
     let store = EspNvs::new(nvs, "ursa", true).expect("nvs 命名空间");
-    if let (Some(ssid), Some(pass)) = (read_str(&store, "ssid", 32), read_str(&store, "pass", 64))
-    {
+    if let (Some(ssid), Some(pass)) = (read_str(&store, "ssid", 32), read_str(&store, "pass", 64)) {
         if connect_sta(&mut wifi, &ssid, &pass).is_ok() {
             note_status(ssid, signal_of(&wifi));
         }
@@ -100,10 +99,37 @@ pub fn poll() -> Refresh {
     }
     drop(guard);
     Refresh {
-        qr: PENDING_QR.lock().unwrap().take().and_then(|payload| qr_image(&payload)),
+        qr: PENDING_QR
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|payload| qr_image(&payload)),
         name: PENDING_NAME.lock().unwrap().take(),
         signal: PENDING_SIGNAL.lock().unwrap().take(),
     }
+}
+
+pub fn station_ready() -> bool {
+    let guard = STATE.lock().unwrap();
+    let Some(state) = guard.as_ref() else {
+        return false;
+    };
+    if !state.wifi.is_connected().unwrap_or(false) {
+        return false;
+    }
+    state
+        .wifi
+        .sta_netif()
+        .get_ip_info()
+        .map(|info| info.ip != esp_idf_svc::ipv4::Ipv4Addr::UNSPECIFIED)
+        .unwrap_or(false)
+}
+
+pub fn saved_server() -> Option<String> {
+    let guard = STATE.lock().unwrap();
+    let state = guard.as_ref()?;
+    let raw = read_str(&state.store, "server", 160)?;
+    protocol::session_url(&raw)
 }
 
 fn note_qr(ssid: &str) {
@@ -195,7 +221,11 @@ fn signal_of(wifi: &EspWifi<'static>) -> String {
 
 fn read_str(store: &EspNvs<NvsDefault>, key: &str, max: usize) -> Option<String> {
     let mut buf = vec![0u8; max + 1];
-    store.get_str(key, &mut buf).ok().flatten().map(str::to_string)
+    store
+        .get_str(key, &mut buf)
+        .ok()
+        .flatten()
+        .map(str::to_string)
 }
 
 fn qr_image(payload: &str) -> Option<slint::Image> {
@@ -259,10 +289,20 @@ fn portal() {
         Ok::<(), EspIOError>(())
     });
     let _ = server.fn_handler("/connect", Method::Post, |mut request| {
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; 512];
         let n = request.read(&mut buf).unwrap_or(0);
-        if let Some((ssid, password)) = form_fields(&buf[..n]) {
-            if let Some(state) = STATE.lock().unwrap().as_mut() {
+        let (ssid, password, server) = form_fields(&buf[..n]);
+        if let Some(state) = STATE.lock().unwrap().as_mut() {
+            if let Some(raw) = server {
+                match protocol::session_url(&raw) {
+                    Some(url) => {
+                        let _ = state.store.set_str("server", &url);
+                        log::info!("服务端地址 {url}");
+                    }
+                    None => log::error!("服务端地址无效 {raw}"),
+                }
+            }
+            if let Some(ssid) = ssid {
                 state.connect = Some((ssid, password));
             }
         }
@@ -296,14 +336,17 @@ fn page_html() -> String {
         }
     }
     format!(
-        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>配网</title><form method=post action=/connect>{nets}<p>网络名字 <input name=ssid></p><p>密码 <input name=password type=password></p><button>连接</button></form>"
+        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>配网</title><form method=post action=/connect>{nets}<p>网络名字 <input name=ssid></p><p>密码 <input name=password type=password></p><p>服务端地址 <input name=server placeholder=192.168.1.1:8080></p><button>连接</button></form>"
     )
 }
 
-fn form_fields(body: &[u8]) -> Option<(String, String)> {
-    let text = std::str::from_utf8(body).ok()?;
+fn form_fields(body: &[u8]) -> (Option<String>, String, Option<String>) {
+    let Some(text) = std::str::from_utf8(body).ok() else {
+        return (None, String::new(), None);
+    };
     let mut ssid = None;
     let mut password = None;
+    let mut server = None;
     for pair in text.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
@@ -312,10 +355,11 @@ fn form_fields(body: &[u8]) -> Option<(String, String)> {
         match key {
             "ssid" if !value.is_empty() => ssid = Some(value),
             "password" => password = Some(value),
+            "server" if !value.is_empty() => server = Some(value),
             _ => {}
         }
     }
-    Some((ssid?, password.unwrap_or_default()))
+    (ssid, password.unwrap_or_default(), server)
 }
 
 fn decode(value: &str) -> String {
