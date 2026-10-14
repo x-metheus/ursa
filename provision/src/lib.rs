@@ -165,7 +165,6 @@ mod tests {
             server_address("192.168.1.10", "  ").as_deref(),
             Some("192.168.1.10:8080")
         );
-        assert_eq!(DEFAULT_PORT, "8080");
     }
 
     #[test]
@@ -174,10 +173,16 @@ mod tests {
         assert_eq!(server_address("   ", "8080"), None);
     }
 
+    /// 端口框的默认值要和服务端实际监听的端一致，所以就去看那一条。
     #[test]
     fn the_default_port_is_the_one_the_server_binds() {
-        let bound = "0.0.0.0:8080";
-        assert_eq!(bound.rsplit(':').next(), Some(DEFAULT_PORT));
+        let config = include_str!("../../server/src/config.rs");
+        let bind_addr = config
+            .lines()
+            .find(|line| line.contains("DEFAULT_BIND_ADDR: &str"))
+            .and_then(|line| line.split('"').nth(1))
+            .expect("server/src/config.rs 里找不到 DEFAULT_BIND_ADDR");
+        assert_eq!(bind_addr.rsplit(':').next(), Some(DEFAULT_PORT));
     }
 
     #[test]
