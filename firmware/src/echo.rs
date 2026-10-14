@@ -10,12 +10,18 @@ static VOLUME: AtomicI32 = AtomicI32::new(ursa_echo::DEFAULT_VOLUME);
 static SHOWN: AtomicI32 = AtomicI32::new(i32::MIN);
 
 unsafe extern "C" {
+    // 对话已经打开麦克风和喇叭，这条回声循环先不启动。
+    #[allow(dead_code)]
     fn ursa_audio_start(rate: i32, channels: i32, volume: i32) -> i32;
+    #[allow(dead_code)]
     fn ursa_audio_read(data: *mut u8, len: i32) -> i32;
+    #[allow(dead_code)]
     fn ursa_audio_write(data: *mut u8, len: i32) -> i32;
     fn ursa_audio_set_volume(volume: i32) -> i32;
 }
 
+/// 对话已经占用采集和播放。音量档仍然用，回声本身不跑。
+#[allow(dead_code)]
 pub fn start() {
     let volume = ursa_echo::DEFAULT_VOLUME;
     let started = unsafe {
@@ -41,6 +47,12 @@ pub fn start() {
     {
         log::error!("回声线程没有起来 {err}");
     }
+}
+
+/// 对话已经打开麦克风和喇叭。音量档接着用，不再另起回声。
+pub fn note_ready(volume: i32) {
+    VOLUME.store(volume, Ordering::Relaxed);
+    READY.store(true, Ordering::Relaxed);
 }
 
 /// 设置那一行被点一下：音量走一档，并写进喇叭。
@@ -72,6 +84,7 @@ pub fn take_volume_detail() -> Option<String> {
     Some(ursa_echo::volume_detail(volume))
 }
 
+#[allow(dead_code)]
 fn audio() {
     let channels = usize::from(ursa_echo::CAPTURE_CHANNELS);
     let frame_samples = protocol::SAMPLES_PER_FRAME * channels;
