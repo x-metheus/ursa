@@ -14,7 +14,7 @@ use esp_idf_svc::wifi::{
 use heapless::String as HeapString;
 use ursa_provision::{
     connect_response, dns_reply, link_phase, name_line, portal_caption, reads_signal,
-    redirect_location, signal_line, LinkPhase,
+    redirect_location, signal_line, starts_hotspot, LinkPhase,
 };
 
 struct WifiState {
@@ -34,7 +34,6 @@ pub struct Refresh {
 }
 
 static STATE: Mutex<Option<WifiState>> = Mutex::new(None);
-static OPEN: Mutex<bool> = Mutex::new(false);
 static PORTAL: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 static PENDING_QR: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_NAME: Mutex<Option<String>> = Mutex::new(None);
@@ -73,10 +72,6 @@ pub fn start() {
         .spawn(portal);
 }
 
-pub fn request_open() {
-    *OPEN.lock().unwrap() = true;
-}
-
 pub fn poll() -> Refresh {
     let mut guard = STATE.lock().unwrap();
     let Some(state) = guard.as_mut() else {
@@ -87,7 +82,10 @@ pub fn poll() -> Refresh {
             portal: None,
         };
     };
-    if *OPEN.lock().unwrap() && !state.ap_up {
+    // 热点按需：站点还没有地址、也不在等存档网络时才开。开一次就留到下次重启，
+    // ap_up 为真时不再重开。重开会重启 Wi-Fi，代价见 apply_wifi。
+    let waiting_for_address = state.link_wait.is_some();
+    if starts_hotspot(sta_has_ip(&state.wifi), waiting_for_address, state.ap_up) {
         match start_ap(state) {
             Ok(()) => {
                 state.ap_up = true;
@@ -105,7 +103,13 @@ pub fn poll() -> Refresh {
         publish_portal(&state.wifi);
     }
     if let Some((ssid, password)) = state.connect.take() {
-        let conf = Configuration::Mixed(client_config(&ssid, &password), ap_config(&state.ap_ssid));
+        // 热点开着就保持 Mixed（网页还在这块板上），否则只用 Client，不带 AP：
+        // 热点只在没有地址时才开，改无线网络不应当把热点拉起来。
+        let conf = if state.ap_up {
+            Configuration::Mixed(client_config(&ssid, &password), ap_config(&state.ap_ssid))
+        } else {
+            Configuration::Client(client_config(&ssid, &password))
+        };
         if apply_wifi(&mut state.wifi, &conf, true).is_ok() {
             let _ = state.store.set_str("ssid", &ssid);
             let _ = state.store.set_str("pass", &password);
@@ -242,6 +246,8 @@ fn apply_wifi(
     conf: &Configuration,
     connect: bool,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
+    // 已知代价（ADR-0013）：stop → set_configuration → start 会重启 Wi-Fi，
+    // WebSocket 随之断开，正在进行的连接被打断。所以开合热点不是免费的。
     if wifi.is_started()? {
         wifi.stop()?;
     }
@@ -319,6 +325,8 @@ fn qr_image(payload: &str) -> Option<slint::Image> {
 }
 
 fn portal() {
+    // 网页服务在进程启动时就建立，并一直开着：它绑所有接口，AP / Mixed / STA 三种模式
+    // 下都能访问。站点拿到地址、热点不再需要之后，这个服务也不停（ADR-0013）。
     let Ok(mut server) = EspHttpServer::new(&HttpConfig {
         http_port: 80,
         stack_size: 12288,

@@ -46,6 +46,14 @@ pub fn name_line(phase: LinkPhase, ssid: &str) -> String {
     }
 }
 
+/// 热点什么时候该开：站点没有地址、也没有在等地址、热点还没起来。
+///
+/// 第一次开机（没有存过的网络）和存过的网络连不上都属于这一类。
+/// 热点一旦起来就留到下次重启，所以 `ap_up` 为真时不再重开——重开要停一次 Wi-Fi。
+pub fn starts_hotspot(sta_has_ip: bool, waiting_for_address: bool, ap_up: bool) -> bool {
+    !sta_has_ip && !waiting_for_address && !ap_up
+}
+
 pub fn portal_caption(portal: Ipv4Addr) -> String {
     format!("打开 {portal}")
 }
@@ -209,6 +217,30 @@ mod tests {
         assert_eq!(signal_line(phase, Some(-63)), "-63 dBm");
         assert_eq!(signal_line(phase, None), "未接上");
         assert_eq!(name_line(phase, "Home"), "Home");
+    }
+
+    // 热点开关只取决于三件事：站点有没有地址、是不是还在等存档网络、热点是不是已经开了。
+    // 第一次开机和存档网络放弃连接都会落到「没有地址、也不在等」，所以是同一个判定。
+    #[test]
+    fn no_address_and_no_wait_opens_the_hotspot() {
+        assert!(starts_hotspot(false, false, false));
+    }
+
+    #[test]
+    fn a_saved_network_gets_its_wait_before_the_hotspot_opens() {
+        assert!(!starts_hotspot(false, true, false));
+    }
+
+    #[test]
+    fn an_online_station_needs_no_hotspot() {
+        assert!(!starts_hotspot(true, false, false));
+    }
+
+    #[test]
+    fn a_hotspot_that_is_up_is_left_alone() {
+        assert!(!starts_hotspot(false, false, true));
+        assert!(!starts_hotspot(true, false, true));
+        assert!(!starts_hotspot(false, true, true));
     }
 
     #[test]
