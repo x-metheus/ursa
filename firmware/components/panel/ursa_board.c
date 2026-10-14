@@ -97,7 +97,8 @@ bool ursa_touch_read(esp_lcd_touch_handle_t touch, uint16_t *x, uint16_t *y)
             ESP_LOGW(TAG, "触摸读取失败 %d", (int) err);
             ursa_touch_was_ok = false;
         }
-        i2c_master_bus_reset(bsp_i2c_get_handle());
+        /* 只跳过这一帧。这条总线上还挂着 ES8311 和 ES7210，
+           不能在这里复位整条总线，否则会打断编解码器正在做的事务。 */
         return false;
     }
     if (!ursa_touch_was_ok) {
