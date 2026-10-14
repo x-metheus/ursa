@@ -53,9 +53,6 @@ fn main() {
             if let Some(portal) = refresh.portal {
                 ui.set_wifi_portal(portal.into());
             }
-            if let Some(url) = provision::saved_server() {
-                ui.set_server_address(protocol::session_address_label(&url).into());
-            }
             ui.set_talk_status(talk::status().into());
         },
     );
