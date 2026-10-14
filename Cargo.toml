@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "server", "client"]
+members = ["protocol", "server", "client", "provision"]
 exclude = ["firmware"]

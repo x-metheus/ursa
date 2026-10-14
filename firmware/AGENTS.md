@@ -16,6 +16,8 @@ ESP32-S3 上的客户端，包名 `ursa-firmware`。不在根 workspace 里。�
 
 - `cargo build`
 
+热点地址、DNS 回答和「连接中」在仓库的 `provision/`，由根目录的 `cargo test` 覆盖。
+
 ## 烧录
 
 在 `firmware/`：

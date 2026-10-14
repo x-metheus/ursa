@@ -4700,7 +4700,12 @@ dependencies = [
  "qrcode",
  "slint",
  "slint-build",
+ "ursa-provision",
 ]
+
+[[package]]
+name = "ursa-provision"
+version = "0.1.0"
 
 [[package]]
 name = "usvg"
