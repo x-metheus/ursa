@@ -19,3 +19,7 @@ CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+# esp-idf-hal links the legacy I2C driver, and the panel links the new one.
+# The legacy driver's startup check aborts if both are present.
+CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y

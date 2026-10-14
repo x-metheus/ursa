@@ -1,11 +1,15 @@
 use std::rc::Rc;
 
-use esp_idf_svc::sys::{
-    esp_lcd_panel_draw_bitmap, esp_lcd_panel_handle_t, ESP_OK,
-};
+use esp_idf_svc::sys::{esp_lcd_panel_draw_bitmap, esp_lcd_panel_handle_t, ESP_OK};
 
 const WIDTH: usize = 360;
 const HEIGHT: usize = 360;
+// 整帧在 PSRAM 里。SPI 不能直接 DMA 这块内存，驱动会再要一块内部 DMA 缓冲；
+// 喇叭和麦占掉那块内存后，整帧拷贝就失败。先留两条内部条带，一条在送、另一条在填。
+const BAND_ROWS: usize = 15;
+const PIXEL_BYTES: usize =
+    core::mem::size_of::<slint::platform::software_renderer::Rgb565BigEndianPixel>();
+const BAND_BYTES: usize = WIDTH * BAND_ROWS * PIXEL_BYTES;
 
 extern "C" {
     fn ursa_display_new() -> esp_lcd_panel_handle_t;
@@ -17,6 +21,7 @@ pub struct Panel {
     handle: esp_lcd_panel_handle_t,
     touch: *mut core::ffi::c_void,
     window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+    band: [*mut u8; 2],
 }
 
 impl Panel {
@@ -30,11 +35,27 @@ impl Panel {
             slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
         );
         window.set_size(slint::PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
+        let band = [dma_band(), dma_band()];
+        if band[0].is_null() || band[1].is_null() {
+            panic!("没有足够的内部内存留显示条带");
+        }
         Box::new(Self {
             handle,
             touch,
             window,
+            band,
         })
+    }
+}
+
+fn dma_band() -> *mut u8 {
+    unsafe {
+        esp_idf_svc::sys::heap_caps_aligned_alloc(
+            4,
+            BAND_BYTES,
+            esp_idf_svc::sys::MALLOC_CAP_DMA | esp_idf_svc::sys::MALLOC_CAP_INTERNAL,
+        )
+        .cast()
     }
 }
 
@@ -56,9 +77,8 @@ impl slint::platform::Platform for Panel {
         let mut buffer = unsafe {
             let ptr = esp_idf_svc::sys::heap_caps_malloc(
                 pixels
-                    * core::mem::size_of::<
-                        slint::platform::software_renderer::Rgb565BigEndianPixel,
-                    >(),
+                    * core::mem::size_of::<slint::platform::software_renderer::Rgb565BigEndianPixel>(
+                    ),
                 esp_idf_svc::sys::MALLOC_CAP_SPIRAM | esp_idf_svc::sys::MALLOC_CAP_8BIT,
             );
             if ptr.is_null() {
@@ -83,43 +103,56 @@ impl slint::platform::Platform for Panel {
                     last = slint::PhysicalPosition::new(x as i32, y as i32)
                         .to_logical(self.window.scale_factor());
                     if !touch_down {
-                        self.window.dispatch_event(
-                            slint::platform::WindowEvent::PointerPressed {
+                        self.window
+                            .dispatch_event(slint::platform::WindowEvent::PointerPressed {
                                 position: last,
                                 button: slint::platform::PointerEventButton::Left,
-                            },
-                        );
+                            });
                     }
                     self.window
-                        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: last });
+                        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                            position: last,
+                        });
                     touch_down = true;
                 } else if touch_down {
-                    self.window.dispatch_event(
-                        slint::platform::WindowEvent::PointerReleased {
+                    self.window
+                        .dispatch_event(slint::platform::WindowEvent::PointerReleased {
                             position: last,
                             button: slint::platform::PointerEventButton::Left,
-                        },
-                    );
+                        });
                     self.window
                         .dispatch_event(slint::platform::WindowEvent::PointerExited);
                     touch_down = false;
                 }
             }
 
+            let handle = self.handle;
+            let band = self.band;
             self.window.draw_if_needed(|renderer| {
                 renderer.render(&mut buffer, WIDTH);
-                let drawn = unsafe {
-                    esp_lcd_panel_draw_bitmap(
-                        self.handle,
-                        0,
-                        0,
-                        WIDTH as i32,
-                        HEIGHT as i32,
-                        buffer.as_ptr().cast(),
-                    )
-                };
-                if drawn != ESP_OK {
-                    log::error!("刷屏失败 {drawn}");
+                let pixels = buffer.as_ptr();
+                for (index, y) in (0..HEIGHT).step_by(BAND_ROWS).enumerate() {
+                    let rows = BAND_ROWS.min(HEIGHT - y);
+                    let slot = index % 2;
+                    let drawn = unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            pixels.add(y * WIDTH).cast::<u8>(),
+                            band[slot],
+                            rows * WIDTH * PIXEL_BYTES,
+                        );
+                        esp_lcd_panel_draw_bitmap(
+                            handle,
+                            0,
+                            y as i32,
+                            WIDTH as i32,
+                            (y + rows) as i32,
+                            band[slot].cast(),
+                        )
+                    };
+                    if drawn != ESP_OK {
+                        log::error!("刷屏失败 {drawn}");
+                        break;
+                    }
                 }
             });
 

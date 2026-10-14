@@ -1,7 +1,8 @@
 #include "esp_codec_dev.h"
+#include "esp_err.h"
+#include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch.h"
-#include "esp_log.h"
 
 #include "bsp/display.h"
 #include "bsp/esp-bsp.h"
@@ -50,11 +51,26 @@ bool ursa_touch_read(esp_lcd_touch_handle_t touch, uint16_t *x, uint16_t *y)
     return true;
 }
 
-esp_err_t ursa_audio_start(int rate, int volume)
+/* 板级包初始化 ES8311 和 ES7210。ES7210 默认两路麦，所以 I2S 用立体声；采样率由调用方传入。 */
+esp_err_t ursa_audio_start(int rate, int channels, int volume)
 {
-    i2s_std_config_t i2s = {
+    i2s_slot_mode_t slot_mode;
+    i2s_std_config_t i2s;
+    esp_codec_dev_sample_info_t fs;
+    esp_err_t err;
+
+    if (rate <= 0 || channels <= 0 || channels > 2) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    err = bsp_i2c_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "I2C init failed");
+        return err;
+    }
+    slot_mode = channels > 1 ? I2S_SLOT_MODE_STEREO : I2S_SLOT_MODE_MONO;
+    i2s = (i2s_std_config_t) {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t) rate),
-        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, slot_mode),
         .gpio_cfg = {
             .mclk = BSP_I2S_MCLK,
             .bclk = BSP_I2S_SCLK,
@@ -68,7 +84,7 @@ esp_err_t ursa_audio_start(int rate, int volume)
             },
         },
     };
-    esp_err_t err = bsp_audio_init(&i2s);
+    err = bsp_audio_init(&i2s);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2S init failed");
         return err;
@@ -79,14 +95,13 @@ esp_err_t ursa_audio_start(int rate, int volume)
         ESP_LOGE(TAG, "codec init failed");
         return ESP_FAIL;
     }
-    esp_codec_dev_sample_info_t fs = {
+    fs = (esp_codec_dev_sample_info_t) {
         .bits_per_sample = 16,
-        .channel = 2,
+        .channel = (uint8_t) channels,
         .channel_mask = 0,
         .sample_rate = (uint32_t) rate,
         .mclk_multiple = 0,
     };
-    esp_codec_dev_set_out_vol(ursa_speaker, volume);
     if (esp_codec_dev_open(ursa_speaker, &fs) != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "speaker open failed");
         return ESP_FAIL;
@@ -106,9 +121,20 @@ esp_err_t ursa_audio_start(int rate, int volume)
     return ESP_OK;
 }
 
+esp_err_t ursa_audio_set_volume(int volume)
+{
+    if (ursa_speaker == NULL) {
+        return ESP_FAIL;
+    }
+    if (esp_codec_dev_set_out_vol(ursa_speaker, volume) != ESP_CODEC_DEV_OK) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 esp_err_t ursa_audio_read(uint8_t *data, int len)
 {
-    if (ursa_mic == NULL) {
+    if (ursa_mic == NULL || data == NULL || len <= 0) {
         return ESP_FAIL;
     }
     return esp_codec_dev_read(ursa_mic, data, len) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
@@ -116,7 +142,7 @@ esp_err_t ursa_audio_read(uint8_t *data, int len)
 
 esp_err_t ursa_audio_write(uint8_t *data, int len)
 {
-    if (ursa_speaker == NULL) {
+    if (ursa_speaker == NULL || data == NULL || len <= 0) {
         return ESP_FAIL;
     }
     return esp_codec_dev_write(ursa_speaker, data, len) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;

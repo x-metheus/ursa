@@ -1,6 +1,8 @@
 //! 配网：二维码让手机连上这块板的热点，网页里填写要连接的网络。
 
+use std::net::Ipv4Addr;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::http::server::{Configuration as HttpConfig, EspHttpServer, Method};
@@ -10,8 +12,10 @@ use esp_idf_svc::wifi::{
     AccessPointConfiguration, AuthMethod, ClientConfiguration, Configuration, EspWifi,
 };
 use heapless::String as HeapString;
-
-const PORTAL: &str = "192.168.4.1";
+use ursa_provision::{
+    connect_response, dns_reply, link_phase, name_line, portal_caption, reads_signal,
+    redirect_location, signal_line, LinkPhase,
+};
 
 struct WifiState {
     wifi: EspWifi<'static>,
@@ -19,19 +23,23 @@ struct WifiState {
     ap_ssid: String,
     ap_up: bool,
     connect: Option<(String, String)>,
+    link_wait: Option<Instant>,
 }
 
 pub struct Refresh {
     pub qr: Option<slint::Image>,
     pub name: Option<String>,
     pub signal: Option<String>,
+    pub portal: Option<String>,
 }
 
 static STATE: Mutex<Option<WifiState>> = Mutex::new(None);
 static OPEN: Mutex<bool> = Mutex::new(false);
+static PORTAL: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 static PENDING_QR: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_NAME: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_SIGNAL: Mutex<Option<String>> = Mutex::new(None);
+static PENDING_PORTAL: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn start() {
     let modem = Peripherals::take().expect("外设").modem;
@@ -43,17 +51,21 @@ pub fn start() {
         .unwrap_or([0; 6]);
     let ap_ssid = format!("Ursa-{:02X}{:02X}{:02X}", mac[3], mac[4], mac[5]);
     let store = EspNvs::new(nvs, "ursa", true).expect("nvs 命名空间");
+    let mut link_wait = None;
     if let (Some(ssid), Some(pass)) = (read_str(&store, "ssid", 32), read_str(&store, "pass", 64)) {
         if connect_sta(&mut wifi, &ssid, &pass).is_ok() {
-            note_status(ssid, signal_of(&wifi));
+            link_wait = Some(Instant::now());
+            note_link(LinkPhase::Connecting, &ssid, None);
         }
     }
+    publish_portal(&wifi);
     *STATE.lock().unwrap() = Some(WifiState {
         wifi,
         store,
         ap_ssid,
         ap_up: false,
         connect: None,
+        link_wait,
     });
     let _ = std::thread::Builder::new()
         .name("portal".into())
@@ -72,6 +84,7 @@ pub fn poll() -> Refresh {
             qr: None,
             name: None,
             signal: None,
+            portal: None,
         };
     };
     if *OPEN.lock().unwrap() && !state.ap_up {
@@ -79,22 +92,52 @@ pub fn poll() -> Refresh {
             Ok(()) => {
                 state.ap_up = true;
                 note_qr(&state.ap_ssid);
+                publish_portal(&state.wifi);
+                let saved = read_str(&state.store, "ssid", 32).unwrap_or_default();
+                if !saved.is_empty() {
+                    state.link_wait = Some(Instant::now());
+                    note_link(LinkPhase::Connecting, &saved, None);
+                }
             }
             Err(err) => log::error!("热点失败 {err}"),
         }
+    } else {
+        publish_portal(&state.wifi);
     }
     if let Some((ssid, password)) = state.connect.take() {
         let conf = Configuration::Mixed(client_config(&ssid, &password), ap_config(&state.ap_ssid));
         if apply_wifi(&mut state.wifi, &conf, true).is_ok() {
             let _ = state.store.set_str("ssid", &ssid);
             let _ = state.store.set_str("pass", &password);
-            note_status(ssid, signal_of(&state.wifi));
+            state.link_wait = Some(Instant::now());
+            note_link(LinkPhase::Connecting, &ssid, None);
+            publish_portal(&state.wifi);
         } else {
-            note_status("没连上".into(), "未接上".into());
+            state.link_wait = None;
+            note_link(LinkPhase::Failed, &ssid, None);
         }
-    } else if state.wifi.driver().is_sta_connected().unwrap_or(false) {
+    } else if let Some(started) = state.link_wait {
+        let has_ip = sta_has_ip(&state.wifi);
+        let phase = link_phase(has_ip, started.elapsed());
+        let ssid = read_str(&state.store, "ssid", 32).unwrap_or_default();
+        let rssi = if reads_signal(phase) {
+            state.wifi.get_rssi().ok()
+        } else {
+            None
+        };
+        if phase != LinkPhase::Connecting {
+            state.link_wait = None;
+            if phase == LinkPhase::Online {
+                log::info!("无线网络 {ssid} 已拿到地址");
+            } else {
+                log::warn!("无线网络 {ssid} 没拿到地址");
+            }
+        }
+        note_link(phase, &ssid, rssi);
+    } else if sta_has_ip(&state.wifi) {
         if let Some(name) = read_str(&state.store, "ssid", 32) {
-            note_status(name, signal_of(&state.wifi));
+            let rssi = state.wifi.get_rssi().ok();
+            note_link(LinkPhase::Online, &name, rssi);
         }
     }
     drop(guard);
@@ -106,6 +149,7 @@ pub fn poll() -> Refresh {
             .and_then(|payload| qr_image(&payload)),
         name: PENDING_NAME.lock().unwrap().take(),
         signal: PENDING_SIGNAL.lock().unwrap().take(),
+        portal: PENDING_PORTAL.lock().unwrap().take(),
     }
 }
 
@@ -136,9 +180,33 @@ fn note_qr(ssid: &str) {
     *PENDING_QR.lock().unwrap() = Some(format!("WIFI:T:nopass;S:{ssid};;"));
 }
 
-fn note_status(name: String, signal: String) {
-    *PENDING_NAME.lock().unwrap() = Some(name);
-    *PENDING_SIGNAL.lock().unwrap() = Some(signal);
+fn note_link(phase: LinkPhase, ssid: &str, rssi: Option<i32>) {
+    *PENDING_NAME.lock().unwrap() = Some(name_line(phase, ssid));
+    *PENDING_SIGNAL.lock().unwrap() = Some(signal_line(phase, rssi));
+}
+
+fn publish_portal(wifi: &EspWifi<'static>) {
+    let Ok(info) = wifi.ap_netif().get_ip_info() else {
+        return;
+    };
+    if info.ip.is_unspecified() {
+        return;
+    }
+    let mut guard = PORTAL.lock().unwrap();
+    if *guard == Some(info.ip) {
+        return;
+    }
+    log::info!("配网地址 {}", info.ip);
+    *guard = Some(info.ip);
+    *PENDING_PORTAL.lock().unwrap() = Some(portal_caption(info.ip));
+}
+
+fn portal_addr() -> Option<Ipv4Addr> {
+    *PORTAL.lock().unwrap()
+}
+
+fn sta_has_ip(wifi: &EspWifi<'static>) -> bool {
+    wifi.sta_netif().is_up().unwrap_or(false)
 }
 
 fn ap_config(ssid: &str) -> AccessPointConfiguration {
@@ -212,13 +280,6 @@ fn connect_sta(
     )
 }
 
-fn signal_of(wifi: &EspWifi<'static>) -> String {
-    match wifi.get_rssi() {
-        Ok(rssi) => format!("{rssi} dBm"),
-        Err(_) => "未接上".into(),
-    }
-}
-
 fn read_str(store: &EspNvs<NvsDefault>, key: &str, max: usize) -> Option<String> {
     let mut buf = vec![0u8; max + 1];
     store
@@ -278,13 +339,19 @@ fn portal() {
                 &[("Content-Type", "text/html; charset=utf-8")],
             )?;
             response.write_all(body.as_bytes())?;
+        } else if let Some(ip) = portal_addr() {
+            let location = redirect_location(ip);
+            let mut response =
+                request.into_response(302, Some("Found"), &[("Location", &location)])?;
+            response.write_all(location.as_bytes())?;
         } else {
+            let body = page_html();
             let mut response = request.into_response(
-                302,
-                Some("Found"),
-                &[("Location", "http://192.168.4.1/")],
+                200,
+                Some("OK"),
+                &[("Content-Type", "text/html; charset=utf-8")],
             )?;
-            response.write_all(b"http://192.168.4.1/")?;
+            response.write_all(body.as_bytes())?;
         }
         Ok::<(), EspIOError>(())
     });
@@ -306,8 +373,10 @@ fn portal() {
                 state.connect = Some((ssid, password));
             }
         }
-        let mut response = request.into_ok_response()?;
-        response.write_all("正在连接，可以回到语音板上看名字和信号。".as_bytes())?;
+        let page = connect_response();
+        let mut response =
+            request.into_response(200, Some("OK"), &[("Content-Type", page.content_type)])?;
+        response.write_all(page.body.as_bytes())?;
         Ok::<(), EspIOError>(())
     });
     let _ = std::thread::Builder::new()
@@ -402,11 +471,20 @@ fn escape(value: &str) -> String {
 }
 
 fn dns() {
-    use std::net::UdpSocket;
+    let ip = loop {
+        if let Some(ip) = portal_addr() {
+            break ip;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    log::info!("DNS 绑定 {ip}:53");
     let socket = loop {
-        match UdpSocket::bind(format!("{PORTAL}:53")) {
+        match std::net::UdpSocket::bind((ip, 53)) {
             Ok(socket) => break socket,
-            Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
+            Err(err) => {
+                log::warn!("DNS 还绑不上 {ip}: {err}");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         }
     };
     let mut buf = [0u8; 512];
@@ -418,67 +496,9 @@ fn dns() {
             continue;
         }
         let mut reply = [0u8; 512];
-        let Some(len) = dns_reply(&buf[..size], &mut reply) else {
+        let Some(len) = dns_reply(&buf[..size], &mut reply, ip) else {
             continue;
         };
         let _ = socket.send_to(&reply[..len], from);
     }
-}
-
-fn skip_name(packet: &[u8], mut index: usize) -> Option<usize> {
-    for _ in 0..16 {
-        let len = *packet.get(index)? as usize;
-        if len == 0 {
-            return Some(index + 1);
-        }
-        if len & 0xC0 == 0xC0 {
-            return Some(index + 2);
-        }
-        if len & 0xC0 != 0 {
-            return None;
-        }
-        index += 1 + len;
-    }
-    None
-}
-
-/// A 记录回答 192.168.4.1。AAAA 和其他类型回答空结果，让手机改用 IPv4。
-fn dns_reply(query: &[u8], out: &mut [u8]) -> Option<usize> {
-    if query.len() < 12 || query[2] & 0x80 != 0 {
-        return None;
-    }
-    let questions = u16::from_be_bytes([query[4], query[5]]);
-    if questions != 1 {
-        return None;
-    }
-    let after = skip_name(query, 12)?;
-    if after + 4 > query.len() {
-        return None;
-    }
-    let qtype = u16::from_be_bytes([query[after], query[after + 1]]);
-    let qclass = u16::from_be_bytes([query[after + 2], query[after + 3]]);
-    let end = after + 4;
-    if end > out.len() {
-        return None;
-    }
-    out[..end].copy_from_slice(&query[..end]);
-    out[2] = 0x84 | (query[2] & 0x01);
-    out[3] = 0x80;
-    out[6] = 0;
-    out[7] = 0;
-    out[8] = 0;
-    out[9] = 0;
-    out[10] = 0;
-    out[11] = 0;
-    if qclass == 1 && qtype == 1 {
-        if end + 16 > out.len() {
-            return None;
-        }
-        out[7] = 1;
-        out[end..end + 16].copy_from_slice(&[
-            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 192, 168, 4, 1,
-        ]);
-        return Some(end + 16);
-    }
-    Some(end)
 }

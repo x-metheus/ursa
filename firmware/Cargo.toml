@@ -26,6 +26,8 @@ heapless = "0.9"
 log = "0.4"
 protocol = { path = "../protocol" }
 qrcode = "0.14"
+ursa-echo = { path = "../echo" }
+ursa-provision = { path = "../provision" }
 slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
 
 [build-dependencies]

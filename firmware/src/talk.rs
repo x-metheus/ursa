@@ -17,7 +17,6 @@ const SPEECH_PEAK: u16 = 800;
 const SILENCE_FRAMES: u32 = 15;
 const PREROLL_FRAMES: usize = 3;
 const UPLINK_CAP: usize = 25;
-const SPEAKER_VOLUME: i32 = 80;
 
 static LINK: AtomicBool = AtomicBool::new(false);
 static CLEAR_EPOCH: AtomicU32 = AtomicU32::new(0);
@@ -27,7 +26,7 @@ static STATUS: Mutex<String> = Mutex::new(String::new());
 static WAITING: OnceLock<Mutex<String>> = OnceLock::new();
 
 unsafe extern "C" {
-    fn ursa_audio_start(rate: i32, volume: i32) -> i32;
+    fn ursa_audio_start(rate: i32, channels: i32, volume: i32) -> i32;
     fn ursa_audio_read(data: *mut u8, len: i32) -> i32;
     fn ursa_audio_write(data: *mut u8, len: i32) -> i32;
 }
@@ -35,12 +34,21 @@ unsafe extern "C" {
 pub fn start() {
     *STATUS.lock().expect("status") = "未接上".to_string();
     // 编解码器走 I2C。先在界面循环之前打开，避免和触摸抢总线。
-    let started = unsafe { ursa_audio_start(protocol::SAMPLE_RATE_HZ as i32, SPEAKER_VOLUME) };
+    // 声道和音量档跟回声那一侧一致，回声循环本身不跑，免得抢麦克风和喇叭。
+    let volume = ursa_echo::DEFAULT_VOLUME;
+    let started = unsafe {
+        ursa_audio_start(
+            protocol::SAMPLE_RATE_HZ as i32,
+            i32::from(ursa_echo::CAPTURE_CHANNELS),
+            volume,
+        )
+    };
     if started != 0 {
         log::error!("麦克风或喇叭没有打开 {started}");
     } else {
+        crate::echo::note_ready(volume);
         log::info!("麦克风已打开");
-        log::info!("喇叭已打开 音量{SPEAKER_VOLUME}");
+        log::info!("喇叭已打开 音量{volume}");
         let _ = std::thread::Builder::new()
             .name("talk-audio".into())
             .stack_size(20_480)
@@ -135,8 +143,12 @@ fn take_playback(primed: &mut bool, epoch: u32) -> Option<Vec<i16>> {
     if !*primed && queue.len() < protocol::SAMPLES_PER_FRAME * PREROLL_FRAMES {
         return None;
     }
+    let Some(frame) = queue.pop_exact(protocol::SAMPLES_PER_FRAME) else {
+        *primed = false;
+        return None;
+    };
     *primed = true;
-    queue.pop_exact(protocol::SAMPLES_PER_FRAME)
+    Some(frame)
 }
 
 fn write_mono(speaker: &mut [u8], mono: &[i16]) {

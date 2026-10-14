@@ -1,3 +1,4 @@
+mod echo;
 mod platform;
 mod provision;
 mod talk;
@@ -13,7 +14,16 @@ fn main() {
 
     let ui = AppWindow::new().expect("界面");
     let weak = ui.as_weak();
+    let weak_volume = weak.clone();
     ui.on_wifi_opened(move || provision::request_open());
+    ui.on_volume_tapped(move || {
+        let Some(ui) = weak_volume.upgrade() else {
+            return;
+        };
+        if let Some(detail) = echo::step_volume() {
+            set_setting_detail(&ui, "喇叭音量", &detail);
+        }
+    });
 
     provision::start();
     talk::start();
@@ -26,6 +36,9 @@ fn main() {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            if let Some(detail) = echo::take_volume_detail() {
+                set_setting_detail(&ui, "喇叭音量", &detail);
+            }
             let refresh = provision::poll();
             if let Some(image) = refresh.qr {
                 ui.set_wifi_qr(image);
@@ -36,6 +49,9 @@ fn main() {
             }
             if let Some(signal) = refresh.signal {
                 ui.set_wifi_signal(signal.into());
+            }
+            if let Some(portal) = refresh.portal {
+                ui.set_wifi_portal(portal.into());
             }
             if let Some(url) = provision::saved_server() {
                 ui.set_server_address(protocol::session_address_label(&url).into());
@@ -48,4 +64,20 @@ fn main() {
         log::error!("{err}");
     }
     std::mem::forget(timer);
+}
+
+fn set_setting_detail(ui: &AppWindow, title: &str, detail: &str) {
+    use slint::Model;
+
+    let mut items: Vec<SettingItem> = ui.get_settings().iter().collect();
+    let mut changed = false;
+    for item in &mut items {
+        if item.title.as_str() == title {
+            item.detail = detail.into();
+            changed = true;
+        }
+    }
+    if changed {
+        ui.set_settings(slint::ModelRc::new(slint::VecModel::from(items)));
+    }
 }
