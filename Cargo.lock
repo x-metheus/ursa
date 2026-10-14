@@ -10498,7 +10498,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ursa-echo"
+name = "ursa-loopback"
 version = "0.1.0"
 dependencies = [
  "protocol",

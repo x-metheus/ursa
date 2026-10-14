@@ -1,4 +1,6 @@
 #include "esp_codec_dev.h"
+#include "esp_codec_dev_defaults.h"
+#include "es7210_adc.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
@@ -117,15 +119,57 @@ bool ursa_touch_read(esp_lcd_touch_handle_t touch, uint16_t *x, uint16_t *y)
     return true;
 }
 
-/* 板级包初始化 ES8311 和 ES7210。ES7210 默认两路麦，所以 I2S 用立体声；采样率由调用方传入。 */
-esp_err_t ursa_audio_start(int rate, int channels, int volume)
+/* ES7210 选三路输入时自己切到 TDM：一帧四个 16 bit 槽。第三路接的是功放输出的
+   回采（原理图网络标号 AEC），也就是板级 AEC 要的参考信号，所以这里必须选上 MIC3。
+   ESP32 侧只用两个 32 bit 槽就能读到这四路 16 bit（见 ADR 0013）。 */
+#define BSP_ES7210_CODEC_ADDR ES7210_CODEC_DEFAULT_ADDR
+#define URSA_MIC_SELECT (ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3)
+
+/* 采集回四路 16 bit，播放出去的两个 32 bit 槽里只有前 16 bit 是有效数据。 */
+#define URSA_CAPTURE_BITS 16
+#define URSA_CAPTURE_CHANNELS 4
+
+esp_codec_dev_handle_t ursa_microphone_new(void)
 {
-    i2s_slot_mode_t slot_mode;
+    const audio_codec_data_if_t *i2s_data_if = bsp_audio_get_codec_itf();
+    if (i2s_data_if == NULL) {
+        return NULL;
+    }
+    audio_codec_i2c_cfg_t i2c_cfg = {
+        .port = BSP_I2C_NUM,
+        .addr = BSP_ES7210_CODEC_ADDR,
+        .bus_handle = bsp_i2c_get_handle(),
+    };
+    const audio_codec_ctrl_if_t *i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
+    if (i2c_ctrl_if == NULL) {
+        return NULL;
+    }
+    es7210_codec_cfg_t es7210_cfg = {
+        .ctrl_if = i2c_ctrl_if,
+        .mic_selected = URSA_MIC_SELECT,
+    };
+    const audio_codec_if_t *es7210_dev = es7210_codec_new(&es7210_cfg);
+    if (es7210_dev == NULL) {
+        return NULL;
+    }
+    esp_codec_dev_cfg_t dev_cfg = {
+        .dev_type = ESP_CODEC_DEV_TYPE_IN,
+        .codec_if = es7210_dev,
+        .data_if = i2s_data_if,
+    };
+    return esp_codec_dev_new(&dev_cfg);
+}
+
+/* 板级包初始化 ES8311 和 ES7210。采样率由调用方传入。
+   播放在共享的那条 I2S 上占两个 32 bit 槽，采集用同样的槽宽读四路 16 bit，
+   这样收发共用一套时钟（BCLK = 采样率 × 2 × 32）。 */
+esp_err_t ursa_audio_start(int rate, int volume)
+{
     i2s_std_config_t i2s;
     esp_codec_dev_sample_info_t fs;
     esp_err_t err;
 
-    if (rate <= 0 || channels <= 0 || channels > 2) {
+    if (rate <= 0) {
         return ESP_ERR_INVALID_ARG;
     }
     err = bsp_i2c_init();
@@ -133,10 +177,9 @@ esp_err_t ursa_audio_start(int rate, int channels, int volume)
         ESP_LOGE(TAG, "I2C init failed");
         return err;
     }
-    slot_mode = channels > 1 ? I2S_SLOT_MODE_STEREO : I2S_SLOT_MODE_MONO;
     i2s = (i2s_std_config_t) {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t) rate),
-        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, slot_mode),
+        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = BSP_I2S_MCLK,
             .bclk = BSP_I2S_SCLK,
@@ -156,14 +199,14 @@ esp_err_t ursa_audio_start(int rate, int channels, int volume)
         return err;
     }
     ursa_speaker = bsp_audio_codec_speaker_init();
-    ursa_mic = bsp_audio_codec_microphone_init();
+    ursa_mic = ursa_microphone_new();
     if (ursa_speaker == NULL || ursa_mic == NULL) {
         ESP_LOGE(TAG, "codec init failed");
         return ESP_FAIL;
     }
     fs = (esp_codec_dev_sample_info_t) {
-        .bits_per_sample = 16,
-        .channel = (uint8_t) channels,
+        .bits_per_sample = 32,
+        .channel = 2,
         .channel_mask = 0,
         .sample_rate = (uint32_t) rate,
         .mclk_multiple = 0,
@@ -176,6 +219,13 @@ esp_err_t ursa_audio_start(int rate, int channels, int volume)
         ESP_LOGE(TAG, "speaker volume failed");
         return ESP_FAIL;
     }
+    fs = (esp_codec_dev_sample_info_t) {
+        .bits_per_sample = URSA_CAPTURE_BITS,
+        .channel = URSA_CAPTURE_CHANNELS,
+        .channel_mask = 0,
+        .sample_rate = (uint32_t) rate,
+        .mclk_multiple = 0,
+    };
     if (esp_codec_dev_open(ursa_mic, &fs) != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "microphone open failed");
         return ESP_FAIL;
@@ -206,10 +256,27 @@ esp_err_t ursa_audio_read(uint8_t *data, int len)
     return esp_codec_dev_read(ursa_mic, data, len) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t ursa_audio_write(uint8_t *data, int len)
+/* 单声道样本写进那条两槽 32 bit 的 I2S。左槽给样本的高 16 bit，右槽同样，
+   后面的 16 bit 补零；ES8311 按 32 bit 收，听到的是同一个单声道样本。
+   播放和采集共用一个时钟，所以写入长度按样本数算，不用管帧。 */
+esp_err_t ursa_audio_write(const int16_t *mono, int samples)
 {
-    if (ursa_speaker == NULL || data == NULL || len <= 0) {
+    if (ursa_speaker == NULL || mono == NULL || samples <= 0) {
         return ESP_FAIL;
     }
-    return esp_codec_dev_write(ursa_speaker, data, len) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
+    size_t len = (size_t) samples * 4;
+    unsigned char *out = (unsigned char *) malloc(len);
+    if (out == NULL) {
+        return ESP_FAIL;
+    }
+    for (int i = 0; i < samples; i++) {
+        uint16_t bits = (uint16_t) mono[i];
+        out[4 * i + 0] = 0;
+        out[4 * i + 1] = 0;
+        out[4 * i + 2] = (unsigned char) (bits & 0xff);
+        out[4 * i + 3] = (unsigned char) (bits >> 8);
+    }
+    int wrote = esp_codec_dev_write(ursa_speaker, out, (int) len);
+    free(out);
+    return wrote == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }

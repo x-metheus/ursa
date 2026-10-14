@@ -1,7 +1,8 @@
-mod echo;
+mod loopback;
 mod platform;
 mod provision;
 mod talk;
+mod volume;
 
 slint::include_modules!();
 
@@ -20,7 +21,7 @@ fn main() {
         let Some(ui) = weak_volume.upgrade() else {
             return;
         };
-        if let Some(detail) = echo::step_volume() {
+        if let Some(detail) = volume::step_volume() {
             set_setting_detail(&ui, "喇叭音量", &detail);
         }
     });
@@ -36,7 +37,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            if let Some(detail) = echo::take_volume_detail() {
+            if let Some(detail) = volume::take_volume_detail() {
                 set_setting_detail(&ui, "喇叭音量", &detail);
             }
             let refresh = provision::poll();

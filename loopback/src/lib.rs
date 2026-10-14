@@ -1,12 +1,15 @@
-//! 回声测试里不碰板子的部分：录音按原样延迟交回，喇叭音量的档，麦克风电平。
+//! 环回测试里不碰板子的部分：录音按原样延迟交回，喇叭音量的档，麦克风电平。
+//!
+//! 「环回」是把录进来的样本原样放回去的那条测试路径，不是声学上的回声。
+//! 声学回声由板级 AEC 消掉，见 `firmware/components/afe/`。
 
 use std::collections::VecDeque;
 
-/// 板级包里的 ES7210 没指定麦时启用两路，采进来的就是这两路。
-pub const CAPTURE_CHANNELS: u16 = 2;
+/// 正式采集走板级 AEC，一次读四路（参考 / 麦克风 / 空 / 麦克风）。
+pub const CAPTURE_CHANNELS: u16 = 4;
 
 /// 对着板子说完，这么久之后喇叭原样播出来。
-pub const ECHO_DELAY_MS: u32 = 400;
+pub const LOOPBACK_DELAY_MS: u32 = 400;
 
 /// 写进 ES8311 的音量。0 到 100，跟 `esp_codec_dev_set_out_vol` 一致。
 pub const VOLUME_STEPS: [i32; 6] = [0, 20, 40, 60, 80, 100];
@@ -19,12 +22,12 @@ pub fn delay_len(sample_rate_hz: u32, channels: u16, delay_ms: u32) -> usize {
 }
 
 /// 录进来的样本先排队，满了延迟再按原样交出来。还没满的那一截是静音。
-pub struct Echo {
+pub struct Loopback {
     delay: usize,
     recorded: VecDeque<i16>,
 }
 
-impl Echo {
+impl Loopback {
     pub fn new(delay: usize) -> Self {
         Self {
             delay,
@@ -92,21 +95,18 @@ pub fn pcm_to_bytes_into(samples: &[i16], out: &mut Vec<u8>) {
     }
 }
 
-/// 两路交错排列里，左右各自的峰值（绝对值）。
-pub fn stereo_peaks(samples: &[i16]) -> (u16, u16) {
-    let mut left = 0u16;
-    let mut right = 0u16;
-    for chunk in samples.chunks(2) {
-        left = left.max(chunk[0].unsigned_abs());
-        if let Some(sample) = chunk.get(1) {
-            right = right.max(sample.unsigned_abs());
-        }
+/// 四路交织里每一路的峰值（绝对值）：参考, 麦1, 空, 麦2。
+pub fn channel_peaks(samples: &[i16]) -> [u16; 4] {
+    let mut peaks = [0u16; 4];
+    for (index, sample) in samples.iter().enumerate() {
+        let channel = index % 4;
+        peaks[channel] = peaks[channel].max(sample.unsigned_abs());
     }
-    (left, right)
+    peaks
 }
 
-pub fn level_line(left: u16, right: u16) -> String {
-    format!("麦克风电平 左{left} 右{right}")
+pub fn level_line(peaks: [u16; 4]) -> String {
+    format!("麦克风电平 参考{} 左{} 右{}", peaks[0], peaks[1], peaks[3])
 }
 
 pub fn next_volume(current: i32) -> i32 {
@@ -129,24 +129,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn echo_delay_follows_the_protocol_rate() {
+    fn loopback_delay_follows_the_protocol_rate() {
         assert_eq!(protocol::SAMPLE_RATE_HZ, 16_000);
         assert_eq!(
-            delay_len(protocol::SAMPLE_RATE_HZ, CAPTURE_CHANNELS, ECHO_DELAY_MS),
-            12_800
+            delay_len(
+                protocol::SAMPLE_RATE_HZ,
+                CAPTURE_CHANNELS,
+                LOOPBACK_DELAY_MS
+            ),
+            25_600
         );
     }
 
     #[test]
     fn recorded_samples_play_back_unchanged_after_the_delay() {
         let delay = 5;
-        let mut echo = Echo::new(delay);
+        let mut loopback = Loopback::new(delay);
         let input: Vec<i16> = (0..20)
             .map(|sample| if sample % 2 == 0 { sample } else { -sample })
             .collect();
         let mut played = Vec::new();
         for frame in input.chunks(3) {
-            played.extend(echo.push(frame));
+            played.extend(loopback.push(frame));
         }
         let mut expected = vec![0; delay];
         expected.extend_from_slice(&input[..input.len() - delay]);
@@ -161,14 +165,20 @@ mod tests {
     }
 
     #[test]
-    fn stereo_peaks_use_the_absolute_loudest_sample() {
-        assert_eq!(stereo_peaks(&[100, -200, -50, 40]), (100, 200));
-        assert_eq!(stereo_peaks(&[i16::MIN, i16::MAX]), (32768, 32767));
+    fn channel_peaks_keep_the_reference_and_both_microphones_apart() {
+        assert_eq!(
+            channel_peaks(&[100, -200, -50, 40, -900, 30, 7, -60]),
+            [900, 200, 50, 60]
+        );
+        assert_eq!(channel_peaks(&[i16::MIN, i16::MAX]), [32768, 32767, 0, 0]);
     }
 
     #[test]
-    fn level_line_names_both_microphones() {
-        assert_eq!(level_line(32768, 0), "麦克风电平 左32768 右0");
+    fn level_line_names_the_reference_and_both_microphones() {
+        assert_eq!(
+            level_line([12, 32768, 0, 33]),
+            "麦克风电平 参考12 左32768 右33"
+        );
     }
 
     #[test]
