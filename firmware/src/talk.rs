@@ -49,15 +49,34 @@ pub fn start() {
         crate::echo::note_ready(volume);
         log::info!("麦克风已打开");
         log::info!("喇叭已打开 音量{volume}");
-        let _ = std::thread::Builder::new()
+    }
+    // 编解码器、Wi-Fi、配网和显示 DMA 把片内内存吃得差不多了，
+    // 20 KB + 12 KB 两个线程栈在片内已经分不出来（pthread: Failed to create task!）。
+    // sdkconfig 已允许任务栈放 PSRAM，这里让后续 pthread 栈走外部内存。
+    unsafe {
+        let mut cfg = esp_idf_svc::sys::esp_pthread_get_default_config();
+        cfg.stack_alloc_caps =
+            esp_idf_svc::sys::MALLOC_CAP_SPIRAM | esp_idf_svc::sys::MALLOC_CAP_8BIT;
+        if esp_idf_svc::sys::esp_pthread_set_cfg(&cfg) != esp_idf_svc::sys::ESP_OK {
+            log::warn!("线程栈没有改到 PSRAM");
+        }
+    }
+    if started == 0 {
+        if let Err(err) = std::thread::Builder::new()
             .name("talk-audio".into())
             .stack_size(20_480)
-            .spawn(audio);
+            .spawn(audio)
+        {
+            log::error!("音频线程没有起来 {err}");
+        }
     }
-    let _ = std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("talk-link".into())
         .stack_size(12_288)
-        .spawn(link);
+        .spawn(link)
+    {
+        log::error!("连接线程没有起来 {err}");
+    }
 }
 
 pub fn status() -> String {
