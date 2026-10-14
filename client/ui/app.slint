@@ -236,6 +236,7 @@ export component AppWindow inherits Window {
     in-out property <bool> qr-ready: false;
     callback wifi-opened();
     callback wifi-closed();
+    callback volume-tapped();
     in-out property <length> settings-scroll <=> settings-page.scroll-y;
     in-out property <[SettingItem]> settings: [
         { title: "Wi-Fi", detail: "未接上" },
@@ -282,6 +283,8 @@ export component AppWindow inherits Window {
     private property <length> wifi-row-y: 72px + settings-page.scroll-y;
     private property <length> wifi-row-w: 240px;
     private property <length> wifi-row-h: 44px;
+    // 喇叭音量是第三行：标题下 72px，再加两行 44px 和两段 8px 间距。
+    private property <length> volume-row-y: 176px + settings-page.scroll-y;
     private property <length> list-top: 72px;
     private property <length> list-bottom: 296px;
 
@@ -289,6 +292,12 @@ export component AppWindow inherits Window {
         if root.page == 1 && !root.wifi-open && root.hits(gesture.mouse-x, gesture.mouse-y, root.wifi-row-x, root.wifi-row-y, root.wifi-row-w, root.wifi-row-h) && gesture.mouse-y >= root.list-top && gesture.mouse-y < root.list-bottom {
             root.wifi-open = true;
             root.wifi-opened();
+        }
+    }
+
+    function tap-volume() {
+        if root.page == 1 && !root.wifi-open && root.hits(gesture.mouse-x, gesture.mouse-y, root.wifi-row-x, root.volume-row-y, root.wifi-row-w, root.wifi-row-h) && gesture.mouse-y >= root.list-top && gesture.mouse-y < root.list-bottom {
+            root.volume-tapped();
         }
     }
 
@@ -389,6 +398,7 @@ export component AppWindow inherits Window {
                         root.wifi-closed();
                     } else {
                         root.open-wifi();
+                        root.tap-volume();
                     }
                 } else if root.wifi-open && !root.vertical-drag && root.wifi-drag >= 48px {
                     root.wifi-open = false;
