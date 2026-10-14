@@ -14,7 +14,7 @@ use esp_idf_svc::wifi::{
 use heapless::String as HeapString;
 use ursa_provision::{
     connect_response, dns_reply, link_phase, name_line, portal_caption, reads_signal,
-    redirect_location, signal_line, LinkPhase,
+    redirect_location, server_address, signal_line, LinkPhase, DEFAULT_PORT,
 };
 
 struct WifiState {
@@ -358,12 +358,16 @@ fn portal() {
     let _ = server.fn_handler("/connect", Method::Post, |mut request| {
         let mut buf = [0u8; 512];
         let n = request.read(&mut buf).unwrap_or(0);
-        let (ssid, password, server) = form_fields(&buf[..n]);
+        let (ssid, password, host, port) = form_fields(&buf[..n]);
         if let Some(state) = STATE.lock().unwrap().as_mut() {
-            if let Some(raw) = server {
+            if let Some(raw) = server_address(
+                host.as_deref().unwrap_or_default(),
+                port.as_deref().unwrap_or_default(),
+            ) {
                 match protocol::session_url(&raw) {
                     Some(url) => {
-                        let _ = state.store.set_str("server", &url);
+                        // NVS 的 `server` 存 `host:port`，不带 `ws://`。
+                        let _ = state.store.set_str("server", &raw);
                         log::info!("服务端地址 {url}");
                     }
                     None => log::error!("服务端地址无效 {raw}"),
@@ -405,17 +409,19 @@ fn page_html() -> String {
         }
     }
     format!(
-        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>配网</title><form method=post action=/connect>{nets}<p>网络名字 <input name=ssid></p><p>密码 <input name=password type=password></p><p>服务端地址 <input name=server placeholder=192.168.1.1:8080></p><button>连接</button></form>"
+        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>配网</title><form method=post action=/connect>{nets}<p>网络名字 <input name=ssid></p><p>密码 <input name=password type=password></p><p>主机 <input name=host placeholder=192.168.1.10></p><p>端口 <input name=port inputmode=numeric value={DEFAULT_PORT}></p><button>连接</button></form>"
     )
 }
 
-fn form_fields(body: &[u8]) -> (Option<String>, String, Option<String>) {
+/// 表单里空掉的框（以及整个表单都不是 UTF-8 时）不会出现在返回值里。
+fn form_fields(body: &[u8]) -> (Option<String>, String, Option<String>, Option<String>) {
     let Some(text) = std::str::from_utf8(body).ok() else {
-        return (None, String::new(), None);
+        return (None, String::new(), None, None);
     };
     let mut ssid = None;
     let mut password = None;
-    let mut server = None;
+    let mut host = None;
+    let mut port = None;
     for pair in text.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
@@ -424,11 +430,12 @@ fn form_fields(body: &[u8]) -> (Option<String>, String, Option<String>) {
         match key {
             "ssid" if !value.is_empty() => ssid = Some(value),
             "password" => password = Some(value),
-            "server" if !value.is_empty() => server = Some(value),
+            "host" if !value.is_empty() => host = Some(value),
+            "port" if !value.is_empty() => port = Some(value),
             _ => {}
         }
     }
-    (ssid, password.unwrap_or_default(), server)
+    (ssid, password.unwrap_or_default(), host, port)
 }
 
 fn decode(value: &str) -> String {

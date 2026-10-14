@@ -28,6 +28,27 @@ pub fn reads_signal(phase: LinkPhase) -> bool {
     phase == LinkPhase::Online
 }
 
+/// 服务端默认监听的端口，与 `server/src/config.rs` 的 `DEFAULT_BIND_ADDR`
+/// (`0.0.0.0:8080`) 的最后一段一致。手机网页上端口框的初始值就是它。
+pub const DEFAULT_PORT: &str = "8080";
+
+/// 把网页上「主机」和「端口」两个框拼成存进 NVS 的 `host:port`。
+///
+/// 主机为空（只有空白）不是地址，返回 [`None`]；端口为空用
+/// [`DEFAULT_PORT`]。拼接结果不校验，能不能用交给
+/// [`protocol::session_url`]。
+pub fn server_address(host: &str, port: &str) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port.trim() {
+        "" => DEFAULT_PORT,
+        port => port,
+    };
+    Some(format!("{host}:{port}"))
+}
+
 pub fn signal_line(phase: LinkPhase, rssi: Option<i32>) -> String {
     match phase {
         LinkPhase::Connecting => "连接中".to_string(),
@@ -129,6 +150,44 @@ pub fn dns_reply(query: &[u8], out: &mut [u8], portal: Ipv4Addr) -> Option<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_and_port_boxes_become_one_address() {
+        assert_eq!(
+            server_address("192.168.1.10", "9000").as_deref(),
+            Some("192.168.1.10:9000")
+        );
+    }
+
+    #[test]
+    fn a_blank_port_box_keeps_the_default_port() {
+        assert_eq!(
+            server_address("192.168.1.10", "  ").as_deref(),
+            Some("192.168.1.10:8080")
+        );
+        assert_eq!(DEFAULT_PORT, "8080");
+    }
+
+    #[test]
+    fn a_blank_host_box_is_not_an_address() {
+        assert_eq!(server_address("", "8080"), None);
+        assert_eq!(server_address("   ", "8080"), None);
+    }
+
+    #[test]
+    fn the_default_port_is_the_one_the_server_binds() {
+        let bound = "0.0.0.0:8080";
+        assert_eq!(bound.rsplit(':').next(), Some(DEFAULT_PORT));
+    }
+
+    #[test]
+    fn the_joined_address_round_trips_through_the_session_url() {
+        let address = server_address("192.168.1.10", "8080").unwrap();
+        assert_eq!(
+            protocol::session_url(&address).as_deref(),
+            Some("ws://192.168.1.10:8080")
+        );
+    }
 
     fn query(labels: &[&str], qtype: u16) -> Vec<u8> {
         let mut packet = vec![
