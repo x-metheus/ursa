@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, STOP_SILENCE, SessionDoubles, TextTarget, WriteOutcome};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, TextTarget, WriteOutcome};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -70,6 +70,11 @@ fn pcm_frame(sample: i16) -> Vec<u8> {
 
 fn stop_frames() -> usize {
     (STOP_SILENCE.as_millis() as usize) / 20
+}
+
+/// 人开口要持续这么多帧才算 打断。一个孤立的响帧是回声残余，不算。
+fn onset_frames() -> usize {
+    (ONSET_SPEECH.as_millis() as usize) / 20
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -279,10 +284,12 @@ async fn interrupt_drops_the_persona_write() {
         .expect("session closed before playback");
     assert_eq!(playing, pcm_frame(0x1E61));
 
-    socket
-        .send(Message::Binary(pcm_frame(SPEECH).into()))
-        .await
-        .unwrap();
+    for _ in 0..onset_frames() {
+        socket
+            .send(Message::Binary(pcm_frame(SPEECH).into()))
+            .await
+            .unwrap();
+    }
 
     let clear = timeout(Duration::from_secs(3), next_text(&mut socket))
         .await
