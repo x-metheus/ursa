@@ -88,6 +88,12 @@ pub fn portal_caption(portal: Ipv4Addr) -> String {
     format!("打开 {portal}")
 }
 
+/// 板屏该打开的地址：热点开着就是热点地址，站点在线就是板子拿到的地址，
+/// 两种都在时站点地址优先。都没有就没什么可打开的。
+pub fn openable_address(ap: Option<Ipv4Addr>, sta: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    sta.or(ap)
+}
+
 pub fn redirect_location(portal: Ipv4Addr) -> String {
     format!("http://{portal}/")
 }
@@ -297,6 +303,40 @@ mod tests {
         assert!(usable_station_address(Ipv4Addr::new(192, 168, 1, 5)));
         assert!(!usable_station_address(Ipv4Addr::UNSPECIFIED));
         assert!(!usable_station_address(Ipv4Addr::new(169, 254, 3, 4)));
+    }
+
+    // 板屏那行「打开 <地址>」跟着该打开的接口走：热点开着就是热点地址，站点在线
+    // 就是板子拿到的地址；两种都在时站点地址优先。
+    #[test]
+    fn the_hotspot_address_is_opened_while_the_hotspot_is_the_only_one() {
+        let ap = Ipv4Addr::new(192, 168, 71, 1);
+        assert_eq!(openable_address(Some(ap), None), Some(ap));
+    }
+
+    #[test]
+    fn the_station_address_is_opened_while_the_station_is_online() {
+        let sta = Ipv4Addr::new(192, 168, 1, 10);
+        assert_eq!(openable_address(None, Some(sta)), Some(sta));
+    }
+
+    #[test]
+    fn the_station_address_wins_when_both_are_there() {
+        let ap = Ipv4Addr::new(192, 168, 71, 1);
+        let sta = Ipv4Addr::new(192, 168, 1, 10);
+        assert_eq!(openable_address(Some(ap), Some(sta)), Some(sta));
+    }
+
+    #[test]
+    fn there_is_nothing_to_open_without_an_address() {
+        assert_eq!(openable_address(None, None), None);
+    }
+
+    #[test]
+    fn the_caption_follows_the_address_that_would_be_opened() {
+        let ap = Ipv4Addr::new(192, 168, 71, 1);
+        let sta = Ipv4Addr::new(10, 0, 0, 7);
+        let line = openable_address(Some(ap), Some(sta)).map(portal_caption);
+        assert_eq!(line.as_deref(), Some("打开 10.0.0.7"));
     }
 
     #[test]

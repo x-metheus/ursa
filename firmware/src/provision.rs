@@ -13,9 +13,9 @@ use esp_idf_svc::wifi::{
 };
 use heapless::String as HeapString;
 use ursa_provision::{
-    connect_response, dns_reply, link_phase, name_line, portal_caption, reads_signal,
-    redirect_location, signal_line, starts_hotspot, station_state, usable_station_address,
-    LinkPhase,
+    connect_response, dns_reply, link_phase, name_line, openable_address, portal_caption,
+    reads_signal, redirect_location, signal_line, starts_hotspot, station_state,
+    usable_station_address, LinkPhase,
 };
 
 struct WifiState {
@@ -38,6 +38,7 @@ pub struct Refresh {
 
 static STATE: Mutex<Option<WifiState>> = Mutex::new(None);
 static PORTAL: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
+static OPENABLE: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 static PENDING_QR: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_NAME: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_SIGNAL: Mutex<Option<String>> = Mutex::new(None);
@@ -192,20 +193,31 @@ fn note_link(phase: LinkPhase, ssid: &str, rssi: Option<i32>) {
     *PENDING_SIGNAL.lock().unwrap() = Some(signal_line(phase, rssi));
 }
 
+/// 板屏那行「打开 <地址>」跟着该打开的接口走：热点开着就是热点地址，站点在线就是
+/// 板子拿到的地址，两种都在时站点地址优先。板屏不显示服务端地址。
 fn publish_portal(wifi: &EspWifi<'static>) {
-    let Ok(info) = wifi.ap_netif().get_ip_info() else {
+    let ap = wifi
+        .ap_netif()
+        .get_ip_info()
+        .ok()
+        .map(|info| info.ip)
+        .filter(|ip| !ip.is_unspecified());
+    if let Some(ip) = ap {
+        let mut guard = PORTAL.lock().unwrap();
+        if *guard != Some(ip) {
+            log::info!("配网地址 {ip}");
+            *guard = Some(ip);
+        }
+    }
+    let Some(ip) = openable_address(portal_addr(), sta_address(wifi)) else {
         return;
     };
-    if info.ip.is_unspecified() {
+    let mut guard = OPENABLE.lock().unwrap();
+    if *guard == Some(ip) {
         return;
     }
-    let mut guard = PORTAL.lock().unwrap();
-    if *guard == Some(info.ip) {
-        return;
-    }
-    log::info!("配网地址 {}", info.ip);
-    *guard = Some(info.ip);
-    *PENDING_PORTAL.lock().unwrap() = Some(portal_caption(info.ip));
+    *guard = Some(ip);
+    *PENDING_PORTAL.lock().unwrap() = Some(portal_caption(ip));
 }
 
 fn portal_addr() -> Option<Ipv4Addr> {
