@@ -14,7 +14,8 @@ use esp_idf_svc::wifi::{
 use heapless::String as HeapString;
 use ursa_provision::{
     connect_response, dns_reply, link_phase, name_line, portal_caption, reads_signal,
-    redirect_location, signal_line, starts_hotspot, LinkPhase,
+    redirect_location, signal_line, starts_hotspot, station_state, usable_station_address,
+    LinkPhase,
 };
 
 struct WifiState {
@@ -22,6 +23,8 @@ struct WifiState {
     store: EspNvs<NvsDefault>,
     ap_ssid: String,
     ap_up: bool,
+    /// 这次开机站点拿到过可用地址。掉地址或改网络失败都不回退。
+    ever_online: bool,
     connect: Option<(String, String)>,
     link_wait: Option<Instant>,
 }
@@ -63,6 +66,7 @@ pub fn start() {
         store,
         ap_ssid,
         ap_up: false,
+        ever_online: false,
         connect: None,
         link_wait,
     });
@@ -82,10 +86,10 @@ pub fn poll() -> Refresh {
             portal: None,
         };
     };
-    // 热点按需：站点还没有地址、也不在等存档网络时才开。开一次就留到下次重启，
+    // 热点按需：这次开机站点还没在线过、也没有在等连接时才开。开一次就留到下次重启，
     // ap_up 为真时不再重开。重开会重启 Wi-Fi，代价见 apply_wifi。
-    let waiting_for_address = state.link_wait.is_some();
-    if starts_hotspot(sta_has_ip(&state.wifi), waiting_for_address, state.ap_up) {
+    let station = station_state(state.link_wait.is_some(), state.ever_online);
+    if starts_hotspot(station, state.ap_up) {
         match start_ap(state) {
             Ok(()) => {
                 state.ap_up = true;
@@ -121,7 +125,10 @@ pub fn poll() -> Refresh {
             note_link(LinkPhase::Failed, &ssid, None);
         }
     } else if let Some(started) = state.link_wait {
-        let has_ip = sta_has_ip(&state.wifi);
+        let has_ip = sta_address(&state.wifi).is_some();
+        if has_ip {
+            state.ever_online = true;
+        }
         let phase = link_phase(has_ip, started.elapsed());
         let ssid = read_str(&state.store, "ssid", 32).unwrap_or_default();
         let rssi = if reads_signal(phase) {
@@ -138,7 +145,8 @@ pub fn poll() -> Refresh {
             }
         }
         note_link(phase, &ssid, rssi);
-    } else if sta_has_ip(&state.wifi) {
+    } else if sta_address(&state.wifi).is_some() {
+        state.ever_online = true;
         if let Some(name) = read_str(&state.store, "ssid", 32) {
             let rssi = state.wifi.get_rssi().ok();
             note_link(LinkPhase::Online, &name, rssi);
@@ -165,12 +173,7 @@ pub fn station_ready() -> bool {
     if !state.wifi.is_connected().unwrap_or(false) {
         return false;
     }
-    state
-        .wifi
-        .sta_netif()
-        .get_ip_info()
-        .map(|info| info.ip != esp_idf_svc::ipv4::Ipv4Addr::UNSPECIFIED)
-        .unwrap_or(false)
+    sta_address(&state.wifi).is_some()
 }
 
 pub fn saved_server() -> Option<String> {
@@ -209,8 +212,10 @@ fn portal_addr() -> Option<Ipv4Addr> {
     *PORTAL.lock().unwrap()
 }
 
-fn sta_has_ip(wifi: &EspWifi<'static>) -> bool {
-    wifi.sta_netif().is_up().unwrap_or(false)
+/// 站点地址，`0.0.0.0` 和 `169.254.0.0/16` 都不算。
+fn sta_address(wifi: &EspWifi<'static>) -> Option<Ipv4Addr> {
+    let info = wifi.sta_netif().get_ip_info().ok()?;
+    usable_station_address(info.ip).then_some(info.ip)
 }
 
 fn ap_config(ssid: &str) -> AccessPointConfiguration {

@@ -46,12 +46,42 @@ pub fn name_line(phase: LinkPhase, ssid: &str) -> String {
     }
 }
 
-/// 热点什么时候该开：站点没有地址、也没有在等地址、热点还没起来。
+/// 这次开机站点的经历。热点只看它，不看当前的瞬时地址。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StationState {
+    /// 这次开机还没拿到过可用地址，也没有在等的连接。
+    NeverOnline,
+    /// 正在等一次连接尝试出结果。
+    Connecting,
+    /// 这次开机已经拿到过可用地址。
+    WasOnline,
+}
+
+/// 从固件观察到的两个事实推出站点状态：有没有在等连接、这次开机在线过没有。
 ///
-/// 第一次开机（没有存过的网络）和存过的网络连不上都属于这一类。
-/// 热点一旦起来就留到下次重启，所以 `ap_up` 为真时不再重开——重开要停一次 Wi-Fi。
-pub fn starts_hotspot(sta_has_ip: bool, waiting_for_address: bool, ap_up: bool) -> bool {
-    !sta_has_ip && !waiting_for_address && !ap_up
+/// 第一次开机（没存过的网络）和启动时存档网络连不上都是 `NeverOnline`——
+/// 前者从来没等过，后者等完了没拿到地址。
+pub fn station_state(waiting_for_address: bool, ever_online: bool) -> StationState {
+    if waiting_for_address {
+        StationState::Connecting
+    } else if ever_online {
+        StationState::WasOnline
+    } else {
+        StationState::NeverOnline
+    }
+}
+
+/// 热点什么时候该开：站点这次开机还没在线过，热点也还没起来。
+///
+/// 站点在线过之后就不再开：掉一下地址或改网络失败，都不值得再重启一次 Wi-Fi。
+/// 热点一旦起来就留到下次重启，所以 `ap_up` 为真时不再重开。
+pub fn starts_hotspot(station: StationState, ap_up: bool) -> bool {
+    !ap_up && station == StationState::NeverOnline
+}
+
+/// 站点地址是否可用：没地址（`0.0.0.0`）和链路本地地址（`169.254.0.0/16`）都不算。
+pub fn usable_station_address(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_link_local()
 }
 
 pub fn portal_caption(portal: Ipv4Addr) -> String {
@@ -219,28 +249,54 @@ mod tests {
         assert_eq!(name_line(phase, "Home"), "Home");
     }
 
-    // 热点开关只取决于三件事：站点有没有地址、是不是还在等存档网络、热点是不是已经开了。
-    // 第一次开机和存档网络放弃连接都会落到「没有地址、也不在等」，所以是同一个判定。
+    // 热点开关看的是「这次开机的站点经历」，不是当前瞬时地址：
+    // 掉一下地址、或从网页改网络失败，都不能把热点拉起来。
     #[test]
-    fn no_address_and_no_wait_opens_the_hotspot() {
-        assert!(starts_hotspot(false, false, false));
+    fn first_boot_without_a_saved_network_opens_the_hotspot() {
+        let station = station_state(false, false);
+        assert_eq!(station, StationState::NeverOnline);
+        assert!(starts_hotspot(station, false));
     }
 
     #[test]
     fn a_saved_network_gets_its_wait_before_the_hotspot_opens() {
-        assert!(!starts_hotspot(false, true, false));
+        let station = station_state(true, false);
+        assert_eq!(station, StationState::Connecting);
+        assert!(!starts_hotspot(station, false));
     }
 
     #[test]
-    fn an_online_station_needs_no_hotspot() {
-        assert!(!starts_hotspot(true, false, false));
+    fn a_startup_saved_network_that_never_connects_opens_the_hotspot() {
+        // 等待窗口结束（link_wait 清空）之后就是 NeverOnline，和第一次开机同一条路。
+        let station = station_state(false, false);
+        assert_eq!(station, StationState::NeverOnline);
+        assert!(starts_hotspot(station, false));
+    }
+
+    #[test]
+    fn a_network_change_after_the_station_was_online_never_opens_the_hotspot() {
+        // 在线过之后就算地址掉了、或改网络失败在等，也不能把热点拉起来。
+        assert!(!starts_hotspot(station_state(false, true), false));
+        assert!(!starts_hotspot(station_state(true, true), false));
+        assert_eq!(station_state(true, true), StationState::Connecting);
     }
 
     #[test]
     fn a_hotspot_that_is_up_is_left_alone() {
-        assert!(!starts_hotspot(false, false, true));
-        assert!(!starts_hotspot(true, false, true));
-        assert!(!starts_hotspot(false, true, true));
+        for station in [
+            StationState::NeverOnline,
+            StationState::Connecting,
+            StationState::WasOnline,
+        ] {
+            assert!(!starts_hotspot(station, true));
+        }
+    }
+
+    #[test]
+    fn a_station_address_must_be_routable() {
+        assert!(usable_station_address(Ipv4Addr::new(192, 168, 1, 5)));
+        assert!(!usable_station_address(Ipv4Addr::UNSPECIFIED));
+        assert!(!usable_station_address(Ipv4Addr::new(169, 254, 3, 4)));
     }
 
     #[test]
