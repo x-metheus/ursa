@@ -13,8 +13,8 @@ use esp_idf_svc::wifi::{
 };
 use heapless::String as HeapString;
 use ursa_provision::{
-    connect_response, dns_reply, link_phase, name_line, portal_caption, reads_signal,
-    redirect_location, signal_line, LinkPhase,
+    connect_page, dns_reply, link_phase, name_line, portal_caption, reads_signal,
+    redirect_location, signal_line, status_json, LinkPhase,
 };
 
 struct WifiState {
@@ -40,6 +40,8 @@ static PENDING_QR: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_NAME: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_SIGNAL: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_PORTAL: Mutex<Option<String>> = Mutex::new(None);
+/// 最近一次算出的链路阶段。网页的 `/status` 只读它，不自己算也不拼文案。
+static LINK: Mutex<LinkPhase> = Mutex::new(LinkPhase::Connecting);
 
 pub fn start() {
     let modem = Peripherals::take().expect("外设").modem;
@@ -181,6 +183,7 @@ fn note_qr(ssid: &str) {
 }
 
 fn note_link(phase: LinkPhase, ssid: &str, rssi: Option<i32>) {
+    *LINK.lock().unwrap() = phase;
     *PENDING_NAME.lock().unwrap() = Some(name_line(phase, ssid));
     *PENDING_SIGNAL.lock().unwrap() = Some(signal_line(phase, rssi));
 }
@@ -328,6 +331,17 @@ fn portal() {
         log::error!("网页服务没起来");
         return;
     };
+    // 先注册 `/status`：精确匹配要排在通配 `*` 之前，否则请求会被探测地址那条抢走。
+    let _ = server.fn_handler("/status", Method::Get, |request| {
+        let body = status_json(*LINK.lock().unwrap());
+        let mut response = request.into_response(
+            200,
+            Some("OK"),
+            &[("Content-Type", "application/json; charset=utf-8")],
+        )?;
+        response.write_all(body.as_bytes())?;
+        Ok::<(), EspIOError>(())
+    });
     // 探测地址（/generate_204、/hotspot-detect.html 等）也要回到配网页，
     // 手机才会弹出登录，而不是只说连不上互联网。
     let _ = server.fn_handler("*", Method::Get, |request| {
@@ -371,9 +385,12 @@ fn portal() {
             }
             if let Some(ssid) = ssid {
                 state.connect = Some((ssid, password));
+                // 新一次尝试排队时就把状态打回「连接中」，否则上一轮留下的
+                // 终态会让刚打开的页面一上来就停轮询。
+                *LINK.lock().unwrap() = LinkPhase::Connecting;
             }
         }
-        let page = connect_response();
+        let page = connect_page();
         let mut response =
             request.into_response(200, Some("OK"), &[("Content-Type", page.content_type)])?;
         response.write_all(page.body.as_bytes())?;
