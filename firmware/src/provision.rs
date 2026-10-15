@@ -277,7 +277,7 @@ fn apply_wifi(
     conf: &Configuration,
     connect: bool,
 ) -> Result<(), esp_idf_svc::sys::EspError> {
-    // 已知代价（ADR-0013）：stop → set_configuration → start 会重启 Wi-Fi，
+    // 已知代价（ADR-0014）：stop → set_configuration → start 会重启 Wi-Fi，
     // WebSocket 随之断开，正在进行的连接被打断。所以开合热点不是免费的。
     if wifi.is_started()? {
         wifi.stop()?;
@@ -357,7 +357,7 @@ fn qr_image(payload: &str) -> Option<slint::Image> {
 
 fn portal() {
     // 网页服务在进程启动时就建立，并一直开着：它绑所有接口，AP / Mixed / STA 三种模式
-    // 下都能访问。站点拿到地址、热点不再需要之后，这个服务也不停（ADR-0013）。
+    // 下都能访问。站点拿到地址、热点不再需要之后，这个服务也不停（ADR-0014）。
     let Ok(mut server) = EspHttpServer::new(&HttpConfig {
         http_port: 80,
         stack_size: 12288,
