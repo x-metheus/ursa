@@ -11,7 +11,7 @@ use std::sync::{Condvar, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, STOP_SILENCE, SessionDoubles};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -133,6 +133,11 @@ fn stop_frames() -> usize {
     (STOP_SILENCE.as_millis() as usize) / 20
 }
 
+/// 人开口要持续这么多帧才算 打断。一个孤立的响帧是回声残余，不算。
+fn onset_frames() -> usize {
+    (ONSET_SPEECH.as_millis() as usize) / 20
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect(doubles: SessionDoubles) -> (server::BoundSession, Socket) {
@@ -181,7 +186,7 @@ async fn speech_during_playback_clears_before_stop_and_answers_after_the_next_st
     );
 
     // Onset only. 停说 is 300 ms of zeros, and those frames are not sent yet.
-    send_frames(&mut socket, 8_000, 1).await;
+    send_frames(&mut socket, 8_000, onset_frames()).await;
 
     let clear = timeout(Duration::from_secs(3), next_message(&mut socket))
         .await
@@ -234,7 +239,7 @@ async fn finished_text_interrupted_during_playback_is_not_remembered() {
         .expect("session closed before playback");
     assert_eq!(playing, Message::Binary(playing_pcm().into()));
 
-    send_frames(&mut socket, 8_000, 1).await;
+    send_frames(&mut socket, 8_000, onset_frames()).await;
 
     let clear = timeout(Duration::from_secs(3), next_message(&mut socket))
         .await
@@ -333,7 +338,7 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
     assert_eq!(playing, Message::Binary(playing_pcm().into()));
 
     // Onset only. 停说 is 300 ms of zeros, and those frames are not sent yet.
-    send_frames(&mut socket, NEXT_SAMPLE, 1).await;
+    send_frames(&mut socket, NEXT_SAMPLE, onset_frames()).await;
 
     let clear = timeout(Duration::from_secs(3), next_message(&mut socket))
         .await
@@ -510,7 +515,7 @@ async fn audio_already_sent_is_still_interruptible_and_absent_after_restart() {
         .expect("session closed before playback");
     assert_eq!(playing, Message::Binary(playing_pcm().into()));
 
-    send_frames(&mut socket, NEXT_SAMPLE, 1).await;
+    send_frames(&mut socket, NEXT_SAMPLE, onset_frames()).await;
 
     let mut saw_clear = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -599,4 +604,36 @@ async fn open_session(bound: &server::BoundSession) -> Socket {
     let url = format!("ws://{}", bound.local_addr);
     let (socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     socket
+}
+
+/// 播放期间一声短促的响动(单帧尖峰)不该算「人开口」。
+///
+/// 回声消不干净时，残余会在个别帧上越过音量门限。VAD 若只认一帧，
+/// 这种残余就会把应答打断。人开口是持续的，所以 onset 要有确认时间。
+#[tokio::test]
+async fn a_single_loud_frame_during_playback_is_not_speech() {
+    let release = Arc::new(Notify::new());
+    let (bound, mut socket) = connect(interruptible(Arc::clone(&release))).await;
+
+    send_frames(&mut socket, 8_000, 3).await;
+    send_frames(&mut socket, 0, stop_frames()).await;
+
+    let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for playback")
+        .expect("session closed before playback");
+    assert_eq!(playing, Message::Binary(playing_pcm().into()));
+
+    // 一个孤立的响帧，随后立刻回到静音：这是回声残余，不是人开口。
+    send_frames(&mut socket, 8_000, 1).await;
+    send_frames(&mut socket, 0, 2).await;
+
+    let leaked = timeout(Duration::from_millis(400), next_message(&mut socket)).await;
+    assert!(
+        leaked.is_err(),
+        "a single loud frame interrupted playback: {leaked:?}"
+    );
+
+    release.notify_one();
+    bound.shutdown().await;
 }

@@ -67,6 +67,24 @@ pub fn name_line(phase: LinkPhase, ssid: &str) -> String {
     }
 }
 
+/// 网页上那一行链路状态。固件只把这个字符串写进 JSON。
+pub const STATUS_CONNECTING: &str = "连接中";
+pub const STATUS_ONLINE: &str = "已连上";
+pub const STATUS_FAILED: &str = "没连上";
+
+pub fn status_text(phase: LinkPhase) -> &'static str {
+    match phase {
+        LinkPhase::Connecting => STATUS_CONNECTING,
+        LinkPhase::Online => STATUS_ONLINE,
+        LinkPhase::Failed => STATUS_FAILED,
+    }
+}
+
+/// `GET /status` 的响应体：只有状态文案，不含板子地址。
+pub fn status_json(phase: LinkPhase) -> String {
+    format!("{{\"status\":\"{}\"}}", status_text(phase))
+}
+
 pub fn portal_caption(portal: Ipv4Addr) -> String {
     format!("打开 {portal}")
 }
@@ -77,13 +95,31 @@ pub fn redirect_location(portal: Ipv4Addr) -> String {
 
 pub struct ConnectResponse {
     pub content_type: &'static str,
-    pub body: &'static str,
+    pub body: String,
 }
 
-pub fn connect_response() -> ConnectResponse {
+/// `POST /connect` 成功后的页面：自带内联脚本轮询 `/status`，
+/// 到「已连上」或「没连上」就停。不加载任何外部资源。
+/// 停止条件从 [`status_text`] 取，文案改了这里跟着改。
+pub fn connect_page() -> ConnectResponse {
+    let body = format!(
+        r#"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>手机设置</title><p id=status>{connecting}</p><script>
+var settled=["{online}","{failed}"];
+function poll(){{
+  fetch("/status",{{cache:"no-store"}}).then(function(r){{return r.json()}}).then(function(s){{
+    document.getElementById("status").textContent=s.status;
+    if(settled.indexOf(s.status)<0){{setTimeout(poll,1000)}}
+  }}).catch(function(){{setTimeout(poll,1000)}});
+}}
+poll();
+</script>"#,
+        connecting = status_text(LinkPhase::Connecting),
+        online = status_text(LinkPhase::Online),
+        failed = status_text(LinkPhase::Failed),
+    );
     ConnectResponse {
-        content_type: "text/plain; charset=utf-8",
-        body: "正在连接，可以回到语音板上看名字和信号。",
+        content_type: "text/html; charset=utf-8",
+        body,
     }
 }
 
@@ -246,10 +282,43 @@ mod tests {
     }
 
     #[test]
-    fn connect_response_declares_utf8() {
-        let response = connect_response();
-        assert_eq!(response.content_type, "text/plain; charset=utf-8");
-        assert_eq!(response.body, "正在连接，可以回到语音板上看名字和信号。");
+    fn status_of_a_connecting_link_is_connecting() {
+        assert_eq!(status_text(LinkPhase::Connecting), "连接中");
+    }
+
+    #[test]
+    fn status_of_an_online_link_is_connected() {
+        assert_eq!(status_text(LinkPhase::Online), "已连上");
+    }
+
+    #[test]
+    fn status_of_a_failed_link_is_not_connected() {
+        assert_eq!(status_text(LinkPhase::Failed), "没连上");
+    }
+
+    #[test]
+    fn status_json_carries_the_status_text_and_nothing_else() {
+        assert_eq!(status_json(LinkPhase::Connecting), r#"{"status":"连接中"}"#);
+        assert_eq!(status_json(LinkPhase::Online), r#"{"status":"已连上"}"#);
+        assert_eq!(status_json(LinkPhase::Failed), r#"{"status":"没连上"}"#);
+    }
+
+    #[test]
+    fn connect_page_polls_status_with_an_inline_script() {
+        let page = connect_page();
+        assert_eq!(page.content_type, "text/html; charset=utf-8");
+        assert!(page.body.contains("<script>"));
+        assert!(page.body.contains("fetch(\"/status\""));
+        assert!(!page.body.contains("<script src"));
+        assert!(!page.body.contains("http://"));
+        assert!(!page.body.contains("https://"));
+    }
+
+    #[test]
+    fn connect_page_stops_on_the_two_settled_states() {
+        let page = connect_page();
+        assert!(page.body.contains(r#"["已连上","没连上"]"#));
+        assert!(page.body.contains("连接中"));
     }
 
     #[test]

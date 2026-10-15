@@ -94,11 +94,6 @@ pub fn session_url(address: &str) -> Option<String> {
     Some(format!("ws://{host}:{port}{suffix}"))
 }
 
-/// Address shown in 设置, without the `ws://` scheme.
-pub fn session_address_label(url: &str) -> &str {
-    url.strip_prefix("ws://").unwrap_or(url)
-}
-
 /// Speaker queue. [`PlaybackQueue::clear`] drops samples that have not been played.
 #[derive(Debug, Default)]
 pub struct PlaybackQueue {
@@ -250,10 +245,6 @@ mod tests {
         assert_eq!(
             session_url("[::1]:8080").as_deref(),
             Some("ws://[::1]:8080")
-        );
-        assert_eq!(
-            session_address_label("ws://192.168.10.25:8080"),
-            "192.168.10.25:8080"
         );
     }
 
