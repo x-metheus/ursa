@@ -58,12 +58,12 @@ pub async fn doubles(config: &Config) -> Result<server::SessionDoubles, String> 
         transcribe: transcribe(http.clone(), config.transcribe.clone()),
         complete: complete(Arc::clone(&session)),
         synthesize: synthesize(
-            http,
+            http.clone(),
             config.synthesize.clone(),
             config.synthesize_voice.clone(),
         ),
         summarize: summarize(Arc::clone(&session)),
-        embed: embed(config.embed.clone()),
+        embed: embed(http.clone(), config.embed.clone()),
     })
 }
 
@@ -138,23 +138,15 @@ fn synthesize(
     })
 }
 
-fn embed(endpoint: Endpoint) -> Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync> {
-    let model = OpenAIConfig::new(endpoint.api_key)
-        .with_base_url(endpoint.base_url)
-        .client()
-        .embedding(endpoint.model, None);
+fn embed(
+    http: reqwest::Client,
+    endpoint: Endpoint,
+) -> Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync> {
     Arc::new(move |text| {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        match wait(model.embed_text(text)) {
-            Ok(embedding) => Ok(embedding
-                .vec
-                .into_iter()
-                .map(|value| value as f32)
-                .collect()),
-            Err(err) => Err(format!("embedding failed: {err}")),
-        }
+        wait(embed_http(&http, &endpoint, text))
     })
 }
 
@@ -394,6 +386,54 @@ async fn synthesize_http(
     Ok(resample(&pcm, rate, protocol::SAMPLE_RATE_HZ))
 }
 
+/// Read the embedding vector from an OpenAI-compatible reply.
+///
+/// A compatible endpoint may omit `usage`; that field is optional here.
+/// Rig's OpenAI client requires it, so this call does not go through Rig.
+async fn embed_http(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    text: &str,
+) -> Result<Vec<f32>, String> {
+    let url = format!("{}/embeddings", endpoint.base_url);
+    let body = serde_json::json!({
+        "model": endpoint.model,
+        "input": text,
+    });
+    let response = http
+        .post(url)
+        .bearer_auth(&endpoint.api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|err| format!("embedding request failed: {err}"))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|err| format!("embedding response: {err}"))?;
+    if !status.is_success() {
+        return Err(format!("embedding refused ({status}): {body}"));
+    }
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|err| format!("embedding response was not JSON: {err}: {body}"))?;
+    let vector: Vec<f32> = value
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("embedding"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("embedding response had no vector: {body}"))?
+        .iter()
+        .filter_map(Value::as_f64)
+        .map(|value| value as f32)
+        .collect();
+    if vector.is_empty() {
+        return Err(format!("embedding response had an empty vector: {body}"));
+    }
+    Ok(vector)
+}
+
 fn wait<T>(future: impl Future<Output = T>) -> T {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
 }
@@ -588,7 +628,7 @@ mod tests {
     use rig::providers::openai::wire::OpenAIConfig;
     use server::TextWriter;
 
-    use super::{Endpoint, synthesize, synthesize_http, transcribe, transcribe_http};
+    use super::{Endpoint, embed, embed_http, synthesize, synthesize_http, transcribe, transcribe_http};
 
     fn endpoint(addr: std::net::SocketAddr) -> Endpoint {
         Endpoint {
@@ -691,6 +731,42 @@ mod tests {
             .client()
             .chat("test-model");
         AgentBuilder::new(chat).default_max_turns(1).build()
+    }
+
+    /// A 兼容 endpoint may omit `usage`. The reply is still a vector.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn embedding_reply_without_usage_is_a_vector() {
+        let addr = answer(
+            "200 OK",
+            r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5,-0.25,1.0]}],"model":"test-model"}"#,
+        )
+        .await;
+        let client = http(Duration::from_secs(2));
+        let vector = embed_http(&client, &endpoint(addr), "hello")
+            .await
+            .expect("a usage-less reply is still an embedding");
+        assert_eq!(vector, vec![0.5f32, -0.25, 1.0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn embed_http_error_returns_and_stays_alive() {
+        let addr = answer("500 Internal Server Error", r#"{"error":"down"}"#).await;
+        let client = http(Duration::from_secs(2));
+        let endpoint = endpoint(addr);
+        let err = embed_http(&client, &endpoint, "hello")
+            .await
+            .expect_err("http error");
+        assert!(err.contains("embedding refused") && err.contains("500"), "{err}");
+        let again = embed(client.clone(), endpoint)("hello").expect_err("still alive");
+        assert!(again.contains("500"), "{again}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn embed_timeout_returns_and_stays_alive() {
+        let addr = hold_open().await;
+        let client = http(Duration::from_millis(200));
+        let err = embed(client, endpoint(addr))("hello").expect_err("timeout");
+        assert!(err.contains("embedding request failed"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
