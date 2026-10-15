@@ -88,10 +88,50 @@ pub fn portal_caption(portal: Ipv4Addr) -> String {
     format!("打开 {portal}")
 }
 
-/// 板屏该打开的地址：热点开着就是热点地址，站点在线就是板子拿到的地址，
+/// 板屏那行没有地址可显示时的样子。和 `WifiPage.portal-line` 的初值一致。
+pub const PORTAL_PLACEHOLDER: &str = "打开";
+
+/// 热点现在开着没有。开着时带着它的地址。
+///
+/// 把地址放进 `Up` 里，就不用另外传一个可能过期的地址：热点关掉之后热点网卡上
+/// 还读得到它留下的旧地址，那不是热点地址，接口已经不在了，敲进浏览器打不开。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Hotspot {
+    /// 热点现在开着。
+    Up(Ipv4Addr),
+    /// 热点现在没开。
+    Down,
+}
+
+/// 从固件观察到的两个事实推出热点状态：Wi-Fi 是不是 AP / APSTA 模式，热点网卡上
+/// 读到什么地址。
+///
+/// 地址单独看不算数：热点关掉之后网卡上还留着旧地址（`get_ip_info` 只读地址，
+/// 网卡停了它也不会变成 `0.0.0.0`），而那个接口已经不在了。所以模式不是 AP 就是
+/// `Down`，地址再读到什么也不当热点地址用。
+pub fn hotspot_state(ap_enabled: bool, ap: Option<Ipv4Addr>) -> Hotspot {
+    match (ap_enabled, ap) {
+        (true, Some(ip)) => Hotspot::Up(ip),
+        _ => Hotspot::Down,
+    }
+}
+
+/// 板屏该打开的地址：站点在线就是板子拿到的地址，否则热点开着时是热点地址；
 /// 两种都在时站点地址优先。都没有就没什么可打开的。
-pub fn openable_address(ap: Option<Ipv4Addr>, sta: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
-    sta.or(ap)
+pub fn openable_address(hotspot: Hotspot, sta: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    sta.or(match hotspot {
+        Hotspot::Up(ap) => Some(ap),
+        Hotspot::Down => None,
+    })
+}
+
+/// 板屏那行「打开 <地址>」。没有可打开的地址时回到占位，不停在旧地址上。
+/// 地址文案仍由 `portal_caption` 产出。
+pub fn portal_line(hotspot: Hotspot, sta: Option<Ipv4Addr>) -> String {
+    match openable_address(hotspot, sta) {
+        Some(ip) => portal_caption(ip),
+        None => PORTAL_PLACEHOLDER.to_string(),
+    }
 }
 
 pub fn redirect_location(portal: Ipv4Addr) -> String {
@@ -305,38 +345,64 @@ mod tests {
         assert!(!usable_station_address(Ipv4Addr::new(169, 254, 3, 4)));
     }
 
-    // 板屏那行「打开 <地址>」跟着该打开的接口走：热点开着就是热点地址，站点在线
-    // 就是板子拿到的地址；两种都在时站点地址优先。
+    // 板屏那行「打开 <地址>」跟着「现在该打开的接口」走：站点在线就是板子拿到的
+    // 地址，否则热点开着时是热点地址；两种都在时站点地址优先。
     #[test]
     fn the_hotspot_address_is_opened_while_the_hotspot_is_the_only_one() {
         let ap = Ipv4Addr::new(192, 168, 71, 1);
-        assert_eq!(openable_address(Some(ap), None), Some(ap));
+        assert_eq!(openable_address(Hotspot::Up(ap), None), Some(ap));
     }
 
     #[test]
     fn the_station_address_is_opened_while_the_station_is_online() {
         let sta = Ipv4Addr::new(192, 168, 1, 10);
-        assert_eq!(openable_address(None, Some(sta)), Some(sta));
+        assert_eq!(openable_address(Hotspot::Down, Some(sta)), Some(sta));
     }
 
     #[test]
     fn the_station_address_wins_when_both_are_there() {
         let ap = Ipv4Addr::new(192, 168, 71, 1);
         let sta = Ipv4Addr::new(192, 168, 1, 10);
-        assert_eq!(openable_address(Some(ap), Some(sta)), Some(sta));
+        assert_eq!(openable_address(Hotspot::Up(ap), Some(sta)), Some(sta));
+    }
+
+    // 审查指出的场景：热点已经关掉，热点网卡上还读得到它留下的旧地址。
+    // 那个地址不算热点地址：接口不在了，敲进浏览器打不开。
+    #[test]
+    fn a_hotspot_that_is_no_longer_up_has_nothing_to_open() {
+        let stale_ap = Ipv4Addr::new(192, 168, 71, 1);
+        assert_eq!(hotspot_state(false, Some(stale_ap)), Hotspot::Down);
+        // 站点也还没有地址：没有可打开的。
+        let hotspot = hotspot_state(false, Some(stale_ap));
+        assert_eq!(openable_address(hotspot, None), None);
+        assert_eq!(portal_line(hotspot, None), PORTAL_PLACEHOLDER);
+    }
+
+    #[test]
+    fn the_hotspot_address_only_counts_while_the_hotspot_is_up() {
+        let ap = Ipv4Addr::new(192, 168, 71, 1);
+        assert_eq!(hotspot_state(true, Some(ap)), Hotspot::Up(ap));
+        // 模式是 AP 但地址还没出来：没什么可打开的，等下一轮。
+        assert_eq!(hotspot_state(true, None), Hotspot::Down);
     }
 
     #[test]
     fn there_is_nothing_to_open_without_an_address() {
-        assert_eq!(openable_address(None, None), None);
+        assert_eq!(openable_address(Hotspot::Down, None), None);
     }
 
     #[test]
     fn the_caption_follows_the_address_that_would_be_opened() {
         let ap = Ipv4Addr::new(192, 168, 71, 1);
         let sta = Ipv4Addr::new(10, 0, 0, 7);
-        let line = openable_address(Some(ap), Some(sta)).map(portal_caption);
-        assert_eq!(line.as_deref(), Some("打开 10.0.0.7"));
+        assert_eq!(portal_line(Hotspot::Up(ap), Some(sta)), "打开 10.0.0.7");
+        assert_eq!(portal_line(Hotspot::Up(ap), None), "打开 192.168.71.1");
+    }
+
+    // 站点掉地址、热点也没开：那行不能停在旧地址上，要回到占位。
+    #[test]
+    fn the_line_goes_back_to_the_placeholder_when_the_address_is_gone() {
+        assert_eq!(portal_line(Hotspot::Down, None), PORTAL_PLACEHOLDER);
     }
 
     #[test]
