@@ -99,26 +99,39 @@ esp_err_t ursa_afe_feed(const int16_t *samples)
 
 /* AFE 一次取出来的样本数比一次喂进去的少，所以每喂一帧要按欠账取；
    取不够环形缓冲会满（Ringbuffer of AFE(FEED) is full），
-   取过头又会空（Ringbuffer of AFE is empty）。 */
+   取过头又会空（Ringbuffer of AFE is empty）。
+
+   关键：一旦 fetch 成功，那一帧就已经从 AFE 的环形缓冲里出去了。
+   所以必须先确认 out 容得下整帧再取；容量不够就停手，不能先取了再去丢。
+   真出现 AFE 交回的比 fetch_chunksize 大的情况，也要把欠账扣掉，
+   否则欠账永远消不掉、缓冲早晚会满。 */
 int ursa_afe_fetch(int16_t *out, int out_samples)
 {
-    if (afe_data == NULL || out == NULL) {
+    if (afe_data == NULL || out == NULL || out_samples <= 0) {
         return 0;
     }
     int fetch_size = afe_interface->get_fetch_chunksize(afe_data);
+    if (fetch_size <= 0) {
+        return 0;
+    }
     int written = 0;
-    while (afe_pending >= fetch_size && written + fetch_size <= out_samples) {
+    while (afe_pending >= fetch_size && out_samples - written >= fetch_size) {
         afe_fetch_result_t *result = afe_interface->fetch_with_delay(afe_data, pdMS_TO_TICKS(200));
         if (result == NULL || result->ret_value == ESP_FAIL || result->data == NULL) {
             break;
         }
         int samples = result->data_size / (int) sizeof(int16_t);
-        if (samples <= 0 || written + samples > out_samples) {
+        if (samples <= 0) {
+            break;
+        }
+        /* 已经取出来了，欠账就要扣，不管这一帧放不放得下。 */
+        afe_pending -= samples;
+        if (out_samples - written < samples) {
+            ESP_LOGW(TAG, "AFE 交了 %d 个样本，只剩 %d 位，这一帧丢弃", samples, out_samples - written);
             break;
         }
         memcpy(out + written, result->data, (size_t) samples * sizeof(int16_t));
         written += samples;
-        afe_pending -= samples;
         afe_speaking = result->vad_state == VAD_SPEECH;
     }
     if (afe_pending < 0) {

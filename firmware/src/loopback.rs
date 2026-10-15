@@ -38,10 +38,12 @@ fn audio() {
     let frame_samples = protocol::SAMPLES_PER_FRAME * channels;
     let mut captured = vec![0u8; frame_samples * 2];
     let mut recorded = Vec::with_capacity(frame_samples);
-    let mut played = vec![0i16; frame_samples];
+    // 喇叭是单声道，回放的是左麦那一路；延迟线也就按单声道算长度。
+    let mut mono = Vec::with_capacity(protocol::SAMPLES_PER_FRAME);
+    let mut played = vec![0i16; protocol::SAMPLES_PER_FRAME];
     let mut loopback = Loopback::new(ursa_loopback::delay_len(
         protocol::SAMPLE_RATE_HZ,
-        ursa_loopback::CAPTURE_CHANNELS,
+        1,
         ursa_loopback::LOOPBACK_DELAY_MS,
     ));
     let mut level_at = Instant::now();
@@ -60,7 +62,8 @@ fn audio() {
             log::info!("{}", level_line(channel_peaks(&recorded)));
             level_at = Instant::now();
         }
-        loopback.push_into(&recorded, &mut played);
+        ursa_loopback::mono_channel_into(&recorded, 1, &mut mono);
+        loopback.push_into(&mono, &mut played);
         let wrote = unsafe { ursa_audio_write(played.as_ptr(), played.len() as i32) };
         if wrote != 0 {
             log::error!("喇叭写入失败 {wrote}");

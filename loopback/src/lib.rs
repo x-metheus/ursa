@@ -14,7 +14,8 @@ pub const LOOPBACK_DELAY_MS: u32 = 400;
 /// 写进 ES8311 的音量。0 到 100，跟 `esp_codec_dev_set_out_vol` 一致。
 pub const VOLUME_STEPS: [i32; 6] = [0, 20, 40, 60, 80, 100];
 
-pub const DEFAULT_VOLUME: i32 = 60;
+/// 开机时的音量档。满格档：验收要求在最大音量下也不自打断。
+pub const DEFAULT_VOLUME: i32 = 100;
 
 /// 延迟线里要留下的样本数：采样率 × 通道 × 毫秒。
 pub fn delay_len(sample_rate_hz: u32, channels: u16, delay_ms: u32) -> usize {
@@ -109,6 +110,17 @@ pub fn level_line(peaks: [u16; 4]) -> String {
     format!("麦克风电平 参考{} 左{} 右{}", peaks[0], peaks[1], peaks[3])
 }
 
+/// 从交织的多路采集里取出某一路，交给按单声道解释的喇叭写入。
+/// 喇叭是单声道，不能把四路交织的样本个数直接当成单声道交过去。
+pub fn mono_channel_into(interleaved: &[i16], channel: usize, out: &mut Vec<i16>) {
+    out.clear();
+    let channels = usize::from(CAPTURE_CHANNELS);
+    if channel >= channels {
+        return;
+    }
+    out.extend(interleaved.iter().skip(channel).step_by(channels).copied());
+}
+
 pub fn next_volume(current: i32) -> i32 {
     match VOLUME_STEPS.iter().position(|step| *step >= current) {
         Some(index) if VOLUME_STEPS[index] == current => {
@@ -174,6 +186,21 @@ mod tests {
     }
 
     #[test]
+    fn mono_channel_keeps_one_lane_of_the_interleaved_capture() {
+        // 两帧四路：帧0 = 1,2,3,4；帧1 = 5,6,7,8。
+        let interleaved = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut out = Vec::new();
+        mono_channel_into(&interleaved, 1, &mut out);
+        assert_eq!(out, vec![2, 6]);
+        mono_channel_into(&interleaved, 0, &mut out);
+        assert_eq!(out, vec![1, 5]);
+        mono_channel_into(&interleaved, 3, &mut out);
+        assert_eq!(out, vec![4, 8]);
+        mono_channel_into(&interleaved, 4, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn level_line_names_the_reference_and_both_microphones() {
         assert_eq!(
             level_line([12, 32768, 0, 33]),
@@ -190,7 +217,7 @@ mod tests {
             volume = next_volume(volume);
             seen.push(volume);
         }
-        assert_eq!(seen, vec![60, 80, 100, 0, 20, 40, 60]);
+        assert_eq!(seen, vec![100, 0, 20, 40, 60, 80, 100]);
         assert_eq!(next_volume(70), 80);
         assert_eq!(next_volume(101), 0);
         assert_eq!(next_volume(-1), 0);

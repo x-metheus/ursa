@@ -129,6 +129,11 @@ bool ursa_touch_read(esp_lcd_touch_handle_t touch, uint16_t *x, uint16_t *y)
 #define URSA_CAPTURE_BITS 16
 #define URSA_CAPTURE_CHANNELS 4
 
+/* 喇叭开成两槽 32 bit，一个采样周期是 8 字节：左槽 4 字节 + 右槽 4 字节。 */
+#define URSA_SLOT_BYTES 4
+#define URSA_PLAYBACK_SLOTS 2
+#define URSA_PLAYBACK_SAMPLE_BYTES (URSA_SLOT_BYTES * URSA_PLAYBACK_SLOTS)
+
 esp_codec_dev_handle_t ursa_microphone_new(void)
 {
     const audio_codec_data_if_t *i2s_data_if = bsp_audio_get_codec_itf();
@@ -256,27 +261,42 @@ esp_err_t ursa_audio_read(uint8_t *data, int len)
     return esp_codec_dev_read(ursa_mic, data, len) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
 
-/* 单声道样本写进那条两槽 32 bit 的 I2S。左槽给样本的高 16 bit，右槽同样，
-   后面的 16 bit 补零；ES8311 按 32 bit 收，听到的是同一个单声道样本。
-   播放和采集共用一个时钟，所以写入长度按样本数算，不用管帧。 */
+/* 播放缓冲区留着复用，不在每帧里 malloc。只有一条音频线程会用，不需要锁。 */
+static unsigned char *playback;
+static size_t playback_bytes;
+
+/* 单声道样本写进那条两槽 32 bit 的 I2S。喇叭一个采样周期是 8 字节，
+   所以一个样本要占满两个槽：两个槽都放同一个样本、都左对齐到高 16 bit。
+   ES8311 是单声道 DAC，两个槽一样，取哪一路都对。
+   写满整帧很要紧：只写一个槽的话 I2S 按位钟照样走完一帧，
+   剩下的靠 DMA auto-clear 补零，实际播出的是降了一半速率的声音。 */
 esp_err_t ursa_audio_write(const int16_t *mono, int samples)
 {
     if (ursa_speaker == NULL || mono == NULL || samples <= 0) {
         return ESP_FAIL;
     }
-    size_t len = (size_t) samples * 4;
-    unsigned char *out = (unsigned char *) malloc(len);
-    if (out == NULL) {
-        return ESP_FAIL;
+    size_t len = (size_t) samples * URSA_PLAYBACK_SAMPLE_BYTES;
+    if (len > playback_bytes) {
+        unsigned char *grown = (unsigned char *) realloc(playback, len);
+        if (grown == NULL) {
+            ESP_LOGE(TAG, "播放缓冲没有扩到 %u 字节", (unsigned) len);
+            return ESP_FAIL;
+        }
+        playback = grown;
+        playback_bytes = len;
     }
     for (int i = 0; i < samples; i++) {
-        uint16_t bits = (uint16_t) mono[i];
-        out[4 * i + 0] = 0;
-        out[4 * i + 1] = 0;
-        out[4 * i + 2] = (unsigned char) (bits & 0xff);
-        out[4 * i + 3] = (unsigned char) (bits >> 8);
+        unsigned char hi = (unsigned char) (mono[i] & 0xff);
+        unsigned char lo = (unsigned char) ((uint16_t) mono[i] >> 8);
+        unsigned char *sample = playback + (size_t) i * URSA_PLAYBACK_SAMPLE_BYTES;
+        for (int slot = 0; slot < URSA_PLAYBACK_SLOTS; slot++) {
+            unsigned char *at = sample + slot * URSA_SLOT_BYTES;
+            at[0] = 0;
+            at[1] = 0;
+            at[2] = hi;
+            at[3] = lo;
+        }
     }
-    int wrote = esp_codec_dev_write(ursa_speaker, out, (int) len);
-    free(out);
+    int wrote = esp_codec_dev_write(ursa_speaker, playback, (int) len);
     return wrote == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
