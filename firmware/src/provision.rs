@@ -13,9 +13,10 @@ use esp_idf_svc::wifi::{
 };
 use heapless::String as HeapString;
 use ursa_provision::{
-    connect_page, connect_response, dns_reply, link_phase, name_line, portal_caption,
-    reads_signal, redirect_location, server_address, signal_line, starts_hotspot, station_state,
-    status_json, usable_station_address, LinkPhase, DEFAULT_PORT,
+    connect_page, connect_response, dns_reply, hotspot_state, link_phase, name_line,
+    portal_caption, portal_line, reads_signal, redirect_location, server_address, signal_line,
+    starts_hotspot, station_state, status_json, usable_station_address, DEFAULT_PORT, Hotspot,
+    LinkPhase,
 };
 
 struct WifiState {
@@ -38,6 +39,7 @@ pub struct Refresh {
 
 static STATE: Mutex<Option<WifiState>> = Mutex::new(None);
 static PORTAL: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
+static PORTAL_LINE: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_QR: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_NAME: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_SIGNAL: Mutex<Option<String>> = Mutex::new(None);
@@ -195,26 +197,47 @@ fn note_link(phase: LinkPhase, ssid: &str, rssi: Option<i32>) {
     *PENDING_SIGNAL.lock().unwrap() = Some(signal_line(phase, rssi));
 }
 
+/// 板屏那行「打开 <地址>」跟着该打开的接口走：站点在线就是板子拿到的地址，
+/// 否则热点开着时是热点地址，两种都在时站点地址优先。板屏不显示服务端地址。
+///
+/// 热点开没开要看 `is_ap_enabled`，不能用 `ap_netif` 读到的地址代替：热点关掉之后
+/// 那张网卡上还留着旧地址，接口已经不在了，敲进浏览器打不开。
 fn publish_portal(wifi: &EspWifi<'static>) {
-    let Ok(info) = wifi.ap_netif().get_ip_info() else {
-        return;
-    };
-    if info.ip.is_unspecified() {
+    // `PORTAL` 是 DNS 回答与 302 跳转用的热点地址，行为保持不变。
+    let ap = ap_address(wifi);
+    if let Some(ip) = ap {
+        let mut guard = PORTAL.lock().unwrap();
+        if *guard != Some(ip) {
+            log::info!("配网地址 {ip}");
+            *guard = Some(ip);
+        }
+    }
+    let line = portal_line(hotspot(wifi, ap), sta_address(wifi));
+    let mut guard = PORTAL_LINE.lock().unwrap();
+    if guard.as_deref() == Some(line.as_str()) {
         return;
     }
-    let mut guard = PORTAL.lock().unwrap();
-    if *guard == Some(info.ip) {
-        return;
-    }
-    log::info!("配网地址 {}", info.ip);
-    *guard = Some(info.ip);
-    *PENDING_PORTAL.lock().unwrap() = Some(portal_caption(info.ip));
+    *guard = Some(line.clone());
+    drop(guard);
+    *PENDING_PORTAL.lock().unwrap() = Some(line);
 }
 
 fn portal_addr() -> Option<Ipv4Addr> {
     *PORTAL.lock().unwrap()
 }
 
+/// 热点网卡上的地址。热点关掉之后这里仍会读到它留下的旧值，所以单独用还不够。
+fn ap_address(wifi: &EspWifi<'static>) -> Option<Ipv4Addr> {
+    let info = wifi.ap_netif().get_ip_info().ok()?;
+    (!info.ip.is_unspecified()).then_some(info.ip)
+}
+
+/// 热点现在开着没有。地址从 `ap_netif` 读，但「开着」看的是 Wi-Fi 模式：
+/// `get_ip_info` 只读地址，网卡停了它也不会变成 `0.0.0.0`，所以两者都要给。
+fn hotspot(wifi: &EspWifi<'static>, ap: Option<Ipv4Addr>) -> Hotspot {
+    let up = wifi.driver().is_ap_enabled().unwrap_or(false);
+    hotspot_state(up, ap)
+}
 /// 站点地址，`0.0.0.0` 和 `169.254.0.0/16` 都不算。
 fn sta_address(wifi: &EspWifi<'static>) -> Option<Ipv4Addr> {
     let info = wifi.sta_netif().get_ip_info().ok()?;
