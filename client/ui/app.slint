@@ -93,7 +93,6 @@ component SettingsPage inherits RoundPage {
     title: "设置";
     in property <[SettingItem]> items;
     in property <string> wifi-detail: "未接上";
-    in property <string> server-detail: "未接上";
     in property <bool> wifi-pressed: false;
     in-out property <length> scroll-y <=> flick.content-y;
     out property <length> content-height <=> flick.content-height;
@@ -114,7 +113,7 @@ component SettingsPage inherits RoundPage {
 
                 SettingRow {
                     title: item.title;
-                    detail: index == 0 ? root.wifi-detail : index == 1 ? root.server-detail : item.detail;
+                    detail: index == 0 ? root.wifi-detail : item.detail;
                     show-chevron: index == 0;
                     pressed: index == 0 && root.wifi-pressed;
                 }
@@ -236,7 +235,6 @@ export component AppWindow inherits Window {
     in-out property <string> wifi-name: "未接上";
     in-out property <string> wifi-signal: "未接上";
     in-out property <string> talk-status: "未接上";
-    in-out property <string> server-address: "未接上";
     in-out property <string> wifi-portal: "打开";
     in-out property <image> wifi-qr;
     in-out property <bool> qr-ready: false;
@@ -336,7 +334,6 @@ export component AppWindow inherits Window {
                 height: 100%;
                 items: root.settings;
                 wifi-detail: root.wifi-name;
-                server-detail: root.server-address;
                 wifi-pressed: root.wifi-pressed;
             }
         }

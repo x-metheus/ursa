@@ -1,5 +1,8 @@
 //! 连接设置里的服务端地址，把麦克风帧送上去，把应答播出来。
 //!
+//! 采集回四路，第 0 路是喇叭回采的参考信号，交给板级 AEC（见 `ursa_afe`）。
+//! 上行送的是消掉回声之后的单路，所以播放期间自己不会再触发打断。
+//!
 //! 打断时服务端发 [`protocol::clear_text`]，还没播的样本丢掉。
 //! 屏幕上的一行字是 [`protocol::TalkPhase`]：在听、在想、在说。
 
@@ -13,8 +16,6 @@ use esp_idf_svc::ws::client::{
 };
 use esp_idf_svc::ws::FrameType;
 
-const SPEECH_PEAK: u16 = 800;
-const SILENCE_FRAMES: u32 = 15;
 const PREROLL_FRAMES: usize = 3;
 const UPLINK_CAP: usize = 25;
 
@@ -26,29 +27,38 @@ static STATUS: Mutex<String> = Mutex::new(String::new());
 static WAITING: OnceLock<Mutex<String>> = OnceLock::new();
 
 unsafe extern "C" {
-    fn ursa_audio_start(rate: i32, channels: i32, volume: i32) -> i32;
+    fn ursa_audio_start(rate: i32, volume: i32) -> i32;
     fn ursa_audio_read(data: *mut u8, len: i32) -> i32;
-    fn ursa_audio_write(data: *mut u8, len: i32) -> i32;
+    fn ursa_audio_write(samples: *const i16, count: i32) -> i32;
+    fn ursa_afe_start(sample_rate: i32) -> i32;
+    fn ursa_afe_feed_samples() -> i32;
+    fn ursa_afe_channels() -> i32;
+    fn ursa_afe_fetch_samples() -> i32;
+    fn ursa_afe_feed(samples: *const i16) -> i32;
+    fn ursa_afe_fetch(out: *mut i16, out_samples: i32) -> i32;
+    fn ursa_afe_speaking() -> i32;
 }
 
 pub fn start() {
     *STATUS.lock().expect("status") = "未接上".to_string();
     // 编解码器走 I2C。先在界面循环之前打开，避免和触摸抢总线。
-    // 声道和音量档跟回声那一侧一致，回声循环本身不跑，免得抢麦克风和喇叭。
-    let volume = ursa_echo::DEFAULT_VOLUME;
-    let started = unsafe {
-        ursa_audio_start(
-            protocol::SAMPLE_RATE_HZ as i32,
-            i32::from(ursa_echo::CAPTURE_CHANNELS),
-            volume,
-        )
-    };
+    let volume = ursa_loopback::DEFAULT_VOLUME;
+    let started = unsafe { ursa_audio_start(protocol::SAMPLE_RATE_HZ as i32, volume) };
     if started != 0 {
         log::error!("麦克风或喇叭没有打开 {started}");
     } else {
-        crate::echo::note_ready(volume);
+        crate::volume::note_ready(volume);
         log::info!("麦克风已打开");
         log::info!("喇叭已打开 音量{volume}");
+    }
+    // 没有 AEC 时喇叭的回声会落进播放窗口，自己把自己打断（见 ADR 0013）。
+    let afe = unsafe { ursa_afe_start(protocol::SAMPLE_RATE_HZ as i32) };
+    if afe != 0 {
+        log::error!("板级 AEC 没有打开 {afe}");
+    } else if started == 0 {
+        log::info!("板级 AEC 已打开 路由{}", unsafe {
+            ursa_afe_channels()
+        });
     }
     // 编解码器、Wi-Fi、配网和显示 DMA 把片内内存吃得差不多了，
     // 20 KB + 12 KB 两个线程栈在片内已经分不出来（pthread: Failed to create task!）。
@@ -84,60 +94,82 @@ pub fn status() -> String {
 }
 
 fn audio() {
-    let mut stereo = vec![0u8; protocol::FRAME_BYTES * 2];
-    let mut speaker = vec![0u8; protocol::FRAME_BYTES * 2];
-    let mut silent_run = 0u32;
-    let mut speaking = false;
+    let channels = unsafe { ursa_afe_channels() }.max(1) as usize;
+    let feed_samples = unsafe { ursa_afe_feed_samples() }.max(1) as usize;
+    let fetch_samples = unsafe { ursa_afe_fetch_samples() }.max(1) as usize;
+    let frame_samples = protocol::SAMPLES_PER_FRAME;
+    log::info!("采集 {channels} 路，一次喂 {feed_samples}，一次取 {fetch_samples}");
+
+    let mut captured_bytes = vec![0u8; feed_samples * channels * 2];
+    let mut captured = vec![0i16; feed_samples * channels];
+    let mut cleaned = vec![0i16; feed_samples.max(fetch_samples)];
+    // AFE 一次交出来的样本数跟 20 ms 的协议帧对不上，攒够了再上行。
+    let mut uplink = VecDeque::with_capacity(frame_samples * 2);
+    let mut speaker = vec![0i16; feed_samples];
     let mut primed = false;
     let mut phase = protocol::TalkPhase::new();
     let mut shown = "未接上";
     let mut level_at = Instant::now();
 
     loop {
-        let read = unsafe { ursa_audio_read(stereo.as_mut_ptr(), stereo.len() as i32) };
+        let read =
+            unsafe { ursa_audio_read(captured_bytes.as_mut_ptr(), captured_bytes.len() as i32) };
         if read != 0 {
             log::error!("麦克风读取失败 {read}");
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
-        let Some(interleaved) = protocol::decode_pcm(&stereo) else {
+        let Some(interleaved) = protocol::decode_pcm(&captured_bytes) else {
             continue;
         };
-        let (mono, left_peak, right_peak) = downmix(&interleaved);
+        captured.copy_from_slice(&interleaved);
+
+        // 先把这一帧交进 AFE：参考信号跟麦克风在同一帧里，AEC 才对得齐。
+        let fed = unsafe { ursa_afe_feed(captured.as_ptr()) };
+        if fed != 0 {
+            log::error!("AFE 喂帧失败 {fed}");
+        }
+
+        // 喇叭这一轮放的是没被清掉的那一截；播放的时长跟采集的一轮对齐。
+        let epoch = CLEAR_EPOCH.load(Ordering::SeqCst);
+        let playing = take_playback(&mut primed, epoch, feed_samples);
+        match playing {
+            Some(pcm) => speaker.copy_from_slice(&pcm),
+            None => speaker.fill(0),
+        }
+        let wrote = unsafe { ursa_audio_write(speaker.as_ptr(), speaker.len() as i32) };
+        if wrote != 0 {
+            log::error!("喇叭写入失败 {wrote}");
+        }
+
+        // 消掉回声之后的那一路才上行。一次会取出这一轮喂进去的量。
+        let taken =
+            unsafe { ursa_afe_fetch(cleaned.as_mut_ptr(), cleaned.len() as i32) }.max(0) as usize;
+        uplink.extend(cleaned[..taken].iter().copied());
+        while uplink.len() >= frame_samples {
+            let frame: Vec<i16> = uplink.drain(..frame_samples).collect();
+            if LINK.load(Ordering::SeqCst) {
+                push_uplink(protocol::encode_pcm(&frame));
+            }
+        }
+        if uplink.len() > frame_samples * 4 {
+            uplink.clear();
+        }
+
         if level_at.elapsed() >= Duration::from_secs(2) {
-            log::info!("麦克风电平 左{left_peak} 右{right_peak}");
+            let peaks = ursa_loopback::channel_peaks(&captured);
+            log::info!(
+                "麦克风电平 参考{} 左{} 右{} 消回声后{}",
+                peaks[0],
+                peaks[1],
+                peaks[3],
+                peak(&cleaned[..taken])
+            );
             level_at = Instant::now();
         }
 
-        let frame_speech = mono
-            .iter()
-            .any(|sample| sample.unsigned_abs() > SPEECH_PEAK);
-        if frame_speech {
-            silent_run = 0;
-            speaking = true;
-        } else if speaking {
-            silent_run += 1;
-            if silent_run >= SILENCE_FRAMES {
-                speaking = false;
-            }
-        }
-
-        if LINK.load(Ordering::SeqCst) {
-            push_uplink(protocol::encode_pcm(&mono));
-        }
-
-        let epoch = CLEAR_EPOCH.load(Ordering::SeqCst);
-        let playing = take_playback(&mut primed, epoch);
-        if CLEAR_EPOCH.load(Ordering::SeqCst) != epoch {
-            primed = false;
-            write_silence(&mut speaker);
-        } else {
-            match playing {
-                Some(pcm) => write_mono(&mut speaker, &pcm),
-                None => write_silence(&mut speaker),
-            }
-        }
-
+        // VAD 判的是消掉回声之后还有没有语音：这才是人开口。
+        let speaking = unsafe { ursa_afe_speaking() } != 0;
         let linked = LINK.load(Ordering::SeqCst);
         phase.set_link(linked);
         if linked {
@@ -153,7 +185,7 @@ fn audio() {
     }
 }
 
-fn take_playback(primed: &mut bool, epoch: u32) -> Option<Vec<i16>> {
+fn take_playback(primed: &mut bool, epoch: u32, samples: usize) -> Option<Vec<i16>> {
     let mut queue = PLAYBACK.lock().expect("playback");
     if CLEAR_EPOCH.load(Ordering::SeqCst) != epoch || queue.is_empty() {
         *primed = false;
@@ -162,7 +194,7 @@ fn take_playback(primed: &mut bool, epoch: u32) -> Option<Vec<i16>> {
     if !*primed && queue.len() < protocol::SAMPLES_PER_FRAME * PREROLL_FRAMES {
         return None;
     }
-    let Some(frame) = queue.pop_exact(protocol::SAMPLES_PER_FRAME) else {
+    let Some(frame) = queue.pop_exact(samples) else {
         *primed = false;
         return None;
     };
@@ -170,42 +202,12 @@ fn take_playback(primed: &mut bool, epoch: u32) -> Option<Vec<i16>> {
     Some(frame)
 }
 
-fn write_mono(speaker: &mut [u8], mono: &[i16]) {
-    for (index, sample) in mono.iter().take(protocol::SAMPLES_PER_FRAME).enumerate() {
-        let bytes = sample.to_le_bytes();
-        let at = index * 4;
-        speaker[at] = bytes[0];
-        speaker[at + 1] = bytes[1];
-        speaker[at + 2] = bytes[0];
-        speaker[at + 3] = bytes[1];
-    }
-    let wrote = unsafe { ursa_audio_write(speaker.as_mut_ptr(), speaker.len() as i32) };
-    if wrote != 0 {
-        log::error!("喇叭写入失败 {wrote}");
-    }
-}
-
-fn write_silence(speaker: &mut [u8]) {
-    speaker.fill(0);
-    let wrote = unsafe { ursa_audio_write(speaker.as_mut_ptr(), speaker.len() as i32) };
-    if wrote != 0 {
-        log::error!("喇叭写入失败 {wrote}");
-    }
-}
-
-fn downmix(stereo: &[i16]) -> (Vec<i16>, u16, u16) {
-    let mut mono = Vec::with_capacity(stereo.len() / 2);
-    let mut left_peak = 0u16;
-    let mut right_peak = 0u16;
-    for chunk in stereo.chunks(2) {
-        let left = chunk[0];
-        let right = chunk.get(1).copied().unwrap_or(0);
-        left_peak = left_peak.max(left.unsigned_abs());
-        right_peak = right_peak.max(right.unsigned_abs());
-        let mixed = (i32::from(left) + i32::from(right)) / 2;
-        mono.push(mixed as i16);
-    }
-    (mono, left_peak, right_peak)
+fn peak(samples: &[i16]) -> u16 {
+    samples
+        .iter()
+        .map(|sample| sample.unsigned_abs())
+        .max()
+        .unwrap_or(0)
 }
 
 fn push_uplink(frame: Vec<u8>) {

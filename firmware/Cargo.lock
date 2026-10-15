@@ -4694,13 +4694,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ursa-echo"
-version = "0.1.0"
-dependencies = [
- "protocol",
-]
-
-[[package]]
 name = "ursa-firmware"
 version = "0.1.0"
 dependencies = [
@@ -4712,8 +4705,15 @@ dependencies = [
  "qrcode",
  "slint",
  "slint-build",
- "ursa-echo",
+ "ursa-loopback",
  "ursa-provision",
+]
+
+[[package]]
+name = "ursa-loopback"
+version = "0.1.0"
+dependencies = [
+ "protocol",
 ]
 
 [[package]]

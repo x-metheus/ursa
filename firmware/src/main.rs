@@ -1,7 +1,8 @@
-mod echo;
+mod loopback;
 mod platform;
 mod provision;
 mod talk;
+mod volume;
 
 slint::include_modules!();
 
@@ -19,7 +20,7 @@ fn main() {
         let Some(ui) = weak_volume.upgrade() else {
             return;
         };
-        if let Some(detail) = echo::step_volume() {
+        if let Some(detail) = volume::step_volume() {
             set_setting_detail(&ui, "喇叭音量", &detail);
         }
     });
@@ -35,7 +36,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            if let Some(detail) = echo::take_volume_detail() {
+            if let Some(detail) = volume::take_volume_detail() {
                 set_setting_detail(&ui, "喇叭音量", &detail);
             }
             let refresh = provision::poll();
@@ -51,9 +52,6 @@ fn main() {
             }
             if let Some(portal) = refresh.portal {
                 ui.set_wifi_portal(portal.into());
-            }
-            if let Some(url) = provision::saved_server() {
-                ui.set_server_address(protocol::session_address_label(&url).into());
             }
             ui.set_talk_status(talk::status().into());
         },

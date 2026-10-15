@@ -44,6 +44,17 @@ use tokio_util::sync::CancellationToken;
 /// 200–400 ms range. At 20 ms frames that is 15 zero frames after speech.
 pub const STOP_SILENCE: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// Speech onset that counts as 打断.
+///
+/// Passed to Flowcat `MockVad` as `VadParams::start_secs`. One 20 ms frame is
+/// not a person opening their mouth. On this board the 喇叭 and the 麦克风
+/// share a cavity, so the residual the AEC leaves behind still spikes above
+/// the volume gate — but only on isolated frames, never two in a row. A
+/// person speaking holds the level across consecutive frames. Measured on the
+/// 1.85B, that residual never held for more than one frame; three frames is
+/// margin over it and still lands 打断 far earlier than 停说 (300 ms).
+pub const ONSET_SPEECH: std::time::Duration = std::time::Duration::from_millis(60);
+
 /// Stream of 应答 text chunks from the completion double.
 /// `Err` is a cloud failure. The session stays up and reports that error.
 pub type CompletionStream = Pin<Box<dyn Stream<Item = Result<String, String>> + Send>>;
@@ -384,7 +395,7 @@ fn build_pipeline(
     turns: Arc<TurnSlot>,
 ) -> Pipeline {
     let mut vad_params = VadParams::default();
-    vad_params.start_secs = protocol::FRAME_MS as f32 / 1_000.0;
+    vad_params.start_secs = ONSET_SPEECH.as_secs_f32();
     vad_params.stop_secs = STOP_SILENCE.as_secs_f32();
     // Amplitude 8000 is speech; a window of zeros is silence.
     vad_params.min_volume = 0.5;
