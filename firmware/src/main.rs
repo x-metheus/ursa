@@ -16,7 +16,6 @@ fn main() {
     let ui = AppWindow::new().expect("界面");
     let weak = ui.as_weak();
     let weak_volume = weak.clone();
-    ui.on_wifi_opened(move || provision::request_open());
     ui.on_volume_tapped(move || {
         let Some(ui) = weak_volume.upgrade() else {
             return;
