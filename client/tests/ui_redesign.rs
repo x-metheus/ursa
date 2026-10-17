@@ -274,7 +274,21 @@ fn settings_cards_sit_inside_the_safe_circle() {
 
     // 最后一张卡片收在 y = 296；再往下是空白，直到分页点。
     assert!(!frame.differs(180, 297, background, 1));
-    assert!(!frame.differs(180, 250, background, 30));
+
+    // 整个设置页的内容都落在圆屏的内切圆里，不会被圆形边框裁掉。
+    for y in 0..360u32 {
+        for x in 0..360u32 {
+            if !frame.differs(x, y, background, 2) {
+                continue;
+            }
+            let dx = x as f32 - 180.0;
+            let dy = y as f32 - 180.0;
+            assert!(
+                (dx * dx + dy * dy).sqrt() <= 178.0,
+                "设置页内容越出圆屏：({x}, {y})"
+            );
+        }
+    }
 }
 
 #[test]
@@ -285,7 +299,7 @@ fn battery_indicator_follows_the_bindings() {
     settle();
 
     let idle = snapshot(&ui);
-    let battery_drawn = (250..320).any(|x| (22..56).any(|y| idle.differs(x, y, idle.pixel(2, 2), 30)));
+    let battery_drawn = (230..300).any(|x| (28..60).any(|y| idle.differs(x, y, idle.pixel(2, 2), 30)));
     assert!(battery_drawn, "电池状态应画在设置页顶部");
 
     ui.set_battery_charging(true);
@@ -294,7 +308,7 @@ fn battery_indicator_follows_the_bindings() {
     // 充电时填充变成绿色；未充电时是灰色。
     let mut green_pixels = 0;
     for x in 180..320 {
-        for y in 22..56 {
+        for y in 28..60 {
             let [r, g, b, _] = charging.pixel(x, y);
             if g > r.saturating_add(40) && g > b.saturating_add(40) {
                 green_pixels += 1;
@@ -302,8 +316,8 @@ fn battery_indicator_follows_the_bindings() {
         }
     }
     assert!(green_pixels > 0, "充电中应显示绿色电量填充");
-    let changed = (250..320).any(|x| {
-        (22..56).any(|y| {
+    let changed = (230..300).any(|x| {
+        (28..60).any(|y| {
             let before = idle.pixel(x, y);
             let after = charging.pixel(x, y);
             before != after
