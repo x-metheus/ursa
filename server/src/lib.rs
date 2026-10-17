@@ -46,14 +46,15 @@ pub const STOP_SILENCE: std::time::Duration = std::time::Duration::from_millis(3
 
 /// Speech onset that counts as 打断.
 ///
-/// Passed to Flowcat `MockVad` as `VadParams::start_secs`. One 20 ms frame is
-/// not a person opening their mouth. On this board the 喇叭 and the 麦克风
-/// share a cavity, so the residual the AEC leaves behind still spikes above
-/// the volume gate — but only on isolated frames, never two in a row. A
-/// person speaking holds the level across consecutive frames. Measured on the
-/// 1.85B, that residual never held for more than one frame; three frames is
-/// margin over it and still lands 打断 far earlier than 停说 (300 ms).
-pub const ONSET_SPEECH: std::time::Duration = std::time::Duration::from_millis(60);
+/// Passed to Flowcat `MockVad` as `VadParams::start_secs`. On this board the
+/// 喇叭 and the 麦克风 share a cavity, so the residual the AEC leaves behind
+/// still crosses the volume gate. Measured on the flashed 1.85B with the
+/// uplink PCM that the server actually receives, the longest residual run was
+/// 2 frames of 32 ms (64 ms). Near-end speech holds the gate for 520 ms or
+/// more. 280 ms (14 frames of 20 ms) sits between them and still lands before
+/// 停说 (300 ms). 60 ms was inside the residual and cleared playback after
+/// about half a second of every 应答.
+pub const ONSET_SPEECH: std::time::Duration = std::time::Duration::from_millis(280);
 
 /// Stream of 应答 text chunks from the completion double.
 /// `Err` is a cloud failure. The session stays up and reports that error.

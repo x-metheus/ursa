@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, STOP_SILENCE, SessionDoubles};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
@@ -103,6 +103,10 @@ fn stop_frames() -> usize {
     (STOP_SILENCE.as_millis() as usize) / 20
 }
 
+fn onset_frames() -> usize {
+    (ONSET_SPEECH.as_millis() as usize) / 20
+}
+
 async fn connect(
     doubles: SessionDoubles,
 ) -> (
@@ -178,7 +182,7 @@ async fn silence_produces_no_playback() {
 #[tokio::test]
 async fn speech_then_stop_produces_playback() {
     let (bound, mut socket) = connect(answering()).await;
-    send_frames(&mut socket, 8_000, 3).await;
+    send_frames(&mut socket, 8_000, onset_frames()).await;
     send_frames(&mut socket, 0, stop_frames()).await;
     let frame = timeout(Duration::from_secs(3), next_binary(&mut socket))
         .await
@@ -195,7 +199,7 @@ async fn speech_then_stop_produces_playback() {
 #[tokio::test]
 async fn downlink_frames_are_20ms_pcm() {
     let (bound, mut socket) = connect(answering()).await;
-    send_frames(&mut socket, 8_000, 3).await;
+    send_frames(&mut socket, 8_000, onset_frames()).await;
     send_frames(&mut socket, 0, stop_frames()).await;
     let mut frames = Vec::new();
     frames.push(
@@ -223,7 +227,7 @@ async fn downlink_frames_are_20ms_pcm() {
 async fn playback_starts_at_the_first_sentence() {
     let release = Arc::new(Notify::new());
     let (bound, mut socket) = connect(withheld_second_sentence(Arc::clone(&release))).await;
-    send_frames(&mut socket, 8_000, 3).await;
+    send_frames(&mut socket, 8_000, onset_frames()).await;
     send_frames(&mut socket, 0, stop_frames()).await;
 
     let first = timeout(Duration::from_secs(3), next_binary(&mut socket))

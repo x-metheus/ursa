@@ -235,7 +235,11 @@ esp_err_t ursa_audio_start(int rate, int volume)
         ESP_LOGE(TAG, "microphone open failed");
         return ESP_FAIL;
     }
-    if (esp_codec_dev_set_in_gain(ursa_mic, 30.0f) != ESP_CODEC_DEV_OK) {
+    /* 20 dB 而不是厂商示例的 30 dB：喇叭和麦克风同腔体，30 dB 时回声把
+       麦克风推到削顶（峰值 30506/32768），削顶是非线性失真，板级 AEC 的
+       线性模型消不掉，残余回声反而越过服务端门限、把应答打断。消完回声
+       之后由 `ursa_afe` 的 `afe_linear_gain` 把人声电平补回来。 */
+    if (esp_codec_dev_set_in_gain(ursa_mic, 20.0f) != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "microphone gain failed");
         return ESP_FAIL;
     }

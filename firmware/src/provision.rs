@@ -13,10 +13,9 @@ use esp_idf_svc::wifi::{
 };
 use heapless::String as HeapString;
 use ursa_provision::{
-    connect_page, connect_response, dns_reply, hotspot_state, link_phase, name_line,
-    portal_caption, portal_line, reads_signal, redirect_location, server_address, signal_line,
-    starts_hotspot, station_state, status_json, usable_station_address, DEFAULT_PORT, Hotspot,
-    LinkPhase,
+    connect_page, dns_reply, hotspot_state, link_phase, name_line, portal_line, reads_signal,
+    redirect_location, server_address, signal_line, starts_hotspot, station_state, status_json,
+    usable_station_address, DEFAULT_PORT, Hotspot, LinkPhase,
 };
 
 struct WifiState {
