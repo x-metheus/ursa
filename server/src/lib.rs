@@ -386,6 +386,7 @@ fn pipeline_params() -> PipelineTaskParams {
     }
 }
 
+/// Build one connection's pipeline.
 fn build_pipeline(
     doubles: SessionDoubles,
     memory: Arc<memory::MemoryStore>,
@@ -513,19 +514,16 @@ async fn session(
     let interrupt_notify = Arc::new(Notify::new());
     let suppress = Arc::new(AtomicBool::new(false));
     let turns = Arc::new(TurnSlot::new());
-    let task = PipelineTask::new(
-        build_pipeline(
-            doubles,
-            Arc::clone(&memory),
-            down_tx.clone(),
-            Arc::clone(&interrupt),
-            Arc::clone(&interrupt_notify),
-            Arc::clone(&suppress),
-            turns,
-        ),
-        pipeline_params(),
-        vec![],
+    let pipeline = build_pipeline(
+        doubles,
+        Arc::clone(&memory),
+        down_tx.clone(),
+        Arc::clone(&interrupt),
+        Arc::clone(&interrupt_notify),
+        Arc::clone(&suppress),
+        turns,
     );
+    let task = PipelineTask::new(pipeline, pipeline_params(), vec![]);
     let queue = task.queue_sender();
     let pipe_cancel = task.cancel_token();
     let pipe = tokio::spawn(async move {
@@ -535,12 +533,14 @@ async fn session(
     });
 
     // The frame-path Interruption sits behind the in-flight completion. Vad's
-    // notify fires at speech onset, so clear goes out before 停说.
+    // notify fires at speech onset, so clear goes out before 停说. An uplink
+    // `interrupt` text frame notifies the same reactor.
     let clear_tx = down_tx;
     let suppress_now = Arc::clone(&suppress);
+    let clear_signal = Arc::clone(&interrupt_notify);
     let reactor = tokio::spawn(async move {
         loop {
-            interrupt_notify.notified().await;
+            clear_signal.notified().await;
             suppress_now.store(true, Ordering::SeqCst);
             if clear_tx.send(processors::DownlinkMessage::Clear).is_err() {
                 break;
@@ -582,6 +582,36 @@ async fn session(
                     Some(Ok(Message::Ping(payload))) => {
                         if write.send(Message::Pong(payload)).await.is_err() {
                             break;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        let trimmed = text.trim();
+                        if trimmed == protocol::FINISH_TEXT || trimmed == r#"{"type":"finish"}"# {
+                            if queue
+                                .send(processors::utterance_wake(processors::UtteranceControl::Finish))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else if trimmed == protocol::INTERRUPT_TEXT
+                            || trimmed == r#"{"type":"interrupt"}"#
+                        {
+                            suppress.store(true, Ordering::SeqCst);
+                            interrupt.fetch_add(1, Ordering::SeqCst);
+                            interrupt_notify.notify_one();
+                            if queue
+                                .send(processors::utterance_wake(
+                                    processors::UtteranceControl::Interrupt,
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if queue.send(Frame::Interruption).is_err() {
+                                break;
+                            }
+                        } else {
+                            tracing::debug!(%text, "忽略上行文本");
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,

@@ -15,6 +15,15 @@ fn main() {
 
     let ui = AppWindow::new().expect("界面");
     let weak = ui.as_weak();
+    set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
+    let weak_intercom = weak.clone();
+    ui.on_intercom_mode_tapped(move || {
+        let Some(ui) = weak_intercom.upgrade() else {
+            return;
+        };
+        let mode = protocol::toggle_intercom_mode();
+        set_setting_detail(&ui, "对讲模式", mode.as_str());
+    });
     let weak_volume = weak.clone();
     ui.on_volume_tapped(move || {
         let Some(ui) = weak_volume.upgrade() else {
@@ -36,6 +45,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
             if let Some(detail) = volume::take_volume_detail() {
                 set_setting_detail(&ui, "喇叭音量", &detail);
             }
@@ -69,7 +79,7 @@ fn set_setting_detail(ui: &AppWindow, title: &str, detail: &str) {
     let mut items: Vec<SettingItem> = ui.get_settings().iter().collect();
     let mut changed = false;
     for item in &mut items {
-        if item.title.as_str() == title {
+        if item.title.as_str() == title && item.detail.as_str() != detail {
             item.detail = detail.into();
             changed = true;
         }

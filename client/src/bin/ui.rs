@@ -1,4 +1,4 @@
-//! Desktop preview of the 客户端界面. Actions are not wired yet.
+//! Desktop preview of the 客户端界面. Only the 对讲模式 row is wired.
 
 slint::include_modules!();
 
@@ -16,6 +16,17 @@ fn main() {
     let ui = AppWindow::new().unwrap_or_else(|err| {
         eprintln!("{err}");
         std::process::exit(1);
+    });
+    set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
+    ui.on_intercom_mode_tapped({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let mode = protocol::toggle_intercom_mode();
+            set_setting_detail(&ui, "对讲模式", mode.as_str());
+        }
     });
     if let Ok(page) = std::env::var("URSA_UI_PAGE")
         && let Ok(page) = page.parse()
@@ -55,5 +66,21 @@ fn main() {
     if let Err(err) = ui.run() {
         eprintln!("{err}");
         std::process::exit(1);
+    }
+}
+
+fn set_setting_detail(ui: &AppWindow, title: &str, detail: &str) {
+    use slint::Model;
+
+    let mut items: Vec<SettingItem> = ui.get_settings().iter().collect();
+    let mut changed = false;
+    for item in &mut items {
+        if item.title.as_str() == title && item.detail.as_str() != detail {
+            item.detail = detail.into();
+            changed = true;
+        }
+    }
+    if changed {
+        ui.set_settings(slint::ModelRc::new(slint::VecModel::from(items)));
     }
 }

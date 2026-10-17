@@ -9,12 +9,13 @@
 //! During playback, Flowcat's `Interruption` (and the shared suppress flag set
 //! at the same barge-in) stops further 合成 from reaching the socket.
 
+use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use flowcat_core::Result;
-use flowcat_core::processor::frame::{AudioFrame, Frame};
+use flowcat_core::processor::frame::{AudioFrame, CustomFrame, Frame, FrameClass};
 use flowcat_core::processor::{Envelope, FrameProcessor, Link};
 use tokio::sync::mpsc;
 
@@ -33,8 +34,66 @@ pub(crate) enum DownlinkMessage {
     AudioEnded(Option<crate::PendingPlayback>),
 }
 
+/// A 对讲模式 button event from the socket task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UtteranceControl {
+    Finish,
+    Interrupt,
+}
+
+/// Shorter than 200 ms of audio, and no sample above the speech level: the
+/// button was tapped, not held. `Finish` drops it without running 听写.
+const MIN_UTTERANCE_SAMPLES: usize = 10 * protocol::SAMPLES_PER_FRAME;
+
+/// Absolute sample value above which a frame counts as speech. Matches the
+/// socket task's "收到语音" check.
+const SPEECH_LEVEL: u16 = 800;
+
+/// True when `pcm` is too short and too quiet to be an utterance.
+fn is_negligible(pcm: &[i16]) -> bool {
+    pcm.len() < MIN_UTTERANCE_SAMPLES
+        && !pcm
+            .iter()
+            .any(|sample| sample.unsigned_abs() > SPEECH_LEVEL)
+}
+
+/// Ordered wake for the control channel.
+///
+/// The socket task queues this frame right after sending an [`UtteranceControl`]
+/// into its channel. Frames and controls travel on different channels, so
+/// draining the controls per audio frame could `Finish` an utterance before all
+/// of its PCM arrived. This frame is queued behind that PCM; when the gate sees
+/// it, every earlier uplink frame has already been collected.
+#[derive(Debug)]
+pub(crate) struct UtteranceWake(pub(crate) UtteranceControl);
+
+impl UtteranceWake {
+    const NAME: &'static str = "utterance-wake";
+}
+
+impl CustomFrame for UtteranceWake {
+    fn frame_class(&self) -> FrameClass {
+        FrameClass::System
+    }
+
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub(crate) fn utterance_wake(control: UtteranceControl) -> Frame {
+    Frame::Custom(Arc::new(UtteranceWake(control)))
+}
+
 struct UtteranceGate {
     speaking: bool,
+    /// A button is held: PCM is collected until `Finish`, and a VAD pause
+    /// during the hold does not end the utterance.
+    button_mode: bool,
     pcm: Vec<i16>,
 }
 
@@ -42,6 +101,7 @@ impl UtteranceGate {
     fn new() -> Self {
         Self {
             speaking: false,
+            button_mode: false,
             pcm: Vec::new(),
         }
     }
@@ -55,6 +115,19 @@ impl UtteranceGate {
             ))))
             .await;
         }
+    }
+
+    /// The button was released. Hand the collected PCM to 听写 at once: no
+    /// 300 ms 静音门限, and the 停说 frame makes SttProcessor flush its tail.
+    async fn finish(&mut self, link: &Link) {
+        self.button_mode = false;
+        self.speaking = false;
+        if is_negligible(&self.pcm) {
+            self.pcm.clear();
+            return;
+        }
+        self.release(link).await;
+        link.push_down(Frame::UserStoppedSpeaking).await;
     }
 }
 
@@ -71,15 +144,35 @@ impl FrameProcessor for UtteranceGate {
                 true
             }
             Frame::InputAudio(audio) => {
-                if self.speaking {
+                if self.button_mode || self.speaking {
                     self.pcm.extend_from_slice(&audio.pcm);
                 }
                 false
             }
             Frame::UserStoppedSpeaking => {
-                self.speaking = false;
-                self.release(link).await;
-                true
+                if self.button_mode {
+                    // A pause during a button hold is not 停说; only `Finish` is.
+                    false
+                } else {
+                    self.speaking = false;
+                    self.release(link).await;
+                    true
+                }
+            }
+            Frame::Custom(custom) if custom.name() == UtteranceWake::NAME => {
+                if let Some(wake) = custom.as_any().downcast_ref::<UtteranceWake>() {
+                    match wake.0 {
+                        UtteranceControl::Interrupt => {
+                            self.button_mode = true;
+                            self.speaking = true;
+                            self.pcm.clear();
+                        }
+                        UtteranceControl::Finish => {
+                            self.finish(link).await;
+                        }
+                    }
+                }
+                false
             }
             _ => true,
         };
@@ -120,6 +213,7 @@ struct Downlink {
     suppress: Arc<AtomicBool>,
     turns: Arc<TurnSlot>,
     memory: Arc<MemoryStore>,
+    interrupted: bool,
 }
 
 impl Downlink {
@@ -135,6 +229,7 @@ impl Downlink {
             suppress,
             turns,
             memory,
+            interrupted: false,
         }
     }
 
@@ -178,7 +273,7 @@ impl Downlink {
             return;
         }
         self.pending.resize(protocol::SAMPLES_PER_FRAME, 0);
-        let frame: Vec<i16> = self.pending.drain(..).collect();
+        let frame = std::mem::take(&mut self.pending);
         self.send(&frame);
     }
 
@@ -195,6 +290,7 @@ impl FrameProcessor for Downlink {
 
     async fn on_interruption(&mut self) -> Result<()> {
         tracing::info!("打断");
+        self.interrupted = true;
         self.suppress.store(true, Ordering::SeqCst);
         self.pending.clear();
         if let Some(turn) = self.turns.cancel() {
@@ -206,9 +302,14 @@ impl FrameProcessor for Downlink {
 
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
         match &env.frame {
+            Frame::UserStoppedSpeaking => {
+                self.interrupted = false;
+            }
             Frame::LlmResponseStart => {
                 self.pending.clear();
-                self.suppress.store(false, Ordering::SeqCst);
+                if !self.interrupted {
+                    self.suppress.store(false, Ordering::SeqCst);
+                }
             }
             Frame::OutputAudio(audio) => {
                 if self.suppress.load(Ordering::SeqCst) {

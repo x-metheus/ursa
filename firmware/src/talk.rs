@@ -22,7 +22,13 @@ const UPLINK_CAP: usize = 25;
 static LINK: AtomicBool = AtomicBool::new(false);
 static CLEAR_EPOCH: AtomicU32 = AtomicU32::new(0);
 static PLAYBACK: Mutex<protocol::PlaybackQueue> = Mutex::new(protocol::PlaybackQueue::new());
-static UPLINK: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+
+enum UplinkItem {
+    Binary(Vec<u8>),
+    Text(String),
+}
+
+static UPLINK: Mutex<VecDeque<UplinkItem>> = Mutex::new(VecDeque::new());
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static WAITING: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -37,15 +43,22 @@ unsafe extern "C" {
     fn ursa_afe_feed(samples: *const i16) -> i32;
     fn ursa_afe_fetch(out: *mut i16, out_samples: i32) -> i32;
     fn ursa_afe_speaking() -> i32;
+    fn ursa_button_init() -> i32;
+    fn ursa_button_pressed() -> i32;
 }
 
 pub fn start() {
     *STATUS.lock().expect("status") = "未接上".to_string();
     // 编解码器走 I2C。先在界面循环之前打开，避免和触摸抢总线。
     let volume = ursa_loopback::DEFAULT_VOLUME;
+    let btn_inited = unsafe { ursa_button_init() };
+    if btn_inited != 0 {
+        log::error!("BOOT 按键初始化失败 {btn_inited}");
+    } else {
+        log::info!("BOOT 按键已就绪");
+    }
     let started = unsafe { ursa_audio_start(protocol::SAMPLE_RATE_HZ as i32, volume) };
     if started != 0 {
-        log::error!("麦克风或喇叭没有打开 {started}");
     } else {
         crate::volume::note_ready(volume);
         log::info!("麦克风已打开");
@@ -110,8 +123,47 @@ fn audio() {
     let mut phase = protocol::TalkPhase::new();
     let mut shown = "未接上";
     let mut level_at = Instant::now();
+    let mut button_pressed = false;
+    let mut button_hold_frames = 0usize;
+    let mut button_debounce = 0u8;
+    let mut last_raw_pressed = false;
 
     loop {
+        let raw_pressed = unsafe { ursa_button_pressed() } != 0;
+        if raw_pressed == last_raw_pressed {
+            if button_debounce < 2 {
+                button_debounce += 1;
+            }
+        } else {
+            button_debounce = 0;
+            last_raw_pressed = raw_pressed;
+        }
+
+        let is_button_mode = protocol::intercom_mode() == protocol::IntercomMode::Button;
+
+        if button_debounce >= 2 {
+            if raw_pressed && !button_pressed {
+                button_pressed = true;
+                button_hold_frames = 0;
+                if is_button_mode && LINK.load(Ordering::SeqCst) {
+                    PLAYBACK.lock().expect("playback").clear();
+                    CLEAR_EPOCH.fetch_add(1, Ordering::SeqCst);
+                    push_uplink_text(protocol::interrupt_text().to_string());
+                    log::info!("BOOT 按键按下：即时打断");
+                }
+            } else if !raw_pressed && button_pressed {
+                button_pressed = false;
+                if is_button_mode && LINK.load(Ordering::SeqCst) {
+                    if button_hold_frames >= 10 {
+                        push_uplink_text(protocol::finish_text().to_string());
+                        log::info!("BOOT 按键松开：发送完成信令 ({} 帧)", button_hold_frames);
+                    } else {
+                        log::info!("BOOT 按键短按：{} 帧（<200ms），丢弃", button_hold_frames);
+                    }
+                }
+            }
+        }
+
         let read =
             unsafe { ursa_audio_read(captured_bytes.as_mut_ptr(), captured_bytes.len() as i32) };
         if read != 0 {
@@ -149,7 +201,14 @@ fn audio() {
         while uplink.len() >= frame_samples {
             let frame: Vec<i16> = uplink.drain(..frame_samples).collect();
             if LINK.load(Ordering::SeqCst) {
-                push_uplink(protocol::encode_pcm(&frame));
+                if is_button_mode {
+                    if button_pressed {
+                        button_hold_frames += 1;
+                        push_uplink_binary(protocol::encode_pcm(&frame));
+                    }
+                } else {
+                    push_uplink_binary(protocol::encode_pcm(&frame));
+                }
             }
         }
         if uplink.len() > frame_samples * 4 {
@@ -168,15 +227,32 @@ fn audio() {
             level_at = Instant::now();
         }
 
-        // VAD 判的是消掉回声之后还有没有语音：这才是人开口。
-        let speaking = unsafe { ursa_afe_speaking() } != 0;
-        let linked = LINK.load(Ordering::SeqCst);
-        phase.set_link(linked);
-        if linked {
-            phase.note_user_speaking(speaking);
-            phase.note_playing(primed);
+        if primed {
+            button_hold_frames = 0;
         }
-        let label = phase.label();
+
+        let linked = LINK.load(Ordering::SeqCst);
+        let label = if is_button_mode {
+            if !linked {
+                "未接上"
+            } else if button_pressed {
+                "在听"
+            } else if primed {
+                "在说"
+            } else if button_hold_frames >= 10 {
+                "在想"
+            } else {
+                "就绪"
+            }
+        } else {
+            phase.set_link(linked);
+            if linked {
+                let speaking = unsafe { ursa_afe_speaking() } != 0;
+                phase.note_user_speaking(speaking);
+                phase.note_playing(primed);
+            }
+            phase.label()
+        };
         if label != shown {
             log::info!("{label}");
             shown = label;
@@ -210,12 +286,20 @@ fn peak(samples: &[i16]) -> u16 {
         .unwrap_or(0)
 }
 
-fn push_uplink(frame: Vec<u8>) {
+fn push_uplink_binary(frame: Vec<u8>) {
     let mut queue = UPLINK.lock().expect("uplink");
     if queue.len() >= UPLINK_CAP {
         queue.pop_front();
     }
-    queue.push_back(frame);
+    queue.push_back(UplinkItem::Binary(frame));
+}
+
+fn push_uplink_text(text: String) {
+    let mut queue = UPLINK.lock().expect("uplink");
+    if queue.len() >= UPLINK_CAP {
+        queue.pop_front();
+    }
+    queue.push_back(UplinkItem::Text(text));
 }
 
 fn link() {
@@ -348,12 +432,16 @@ fn handle_event(
 }
 
 fn drain_uplink(client: &mut EspWebSocketClient<'static>) {
-    let frames: Vec<Vec<u8>> = {
+    let items: Vec<UplinkItem> = {
         let mut queue = UPLINK.lock().expect("uplink");
         queue.drain(..).collect()
     };
-    for frame in frames {
-        if client.send(FrameType::Binary(false), &frame).is_err() {
+    for item in items {
+        let res = match item {
+            UplinkItem::Binary(frame) => client.send(FrameType::Binary(false), &frame),
+            UplinkItem::Text(text) => client.send(FrameType::Text(false), text.as_bytes()),
+        };
+        if res.is_err() {
             log::error!("上行发送失败");
             LINK.store(false, Ordering::SeqCst);
             break;

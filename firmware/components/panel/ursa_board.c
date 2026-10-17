@@ -304,3 +304,20 @@ esp_err_t ursa_audio_write(const int16_t *mono, int samples)
     int wrote = esp_codec_dev_write(ursa_speaker, playback, (int) len);
     return wrote == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
+
+esp_err_t ursa_button_init(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << GPIO_NUM_0),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    return gpio_config(&io_conf);
+}
+
+int ursa_button_pressed(void)
+{
+    return gpio_get_level(GPIO_NUM_0) == 0 ? 1 : 0;
+}

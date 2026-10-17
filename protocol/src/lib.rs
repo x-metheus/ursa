@@ -4,6 +4,7 @@
 //! A text frame [`clear_text`] tells the client to drop audio not yet played.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Capture and playback rate on the socket.
 pub const SAMPLE_RATE_HZ: u32 = 16_000;
@@ -23,6 +24,88 @@ pub const CLEAR_TEXT: &str = r#"{"type":"clear"}"#;
 /// The clear-playback text frame.
 pub fn clear_text() -> &'static str {
     CLEAR_TEXT
+}
+
+/// Uplink text frame: the client has finished sending this 对讲 utterance.
+///
+/// The 服务端 hands the collected PCM to 听写 without waiting for the 300 ms
+/// 静音门限.
+pub const FINISH_TEXT: &str = r#"{"type":"finish"}"#;
+
+/// The finish text frame.
+pub fn finish_text() -> &'static str {
+    FINISH_TEXT
+}
+
+/// Uplink text frame: the client is dropping the current 应答.
+pub const INTERRUPT_TEXT: &str = r#"{"type":"interrupt"}"#;
+
+/// The interrupt text frame.
+pub fn interrupt_text() -> &'static str {
+    INTERRUPT_TEXT
+}
+
+/// 对讲模式: 按键 (按住 BOOT 键上行) or 实时 (continuous 上行).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum IntercomMode {
+    /// 按键: 按住 BOOT 键时上行, 松手发送 finish.
+    #[default]
+    Button = 0,
+    /// 实时: 持续上行, 靠 停说/打断 结束.
+    Realtime = 1,
+}
+
+impl IntercomMode {
+    /// 界面行上的 detail 文本.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Button => "按键",
+            Self::Realtime => "实时",
+        }
+    }
+
+    /// 点击设置行后在两种模式之间循环.
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Button => Self::Realtime,
+            Self::Realtime => Self::Button,
+        }
+    }
+
+    /// 从界面 detail 文本解析, 未知值为 None.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(text: &str) -> Option<Self> {
+        match text {
+            "按键" => Some(Self::Button),
+            "实时" => Some(Self::Realtime),
+            _ => None,
+        }
+    }
+}
+
+/// 进程内的对讲模式. 界面线程写, 采集与连接线程读.
+static INTERCOM_MODE: AtomicU8 = AtomicU8::new(IntercomMode::Button as u8);
+
+/// 当前对讲模式, 默认 按键.
+pub fn intercom_mode() -> IntercomMode {
+    if INTERCOM_MODE.load(Ordering::Relaxed) == IntercomMode::Realtime as u8 {
+        IntercomMode::Realtime
+    } else {
+        IntercomMode::Button
+    }
+}
+
+/// 设置对讲模式. 供固件按键逻辑与外部平台使用.
+pub fn set_intercom_mode(mode: IntercomMode) {
+    INTERCOM_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+/// 设置里的「对讲模式」被点一下: 在 按键 与 实时 之间循环, 返回新模式.
+pub fn toggle_intercom_mode() -> IntercomMode {
+    let mode = intercom_mode().toggle();
+    set_intercom_mode(mode);
+    mode
 }
 
 /// Little-endian PCM bytes for one or more samples.
@@ -323,5 +406,47 @@ mod tests {
         assert_eq!(talk.label(), "未接上");
         talk.note_user_speaking(true);
         assert_eq!(talk.label(), "未接上");
+    }
+
+    #[test]
+    fn finish_text_is_the_uplink_utterance_end_marker() {
+        assert_eq!(FINISH_TEXT, r#"{"type":"finish"}"#);
+        assert_eq!(finish_text(), FINISH_TEXT);
+    }
+
+    #[test]
+    fn interrupt_text_is_the_uplink_interrupt_marker() {
+        assert_eq!(INTERRUPT_TEXT, r#"{"type":"interrupt"}"#);
+        assert_eq!(interrupt_text(), INTERRUPT_TEXT);
+    }
+
+    #[test]
+    fn intercom_mode_defaults_to_button() {
+        assert_eq!(IntercomMode::default(), IntercomMode::Button);
+        assert_eq!(IntercomMode::Button.as_str(), "按键");
+        assert_eq!(IntercomMode::Realtime.as_str(), "实时");
+    }
+
+    #[test]
+    fn intercom_mode_toggles_between_button_and_realtime() {
+        assert_eq!(IntercomMode::Button.toggle(), IntercomMode::Realtime);
+        assert_eq!(IntercomMode::Realtime.toggle(), IntercomMode::Button);
+    }
+
+    #[test]
+    fn intercom_mode_round_trips_through_detail_text() {
+        assert_eq!(IntercomMode::from_str("按键"), Some(IntercomMode::Button));
+        assert_eq!(IntercomMode::from_str("实时"), Some(IntercomMode::Realtime));
+        assert_eq!(IntercomMode::from_str("未接上"), None);
+    }
+
+    #[test]
+    fn shared_intercom_mode_cycles_and_reads_back() {
+        set_intercom_mode(IntercomMode::Button);
+        assert_eq!(intercom_mode(), IntercomMode::Button);
+        assert_eq!(toggle_intercom_mode(), IntercomMode::Realtime);
+        assert_eq!(intercom_mode(), IntercomMode::Realtime);
+        assert_eq!(toggle_intercom_mode(), IntercomMode::Button);
+        assert_eq!(intercom_mode(), IntercomMode::Button);
     }
 }
