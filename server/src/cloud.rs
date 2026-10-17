@@ -139,22 +139,12 @@ fn synthesize(
 }
 
 fn embed(endpoint: Endpoint) -> Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync> {
-    let model = OpenAIConfig::new(endpoint.api_key)
-        .with_base_url(endpoint.base_url)
-        .client()
-        .embedding(endpoint.model, None);
+    let http = reqwest::Client::new();
     Arc::new(move |text| {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        match wait(model.embed_text(text)) {
-            Ok(embedding) => Ok(embedding
-                .vec
-                .into_iter()
-                .map(|value| value as f32)
-                .collect()),
-            Err(err) => Err(format!("embedding failed: {err}")),
-        }
+        wait(embed_http(&http, &endpoint, text))
     })
 }
 
@@ -392,6 +382,51 @@ async fn synthesize_http(
         .map_err(|err| format!("合成 response: {err}"))?;
     let (rate, pcm) = decode_wav(&bytes)?;
     Ok(resample(&pcm, rate, protocol::SAMPLE_RATE_HZ))
+}
+
+async fn embed_http(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    text: &str,
+) -> Result<Vec<f32>, String> {
+    let url = format!("{}/embeddings", endpoint.base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "model": endpoint.model,
+        "input": text,
+    });
+    let mut req = http.post(&url).json(&payload);
+    if !endpoint.api_key.trim().is_empty() {
+        req = req.bearer_auth(&endpoint.api_key);
+    }
+    let response = req
+        .send()
+        .await
+        .map_err(|err| format!("embedding request failed: {err}"))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|err| format!("embedding response: {err}"))?;
+    if !status.is_success() {
+        return Err(format!("embedding refused ({status}): {body}"));
+    }
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|err| format!("embedding response was not JSON: {err}: {body}"))?;
+    let vector = value
+        .get("data")
+        .and_then(|data| data.as_array())
+        .and_then(|list| list.first())
+        .and_then(|item| item.get("embedding"))
+        .and_then(|emb| emb.as_array())
+        .ok_or_else(|| format!("embedding response missing data[0].embedding: {body}"))?;
+    vector
+        .iter()
+        .map(|v| {
+            v.as_f64()
+                .map(|f| f as f32)
+                .ok_or_else(|| format!("embedding component not a number in: {body}"))
+        })
+        .collect()
 }
 
 fn wait<T>(future: impl Future<Output = T>) -> T {
