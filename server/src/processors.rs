@@ -302,14 +302,9 @@ impl FrameProcessor for Downlink {
 
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
         match &env.frame {
-            Frame::UserStoppedSpeaking => {
-                self.interrupted = false;
-            }
             Frame::LlmResponseStart => {
                 self.pending.clear();
-                if !self.interrupted {
-                    self.suppress.store(false, Ordering::SeqCst);
-                }
+                self.suppress.store(false, Ordering::SeqCst);
             }
             Frame::OutputAudio(audio) => {
                 if self.suppress.load(Ordering::SeqCst) {

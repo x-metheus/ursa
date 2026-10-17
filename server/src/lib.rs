@@ -587,6 +587,7 @@ async fn session(
                     Some(Ok(Message::Text(text))) => {
                         let trimmed = text.trim();
                         if trimmed == protocol::FINISH_TEXT || trimmed == r#"{"type":"finish"}"# {
+                            suppress.store(false, Ordering::SeqCst);
                             if queue
                                 .send(processors::utterance_wake(processors::UtteranceControl::Finish))
                                 .is_err()
