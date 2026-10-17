@@ -39,16 +39,33 @@ esp_err_t ursa_afe_start(int sample_rate)
         return ESP_ERR_INVALID_ARG;
     }
     /* 这一版不用 WakeNet 和 NS 模型，也就不需要模型分区：
-       消回声、双麦和 WebRTC 的 VAD 都是代码里的算法。 */
-    afe_config_t *config = afe_config_init(URSA_AFE_FORMAT, NULL, AFE_TYPE_SR, AFE_MODE_LOW_COST);
+       消回声、双麦和 WebRTC 的 VAD 都是代码里的算法。
+
+       全双工（FD）而不是 SR：SR 是按「说完再听」设计的，它的 AEC 只做
+       线性那一段；FD 带非线性抑制，喇叭和麦克风同腔体、回声比人声还响
+       的时候才消得掉。实测同一块板子上 ERLE 从 19.9 dB 抬到 36.9 dB。
+
+       `afe_linear_gain` 是消完回声之后的数字增益，跟模拟麦增益一起看：
+       模拟增益太高时麦克风会削顶（gain 30 时峰值 30506/32768，比线性
+       预期低 6.7 dB），削顶是非线性失真，AEC 的线性模型消不掉它，残余
+       反而越过服务端门限。所以把模拟增益压到 20 dB 避开削顶，再用这个
+       数字增益把人声电平补回来，服务端的门限才看得见人开口。 */
+    afe_config_t *config = afe_config_init(URSA_AFE_FORMAT, NULL, AFE_TYPE_FD, AFE_MODE_LOW_COST);
     if (config == NULL) {
         ESP_LOGE(TAG, "AFE 配置没建起来");
         return ESP_FAIL;
     }
     config->aec_init = true;
-    config->aec_mode = AEC_MODE_SR_LOW_COST;
+    config->aec_mode = AEC_MODE_FD_LOW_COST;
+    config->aec_filter_length = 4;
+    config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    config->afe_linear_gain = 3.16f;
     config->wakenet_init = false;
     config->vad_init = true;
+    /* VAD 的噪声保持默认 1000 ms：一旦判成有声就压住不放，播放期间残余
+       回声的连续段会被它拉长到几百毫秒（实测 11 帧 / 704 ms）。小智那份
+       板级配置用 100 ms，这里跟它对齐，让 VAD 掉下来得快。 */
+    config->vad_min_noise_ms = 100;
     config->ns_init = false;
     config->agc_init = false;
     config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
