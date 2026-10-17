@@ -172,7 +172,7 @@ async fn speech_during_playback_clears_before_stop_and_answers_after_the_next_st
     let release = Arc::new(Notify::new());
     let (bound, mut socket) = connect(interruptible(Arc::clone(&release))).await;
 
-    send_frames(&mut socket, 8_000, 3).await;
+    send_frames(&mut socket, 8_000, onset_frames()).await;
     send_frames(&mut socket, 0, stop_frames()).await;
 
     let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
@@ -230,7 +230,7 @@ async fn finished_text_interrupted_during_playback_is_not_remembered() {
     let release = Arc::new((StdMutex::new(false), Condvar::new()));
     let (bound, mut socket) = connect(finished_text(Arc::clone(&release))).await;
 
-    send_frames(&mut socket, 8_000, 3).await;
+    send_frames(&mut socket, 8_000, onset_frames()).await;
     send_frames(&mut socket, 0, stop_frames()).await;
 
     let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
@@ -328,7 +328,7 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
         .unwrap();
     let mut socket = open_session(&bound).await;
 
-    send_frames(&mut socket, FIRST_SAMPLE, 3).await;
+    send_frames(&mut socket, FIRST_SAMPLE, onset_frames()).await;
     send_frames(&mut socket, 0, stop_frames()).await;
 
     let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
@@ -371,7 +371,7 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
 
     let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let mut later = open_session(&bound).await;
-    send_frames(&mut later, LATER_SAMPLE, 3).await;
+    send_frames(&mut later, LATER_SAMPLE, onset_frames()).await;
     send_frames(&mut later, 0, stop_frames()).await;
 
     let onward = timeout(Duration::from_secs(3), next_message(&mut later))
@@ -506,7 +506,7 @@ async fn audio_already_sent_is_still_interruptible_and_absent_after_restart() {
         .unwrap();
     let mut socket = open_session(&bound).await;
 
-    send_frames(&mut socket, FIRST_SAMPLE, 3).await;
+    send_frames(&mut socket, FIRST_SAMPLE, onset_frames()).await;
     send_frames(&mut socket, 0, stop_frames()).await;
 
     let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
@@ -553,7 +553,7 @@ async fn audio_already_sent_is_still_interruptible_and_absent_after_restart() {
 
     let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let mut later = open_session(&bound).await;
-    send_frames(&mut later, LATER_SAMPLE, 3).await;
+    send_frames(&mut later, LATER_SAMPLE, onset_frames()).await;
     send_frames(&mut later, 0, stop_frames()).await;
 
     let onward = timeout(Duration::from_secs(3), next_message(&mut later))
@@ -615,7 +615,7 @@ async fn a_single_loud_frame_during_playback_is_not_speech() {
     let release = Arc::new(Notify::new());
     let (bound, mut socket) = connect(interruptible(Arc::clone(&release))).await;
 
-    send_frames(&mut socket, 8_000, 3).await;
+    send_frames(&mut socket, 8_000, onset_frames()).await;
     send_frames(&mut socket, 0, stop_frames()).await;
 
     let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
@@ -632,6 +632,37 @@ async fn a_single_loud_frame_during_playback_is_not_speech() {
     assert!(
         leaked.is_err(),
         "a single loud frame interrupted playback: {leaked:?}"
+    );
+
+    release.notify_one();
+    bound.shutdown().await;
+}
+
+/// 真机实测：烧录后的上行里，播放期间过门限的最长连续段是 2 个 AFE 帧
+/// （64 ms，见 ADR-0015）。按服务端 20 ms 的帧算，这最多是 4 帧。
+/// 这一段不能清空播放。
+#[tokio::test]
+async fn the_measured_residual_run_during_playback_is_not_speech() {
+    let release = Arc::new(Notify::new());
+    let (bound, mut socket) = connect(interruptible(Arc::clone(&release))).await;
+
+    send_frames(&mut socket, 8_000, onset_frames()).await;
+    send_frames(&mut socket, 0, stop_frames()).await;
+
+    let playing = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for playback")
+        .expect("session closed before playback");
+    assert_eq!(playing, Message::Binary(playing_pcm().into()));
+
+    // 64 ms 的残余：4 个 20 ms 帧，然后回到静音。
+    send_frames(&mut socket, 8_000, 4).await;
+    send_frames(&mut socket, 0, 2).await;
+
+    let leaked = timeout(Duration::from_millis(600), next_message(&mut socket)).await;
+    assert!(
+        leaked.is_err(),
+        "the measured 64 ms residual interrupted playback: {leaked:?}"
     );
 
     release.notify_one();

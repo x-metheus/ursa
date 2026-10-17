@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, STOP_SILENCE, SessionDoubles};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -196,6 +196,10 @@ fn stop_frames() -> usize {
     (STOP_SILENCE.as_millis() as usize) / 20
 }
 
+fn onset_frames() -> usize {
+    (ONSET_SPEECH.as_millis() as usize) / 20
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn open(addr: SocketAddr) -> Socket {
@@ -205,7 +209,7 @@ async fn open(addr: SocketAddr) -> Socket {
 }
 
 async fn say(socket: &mut Socket, sample: i16) {
-    for _ in 0..3 {
+    for _ in 0..onset_frames() {
         socket
             .send(Message::Binary(pcm_frame(sample).into()))
             .await

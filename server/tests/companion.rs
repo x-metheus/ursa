@@ -86,7 +86,7 @@ async fn open(addr: SocketAddr) -> Socket {
 }
 
 async fn say(socket: &mut Socket) {
-    for _ in 0..3 {
+    for _ in 0..onset_frames() {
         socket
             .send(Message::Binary(pcm_frame(SPEECH).into()))
             .await
