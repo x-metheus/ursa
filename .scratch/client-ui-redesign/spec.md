@@ -33,7 +33,7 @@ Status: ready-for-agent
 13. As a user tapping the "Wi-Fi" row in 设置, I want the 配网 page to slide in showing the QR code, so that I can provision the wireless network using my mobile phone.
 14. As a user on the 配网 page, I want to swipe right or tap the "返回" pill button to smoothly return to the 设置 page.
 15. As a user tapping the "喇叭音量" row in 设置, I want the volume percentage to step cyclically (e.g. 100% -> 0% -> 20% -> 40% -> 60% -> 80%), so that I can easily adjust speaker loudness.
-16. As a user tapping the "对讲模式" row in 设置, I want to toggle the mode between "按键" and "实时", so that I can choose between physical push-to-talk and full-duplex hands-free conversation.
+16. As a user tapping the "对讲模式" row in 设置, I want to toggle the mode between "按键" and "实时", so that I can choose between 物理按键对讲 and full-duplex hands-free conversation.
 17. As a user tapping the "时钟" row in 设置, I want to toggle time display format preferences (e.g. "24小时制" vs "12小时制"), so that the clock presentation matches my habits.
 18. As a user tapping the "屏幕亮度" row in 设置, I want the backlight brightness to step through levels (e.g. 100% -> 80% -> 60% -> 40% -> 20%), so that I can adapt the display to daytime or nighttime lighting.
 19. As a user leaving the device idle on my desk, I want the screen to automatically turn off its backlight after 1 minute of inactivity, so that power is conserved and screen wear is minimized.

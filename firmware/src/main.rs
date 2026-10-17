@@ -93,8 +93,9 @@ fn main() {
                 ui.set_wifi_portal(portal.into());
             }
             let status = talk::status();
-            // 音频在流动时算活动：不熄屏。
-            screen::tick(status != "未接上");
+            // 音频在流动时（听、想、说）算活动：不熄屏；静默等待按键时不阻止熄屏。
+            let streaming = status == "在听" || status == "在说" || status == "在想";
+            screen::tick(streaming);
             ui.set_screen_asleep(screen::is_asleep());
             ui.set_talk_status(status.into());
         },
