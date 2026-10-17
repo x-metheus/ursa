@@ -481,9 +481,6 @@ export component AppWindow inherits Window {
         border-radius: 180px;
         clip: true;
         background: Palette.background;
-        // 熄屏：背光归零之外，界面也不再画内容，避免残影。
-        opacity: root.screen-asleep ? 0 : 1;
-        animate opacity { duration: 160ms; easing: ease-out; }
 
         // 双主屏滑动容器：只在翻页时移动，拖拽过程中不动。
         Rectangle {
