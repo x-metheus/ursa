@@ -145,6 +145,7 @@ fn audio() {
             if raw_pressed && !button_pressed {
                 button_pressed = true;
                 button_hold_frames = 0;
+                crate::screen::note_activity();
                 if is_button_mode && LINK.load(Ordering::SeqCst) {
                     PLAYBACK.lock().expect("playback").clear();
                     CLEAR_EPOCH.fetch_add(1, Ordering::SeqCst);

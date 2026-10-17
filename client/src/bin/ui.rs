@@ -1,6 +1,33 @@
-//! Desktop preview of the 客户端界面. Only the 对讲模式 row is wired.
+//! 客户端界面测试快照与交互测试夹具。
+//!
+//! 没有板子也能跑：`URSA_UI_SCREENSHOT` 指定路径时只渲染一张 360×360 快照；
+//! 其余 `URSA_UI_*` 环境变量把界面推到某个状态，供快照与人工核对。
+//! 背光由 `screen-brightness` / `screen-asleep` 两个属性表示，宿主没有真背光，
+//! 这里只做与固件同一套的闲置熄屏状态机。
 
 slint::include_modules!();
+
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+/// 设置里的音量档，与 `ursa_loopback::VOLUME_STEPS` 同一组；从满格往下走。
+const VOLUME_STEPS: [i32; 6] = [100, 80, 60, 40, 20, 0];
+/// 设置里的亮度档。
+const BRIGHTNESS_STEPS: [i32; 5] = [100, 80, 60, 40, 20];
+/// 闲置这么久没有触控和音频就熄屏；`URSA_UI_IDLE_SECS` 只用于手工验证。
+fn idle_sleep() -> Duration {
+    let seconds = std::env::var("URSA_UI_IDLE_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(60);
+    Duration::from_secs(seconds)
+}
+
+static VOLUME: AtomicI32 = AtomicI32::new(100);
+static BRIGHTNESS: AtomicI32 = AtomicI32::new(80);
+static AWAKE: AtomicBool = AtomicBool::new(true);
+static LAST_ACTIVITY: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
 
 fn main() {
     let screenshot = std::env::var("URSA_UI_SCREENSHOT").ok();
@@ -28,6 +55,42 @@ fn main() {
             set_setting_detail(&ui, "对讲模式", mode.as_str());
         }
     });
+    ui.on_volume_tapped({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let volume = step(&VOLUME, &VOLUME_STEPS);
+            set_setting_detail(&ui, "喇叭音量", &volume.to_string());
+        }
+    });
+    ui.on_clock_format_tapped({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            toggle_setting_detail(&ui, "时钟", "24小时制", "12小时制");
+        }
+    });
+    ui.on_brightness_tapped({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            let brightness = step(&BRIGHTNESS, &BRIGHTNESS_STEPS);
+            ui.set_screen_brightness(brightness);
+            set_setting_detail(&ui, "屏幕亮度", &format!("{brightness}%"));
+            note_activity(&ui);
+        }
+    });
+    ui.on_screen_wake({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return; };
+            note_activity(&ui);
+        }
+    });
+
+    if let Ok(status) = std::env::var("URSA_UI_STATUS") {
+        ui.set_talk_status(status.into());
+    }
     if let Ok(page) = std::env::var("URSA_UI_PAGE")
         && let Ok(page) = page.parse()
     {
@@ -37,11 +100,14 @@ fn main() {
         ui.set_page(1);
         ui.set_wifi_open(true);
     }
-    if let Ok(scroll) = std::env::var("URSA_UI_SCROLL")
-        && let Ok(scroll) = scroll.parse()
-    {
-        ui.set_settings_scroll(scroll);
+    if let Ok(battery) = std::env::var("URSA_UI_BATTERY") {
+        ui.set_battery_status(battery.into());
     }
+    if std::env::var("URSA_UI_CHARGING").ok().as_deref() == Some("1") {
+        ui.set_battery_charging(true);
+    }
+    ui.set_screen_brightness(BRIGHTNESS.load(Ordering::Relaxed));
+
     if let Some(path) = screenshot {
         ui.window().set_size(slint::LogicalSize::new(360.0, 360.0));
         let image = ui
@@ -63,9 +129,59 @@ fn main() {
         }
         return;
     }
+
+    let sleepy = ui.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(250),
+        move || {
+            let Some(ui) = sleepy.upgrade() else { return; };
+            poll_idle(&ui);
+        },
+    );
+
+    let _ = timer;
     if let Err(err) = ui.run() {
         eprintln!("{err}");
         std::process::exit(1);
+    }
+    std::mem::forget(timer);
+}
+
+/// 一档一档地走；未接上的值落到第一档。
+fn step(value: &AtomicI32, steps: &[i32]) -> i32 {
+    let current = value.load(Ordering::Relaxed);
+    let next = steps
+        .iter()
+        .position(|step| *step == current)
+        .map(|index| steps[(index + 1) % steps.len()])
+        .unwrap_or(steps[0]);
+    value.store(next, Ordering::Relaxed);
+    next
+}
+
+/// 触控或按键：清零闲置计时，熄屏了就恢复背光。
+fn note_activity(ui: &AppWindow) {
+    *LAST_ACTIVITY.lock().expect("idle") = Instant::now();
+    if !AWAKE.swap(true, Ordering::Relaxed) {
+        ui.set_screen_asleep(false);
+        eprintln!("屏幕唤醒 亮度{}%", BRIGHTNESS.load(Ordering::Relaxed));
+    }
+}
+
+/// 没有触控、没有音频，超过 60 秒就把屏幕熄掉。
+fn poll_idle(ui: &AppWindow) {
+    let idle = {
+        let mut last = LAST_ACTIVITY.lock().expect("idle");
+        if ui.get_talk_status() != "未接上" {
+            *last = Instant::now();
+        }
+        last.elapsed()
+    };
+    if idle >= idle_sleep() && AWAKE.swap(false, Ordering::Relaxed) {
+        ui.set_screen_asleep(true);
+        eprintln!("闲置熄屏");
     }
 }
 
@@ -83,4 +199,18 @@ fn set_setting_detail(ui: &AppWindow, title: &str, detail: &str) {
     if changed {
         ui.set_settings(slint::ModelRc::new(slint::VecModel::from(items)));
     }
+}
+
+/// 在两种 detail 之间来回。
+fn toggle_setting_detail(ui: &AppWindow, title: &str, first: &str, second: &str) {
+    use slint::Model;
+
+    let current = ui
+        .get_settings()
+        .iter()
+        .find(|item| item.title.as_str() == title)
+        .map(|item| item.detail.to_string())
+        .unwrap_or_default();
+    let next = if current == first { second } else { first };
+    set_setting_detail(ui, title, next);
 }

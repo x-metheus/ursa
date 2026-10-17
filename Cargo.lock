@@ -1477,6 +1477,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "futures",
+ "i-slint-backend-testing",
  "image",
  "protocol",
  "slint",

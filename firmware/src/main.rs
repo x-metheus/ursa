@@ -1,6 +1,7 @@
 mod loopback;
 mod platform;
 mod provision;
+mod screen;
 mod talk;
 mod volume;
 
@@ -16,6 +17,8 @@ fn main() {
     let ui = AppWindow::new().expect("界面");
     let weak = ui.as_weak();
     set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
+    set_setting_detail(&ui, "屏幕亮度", &screen::detail(screen::brightness()));
+    ui.set_screen_brightness(screen::brightness());
     let weak_intercom = weak.clone();
     ui.on_intercom_mode_tapped(move || {
         let Some(ui) = weak_intercom.upgrade() else {
@@ -33,6 +36,32 @@ fn main() {
             set_setting_detail(&ui, "喇叭音量", &detail);
         }
     });
+    let weak_clock = weak.clone();
+    ui.on_clock_format_tapped(move || {
+        let Some(ui) = weak_clock.upgrade() else {
+            return;
+        };
+        toggle_setting_detail(&ui, "时钟", "24小时制", "12小时制");
+    });
+    let weak_brightness = weak.clone();
+    ui.on_brightness_tapped(move || {
+        let Some(ui) = weak_brightness.upgrade() else {
+            return;
+        };
+        let level = screen::step_brightness();
+        ui.set_screen_brightness(screen::brightness());
+        set_setting_detail(&ui, "屏幕亮度", &level);
+    });
+    let weak_wake = weak.clone();
+    ui.on_screen_wake(move || {
+        let Some(ui) = weak_wake.upgrade() else {
+            return;
+        };
+        screen::note_activity();
+        ui.set_screen_asleep(false);
+    });
+    ui.on_wifi_opened(|| log::info!("配网页已打开"));
+    ui.on_wifi_closed(|| log::info!("配网页已关闭"));
 
     provision::start();
     talk::start();
@@ -40,7 +69,7 @@ fn main() {
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(400),
+        std::time::Duration::from_millis(screen::TICK_MS),
         move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -63,7 +92,11 @@ fn main() {
             if let Some(portal) = refresh.portal {
                 ui.set_wifi_portal(portal.into());
             }
-            ui.set_talk_status(talk::status().into());
+            let status = talk::status();
+            // 音频在流动时算活动：不熄屏。
+            screen::tick(status != "未接上");
+            ui.set_screen_asleep(screen::is_asleep());
+            ui.set_talk_status(status.into());
         },
     );
 
@@ -87,4 +120,18 @@ fn set_setting_detail(ui: &AppWindow, title: &str, detail: &str) {
     if changed {
         ui.set_settings(slint::ModelRc::new(slint::VecModel::from(items)));
     }
+}
+
+/// 在两种 detail 之间来回。
+fn toggle_setting_detail(ui: &AppWindow, title: &str, first: &str, second: &str) {
+    use slint::Model;
+
+    let current = ui
+        .get_settings()
+        .iter()
+        .find(|item| item.title.as_str() == title)
+        .map(|item| item.detail.to_string())
+        .unwrap_or_default();
+    let next = if current == first { second } else { first };
+    set_setting_detail(ui, title, next);
 }
