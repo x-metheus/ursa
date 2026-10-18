@@ -1,14 +1,21 @@
 //! 连接设置里的服务端地址，把麦克风帧送上去，把应答播出来。
 //!
-//! 采集回四路，第 0 路是喇叭回采的参考信号，交给板级 AEC（见 `ursa_afe`）。
-//! 上行送的是消掉回声之后的单路，所以播放期间自己不会再触发打断。
+//! 播放和采集是两条独立线程，互不阻塞：
 //!
+//! - `talk-playback` 每 20 ms 从 `PLAYBACK` 取一帧 320 采样写进喇叭 I2S。
+//!   写满一整帧是必须的：I2S 驱动在 DMA 满时阻塞，循环因此按硬件时间推进。
+//!   [`protocol::JitterBuffer`] 在缺包时补软静音，底层 FIFO 永不断水。
+//!   开播与断流的淡入淡出也全部由它完成，这里不再自己削波形。
+//! - `talk-capture` 读麦克风、喂板级 AEC、取消掉回声的单路上行。
+//!   它读 `PLAYING` 做声学保护门禁，不会被喇叭写入拖住。
+//!
+//! 采集回四路，第 0 路是喇叭回采的参考信号，交给板级 AEC（见 `ursa_afe`）。
 //! 打断时服务端发 [`protocol::clear_text`]，还没播的样本丢掉。
-//! 屏幕上的一行字是 [`protocol::TalkPhase`]：在听、在想、在说。
+//! 屏幕上的一行字是 [`protocol::TalkPhase`]：就绪、在听、在想、在说。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::ws::client::{
@@ -16,12 +23,19 @@ use esp_idf_svc::ws::client::{
 };
 use esp_idf_svc::ws::FrameType;
 
-const PREROLL_FRAMES: usize = 3;
+/// 上行队列上限（帧数）。积压时丢最旧的。
 const UPLINK_CAP: usize = 25;
 
+/// 开播后 AEC 的适应收敛窗口：这段时间内一律屏蔽上行。
+const AEC_SETTLE_MS: u64 = 400;
+
+/// 消回声后单路峰值低于此值判为残余回声，不上行。
+const SPEECH_PEAK_THRESHOLD: u16 = 1500;
+
 static LINK: AtomicBool = AtomicBool::new(false);
-static CLEAR_EPOCH: AtomicU32 = AtomicU32::new(0);
-static PLAYBACK: Mutex<protocol::PlaybackQueue> = Mutex::new(protocol::PlaybackQueue::new());
+/// 下行播放是否活跃：播放线程写，采集线程与界面读。
+static PLAYING: AtomicBool = AtomicBool::new(false);
+static PLAYBACK: Mutex<protocol::JitterBuffer> = Mutex::new(protocol::JitterBuffer::new());
 
 enum UplinkItem {
     Binary(Vec<u8>),
@@ -30,7 +44,7 @@ enum UplinkItem {
 
 static UPLINK: Mutex<VecDeque<UplinkItem>> = Mutex::new(VecDeque::new());
 static STATUS: Mutex<String> = Mutex::new(String::new());
-static WAITING: OnceLock<Mutex<String>> = OnceLock::new();
+static WAITING: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
 
 unsafe extern "C" {
     fn ursa_audio_start(rate: i32, volume: i32) -> i32;
@@ -59,6 +73,7 @@ pub fn start() {
     }
     let started = unsafe { ursa_audio_start(protocol::SAMPLE_RATE_HZ as i32, volume) };
     if started != 0 {
+        log::error!("音频没有打开 {started}");
     } else {
         crate::volume::note_ready(volume);
         log::info!("麦克风已打开");
@@ -74,7 +89,7 @@ pub fn start() {
         });
     }
     // 编解码器、Wi-Fi、配网和显示 DMA 把片内内存吃得差不多了，
-    // 20 KB + 12 KB 两个线程栈在片内已经分不出来（pthread: Failed to create task!）。
+    // 20 KB + 16 KB 两个线程栈在片内已经分不出来（pthread: Failed to create task!）。
     // sdkconfig 已允许任务栈放 PSRAM，这里让后续 pthread 栈走外部内存。
     unsafe {
         let mut cfg = esp_idf_svc::sys::esp_pthread_get_default_config();
@@ -86,11 +101,18 @@ pub fn start() {
     }
     if started == 0 {
         if let Err(err) = std::thread::Builder::new()
-            .name("talk-audio".into())
-            .stack_size(20_480)
-            .spawn(audio)
+            .name("talk-playback".into())
+            .stack_size(16_384)
+            .spawn(playback)
         {
-            log::error!("音频线程没有起来 {err}");
+            log::error!("播放线程没有起来 {err}");
+        }
+        if let Err(err) = std::thread::Builder::new()
+            .name("talk-capture".into())
+            .stack_size(20_480)
+            .spawn(capture)
+        {
+            log::error!("采集线程没有起来 {err}");
         }
     }
     if let Err(err) = std::thread::Builder::new()
@@ -106,7 +128,31 @@ pub fn status() -> String {
     STATUS.lock().expect("status").clone()
 }
 
-fn audio() {
+/// 20 ms 一帧持续喂喇叭。
+///
+/// 锁只包住 JitterBuffer 的取帧，I2S 写在锁外。写满一整帧是必须的：
+/// 驱动在 DMA 满时阻塞，这条循环的节拍就是这么来的，不会空转抽干队列。
+/// 缺包时 `pull_frame` 自己补静音，所以这里没有静音分支。
+fn playback() {
+    let frame_samples = protocol::SAMPLES_PER_FRAME;
+    loop {
+        let (frame, playing) = {
+            let mut queue = PLAYBACK.lock().expect("playback");
+            let frame = queue.pull_frame(frame_samples);
+            (frame, queue.is_playing())
+        };
+        PLAYING.store(playing, Ordering::SeqCst);
+        let wrote = unsafe { ursa_audio_write(frame.as_ptr(), frame.len() as i32) };
+        if wrote != 0 {
+            log::error!("喇叭写入失败 {wrote}");
+            // 写失败时这一拍没有阻塞，歇一下免得空转并抽干队列。
+            std::thread::sleep(Duration::from_millis(protocol::FRAME_MS as u64));
+        }
+    }
+}
+
+/// 采集、消回声、过门禁，再攒成 20 ms 的帧上行。
+fn capture() {
     let channels = unsafe { ursa_afe_channels() }.max(1) as usize;
     let feed_samples = unsafe { ursa_afe_feed_samples() }.max(1) as usize;
     let fetch_samples = unsafe { ursa_afe_fetch_samples() }.max(1) as usize;
@@ -117,44 +163,46 @@ fn audio() {
     let mut captured = vec![0i16; feed_samples * channels];
     let mut cleaned = vec![0i16; feed_samples.max(fetch_samples)];
     // AFE 一次交出来的样本数跟 20 ms 的协议帧对不上，攒够了再上行。
-    let mut uplink = VecDeque::with_capacity(frame_samples * 2);
-    let mut speaker = vec![0i16; feed_samples];
-    let mut primed = false;
+    let mut uplink: Vec<i16> = Vec::with_capacity(frame_samples * 4);
     let mut phase = protocol::TalkPhase::new();
     let mut shown = "未接上";
     let mut level_at = Instant::now();
+
     let mut button_pressed = false;
     let mut button_hold_frames = 0usize;
     let mut button_debounce = 0u8;
     let mut last_raw_pressed = false;
 
+    // 开播时刻取 PLAYING 的上升沿，AEC 收敛窗口从这里起算。
+    let mut playing_since: Option<Instant> = None;
+
     loop {
+        let mode = protocol::intercom_mode();
+        let linked = LINK.load(Ordering::SeqCst);
+
+        // 按键去抖：连续两次采样一致才认。
         let raw_pressed = unsafe { ursa_button_pressed() } != 0;
         if raw_pressed == last_raw_pressed {
-            if button_debounce < 2 {
-                button_debounce += 1;
-            }
+            button_debounce = button_debounce.saturating_add(1);
         } else {
             button_debounce = 0;
             last_raw_pressed = raw_pressed;
         }
-
-        let is_button_mode = protocol::intercom_mode() == protocol::IntercomMode::Button;
 
         if button_debounce >= 2 {
             if raw_pressed && !button_pressed {
                 button_pressed = true;
                 button_hold_frames = 0;
                 crate::screen::note_activity();
-                if is_button_mode && LINK.load(Ordering::SeqCst) {
+                if mode == protocol::IntercomMode::Button && linked {
+                    // 按键就是打断：立刻丢掉没播完的合成，并告诉服务端。
                     PLAYBACK.lock().expect("playback").clear();
-                    CLEAR_EPOCH.fetch_add(1, Ordering::SeqCst);
                     push_uplink_text(protocol::interrupt_text().to_string());
                     log::info!("BOOT 按键按下：即时打断");
                 }
             } else if !raw_pressed && button_pressed {
                 button_pressed = false;
-                if is_button_mode && LINK.load(Ordering::SeqCst) {
+                if mode == protocol::IntercomMode::Button && linked {
                     if button_hold_frames >= 10 {
                         push_uplink_text(protocol::finish_text().to_string());
                         log::info!("BOOT 按键松开：发送完成信令 ({} 帧)", button_hold_frames);
@@ -169,51 +217,72 @@ fn audio() {
             unsafe { ursa_audio_read(captured_bytes.as_mut_ptr(), captured_bytes.len() as i32) };
         if read != 0 {
             log::error!("麦克风读取失败 {read}");
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(protocol::FRAME_MS as u64));
             continue;
         }
-        let Some(interleaved) = protocol::decode_pcm(&captured_bytes) else {
+        // 读回来的就是小端交织 PCM，就地展开，不再每帧分配一个 Vec。
+        if !ursa_loopback::pcm_from_bytes_into(&captured_bytes, &mut captured) {
             continue;
-        };
-        captured.copy_from_slice(&interleaved);
+        }
 
         // 先把这一帧交进 AFE：参考信号跟麦克风在同一帧里，AEC 才对得齐。
         let fed = unsafe { ursa_afe_feed(captured.as_ptr()) };
         if fed != 0 {
             log::error!("AFE 喂帧失败 {fed}");
         }
-
-        // 喇叭这一轮放的是没被清掉的那一截；播放的时长跟采集的一轮对齐。
-        let epoch = CLEAR_EPOCH.load(Ordering::SeqCst);
-        let playing = take_playback(&mut primed, epoch, feed_samples);
-        match playing {
-            Some(pcm) => speaker.copy_from_slice(&pcm),
-            None => speaker.fill(0),
-        }
-        let wrote = unsafe { ursa_audio_write(speaker.as_ptr(), speaker.len() as i32) };
-        if wrote != 0 {
-            log::error!("喇叭写入失败 {wrote}");
-        }
-
-        // 消掉回声之后的那一路才上行。一次会取出这一轮喂进去的量。
         let taken =
             unsafe { ursa_afe_fetch(cleaned.as_mut_ptr(), cleaned.len() as i32) }.max(0) as usize;
-        uplink.extend(cleaned[..taken].iter().copied());
-        while uplink.len() >= frame_samples {
-            let frame: Vec<i16> = uplink.drain(..frame_samples).collect();
-            if LINK.load(Ordering::SeqCst) {
-                if is_button_mode {
-                    if button_pressed {
-                        button_hold_frames += 1;
-                        push_uplink_binary(protocol::encode_pcm(&frame));
-                    }
-                } else {
-                    push_uplink_binary(protocol::encode_pcm(&frame));
-                }
-            }
+
+        let playing = PLAYING.load(Ordering::SeqCst);
+        // 开播时刻取 PLAYING 的上升沿，AEC 收敛窗口从这里起算。
+        if playing {
+            playing_since.get_or_insert_with(Instant::now);
+        } else {
+            playing_since = None;
         }
-        if uplink.len() > frame_samples * 4 {
-            uplink.clear();
+
+        let allowed = uplink_allowed(
+            mode,
+            playing,
+            playing_since,
+            button_pressed,
+            &cleaned[..taken],
+        );
+
+        if mode == protocol::IntercomMode::Button {
+            if allowed {
+                uplink.extend_from_slice(&cleaned[..taken]);
+                while uplink.len() >= frame_samples {
+                    if LINK.load(Ordering::SeqCst) {
+                        button_hold_frames += 1;
+                        push_uplink_binary(protocol::encode_pcm(&uplink[..frame_samples]));
+                    }
+                    uplink.drain(..frame_samples);
+                }
+                if uplink.len() > frame_samples * 4 {
+                    uplink.clear();
+                }
+            } else {
+                uplink.clear();
+            }
+        } else {
+            // 实时模式：门禁放行时送真音频；门禁阻断残余回声时补等长静音。
+            // 必须推进服务端 VAD 的时间线并重置开口计数，避免断续的残余回声碎片
+            // 在服务端拼成「连续语音」引发误打断（见 ADR-0015 / ADR-0018）。
+            if allowed {
+                uplink.extend_from_slice(&cleaned[..taken]);
+            } else {
+                uplink.extend(std::iter::repeat(0i16).take(taken));
+            }
+            while uplink.len() >= frame_samples {
+                if LINK.load(Ordering::SeqCst) {
+                    push_uplink_binary(protocol::encode_pcm(&uplink[..frame_samples]));
+                }
+                uplink.drain(..frame_samples);
+            }
+            if uplink.len() > frame_samples * 4 {
+                uplink.clear();
+            }
         }
 
         if level_at.elapsed() >= Duration::from_secs(2) {
@@ -227,18 +296,17 @@ fn audio() {
             );
             level_at = Instant::now();
         }
-
-        if primed {
+        // 播放开始时清掉按键发声帧计数；松开后保持计数，直到应答播放或下一次按键。
+        if playing {
             button_hold_frames = 0;
         }
 
-        let linked = LINK.load(Ordering::SeqCst);
-        let label = if is_button_mode {
+        let label = if mode == protocol::IntercomMode::Button {
             if !linked {
                 "未接上"
             } else if button_pressed {
                 "在听"
-            } else if primed {
+            } else if playing {
                 "在说"
             } else if button_hold_frames >= 10 {
                 "在想"
@@ -250,7 +318,7 @@ fn audio() {
             if linked {
                 let speaking = unsafe { ursa_afe_speaking() } != 0;
                 phase.note_user_speaking(speaking);
-                phase.note_playing(primed);
+                phase.note_playing(playing);
             }
             phase.label()
         };
@@ -262,21 +330,29 @@ fn audio() {
     }
 }
 
-fn take_playback(primed: &mut bool, epoch: u32, samples: usize) -> Option<Vec<i16>> {
-    let mut queue = PLAYBACK.lock().expect("playback");
-    if CLEAR_EPOCH.load(Ordering::SeqCst) != epoch || queue.is_empty() {
-        *primed = false;
-        return None;
+/// 声学保护门禁：这一轮 AFE 输出能不能上行。
+fn uplink_allowed(
+    mode: protocol::IntercomMode,
+    playing: bool,
+    playing_since: Option<Instant>,
+    button_pressed: bool,
+    cleaned: &[i16],
+) -> bool {
+    match mode {
+        // 按键未按下时严格屏蔽上行。
+        protocol::IntercomMode::Button => button_pressed,
+        protocol::IntercomMode::Realtime => {
+            if !playing {
+                return true;
+            }
+            // 开播前 400 ms 是 AEC 的适应收敛窗口，一律屏蔽。
+            if playing_since.is_some_and(|at| at.elapsed() < Duration::from_millis(AEC_SETTLE_MS)) {
+                return false;
+            }
+            // 收敛之后只看能量：低于门限的是残余回声，高于门限才算人真开口。
+            peak(cleaned) >= SPEECH_PEAK_THRESHOLD
+        }
     }
-    if !*primed && queue.len() < protocol::SAMPLES_PER_FRAME * PREROLL_FRAMES {
-        return None;
-    }
-    let Some(frame) = queue.pop_exact(samples) else {
-        *primed = false;
-        return None;
-    };
-    *primed = true;
-    Some(frame)
 }
 
 fn peak(samples: &[i16]) -> u16 {
@@ -391,7 +467,7 @@ fn connect(url: &str) -> Result<EspWebSocketClient<'static>, esp_idf_svc::io::Es
         disable_auto_reconnect: true,
         task_prio: 5,
         task_stack: 10_240,
-        buffer_size: 4096,
+        buffer_size: 16384,
         transport: EspWebSocketTransport::TransportOverTCP,
         pingpong_timeout_sec: Duration::from_secs(30),
         reconnect_timeout_ms: Duration::from_secs(2),
@@ -418,8 +494,8 @@ fn handle_event(
             },
             WebSocketEventType::Text(text) if text.trim() == protocol::clear_text() => {
                 log::info!("清空播放");
+                // JitterBuffer 会从 last_sample 软淡出，不会垂直切零。
                 PLAYBACK.lock().expect("playback").clear();
-                CLEAR_EPOCH.fetch_add(1, Ordering::SeqCst);
             }
             WebSocketEventType::Disconnected
             | WebSocketEventType::Closed
@@ -454,12 +530,10 @@ fn forget_link() {
     LINK.store(false, Ordering::SeqCst);
     UPLINK.lock().expect("uplink").clear();
     PLAYBACK.lock().expect("playback").clear();
-    CLEAR_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 fn note_wait(message: &str) {
-    let slot = WAITING.get_or_init(|| Mutex::new(String::new()));
-    let mut current = slot.lock().expect("wait");
+    let mut current = WAITING.lock().expect("wait");
     if *current == message {
         return;
     }
@@ -468,8 +542,5 @@ fn note_wait(message: &str) {
 }
 
 fn clear_wait() {
-    let Some(slot) = WAITING.get() else {
-        return;
-    };
-    slot.lock().expect("wait").clear();
+    WAITING.lock().expect("wait").clear();
 }

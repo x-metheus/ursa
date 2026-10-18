@@ -381,7 +381,14 @@ async fn synthesize_http(
         .await
         .map_err(|err| format!("合成 response: {err}"))?;
     let (rate, pcm) = decode_wav(&bytes)?;
-    Ok(resample(&pcm, rate, protocol::SAMPLE_RATE_HZ))
+    let mut resampled = resample(&pcm, rate, protocol::SAMPLE_RATE_HZ);
+    // 平滑消除云端 TTS 首段自带的直流偏置与编码器起音突变 (20ms 淡入)
+    let ramp_len = 320.min(resampled.len());
+    for (i, sample) in resampled[..ramp_len].iter_mut().enumerate() {
+        let factor = i as f32 / ramp_len as f32;
+        *sample = (*sample as f32 * factor) as i16;
+    }
+    Ok(resampled)
 }
 
 async fn embed_http(

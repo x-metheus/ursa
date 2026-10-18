@@ -2,6 +2,7 @@
 #include "esp_codec_dev_defaults.h"
 #include "es7210_adc.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch.h"
@@ -134,6 +135,16 @@ bool ursa_touch_read(esp_lcd_touch_handle_t touch, uint16_t *x, uint16_t *y)
 #define URSA_PLAYBACK_SLOTS 2
 #define URSA_PLAYBACK_SAMPLE_BYTES (URSA_SLOT_BYTES * URSA_PLAYBACK_SLOTS)
 
+/* 播放缓冲在 ursa_audio_start 里一次分配好，音频线程只往里填，运行期不再碰堆。
+   一帧 20ms = 320 采样 × 8 字节 = 2560 字节，4 KiB 装得下一帧还有余量。 */
+#define URSA_PLAYBACK_BUF_BYTES 4096
+#define URSA_PLAYBACK_BUF_SAMPLES (URSA_PLAYBACK_BUF_BYTES / URSA_PLAYBACK_SAMPLE_BYTES)
+
+/* 独立播放线程是唯一写入者：指针只在 ursa_audio_start 的初始化阶段赋值，
+   之后只读，所以填缓冲这一步不需要锁，也不会出现 realloc 把正在写的指针换掉。
+   要 DMA 能直接读的内存，4 KiB 留在片内，不去占 PSRAM 带宽。 */
+static unsigned char *playback;
+
 esp_codec_dev_handle_t ursa_microphone_new(void)
 {
     const audio_codec_data_if_t *i2s_data_if = bsp_audio_get_codec_itf();
@@ -243,6 +254,16 @@ esp_err_t ursa_audio_start(int rate, int volume)
         ESP_LOGE(TAG, "microphone gain failed");
         return ESP_FAIL;
     }
+    /* 播放缓冲在启动时一次分好：音频线程每 20ms 只填数据，运行期零分配，
+       不会出现 realloc 把正在写的指针换掉。重复 start 沿用已有缓冲。 */
+    if (playback == NULL) {
+        playback = (unsigned char *) heap_caps_aligned_alloc(
+            4, URSA_PLAYBACK_BUF_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (playback == NULL) {
+            ESP_LOGE(TAG, "播放缓冲没有分到 %d 字节", URSA_PLAYBACK_BUF_BYTES);
+            return ESP_ERR_NO_MEM;
+        }
+    }
     return ESP_OK;
 }
 
@@ -265,9 +286,23 @@ esp_err_t ursa_audio_read(uint8_t *data, int len)
     return esp_codec_dev_read(ursa_mic, data, len) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
 
-/* 播放缓冲区留着复用，不在每帧里 malloc。只有一条音频线程会用，不需要锁。 */
-static unsigned char *playback;
-static size_t playback_bytes;
+/* 单声道样本按两槽 32 bit 展开填进 `dst`，返回写满的字节数。 */
+static size_t playback_fill(unsigned char *dst, const int16_t *mono, int samples)
+{
+    for (int i = 0; i < samples; i++) {
+        unsigned char hi = (unsigned char) (mono[i] & 0xff);
+        unsigned char lo = (unsigned char) ((uint16_t) mono[i] >> 8);
+        unsigned char *sample = dst + (size_t) i * URSA_PLAYBACK_SAMPLE_BYTES;
+        for (int slot = 0; slot < URSA_PLAYBACK_SLOTS; slot++) {
+            unsigned char *at = sample + slot * URSA_SLOT_BYTES;
+            at[0] = 0;
+            at[1] = 0;
+            at[2] = hi;
+            at[3] = lo;
+        }
+    }
+    return (size_t) samples * URSA_PLAYBACK_SAMPLE_BYTES;
+}
 
 /* 单声道样本写进那条两槽 32 bit 的 I2S。喇叭一个采样周期是 8 字节，
    所以一个样本要占满两个槽：两个槽都放同一个样本、都左对齐到高 16 bit。
@@ -279,30 +314,24 @@ esp_err_t ursa_audio_write(const int16_t *mono, int samples)
     if (ursa_speaker == NULL || mono == NULL || samples <= 0) {
         return ESP_FAIL;
     }
-    size_t len = (size_t) samples * URSA_PLAYBACK_SAMPLE_BYTES;
-    if (len > playback_bytes) {
-        unsigned char *grown = (unsigned char *) realloc(playback, len);
-        if (grown == NULL) {
-            ESP_LOGE(TAG, "播放缓冲没有扩到 %u 字节", (unsigned) len);
+    if (playback == NULL) {
+        ESP_LOGE(TAG, "播放缓冲未初始化，先调用 ursa_audio_start");
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* 一帧 20ms（320 采样 = 2560 字节）一次写完；调用方给了更大的块时
+       按预分配容量切片续写，仍然不碰堆。 */
+    while (samples > 0) {
+        int chunk = samples < (int) URSA_PLAYBACK_BUF_SAMPLES
+            ? samples
+            : (int) URSA_PLAYBACK_BUF_SAMPLES;
+        size_t len = playback_fill(playback, mono, chunk);
+        if (esp_codec_dev_write(ursa_speaker, playback, (int) len) != ESP_CODEC_DEV_OK) {
             return ESP_FAIL;
         }
-        playback = grown;
-        playback_bytes = len;
+        mono += chunk;
+        samples -= chunk;
     }
-    for (int i = 0; i < samples; i++) {
-        unsigned char hi = (unsigned char) (mono[i] & 0xff);
-        unsigned char lo = (unsigned char) ((uint16_t) mono[i] >> 8);
-        unsigned char *sample = playback + (size_t) i * URSA_PLAYBACK_SAMPLE_BYTES;
-        for (int slot = 0; slot < URSA_PLAYBACK_SLOTS; slot++) {
-            unsigned char *at = sample + slot * URSA_SLOT_BYTES;
-            at[0] = 0;
-            at[1] = 0;
-            at[2] = hi;
-            at[3] = lo;
-        }
-    }
-    int wrote = esp_codec_dev_write(ursa_speaker, playback, (int) len);
-    return wrote == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
+    return ESP_OK;
 }
 
 esp_err_t ursa_button_init(void)

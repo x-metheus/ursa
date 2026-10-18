@@ -59,7 +59,7 @@ esp_err_t ursa_afe_start(int sample_rate)
     config->aec_mode = AEC_MODE_FD_LOW_COST;
     config->aec_filter_length = 4;
     config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
-    config->afe_linear_gain = 3.16f;
+    config->afe_linear_gain = 1.0f;
     config->wakenet_init = false;
     config->vad_init = true;
     /* VAD 的噪声保持默认 1000 ms：一旦判成有声就压住不放，播放期间残余
@@ -133,7 +133,7 @@ int ursa_afe_fetch(int16_t *out, int out_samples)
     }
     int written = 0;
     while (afe_pending >= fetch_size && out_samples - written >= fetch_size) {
-        afe_fetch_result_t *result = afe_interface->fetch_with_delay(afe_data, pdMS_TO_TICKS(200));
+        afe_fetch_result_t *result = afe_interface->fetch_with_delay(afe_data, 0);
         if (result == NULL || result->ret_value == ESP_FAIL || result->data == NULL) {
             break;
         }
