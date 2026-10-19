@@ -4719,6 +4719,9 @@ dependencies = [
 [[package]]
 name = "ursa-provision"
 version = "0.1.0"
+dependencies = [
+ "protocol",
+]
 
 [[package]]
 name = "usvg"

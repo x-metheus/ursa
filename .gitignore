@@ -6,3 +6,5 @@
 /firmware/sdkconfig.old
 /data
 .env
+/web/node_modules
+/web/dist

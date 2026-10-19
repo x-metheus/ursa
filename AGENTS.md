@@ -4,7 +4,9 @@
 
 根 workspace 的成员是 `protocol`、`server`、`client`、`provision`。`firmware/` 被排除在外，规则在 `firmware/AGENTS.md`。服务端的运行和测试在 `server/AGENTS.md`。
 
-`provision` 是配网里不依赖板子的部分：热点地址、DNS 回答、拿到地址之前的信号。固件调用它。
+`provision` 是配网里不依赖板子的部分：热点地址、DNS、已保存网络、扫描节奏、自动加入与失败恢复，以及设备共用的服务端地址。固件调用它；管理行为的主机测试也在这里。
+
+`web/` 是设备管理页前端（Svelte + TypeScript + Vite + daisyUI）。它不在根 workspace 里：`npm --prefix web ci`，`npm --prefix web run build` 产出 `web/dist`，再由 `firmware/build.rs` 编进固件。
 
 ## 构建、测试、lint
 

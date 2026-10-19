@@ -4,6 +4,7 @@ mod provision;
 mod screen;
 mod talk;
 mod volume;
+mod web;
 
 slint::include_modules!();
 

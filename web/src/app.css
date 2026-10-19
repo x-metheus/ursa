@@ -1,0 +1,21 @@
+@import "tailwindcss";
+@plugin "daisyui" {
+  themes: light --default, dark --prefersdark;
+}
+
+/* 手机尺寸为主：内容宽度有上限，边缘留出安全区。 */
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overscroll-behavior-y: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 触控目标不小于 44px，和手机设置页一致。 */
+.touch-target {
+  min-height: 44px;
+}

@@ -140,12 +140,12 @@ pub fn session_url(address: &str) -> Option<String> {
     if address.is_empty() || address == "未接上" {
         return None;
     }
-    let rest = if address.len() >= 5 && address[..5].eq_ignore_ascii_case("ws://") {
-        &address[5..]
-    } else if address.contains("://") {
-        return None;
-    } else {
-        address
+    // `get(..5)` 只在第 5 个字节是字符边界时返回值：多字节主机名（如 `你好:8080`）
+    // 不能按字节切片，否则会 panic。
+    let rest = match address.get(..5) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("ws://") => &address[5..],
+        _ if address.contains("://") => return None,
+        _ => address,
     };
     let (host, after_host) = if let Some(rest) = rest.strip_prefix('[') {
         let (inner, after) = rest.split_once(']')?;
@@ -557,6 +557,19 @@ mod tests {
             session_url("[::1]:8080").as_deref(),
             Some("ws://[::1]:8080")
         );
+    }
+
+    // 主机名不是 ASCII 时，`ws://` 前缀判断不能按字节切片。
+    #[test]
+    fn session_url_handles_a_multibyte_host_without_panicking() {
+        assert_eq!(session_url("你好:8080").as_deref(), Some("ws://你好:8080"));
+        assert_eq!(
+            session_url("ws://你好:8080/session").as_deref(),
+            Some("ws://你好:8080/session")
+        );
+        assert_eq!(session_url("你好"), None);
+        assert_eq!(session_url("é"), None);
+        assert_eq!(session_url("未接上"), None);
     }
 
     #[test]
