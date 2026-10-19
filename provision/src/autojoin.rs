@@ -28,6 +28,13 @@ pub const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// 恢复，管理入口就没了。留一点间隔，避免每一拍都重启一次射频。
 pub const HOTSPOT_RETRY: Duration = Duration::from_secs(5);
 
+/// 连续恢复热点都失败时，等待间隔翻倍到这个上限就不再增长。
+///
+/// 每次恢复都要 stop → set_configuration → start，一条在线链路会跟着断。
+/// 驱动一直开不起来（例如内存不足）时，固定 5 秒重试等于每 5 秒踢掉一次
+/// 语音链路；退避到一分钟，既保留管理入口的承诺，也不反复打断正在用的连接。
+pub const HOTSPOT_RETRY_MAX: Duration = Duration::from_secs(60);
+
 /// 自动选择现在处在哪一步。字段值给网页和圆屏读，不是文案。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AutoPhase {
@@ -128,6 +135,11 @@ pub struct Recovery {
     ap_up: bool,
     /// 距上次尝试恢复热点过了多久。
     ap_waited: Duration,
+    /// 下一次恢复热点前要等多久。连续失败会翻倍，封顶
+    /// [`HOTSPOT_RETRY_MAX`]；热点真的回来之后回到 [`HOTSPOT_RETRY`]。
+    ap_delay: Duration,
+    /// 上一次恢复热点的尝试还没见效。下一次等待到点时据此把间隔翻倍。
+    ap_restore_tried: bool,
     /// 手动换网失败后的恢复目标：只在这一轮先用它。
     forced: Option<Credentials>,
     /// 掉线前在线的网络。掉线后的第一轮先试它。
@@ -159,6 +171,8 @@ impl Recovery {
             hotspot: false,
             ap_up: false,
             ap_waited: Duration::ZERO,
+            ap_delay: HOTSPOT_RETRY,
+            ap_restore_tried: false,
             forced: None,
             current: None,
             prefer_current: false,
@@ -201,8 +215,14 @@ impl Recovery {
         // 因为站点后来连上就永远不补。
         if self.hotspot && !input.ap_up && self.attempt.is_none() {
             self.ap_waited += elapsed;
-            if self.ap_waited >= HOTSPOT_RETRY {
+            if self.ap_waited >= self.ap_delay {
                 self.ap_waited = Duration::ZERO;
+                // 上一次要求恢复之后热点仍不在：拉长下一次的间隔，别把一条
+                // 正常链路连同 Wi-Fi 每 5 秒重启一次。
+                if self.ap_restore_tried {
+                    self.ap_delay = (self.ap_delay * 2).min(HOTSPOT_RETRY_MAX);
+                }
+                self.ap_restore_tried = true;
                 self.scan_requested = false;
                 return Action::Hotspot;
             }
@@ -278,7 +298,16 @@ impl Recovery {
         if self.current.as_ref() == Some(id) {
             self.current = None;
         }
-        if self.forced.as_ref().is_some_and(|forced| forced.id() == *id) {
+        // 撤回目标可能还带着迁移前的安全类型（旧版凭据推断成 `wpa2`，记录
+        // 已被协商结果校正成 `wpa-wpa2`）。只比身份会漏掉它，下一轮又会拿
+        // 删掉的凭据去连；同名就丢掉这次例外，普通候选仍只按已保存列表选。
+        // 这里拿不到记录密码，同名不同安全类型的另一条记录被忘记时也会一并
+        // 丢掉撤回：宁可少一次例外，也不要复用已删除的凭据。
+        if self
+            .forced
+            .as_ref()
+            .is_some_and(|forced| forced.id() == *id || forced.ssid == id.ssid)
+        {
             self.forced = None;
         }
         self.tried.retain(|tried| tried != id);
@@ -301,8 +330,9 @@ impl Recovery {
     }
 
     /// 这次开热点没成功。**保留**「热点要留着」的意图：管理入口是已经承诺过
-    /// 的，不能因为一次重启失败就永远不补。只清掉实际状态，下一拍按
-    /// [`HOTSPOT_RETRY`] 再试；候选轮次照旧继续。
+    /// 的，不能因为一次重启失败就永远不补。只清掉实际状态，下一次按当前的
+    /// 恢复间隔再试；连续失败会把这个间隔翻倍，封顶 [`HOTSPOT_RETRY_MAX`]，
+    /// 免得每 5 秒把一条正常链路连同 Wi-Fi 一起重启。候选轮次照旧继续。
     pub fn hotspot_failed(&mut self) {
         self.ap_up = false;
         self.ap_waited = Duration::ZERO;
@@ -310,8 +340,15 @@ impl Recovery {
 
     /// 驱动里实际的热点状态。重配 Wi-Fi 之后由固件每拍报告；已经要求开过而
     /// 现在不在时，[`Recovery::advance`] 会重新要求一次，直到它真的回来。
+    ///
+    /// 热点真的回来了就把恢复间隔复位：下一次意外丢失仍然可以很快补上。
     pub fn note_hotspot(&mut self, up: bool) {
         self.ap_up = up;
+        if up {
+            self.ap_waited = Duration::ZERO;
+            self.ap_delay = HOTSPOT_RETRY;
+            self.ap_restore_tried = false;
+        }
     }
 
     /// 热点是不是已经该开着。开过之后一直是真，留到重启。
@@ -432,11 +469,16 @@ impl Recovery {
     }
 
     /// 这一轮里没试过、而且扫描可见（隐藏记录不要求可见）。
+    ///
+    /// 可见性按安全类型族判断：记录里存的是 `wpa2`，接入点可能报
+    /// `wpa-wpa2` 或 `wpa2-wpa3`。要求完全相等会让同一族里唯一可见的那个
+    /// 接入点永远轮不到，掉线后只剩热点。
     fn eligible(&self, network: &SavedNetwork, input: &RecoveryInput<'_>) -> bool {
         !self.tried.contains(&network.id())
             && (network.hidden()
                 || input.visible.iter().any(|seen| {
-                    seen.ssid == network.ssid() && seen.security == network.security()
+                    seen.ssid == network.ssid()
+                        && compatible_security(network.security(), seen.security)
                 }))
     }
 }
@@ -588,6 +630,28 @@ mod tests {
         // 这次开成了。
         board.ap_started();
         assert!(board.recovery.hotspot_up());
+    }
+
+    // 恢复热点连续失败：每次都要再等更久，避免每 5 秒把一条在线链路连同
+    // Wi-Fi 一起重启。热点真的回来之后间隔复位。
+    #[test]
+    fn repeated_hotspot_failures_wait_longer_each_time() {
+        let mut board = Board::new(Vec::new(), &[]);
+        assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
+        board.ap_started();
+        // 第一次丢失：5 秒后要求恢复，没成。
+        board.ap_up = false;
+        assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
+        board.recovery.hotspot_failed();
+        // 第二次丢失也失败：下一次要等 10 秒。
+        assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
+        board.recovery.hotspot_failed();
+        assert_eq!(board.step(HOTSPOT_RETRY), Action::None);
+        assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
+        // 起来了：间隔回到最短，下一次丢失仍能很快补上。
+        board.ap_started();
+        board.ap_up = false;
+        assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
     }
 
     // 站点恢复成功之后，曾经要求过的热点如果不在，也要补回来。
@@ -841,5 +905,69 @@ mod tests {
         assert!(board.recovery.wants_hotspot());
         assert!(board.recovery.hotspot_up());
         assert_eq!(board.recovery.status().phase, AutoPhase::Online);
+    }
+
+    // 撤回目标还没用上就被忘记：这一轮不能再把它交给驱动。撤回凭据可能
+    // 带着迁移前的安全类型，身份对不上也要按同名丢掉。
+    #[test]
+    fn a_forgotten_restore_target_is_not_tried() {
+        let mut board = Board::new(vec![network("Cafe", false, true, 9)], &["Cafe"]);
+        board
+            .recovery
+            .restore_first(Credentials::with_security("Home", "pass", Security::Wpa2Personal, false));
+        board
+            .recovery
+            .forget(&NetworkId::new("Home", Security::WpaWpa2Personal), false);
+        // 这一轮先扫一次，然后只按普通规则试 Cafe。
+        assert_eq!(board.step(Duration::ZERO), Action::Scan);
+        board.recovery.scanned();
+        assert_eq!(
+            board.step(Duration::ZERO),
+            Action::Connect(Credentials::with_security(
+                "Cafe", "pass", Security::Wpa2Personal, false
+            ))
+        );
+    }
+
+    // 已保存记录存的是 `wpa2`，接入点报 `wpa-wpa2`：同一族里唯一可见的
+    // 接入点必须能轮到，否则掉线后只能开热点。
+    #[test]
+    fn a_saved_wpa2_record_tries_its_visible_mixed_access_point() {
+        let mut board = Board::new(vec![network("Home", false, true, 1)], &[]);
+        board.visible.push(VisibleNetwork {
+            ssid: "Home".to_string(),
+            security: Security::WpaWpa2Personal,
+            signal: -60,
+        });
+        board.scan();
+        assert_eq!(
+            board.step(Duration::ZERO),
+            Action::Connect(Credentials::with_security(
+                "Home",
+                "pass",
+                Security::Wpa2Personal,
+                false
+            ))
+        );
+    }
+
+    // 记录是 WPA3、接入点只报 WPA2：不是同一族，不能拿它去试。
+    #[test]
+    fn a_saved_wpa3_record_skips_a_wpa2_only_access_point() {
+        let mut board = Board::new(
+            vec![SavedNetwork::new(
+                &Credentials::with_security("Home", "pass", Security::Wpa3Personal, false),
+                true,
+                1,
+            )],
+            &[],
+        );
+        board.visible.push(VisibleNetwork {
+            ssid: "Home".to_string(),
+            security: Security::Wpa2Personal,
+            signal: -40,
+        });
+        board.scan();
+        assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
     }
 }

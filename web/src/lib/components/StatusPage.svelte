@@ -48,10 +48,14 @@
         return null;
       case "connecting":
         return auto.trying ? `正在自动尝试 ${auto.trying}` : "正在自动尝试已保存网络";
-      case "waiting":
-        return auto.retryIn === null
+      case "waiting": {
+        // 热点是要求开着而不是已经开着：重配 Wi-Fi 期间它可能暂时不在。
+        // 只有真的读到热点地址才说已开启。
+        const prefix = status?.hotspot
           ? "没有可用的已保存网络，配网热点已开启"
-          : `没有可用的已保存网络，配网热点已开启，${auto.retryIn} 秒后重试`;
+          : "没有可用的已保存网络，正在开启配网热点";
+        return auto.retryIn === null ? prefix : `${prefix}，${auto.retryIn} 秒后重试`;
+      }
       default:
         return "正在查找可用的已保存网络";
     }

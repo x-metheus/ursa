@@ -56,28 +56,32 @@ impl CredentialStore for NvsStore {
         };
         // 旧版只有名称和密码；`sec` / `hid` 是 01 之后才有的。按密码推断类型，
         // 升级后原有配置照常接入；成功之后由状态机纳入新列表。
-        let legacy = read_str(&self.0, "ssid", 32).and_then(|ssid| {
-            if ssid.is_empty() {
-                return None;
+        //
+        // 读错误和键不存在要分开：读失败被当成「没有密码」会推出开放网络，
+        // 万一同名开放接入点正好在附近，迁移就会用一份空密码记录覆盖并退掉
+        // 原始凭据。读不出来就整份当成失败，保留原键、暂停写入。
+        let legacy = match read_str_checked(&self.0, "ssid", 32)? {
+            Some(ssid) if !ssid.is_empty() => {
+                let password = read_str_checked(&self.0, "pass", 64)?.unwrap_or_default();
+                let inferred = if password.is_empty() {
+                    Security::Open
+                } else {
+                    Security::Wpa2Personal
+                };
+                let security = match read_str_checked(&self.0, "sec", 16)? {
+                    Some(key) => Security::parse(&key).unwrap_or(inferred),
+                    None => inferred,
+                };
+                let hidden = self.0.get_u8("hid").map_err(|err| err.to_string())? == Some(1);
+                Some(Credentials {
+                    ssid,
+                    password,
+                    security,
+                    hidden,
+                })
             }
-            let password = read_str(&self.0, "pass", 64).unwrap_or_default();
-            let security = read_str(&self.0, "sec", 16)
-                .and_then(|key| Security::parse(&key))
-                .unwrap_or_else(|| {
-                    if password.is_empty() {
-                        Security::Open
-                    } else {
-                        Security::Wpa2Personal
-                    }
-                });
-            let hidden = self.0.get_u8("hid").ok().flatten() == Some(1);
-            Some(Credentials {
-                ssid,
-                password,
-                security,
-                hidden,
-            })
-        });
+            _ => None,
+        };
         Ok(StoredCredentials { networks, legacy })
     }
 
@@ -106,8 +110,8 @@ impl CredentialStore for NvsStore {
 
 struct WifiState {
     wifi: EspWifi<'static>,
+    /// 热点 SSID。热点实际开没开只看驱动生命周期，不在这里另存一份。
     ap_ssid: String,
-    ap_up: bool,
     provision: Provision<NvsStore>,
     /// 自动选择与热点恢复。时间由主循环每拍推进，不读墙上时钟。
     recovery: Recovery,
@@ -199,8 +203,8 @@ static PENDING_QR: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_NAME: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_SIGNAL: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_PORTAL: Mutex<Option<String>> = Mutex::new(None);
-/// 热点地址，DNS 回答和探测请求跳转都用它。关掉热点之后仍留着最后一次的值，
-/// 行为和旧版一致：热点一旦开过，这一轮开机就一直可达。
+/// 当前真正开着的热点地址，DNS 回答和手机探测跳转都用它。热点停掉就清空：
+/// 网卡上残留的地址接口已经不在了，拿它当前的可访问入口只会打不开。
 static PORTAL_IP: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 /// 管理页读的状态快照。网页服务只读它，不去碰 Wi-Fi 和状态锁。
 static SNAPSHOT: Mutex<Option<String>> = Mutex::new(None);
@@ -303,10 +307,9 @@ pub fn start() {
     publish_portal(&wifi);
     note_snapshot(&mut provision, &wifi);
     let now = Instant::now();
-    *STATE.lock().unwrap() = Some(WifiState {
+    let mut wifi_state = WifiState {
         wifi,
         ap_ssid,
-        ap_up: false,
         provision,
         recovery: Recovery::new(),
         auto_attempt: None,
@@ -325,7 +328,11 @@ pub fn start() {
         forget_retry: Duration::ZERO,
         forget_retry_delay: FORGET_RETRY_MIN,
         last_tick: now,
-    });
+    };
+    // 网页服务起来之前先发布已经读回来的已保存列表：第一次 `poll` 之前
+    // `/api/saved` 和详情不能把重启前保存的记录报成空列表。
+    publish_saved(&mut wifi_state);
+    *STATE.lock().unwrap() = Some(wifi_state);
     // 实测值：管理页、网页服务起来之前和之后的空闲堆。
     log::info!(
         "空闲堆 {} 最低 {}",
@@ -446,16 +453,22 @@ pub fn poll() -> Refresh {
             note_link(LinkPhase::Online, &name, rssi);
         }
     }
-    // 手动换网失败（超时或驱动拒绝）：撤回切换前真正在用的网络。这条恢复
-    // 允许忽略它关闭了自动加入；之后普通自动选择仍只挑允许自动加入的记录。
-    // 结果已经留在 `last_attempt` 里，恢复成功不会抹掉目标网络失败的那条。
-    if let Some(previous) = state.provision.take_restore() {
-        state.recovery.restore_first(previous);
-    }
     // 自动选择与恢复。手动操作期间让位；热点开过就留到重启。
     let manual = state.provision.connecting()
         || state.pending_forget.is_some()
         || (state.link_wait.is_some() && state.auto_attempt.is_none());
+    // 手动换网失败（超时或驱动拒绝）：撤回切换前真正在用的网络。这条恢复
+    // 允许忽略它关闭了自动加入；之后普通自动选择仍只挑允许自动加入的记录。
+    // 结果已经留在 `last_attempt` 里，恢复成功不会抹掉目标网络失败的那条。
+    //
+    // 手动闸门这一拍还立着（例如刚忘记当前网络、清站点配置还在退避重试）时
+    // 先不取走：`Recovery::advance` 在手动期间会丢掉恢复目标，取走等于把它
+    // 扔掉。留在状态机里，等闸门落下再交给恢复流程。
+    if !manual {
+        if let Some(previous) = state.provision.take_restore() {
+            state.recovery.restore_first(previous);
+        }
+    }
     let visible: &[VisibleNetwork] = if state.scan_failed {
         // 上次扫描没完成：旧列表不能当成「现在看得见」。
         &[]
@@ -494,14 +507,11 @@ pub fn poll() -> Refresh {
         }
         Action::Hotspot => match start_ap(state) {
             Ok(()) => {
-                state.ap_up = true;
-                state.recovery.note_hotspot(ap_enabled(&state.wifi));
                 note_qr(&state.ap_ssid);
                 log::info!("配网热点已开启，候选网络继续按轮次重试");
             }
             Err(err) => {
                 log::error!("热点失败 {err}");
-                state.ap_up = false;
                 state.recovery.hotspot_failed();
             }
         },
@@ -790,14 +800,20 @@ fn note_link(phase: LinkPhase, ssid: &str, rssi: Option<i32>) {
 /// 后者在 `start` 失败后仍是 APSTA。接口已经不在了，敲进浏览器打不开。
 fn publish_portal(wifi: &EspWifi<'static>) {
     let ap = ap_address(wifi);
-    if let Some(ip) = ap {
+    let state = hotspot(wifi, ap);
+    // DNS 回答和手机探测跳转只能给真正的热点地址。热点停着时网卡上仍留着
+    // 旧地址，照抄出去就是一个打不开的入口：清掉，等它真的回来再发布。
+    let portal = state.address();
+    {
         let mut guard = PORTAL_IP.lock().unwrap();
-        if *guard != Some(ip) {
-            log::info!("配网地址 {ip}");
-            *guard = Some(ip);
+        if *guard != portal {
+            if let Some(ip) = portal {
+                log::info!("配网地址 {ip}");
+            }
+            *guard = portal;
         }
     }
-    let line = portal_line(hotspot(wifi, ap), sta_address(wifi));
+    let line = portal_line(state, sta_address(wifi));
     let mut guard = PORTAL_LINE.lock().unwrap();
     if guard.as_deref() == Some(line.as_str()) {
         return;
@@ -1111,11 +1127,14 @@ fn start_ap(state: &mut WifiState) -> Result<(), esp_idf_svc::sys::EspError> {
     // 热点只开 AP 和站点。站点已经在线时用当前网络的凭据一起重连，别为了
     // 恢复热点把一条正常的语音链路丢在纯 AP 上；没有在线网络就保持空的
     // 站点配置，自动选择下一拍再下发候选（不绕过 Recovery 的顺序和去重）。
+    //
+    // 用这条链路实际成功过的凭据，而不是从记录重建：密码更新接上但写盘
+    // 失败时，记录里仍是旧密码，按记录重配会把正在用的链路踢下线。
+    // 自动候选还没结算时那份凭据就是唯一正确的来源。
     let current = state
         .provision
-        .current_id()
-        .and_then(|id| state.provision.saved_network(&id).cloned())
-        .map(|network| network.credentials())
+        .active_credentials()
+        .cloned()
         .or_else(|| state.auto_attempt.clone());
     let (client, connect) = match &current {
         Some(credentials) => (client_config(credentials), true),
@@ -1126,8 +1145,9 @@ fn start_ap(state: &mut WifiState) -> Result<(), esp_idf_svc::sys::EspError> {
         &Configuration::Mixed(client, ap_config(&state.ap_ssid)),
         connect,
     )?;
-    state.ap_up = ap_enabled(&state.wifi);
-    state.recovery.note_hotspot(state.ap_up);
+    state
+        .recovery
+        .note_hotspot(ap_enabled(&state.wifi));
     publish_portal(&state.wifi);
     Ok(())
 }
@@ -1193,8 +1213,9 @@ fn retry_pending_forget(state: &mut WifiState, elapsed: Duration) {
     state.pending_forget = None;
     state.forget_retry = Duration::ZERO;
     state.forget_retry_delay = FORGET_RETRY_MIN;
-    state.ap_up = ap_enabled(&state.wifi);
-    state.recovery.note_hotspot(state.ap_up);
+    state
+        .recovery
+        .note_hotspot(ap_enabled(&state.wifi));
     note_link(LinkPhase::Failed, &id.ssid, None);
 }
 
@@ -1256,13 +1277,23 @@ fn negotiated_security(wifi: &EspWifi<'static>) -> Security {
         .unwrap_or(Security::Unknown)
 }
 
-fn read_str(store: &EspNvs<NvsDefault>, key: &str, max: usize) -> Option<String> {
+/// 读一个字符串键，把读错误和键不存在分开。凭据迁移必须用这个：读失败不能
+/// 当成「没有这项」。
+fn read_str_checked(
+    store: &EspNvs<NvsDefault>,
+    key: &str,
+    max: usize,
+) -> Result<Option<String>, String> {
     let mut buf = vec![0u8; max + 1];
     store
         .get_str(key, &mut buf)
-        .ok()
-        .flatten()
-        .map(str::to_string)
+        .map(|value| value.map(str::to_string))
+        .map_err(|err| err.to_string())
+}
+
+/// 服务端地址的读取：读不出来和没有保存过都不算一个可用地址。
+fn read_str(store: &EspNvs<NvsDefault>, key: &str, max: usize) -> Option<String> {
+    read_str_checked(store, key, max).ok().flatten()
 }
 
 fn qr_image(payload: &str) -> Option<slint::Image> {
@@ -1296,32 +1327,48 @@ fn qr_image(payload: &str) -> Option<slint::Image> {
 
 
 fn dns() {
-    let ip = loop {
-        if let Some(ip) = portal_address() {
-            break ip;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    };
-    log::info!("DNS 绑定 {ip}:53");
-    let socket = loop {
-        match std::net::UdpSocket::bind((ip, 53)) {
-            Ok(socket) => break socket,
-            Err(err) => {
-                log::warn!("DNS 还绑不上 {ip}: {err}");
-                std::thread::sleep(std::time::Duration::from_secs(1));
+    // 热点地址不是常量：重配 Wi-Fi 之后 AP 网卡可能拿到另一个地址，热点也会
+    // 在关掉之后再开。绑定一次就再也不看，DNS 会一直回答一个已经不在的地址。
+    // 跟着 [`portal_address`] 走：地址变了就重绑，热点不在就关掉套接字等它
+    // 回来。读超时让这个循环能定期复查。
+    let mut bound: Option<(Ipv4Addr, std::net::UdpSocket)> = None;
+    let mut buf = [0u8; 512];
+    let mut reply = [0u8; 512];
+    loop {
+        let portal = portal_address();
+        if bound.as_ref().map(|(ip, _)| *ip) != portal {
+            bound = None;
+            if let Some(ip) = portal {
+                match std::net::UdpSocket::bind((ip, 53)) {
+                    Ok(socket) => {
+                        // 读超时让这个循环在热点关掉后能空转复查地址。
+                        if socket
+                            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                            .is_ok()
+                        {
+                            log::info!("DNS 绑定 {ip}:53");
+                            bound = Some((ip, socket));
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("DNS 还绑不上 {ip}: {err}");
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        continue;
+                    }
+                }
             }
         }
-    };
-    let mut buf = [0u8; 512];
-    loop {
+        let Some((ip, socket)) = &bound else {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        };
         let Ok((size, from)) = socket.recv_from(&mut buf) else {
             continue;
         };
         if size < 12 {
             continue;
         }
-        let mut reply = [0u8; 512];
-        let Some(len) = dns_reply(&buf[..size], &mut reply, ip) else {
+        let Some(len) = dns_reply(&buf[..size], &mut reply, *ip) else {
             continue;
         };
         let _ = socket.send_to(&reply[..len], from);

@@ -1726,6 +1726,9 @@ mod tests {
         );
         assert_eq!(board.provision.current_id(), None);
         assert_eq!(board.status().link, Link::Offline);
+        // 删除之后页面不能再停在旧链路上：当前网络、地址和凭据一起消失。
+        assert_eq!(board.status().ssid, None);
+        assert_eq!(board.status().address, None);
         assert_eq!(board.provision.store_mut().networks.len(), 1);
         // 恢复流程拿到删除通知：当前网络和还没用上的凭据都丢掉。
         let mut recovery = Recovery::new();
@@ -1837,6 +1840,8 @@ mod tests {
         assert_eq!(board.provision.next_request(), None);
         assert!(board.provision.last_attempt().is_none());
         assert!(board.networks().is_empty());
+        assert_eq!(board.status().ssid, None);
+        assert_eq!(board.status().link, Link::Offline);
     }
 
     // 当前网络 A 在线时排一个 B 的请求，还没下发就忘记 B：取消之后状态要
@@ -1868,6 +1873,99 @@ mod tests {
         board.advance(Duration::from_millis(1));
         assert_eq!(board.status().link, Link::Online);
         assert_eq!(board.status().ssid.as_deref(), Some("Home"));
+    }
+
+    // 已保存记录都关闭自动加入时开机没有当前网络（`current_id` 为 `None`）。
+    // 这时排一个手动请求再忘记它：删除后页面不能停在已经删掉的网络上。
+    #[test]
+    fn forgetting_the_only_queued_target_clears_its_status() {
+        let mut board = Board::with_networks(vec![SavedNetwork::new(
+            &Credentials::new("Home", "pass"),
+            false,
+            1,
+        )]);
+        let home = NetworkId::new("Home", Security::Wpa2Personal);
+        assert_eq!(board.provision.current_id(), None);
+        board.provision.request_saved(&home).expect("已保存网络");
+        assert_eq!(board.status().ssid.as_deref(), Some("Home"));
+        board.provision.forget(&home).expect("忘记排队中的目标");
+        assert_eq!(board.status().ssid, None);
+        assert_eq!(board.status().link, Link::Offline);
+        assert_eq!(board.status().saved_ssid, None);
+        assert!(!board.provision.connecting());
+    }
+
+    // 忘记的正是已经交给驱动、还在等地址的那条网络：删除之后这次尝试不能
+    // 继续挂着（固件清完站点配置后等待会归零，`connecting()` 若还是真，恢复
+    // 流程就永远被手动闸门挡住），地址回来也不能把它再写回列表。
+    #[test]
+    fn forgetting_an_applied_attempt_settles_it() {
+        let mut board = Board::new();
+        succeed(&mut board, "Home", "pass");
+        board.address = None;
+        let home = NetworkId::new("Home", Security::Wpa2Personal);
+        board.provision.request_saved(&home).expect("已保存网络");
+        board.provision.next_request().expect("待配置的凭据");
+        assert!(board.provision.connecting());
+        board.provision.forget(&home).expect("当前网络也能忘记");
+        assert!(!board.provision.connecting());
+        assert_eq!(board.provision.current_id(), None);
+        // 固件清配置后不再有等待：下一拍不能结算成成功，也不能把记录写回来。
+        board.advance(Duration::from_millis(1));
+        assert!(board.networks().is_empty());
+        assert_eq!(board.status().link, Link::Offline);
+        assert!(board.provision.next_request().is_none());
+    }
+
+    // 当前链路还没连上新的密码、写盘又失败时，忘记它要把「保存失败」一起
+    // 收掉：没有当前网络，就没有没保存的凭据可报。
+    #[test]
+    fn forgetting_the_current_network_clears_the_save_failure() {
+        let mut board = Board::with_networks(vec![record(
+            "Home",
+            "old-pass",
+            Security::Wpa2Personal,
+            1,
+        )]);
+        board
+            .provision
+            .note_connected(&Credentials::new("Home", "old-pass"));
+        board.link_up();
+        board.advance(Duration::from_millis(1));
+        let home = NetworkId::new("Home", Security::Wpa2Personal);
+        board.provision.store_mut().refuses = true;
+        board.provision.request_password(&home, "new-pass").expect("排队");
+        board.provision.next_request().expect("待配置的凭据");
+        board.waiting = true;
+        board.advance(Duration::from_millis(1));
+        assert!(board.status().save_failed);
+        board.provision.store_mut().refuses = false;
+        board.provision.forget(&home).expect("当前网络也能忘记");
+        assert!(!board.status().save_failed);
+        assert_eq!(board.status().address, None);
+    }
+
+    // 迁移把身份从推断出的 `wpa2` 校正成驱动协商出的类型之后，撤回目标里
+    // 仍是旧的那一种。忘记这条记录要把这次撤回一起丢掉，不能按删除的凭据
+    // 再连一次；按名称和密码认定是同一条网络。
+    #[test]
+    fn forgetting_a_corrected_identity_drops_the_restore_target() {
+        let mut board = Board::with_legacy("Home", "old-pass");
+        board
+            .provision
+            .note_negotiated_security(Some(Security::WpaWpa2Personal));
+        let startup = board.provision.startup_credentials().expect("旧凭据");
+        assert!(board.provision.note_connected(&startup));
+        board.link_up();
+        board.advance(Duration::from_millis(1));
+        let home = NetworkId::new("Home", Security::WpaWpa2Personal);
+        // 换网失败：撤回目标是一次成功用过的旧版凭据（`wpa2` 身份）。
+        board.address = None;
+        board.start("Away", "typo");
+        board.advance(CONNECT_WAIT);
+        board.provision.forget(&home).expect("当前网络也能忘记");
+        assert_eq!(board.provision.take_restore(), None);
+        assert!(board.networks().is_empty());
     }
 
     // 关闭当前网络的自动加入不断开链路，之后也不再是自动候选。

@@ -600,37 +600,20 @@ impl<S: CredentialStore> Provision<S> {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let startup = networks
-            .iter()
-            .find(|network| network.autojoin())
-            .map(SavedNetwork::credentials)
-            .or_else(|| {
-                legacy
-                    .as_ref()
-                    .filter(|_| legacy_active)
-                    .cloned()
-            });
-        let startup_saved = startup.as_ref().is_some_and(|startup| {
-            networks.iter().any(|network| network.id() == startup.id())
-        });
-        let saved_ssid = startup_saved.then(|| {
-            startup
-                .as_ref()
-                .map(|startup| startup.ssid.clone())
-                .unwrap_or_default()
-        });
-        let active = startup.as_ref().map(|startup| startup.id());
-        let active_credentials = startup.clone();
+        // 开机时还没有向驱动下发任何候选：当前链路是空的。恢复流程选中哪条
+        // 记录由 [`Provision::begin_auto_attempt`] 报告，绝不能在这里先把第一
+        // 条自动加入记录标成当前——候选不可见、直接开热点时没有任何一次结算
+        // 会把它清掉，管理页就会一直显示「当前连接」并藏起连接按钮。
         Self {
             status: Status {
                 link: Link::Offline,
-                ssid: startup.as_ref().map(|startup| startup.ssid.clone()),
+                ssid: None,
                 address: None,
-                security: startup.as_ref().map(|startup| startup.security),
+                security: None,
                 signal: None,
                 attempt_id: 0,
                 last_attempt: None,
-                saved_ssid,
+                saved_ssid: None,
                 save_failed: false,
                 auto: AutoStatus::starting(),
             },
@@ -638,8 +621,8 @@ impl<S: CredentialStore> Provision<S> {
             networks,
             legacy,
             legacy_active,
-            active,
-            active_credentials,
+            active: None,
+            active_credentials: None,
             next_success,
             saved_revision: 0,
             observed_security: None,
@@ -687,10 +670,18 @@ impl<S: CredentialStore> Provision<S> {
 
     /// 站点实际在用的网络身份。还没下发过、超时或被驱动拒绝时是 `None`。
     ///
-    /// 排队中的目标不算：接受 B 的请求时 A 仍是当前网络，忘记 A 要照常
-    /// 被拒。
+    /// 排队中的目标不算：接受 B 的请求时 A 仍是当前网络。A 也可以被忘记，
+    /// 那会按当前网络处理（删除记录并请固件立即断开）。
     pub fn current_id(&self) -> Option<NetworkId> {
         self.active.clone()
+    }
+
+    /// 这条链路实际成功用过的完整凭据，可能不在已保存列表里：密码更新接上
+    /// 但写盘失败、或新网络第一次就没写进存放时，记录里仍是旧密码甚至没有
+    /// 记录。重配驱动要用这一份：按记录重建会把旧密码或空配置下发，让一条
+    /// 本来正常的链路掉线。
+    pub fn active_credentials(&self) -> Option<&Credentials> {
+        self.active_credentials.as_ref()
     }
 
     /// 列表和详情接口的响应体。没有密码。
@@ -811,14 +802,25 @@ impl<S: CredentialStore> Provision<S> {
         }
         let mut candidate = self.networks.clone();
         candidate.remove(index);
+        // 换网失败后的撤回目标如果就是这条记录，不能留下：恢复流程会拿它
+        // 再连一次，等于复用刚删掉的凭据。迁移后记录的身份可能被驱动协商
+        // 出的安全类型校正过，撤回目标里仍是最初请求的那一种；密码更新接上
+        // 但写盘失败时撤回目标里的密码又和记录不同。所以按身份、或按名称加
+        // 记录里的密码认定是同一条网络。同名不同安全类型是另一条记录，
+        // 忘记它不能连带丢掉仍在用的那条网络的撤回机会。
+        let forgotten = &self.networks[index];
+        let retires_previous = self.previous.as_ref().is_some_and(|previous| {
+            previous.id() == *id
+                || (previous.ssid == id.ssid && previous.password == forgotten.password)
+        });
         match self.store.save(&candidate) {
             Ok(()) => {
                 self.networks = candidate;
                 self.saved_revision = self.saved_revision.wrapping_add(1);
                 self.cancel_attempt_for(id);
-                if self.previous.as_ref().is_some_and(|previous| previous.id() == *id) {
-                    // 换网失败后的撤回目标已经不存在：不能让这次例外把删除的
-                    // 凭据再交回恢复流程。
+                if retires_previous {
+                    // 撤回目标已经不存在：不能让这次例外把删除的凭据再交回
+                    // 恢复流程。
                     self.previous = None;
                     self.restore_pending = false;
                 }
@@ -828,10 +830,15 @@ impl<S: CredentialStore> Provision<S> {
                     self.active = None;
                     self.active_credentials = None;
                     self.status.link = Link::Offline;
+                    self.status.address = None;
                     self.status.ssid = None;
                     self.status.security = None;
                     self.status.signal = None;
                     self.status.saved_ssid = None;
+                    // 这条链路的保存失败标记跟着当前网络一起消失；最近一次
+                    // 手动尝试的结果不在这里清：它独立于当前链路，由下一次
+                    // 手动尝试替换。
+                    self.status.save_failed = false;
                 }
                 self.forgotten.push(ForgottenNetwork {
                     id: id.clone(),
@@ -883,7 +890,7 @@ impl<S: CredentialStore> Provision<S> {
         }
         attempt.applied = true;
         // 这一刻起驱动按这份凭据重配站点，它才是「当前网络」。排队中的
-        // 目标在此之前不算，忘记旧网络仍要受当前保护。
+        // 目标在此之前不算，忘记旧网络仍按非当前网络处理。
         self.active = Some(attempt.credentials.id());
         Some(attempt.credentials.clone())
     }
@@ -1156,10 +1163,22 @@ impl<S: CredentialStore> Provision<S> {
             self.status.last_attempt = None;
         }
         if applied {
-            // 驱动已经按这份凭据重配过：等下一次 tick 按实际地址结算。
+            // 驱动已经按这份凭据重配过。尝试已经从上面取走，`connecting()` 不再
+            // 为真，恢复流程不会一直被手动闸门挡住。页面状态和当前链路由
+            // `forget` 处理（能交给驱动的尝试，其身份就是当前网络）；固件在
+            // 同一拍里清掉站点配置和在等的地址，这一次不会再结算保存。
             return;
         }
         let Some(active) = self.active.clone() else {
+            // 还没有任何网络交给驱动：这条排队的目标就是页面上的全部内容，
+            // 记录已经被删掉，不能继续显示成「正在连接」。
+            self.status.link = Link::Offline;
+            self.status.address = None;
+            self.status.ssid = None;
+            self.status.security = None;
+            self.status.signal = None;
+            self.status.saved_ssid = None;
+            self.status.save_failed = false;
             return;
         };
         let saved_ssid = self
@@ -1168,6 +1187,15 @@ impl<S: CredentialStore> Provision<S> {
         self.status.ssid = Some(active.ssid);
         self.status.security = Some(active.security);
         self.status.saved_ssid = saved_ssid;
+        // 目标还没交给驱动，原来那条链路没被打断：按已知事实恢复，否则在
+        // 下一拍 `tick` 之前网页和圆屏会把仍在用的网络报成「正在连接」。
+        // 有地址就是在线；没有地址但当前网络身份还在，说明它仍在等地址
+        // （被取消的只是排队中的另一个目标）。
+        self.status.link = if self.status.address.is_some() {
+            Link::Online
+        } else {
+            Link::Connecting
+        };
     }
 
     /// 这次手动尝试失败了：把换网前的凭据交给恢复流程撤回。

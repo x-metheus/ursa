@@ -98,6 +98,21 @@
 
   let attempt = $derived(status?.last ?? null);
   let waiting = $derived(attempt?.outcome === "connecting" || optimistic !== null);
+  /**
+   * 手动换网失败后设备还在恢复：撤回原网络、改试其他候选，最后回到热点。
+   * 这条结果与当前链路分开，恢复成功也不会抹掉它；但页面要一直读到恢复有
+   * 结论，才能把「正在尝试恢复」换成实际落点。恢复中的掉线、正在试别的
+   * 候选都不是结论。
+   */
+  let recovering = $derived.by(() => {
+    if (status === null || attempt === null) return false;
+    if (attempt.outcome !== "timed-out" && attempt.outcome !== "rejected") return false;
+    // 已经在线：恢复成功；自动选择也会停在 `online`。同一个网络恢复回来
+    // 时名称等于目标名，不能用「名称变了」来判断。
+    if (status.link === "online" && status.auto.phase === "online") return false;
+    // 整轮候选（含这次撤回）都失败了，热点真的起来：没有别的恢复步骤。
+    return !(status.auto.phase === "waiting" && status.hotspot !== null);
+  });
   let current = $derived(networks?.networks ?? []);
 
   const outcomeText: Record<Outcome, string> = {
@@ -138,14 +153,18 @@
       }
       if (forgotten !== null) {
         // 只有两种稳定结果能收起「正在断开」：另一条网络已经取得地址，
-        // 或者配网热点已经真的起来。同名不同安全类型也算另一条；恢复中的
-        // 掉线、正在试别的候选都不是结论，提示和轮询都要留着。
+        // 或者这一轮候选已经试完、设备改由配网热点提供入口。同名不同安全
+        // 类型也算另一条；恢复中的掉线、正在试别的候选都不是结论。
+        //
+        // 热点开过就留到重启，所以单独看到 `status.hotspot` 不算结论：
+        // 忘记之前它就开着时，旧快照会把提示提前收掉。要求恢复状态已经
+        // 进入等待轮次，才说明这一轮确实没留下可用候选。
         const sameNetwork =
           status.ssid === forgotten.ssid &&
           status.security === forgotten.security;
         const movedOn =
           (status.link === "online" && status.ssid !== null && !sameNetwork) ||
-          status.hotspot !== null;
+          (status.auto.phase === "waiting" && status.hotspot !== null);
         if (movedOn) {
           forgotten = null;
           forgetNotice = null;
@@ -296,7 +315,11 @@
     }
   }
 
-  async function toggleAutojoin() {
+  async function toggleAutojoin(event: Event) {
+    // 浏览器在 `onchange` 之前已经翻过开关。保存没成功时要把开关拨回去，
+    // 否则界面看起来像已经改好了——持久化失败不能宣告成功。
+    // `currentTarget` 只在事件派发期间有效，先拿住元素本身。
+    const input = event.currentTarget as HTMLInputElement;
     const network = detail;
     if (network === null) {
       return;
@@ -312,6 +335,7 @@
             seen.ssid === network.ssid && seen.security === network.security,
         ) ?? null;
     } catch (error) {
+      input.checked = network.autojoin;
       if (error instanceof Unreachable) {
         unreachable = true;
       } else if (error instanceof Refused) {
@@ -548,9 +572,11 @@
 
   $effect(() => {
     // 状态：第一次成功之前一直重试；设备暂时够不着时也继续重试，手机换到
-    // 可达网络后不用手动刷新就能读到这次尝试的结果。之后只在等结果时轮询。
+    // 可达网络后不用手动刷新就能读到这次尝试的结果。之后在等结果和换网
+    // 失败后的恢复期间继续轮询：失败结果要一直保留，恢复却可能持续几个
+    // 30 秒候选；只读到失败就停下，页面会一直停在「正在尝试恢复」。
     // 页面在后台不轮询：回到前台会立刻补一次。
-    if (!visible || (haveStatus && !waiting && !unreachable)) {
+    if (!visible || (haveStatus && !waiting && !recovering && !unreachable)) {
       return;
     }
     const timer = setInterval(() => void refresh(), ATTEMPT_POLL_MS);
@@ -658,7 +684,11 @@
           {#if status.auto.phase === "connecting"}
             正在自动尝试 {status.auto.trying ?? "已保存网络"}
           {:else if status.auto.phase === "waiting"}
-            没有可用的已保存网络，配网热点已开启
+            {#if status.hotspot}
+              没有可用的已保存网络，配网热点已开启
+            {:else}
+              没有可用的已保存网络，正在开启配网热点
+            {/if}
             {#if status.auto.retryIn !== null}，{status.auto.retryIn} 秒后重试{/if}
           {:else}
             正在查找可用的已保存网络
@@ -674,10 +704,16 @@
         {#if attempt.outcome === "timed-out" || attempt.outcome === "rejected"}
           <p class="text-sm opacity-70">
             这次换网没有成功
-            {#if status?.link === "online" && status.ssid && status.ssid !== attempt.ssid}
-              ，设备已恢复到 {status.ssid}。这条失败结果会一直保留到下一次手动尝试。
-            {:else}
+            {#if status?.link === "online" && status.ssid}
+              {#if status.ssid === attempt.ssid}
+                ，设备重新连上了 {status.ssid}。这条失败结果会一直保留到下一次手动尝试。
+              {:else}
+                ，设备已恢复到 {status.ssid}。这条失败结果会一直保留到下一次手动尝试。
+              {/if}
+            {:else if recovering}
               ，设备正在尝试恢复到原来的网络。这条失败结果会一直保留到下一次手动尝试。
+            {:else}
+              ，原来的网络和其他已保存网络都没能恢复，配网热点已开启：查看圆屏上的地址，或连接设备热点后重新打开本页。这条失败结果会一直保留到下一次手动尝试。
             {/if}
           </p>
         {/if}
@@ -773,6 +809,9 @@
           >
             {detailBusy ? "提交中…" : "连接"}
           </button>
+          <p class="text-xs opacity-60">
+            切换到这条网络会改变设备地址，手机可能暂时到不了它。确认还能通过圆屏地址或配网热点进入管理页。
+          </p>
         {/if}
         <label class="flex items-center justify-between gap-2 py-1">
           <span class="text-sm">自动加入</span>
@@ -781,27 +820,31 @@
             type="checkbox"
             checked={detail.autojoin}
             disabled={detailBusy}
-            onchange={() => void toggleAutojoin()}
+            onchange={(event) => void toggleAutojoin(event)}
           />
         </label>
         <p class="text-xs opacity-60">
           关闭后仍保留凭据，也能手动连接；当前连接不会因此断开。
         </p>
-        <form class="flex flex-col gap-2" onsubmit={updateDetailPassword}>
-          <label class="flex flex-col gap-1">
-            <span class="py-1 text-sm">更新密码</span>
-            <input
-              class="input w-full touch-target"
-              type="password"
-              bind:value={detailPassword}
-              autocomplete="off"
-              placeholder="验证成功后才替换旧密码"
-            />
-          </label>
-          <button class="btn btn-outline touch-target" type="submit" disabled={detailBusy || waiting}>
-            {detailBusy ? "提交中…" : "更新密码"}
-          </button>
-        </form>
+        {#if detail.security === "open"}
+          <p class="text-xs opacity-60">开放网络不保存密码，无需更新。</p>
+        {:else}
+          <form class="flex flex-col gap-2" onsubmit={updateDetailPassword}>
+            <label class="flex flex-col gap-1">
+              <span class="py-1 text-sm">更新密码</span>
+              <input
+                class="input w-full touch-target"
+                type="password"
+                bind:value={detailPassword}
+                autocomplete="off"
+                placeholder="验证成功后才替换旧密码"
+              />
+            </label>
+            <button class="btn btn-outline touch-target" type="submit" disabled={detailBusy || waiting}>
+              {detailBusy ? "提交中…" : "更新密码"}
+            </button>
+          </form>
+        {/if}
         {#if detailProblem}
           <p class="text-sm text-error">{detailProblem}</p>
         {/if}
@@ -863,6 +906,9 @@
           刷新
         </button>
       </div>
+      <p class="text-xs opacity-60">
+        连接任何一个网络都会切换设备当前链路：设备地址可能变化，手机也可能暂时到不了它。记下当前地址，必要时查看圆屏上的新地址或连接设备热点。
+      </p>
       {#if waiting}
         <p class="text-sm opacity-70">连接进行中，列表暂时不刷新。</p>
       {:else if current.length === 0}
@@ -963,6 +1009,9 @@
         </label>
         <p class="text-xs opacity-60">
           密码只在提交时发给设备。隐藏网络即使不在列表里也会被尝试。
+        </p>
+        <p class="text-xs opacity-60">
+          提交后设备会切换当前链路：地址可能变化，本页也可能暂时失联。失联只说明手机到不了设备，不能据此判断连接失败；重新可达后本页会读到这次尝试的结果。
         </p>
         {#if problem}
           <p class="text-sm text-error">{problem}</p>
