@@ -35,16 +35,17 @@ use server::{
 
 use crate::config::{Config, Endpoint};
 
-const WEATHER_MCP_URL: &str = "https://nws.caseyjhand.com/mcp";
 
 struct AgentSession {
     /// 应答. Has the write tool.
     reply: Agent,
     /// 摘要. Same model, no write tool.
     summary: Agent,
-    _mcp: RunningService<
-        rmcp::service::RoleClient,
-        McpClientHandler<rig::tool::server::ToolServerHandle>,
+    _mcp: Option<
+        RunningService<
+            rmcp::service::RoleClient,
+            McpClientHandler<rig::tool::server::ToolServerHandle>,
+        >,
     >,
 }
 
@@ -68,23 +69,11 @@ pub async fn doubles(config: &Config) -> Result<server::SessionDoubles, String> 
 }
 
 async fn agent_session(config: &Config) -> Result<AgentSession, String> {
-    let mcp_url = std::env::var("WEATHER_MCP_URL").unwrap_or_else(|_| WEATHER_MCP_URL.to_string());
-    tracing::info!(url = %mcp_url, "天气");
     let tools = ToolServer::new().tool(WriteText).run();
-    let client_info = ClientInfo::new(
-        ClientCapabilities::default(),
-        Implementation::new("ursa", "0.1.0"),
-    );
-    let mcp = McpClientHandler::new(client_info, tools.clone())
-        .connect(StreamableHttpClientTransport::from_uri(mcp_url))
-        .await
-        .map_err(|err| format!("weather mcp: {err}"))?;
-    let names: Vec<_> = tools
-        .static_tool_defs()
-        .into_iter()
-        .map(|def| def.name)
-        .collect();
-    tracing::info!(tools = %names.join(", "), "天气工具");
+    let mcp = match std::env::var("URSA_MCP_URL").ok().filter(|url| !url.trim().is_empty()) {
+        Some(url) => connect_mcp(&url, tools.clone()).await,
+        None => None,
+    };
 
     let endpoint = &config.text;
     let chat = |endpoint: &Endpoint| {
@@ -112,6 +101,40 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
         _mcp: mcp,
     })
 }
+async fn connect_mcp(
+    url: &str,
+    tools: rig::tool::server::ToolServerHandle,
+) -> Option<
+    RunningService<
+        rmcp::service::RoleClient,
+        McpClientHandler<rig::tool::server::ToolServerHandle>,
+    >,
+> {
+    tracing::info!(url, "MCP");
+    let client_info = ClientInfo::new(
+        ClientCapabilities::default(),
+        Implementation::new("ursa", "0.1.0"),
+    );
+    match McpClientHandler::new(client_info, tools.clone())
+        .connect(StreamableHttpClientTransport::from_uri(url.to_string()))
+        .await
+    {
+        Ok(mcp) => {
+            let names: Vec<_> = tools
+                .static_tool_defs()
+                .into_iter()
+                .map(|def| def.name)
+                .collect();
+            tracing::info!(tools = %names.join(", "), "MCP 工具");
+            Some(mcp)
+        }
+        Err(err) => {
+            tracing::warn!("MCP 连不上，应答不带这些工具: {err}");
+            None
+        }
+    }
+}
+
 
 fn transcribe(
     http: reqwest::Client,
@@ -205,7 +228,7 @@ fn summarize(
 
 fn summary_prompt(previous: Option<&str>, fallen: &[FinishedTurn]) -> String {
     let mut prompt = String::from(
-        "把下面挤出最近对话的听写和应答折成一条摘要。保留稳定事实和还没说完的话题。只写摘要本身。\n",
+        "这不是说给对方听的，长短不受限制。\n把下面挤出最近对话的听写和应答折成一条摘要。只留还没说完的话题。只写摘要本身。\n",
     );
     if let Some(previous) = previous.filter(|text| !text.is_empty()) {
         prompt.push_str("已有摘要：");
@@ -521,23 +544,27 @@ fn decode_wav(bytes: &[u8]) -> Result<(u32, Vec<i16>), String> {
     Ok((rate, mono))
 }
 
-/// Hermes order: 人格 verbatim, then 档案 with its character count.
-/// Empty slots are omitted. Usage notes stay empty until the wording is settled.
+/// Hermes order: identity, then the spoken-channel constraint, then 档案
+/// with its character count. A 人格 file replaces the default identity and
+/// nothing is wrapped around it. Empty slots are omitted.
 fn system_prompt(persona: &str, profile: &str) -> Option<String> {
     let mut parts = Vec::new();
-    if !persona.is_empty() {
+    if persona.is_empty() {
+        parts.push(DEFAULT_IDENTITY.to_string());
+    } else {
         parts.push(persona.to_string());
     }
+    parts.push(SPOKEN_CHANNEL.to_string());
     if !profile.is_empty() {
         let used = profile.chars().count();
         parts.push(format!("档案 {used}/{TEXT_CHAR_LIMIT}\n{profile}"));
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
+    Some(parts.join("\n\n"))
 }
+
+const DEFAULT_IDENTITY: &str = "You are the companion on this device. A one-line question gets a one-line answer. Go longer only when they ask you to, or when the matter actually needs it. No filler (\"Great question\", \"Of course\", \"I'd be happy to\"), no restating what they just said, no re-summarizing what you already said. When unsure, say so plainly. Agree because it's right, not because they said it.";
+
+const SPOKEN_CHANNEL: &str = "What you write is synthesized and read aloud. Speak it. No Markdown, lists, headings, or stage directions in parentheses. Say numbers and dates the way they are spoken. Then stop. This overrides a longer way of speaking written in the identity.\n\n\u{6863}\u{6848} is what you know about this person: who they are, what they prefer, who matters to them, and how they tend to feel. When a stable fact is new, call write_text with the whole \u{6863}\u{6848}. Do not turn it into a log, and do not announce that you wrote it down. Call write_text for \u{4eba}\u{683c} only when they explicitly ask you to become someone else. Both texts have a length limit; a call past it writes nothing. Text written this turn is read on the next turn. If playback is interrupted, that write is dropped.";
 
 struct WriteText;
 

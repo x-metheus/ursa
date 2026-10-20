@@ -15,7 +15,7 @@
 - `URSA_SYNTHESIZE_BASE_URL`、`URSA_SYNTHESIZE_API_KEY`、`URSA_SYNTHESIZE_MODEL`
 - `URSA_EMBED_BASE_URL`、`URSA_EMBED_API_KEY`、`URSA_EMBED_MODEL`
 
-可选：`URSA_SYNTHESIZE_VOICE`。`URSA_TEXT_DISABLE_THINKING` 为 `1`、`true` 或 `yes` 时，请求文本模型不要写隐藏的思考过程。
+可选：`URSA_SYNTHESIZE_VOICE`。`URSA_TEXT_DISABLE_THINKING` 为 `1`、`true` 或 `yes` 时，请求文本模型不要写隐藏的思考过程。`URSA_MCP_URL` 有值时，启动连这个 MCP，连不上只记一条警告，应答照常走。
 
 监听 `127.0.0.1` 上的临时端口。记忆写在工作目录的 `data/`。Ctrl-C 结束。
 
