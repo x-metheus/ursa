@@ -16,6 +16,6 @@ status: superseded by ADR-0019
 
 ## Consequences
 
-- 客户端仍是我们的程序。`protocol` 规定 20 ms 的 16 kHz PCM 帧，以及文本帧 `{"type":"clear"}`。现在跑在本机，以后只换 ESP32 的平台接口。
+- 客户端仍是我们的程序。`protocol` 规定 20 ms 的 16 kHz PCM 帧，以及文本帧 `{"type":"clear"}`。以后只换 ESP32 的平台接口。
 - 这一版不注册工具，不在 `AgentBrain` 里做对话策略。这一版也不做回声消除，本机演示戴耳机；一体机上的喇叭回声由 ADR-0013 取代这一条。
 - 听写、合成和文本模型的地址与密钥以后再配。
