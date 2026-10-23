@@ -110,17 +110,25 @@ pub async fn synthesize_volc_ws(
                         return Err(format!("火山 TTS 报错: code={code:?}, message={message}"));
                     }
                     VolcInboundFrame::Json { seq, payload } => {
-                        // Check if final packet (seq < 0 or negative seq represents completion)
-                        if seq < 0 {
+                        // Terminal packet check:
+                        // Volcengine OpenSpeech V3 emits a terminal JSON packet when synthesis finishes:
+                        // either seq < 0, or seq == 152 (0x98 finish event), or payload is empty JSON "{}"
+                        let payload_trimmed = payload.as_slice();
+                        if seq < 0
+                            || seq == 152
+                            || payload_trimmed == b"{}"
+                            || payload_trimmed == b"{\n}"
+                        {
                             break;
                         }
-                        if let Ok(val) = serde_json::from_slice::<Value>(&payload)
-                            && let Some(code) = val.get("code").and_then(Value::as_i64)
-                            && code != 0
-                            && code != 3000
-                        {
-                            let err_msg = val.get("message").and_then(Value::as_str).unwrap_or("");
-                            return Err(format!("火山 TTS 响应错误: {err_msg}"));
+                        if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
+                            if let Some(code) = val.get("code").and_then(Value::as_i64)
+                                && code != 0
+                                && code != 3000
+                            {
+                                let err_msg = val.get("message").and_then(Value::as_str).unwrap_or("");
+                                return Err(format!("火山 TTS 响应错误: {err_msg}"));
+                            }
                         }
                     }
                     _ => {}
@@ -135,13 +143,23 @@ pub async fn synthesize_volc_ws(
         return Ok(Vec::new());
     }
 
-    let pcm = crate::audio::decode_frame(&all_pcm_bytes)
-        .unwrap_or_else(|| {
-            all_pcm_bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                .collect()
-        });
+    // Volcengine Seed-TTS returns MP3 frames (starting with ID3 tag or 0xff 0xfb / 0xff 0xf3).
+    // Decode it to 16kHz mono PCM.
+    let pcm = if all_pcm_bytes.starts_with(b"ID3") || all_pcm_bytes.starts_with(&[0xff, 0xfb]) || all_pcm_bytes.starts_with(&[0xff, 0xf3]) {
+        let (rate, decoded) = crate::audio::decode_mp3(&all_pcm_bytes)?;
+        crate::audio::resample(&decoded, rate, protocol::SAMPLE_RATE_HZ)
+    } else if all_pcm_bytes.starts_with(b"RIFF") {
+        let (rate, decoded) = crate::audio::decode_wav(&all_pcm_bytes)?;
+        crate::audio::resample(&decoded, rate, protocol::SAMPLE_RATE_HZ)
+    } else {
+        crate::audio::decode_frame(&all_pcm_bytes)
+            .unwrap_or_else(|| {
+                all_pcm_bytes
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                    .collect()
+            })
+    };
 
     Ok(smooth_fade_in(pcm))
 }
