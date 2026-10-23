@@ -18,6 +18,11 @@ pub struct Endpoint {
     pub api_key: String,
     pub model: String,
 }
+impl Endpoint {
+    pub fn is_volcengine(&self) -> bool {
+        self.base_url.contains("bytedance.com") || self.base_url.contains("volcengine")
+    }
+}
 
 /// Everything the server binary needs before it can open a 会话.
 pub struct Config {

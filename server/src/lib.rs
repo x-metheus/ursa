@@ -12,9 +12,11 @@
 //! A 应答 is written to 记忆 only after the client reports it played everything
 //! up to that 应答's `audio_end` marker. There is no timer.
 
+pub mod audio;
 mod memory;
 mod processors;
 mod turn;
+pub mod volcengine;
 
 use std::future::Future;
 use std::net::SocketAddr;

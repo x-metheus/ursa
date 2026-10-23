@@ -149,7 +149,16 @@ fn transcribe(
             if pcm.is_empty() {
                 return Ok(String::new());
             }
-            transcribe_http(&http, &endpoint, &pcm).await
+            if endpoint.is_volcengine() {
+                let volc_ep = server::volcengine::asr::VolcAsrEndpoint {
+                    url: endpoint.base_url.clone(),
+                    api_key: endpoint.api_key.clone(),
+                    resource_id: endpoint.model.clone(),
+                };
+                server::volcengine::asr::transcribe_volc_http(&http, &volc_ep, &pcm).await
+            } else {
+                transcribe_http(&http, &endpoint, &pcm).await
+            }
         })
     })
 }
@@ -167,7 +176,20 @@ fn synthesize(
             if text.is_empty() {
                 return Ok(Vec::new());
             }
-            synthesize_http(&http, &endpoint, voice.as_deref(), &text).await
+            if endpoint.is_volcengine() {
+                let voice = voice
+                    .as_deref()
+                    .unwrap_or("zh_female_shuangkuaisisi_moon_bigtts");
+                let volc_ep = server::volcengine::tts::VolcTtsEndpoint {
+                    url: endpoint.base_url.clone(),
+                    api_key: endpoint.api_key.clone(),
+                    resource_id: endpoint.model.clone(),
+                    voice_type: voice.to_string(),
+                };
+                server::volcengine::tts::synthesize_volc_http(&http, &volc_ep, &text).await
+            } else {
+                synthesize_http(&http, &endpoint, voice.as_deref(), &text).await
+            }
         })
     })
 }
@@ -483,7 +505,7 @@ async fn embed_http(
         .collect()
 }
 
-fn wav_bytes(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
+pub(crate) fn wav_bytes(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
     let data_len = (pcm.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + pcm.len() * 2);
     out.extend_from_slice(b"RIFF");
@@ -505,7 +527,7 @@ fn wav_bytes(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-fn decode_wav(bytes: &[u8]) -> Result<(u32, Vec<i16>), String> {
+pub(crate) fn decode_wav(bytes: &[u8]) -> Result<(u32, Vec<i16>), String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("合成 did not return a WAV".into());
     }
@@ -647,7 +669,7 @@ impl Tool for WriteText {
     }
 }
 
-fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
+pub(crate) fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
     if from == 0 || to == 0 || input.is_empty() || from == to {
         return input.to_vec();
     }
