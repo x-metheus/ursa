@@ -6,6 +6,7 @@ mod config;
 
 #[tokio::main]
 async fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     init_tracing();
     let config = match config::load() {
         Ok(config) => config,
