@@ -15,7 +15,7 @@ status: accepted
 
 ## Consequences
 
-- **协议层**：上行增加文本消息 `{"type":"interrupt"}`（立即终止当前应答与合成）和 `{"type":"finish"}`（显式通知发声结束）。下行保持 `{"type":"clear"}`。
+- **协议层**：上行增加文本消息 `{"type":"interrupt"}`（立即终止当前应答与合成）和 `{"type":"finish"}`（显式通知发声结束）。下行 `{"type":"clear"}` 丢弃旧播放；ADR-0019 另定义音频发送结束与客户端播完确认。
 - **语音板固件**：接入 GPIO 0 物理 BOOT 键（基于 ESP-IDF button 组件消抖）。短按且播放中触发即时打断静音；长按期间流式上行音频帧；松开发送 `finish`。
 - **客户端界面**：设置列表中增加「对讲模式」（提供「按键」与「实时」两项，默认为「按键」）。
 - **服务端**：处理上行 `interrupt` 和 `finish` 消息，绕过或短路 `MockVad`，在收到 `finish` 时立即提交 `UtteranceGate`。

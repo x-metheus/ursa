@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -19,7 +19,7 @@ const REPLY: &str = "Yes.";
 
 fn embedding_refuses() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.iter().any(|sample| *sample != 0) {
                     "hello".to_string()
@@ -33,7 +33,7 @@ fn embedding_refuses() -> SessionDoubles {
                 Ok(REPLY.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 if text == REPLY {
                     vec![0x5A5A; 320]
@@ -42,14 +42,14 @@ fn embedding_refuses() -> SessionDoubles {
                 }
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_text| Err("embedding refused".to_string())),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_text| Err("embedding refused".to_string())),
     }
 }
 
 fn embedding_works() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.iter().any(|sample| *sample != 0) {
                     "hello".to_string()
@@ -63,7 +63,7 @@ fn embedding_works() -> SessionDoubles {
                 Ok(REPLY.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 if text == REPLY {
                     vec![0x5A5A; 320]
@@ -72,8 +72,8 @@ fn embedding_works() -> SessionDoubles {
                 }
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_text| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_text| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -148,11 +148,38 @@ async fn next_binary(socket: &mut Socket) -> Option<Vec<u8>> {
     None
 }
 
+/// Tell the server this client played everything up to the next `audio_end`.
+///
+/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+async fn ack_playback(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for audio_end")
+            .expect("session closed before audio_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_audio_end(&text)
+        {
+            socket
+                .send(Message::Text(protocol::played_text(id).into()))
+                .await
+                .unwrap();
+            return;
+        }
+    }
+}
+
+/// The reply played out: tell the server so 记忆 commits, as the client does.
 async fn playback(socket: &mut Socket) -> Vec<u8> {
-    timeout(Duration::from_secs(3), next_binary(socket))
+    let pcm = timeout(Duration::from_secs(3), next_binary(socket))
         .await
         .expect("timed out waiting for playback")
-        .expect("session closed before playback")
+        .expect("session closed before playback");
+    ack_playback(socket).await;
+    pcm
 }
 
 #[tokio::test]

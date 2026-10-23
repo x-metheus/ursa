@@ -1,14 +1,15 @@
 //! OpenAI-compatible 听写, 合成, and embedding, and a Rig agent that streams the 应答.
 //!
-//! `SessionDoubles` calls these closures synchronously from the pipeline.
-//! 听写 and 合成 therefore block the worker until the HTTP call finishes.
-//! The text model returns a stream immediately and lets Rig pull chat-completion
-//! chunks. 记忆 lives in the server data directory. This module only turns the
-//! loaded view into a Rig prompt. A 应答 is stored after playback, and removed
-//! if that playback is 打断. Rig is not used for transcription or audio generation.
-//! Embedding uses the same OpenAI client as the text model.
+//! Every call returns a future the pipeline awaits inside its 打断 `select!`, so
+//! dropping it drops the reqwest request: no thread is parked, and a 打断 does
+//! not wait for the provider. That cancels the local wait and output, not the
+//! provider's own work or billing.
+//!
+//! The text model returns a stream and lets Rig pull chat-completion chunks.
+//! 记忆 lives in the server data directory. This module only turns the loaded
+//! view into a Rig prompt. A 应答 is stored after the client reports it played.
+//! Rig handles text completion and tools; 听写, 合成, and embedding use reqwest.
 
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -34,7 +35,6 @@ use server::{
 };
 
 use crate::config::{Config, Endpoint};
-
 
 struct AgentSession {
     /// 应答. Has the write tool.
@@ -70,7 +70,10 @@ pub async fn doubles(config: &Config) -> Result<server::SessionDoubles, String> 
 
 async fn agent_session(config: &Config) -> Result<AgentSession, String> {
     let tools = ToolServer::new().tool(WriteText).run();
-    let mcp = match std::env::var("URSA_MCP_URL").ok().filter(|url| !url.trim().is_empty()) {
+    let mcp = match std::env::var("URSA_MCP_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+    {
         Some(url) => connect_mcp(&url, tools.clone()).await,
         None => None,
     };
@@ -135,16 +138,19 @@ async fn connect_mcp(
     }
 }
 
-
 fn transcribe(
     http: reqwest::Client,
     endpoint: Endpoint,
-) -> Arc<dyn Fn(&[i16]) -> Result<String, String> + Send + Sync> {
+) -> Arc<dyn Fn(Arc<[i16]>) -> server::BoxFuture<Result<String, String>> + Send + Sync> {
     Arc::new(move |pcm| {
-        if pcm.is_empty() {
-            return Ok(String::new());
-        }
-        wait(transcribe_http(&http, &endpoint, pcm))
+        let http = http.clone();
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            if pcm.is_empty() {
+                return Ok(String::new());
+            }
+            transcribe_http(&http, &endpoint, &pcm).await
+        })
     })
 }
 
@@ -152,28 +158,39 @@ fn synthesize(
     http: reqwest::Client,
     endpoint: Endpoint,
     voice: Option<String>,
-) -> Arc<dyn Fn(&str) -> Result<Vec<i16>, String> + Send + Sync> {
+) -> Arc<dyn Fn(String) -> server::BoxFuture<Result<Vec<i16>, String>> + Send + Sync> {
     Arc::new(move |text| {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        wait(synthesize_http(&http, &endpoint, voice.as_deref(), text))
+        let http = http.clone();
+        let endpoint = endpoint.clone();
+        let voice = voice.clone();
+        Box::pin(async move {
+            if text.is_empty() {
+                return Ok(Vec::new());
+            }
+            synthesize_http(&http, &endpoint, voice.as_deref(), &text).await
+        })
     })
 }
 
-fn embed(endpoint: Endpoint) -> Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync> {
+fn embed(
+    endpoint: Endpoint,
+) -> Arc<dyn Fn(String) -> server::BoxFuture<Result<Vec<f32>, String>> + Send + Sync> {
     let http = reqwest::Client::new();
     Arc::new(move |text| {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        wait(embed_http(&http, &endpoint, text))
+        let http = http.clone();
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            if text.is_empty() {
+                return Ok(Vec::new());
+            }
+            embed_http(&http, &endpoint, &text).await
+        })
     })
 }
 
 fn complete(
     session: Arc<AgentSession>,
-) -> Arc<dyn Fn(&str, &PromptView) -> CompletionStream + Send + Sync> {
+) -> Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync> {
     Arc::new(move |transcript, view| {
         if transcript.is_empty() {
             return Box::pin(futures::stream::empty()) as CompletionStream;
@@ -189,7 +206,6 @@ fn complete(
                 ]
             })
             .collect();
-        let transcript = transcript.to_string();
         let mut prompt = transcript;
         if !view.retrieved.is_empty() {
             prompt = format!(
@@ -216,13 +232,21 @@ fn complete(
 
 fn summarize(
     session: Arc<AgentSession>,
-) -> Arc<dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> Result<String, String> + Send + Sync>
-{
+) -> Arc<
+    dyn Fn(
+            Option<String>,
+            Vec<FinishedTurn>,
+            String,
+            String,
+        ) -> server::BoxFuture<Result<String, String>>
+        + Send
+        + Sync,
+> {
     Arc::new(move |previous, fallen, persona, profile| {
-        let preamble = system_prompt(persona, profile);
-        let prompt = summary_prompt(previous, fallen);
+        let preamble = system_prompt(&persona, &profile);
+        let prompt = summary_prompt(previous.as_deref(), &fallen);
         let session = Arc::clone(&session);
-        wait(async move { collect_summary(&session.summary, prompt, preamble).await })
+        Box::pin(async move { collect_summary(&session.summary, prompt, preamble).await })
     })
 }
 
@@ -459,10 +483,6 @@ async fn embed_http(
         .collect()
 }
 
-fn wait<T>(future: impl Future<Output = T>) -> T {
-    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
-}
-
 fn wav_bytes(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
     let data_len = (pcm.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + pcm.len() * 2);
@@ -651,6 +671,7 @@ fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use rig::agent::AgentBuilder;
@@ -772,7 +793,9 @@ mod tests {
             .expect_err("http error");
         assert!(err.contains("听写 refused") && err.contains("500"), "{err}");
         // A second failure still returns. The process did not exit on the first one.
-        let again = transcribe(client.clone(), endpoint)(&[1, -1, 2]).expect_err("still alive");
+        let again = transcribe(client.clone(), endpoint)(Arc::from([1i16, -1, 2]))
+            .await
+            .expect_err("still alive");
         assert!(again.contains("500"), "{again}");
     }
 
@@ -780,7 +803,9 @@ mod tests {
     async fn transcribe_timeout_returns_and_stays_alive() {
         let addr = hold_open().await;
         let client = http(Duration::from_millis(200));
-        let err = transcribe(client, endpoint(addr))(&[1, -1, 2]).expect_err("timeout");
+        let err = transcribe(client, endpoint(addr))(Arc::from([1i16, -1, 2]))
+            .await
+            .expect_err("timeout");
         assert!(err.contains("听写 request failed"), "{err}");
     }
 
@@ -793,7 +818,8 @@ mod tests {
             .await
             .expect_err("http error");
         assert!(err.contains("合成 refused") && err.contains("429"), "{err}");
-        let again = synthesize(client.clone(), endpoint, Some("verse".into()))("hello")
+        let again = synthesize(client.clone(), endpoint, Some("verse".into()))("hello".into())
+            .await
             .expect_err("still alive");
         assert!(again.contains("429"), "{again}");
     }
@@ -802,7 +828,9 @@ mod tests {
     async fn synthesize_timeout_returns_and_stays_alive() {
         let addr = hold_open().await;
         let client = http(Duration::from_millis(200));
-        let err = synthesize(client, endpoint(addr), None)("hello").expect_err("timeout");
+        let err = synthesize(client, endpoint(addr), None)("hello".into())
+            .await
+            .expect_err("timeout");
         assert!(err.contains("合成 request failed"), "{err}");
     }
 

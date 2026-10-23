@@ -2,7 +2,7 @@
 //!
 //! 播放和采集是两条独立线程，互不阻塞：
 //!
-//! - `talk-playback` 每 20 ms 从 `PLAYBACK` 取一帧 320 采样写进喇叭 I2S。
+//! - `talk-playback` 每 20 ms 从 `OUTPUT` 取一帧 320 采样写进喇叭 I2S。
 //!   写满一整帧是必须的：I2S 驱动在 DMA 满时阻塞，循环因此按硬件时间推进。
 //!   [`protocol::JitterBuffer`] 在缺包时补软静音，底层 FIFO 永不断水。
 //!   开播与断流的淡入淡出也全部由它完成，这里不再自己削波形。
@@ -10,7 +10,8 @@
 //!   它读 `PLAYING` 做声学保护门禁，不会被喇叭写入拖住。
 //!
 //! 采集回四路，第 0 路是喇叭回采的参考信号，交给板级 AEC（见 `ursa_afe`）。
-//! 打断时服务端发 [`protocol::clear_text`]，还没播的样本丢掉。
+//! 打断时服务端发 [`protocol::clear_text`]，还没播的样本丢掉，待确认的播完标记一并作废。
+//! 应答的最后一段 PCM 之后服务端发 `audio_end`；播放线程等本地放完再回 `played`。
 //! 屏幕上的一行字是 [`protocol::TalkPhase`]：就绪、在听、在想、在说。
 
 use std::collections::VecDeque;
@@ -35,14 +36,40 @@ const SPEECH_PEAK_THRESHOLD: u16 = 1500;
 static LINK: AtomicBool = AtomicBool::new(false);
 /// 下行播放是否活跃：播放线程写，采集线程与界面读。
 static PLAYING: AtomicBool = AtomicBool::new(false);
-static PLAYBACK: Mutex<protocol::JitterBuffer> = Mutex::new(protocol::JitterBuffer::new());
 
 enum UplinkItem {
     Binary(Vec<u8>),
     Text(String),
+    /// 播完确认。打断时要能把它从队列里挑出来作废，所以单独一种；
+    /// `serial` 是入队时的打断代数，发送前再比一次。
+    Played {
+        id: u64,
+        serial: u64,
+    },
 }
 
-static UPLINK: Mutex<VecDeque<UplinkItem>> = Mutex::new(VecDeque::new());
+/// 下行播放队列与上行队列共用一把锁。
+///
+/// 打断要一次做完三件事：丢掉没播的音频、作废还没上行的播完确认、把 interrupt
+/// 排进上行。放在同一把锁里，播完确认就不可能排在打断之前，也就不会把被取消的
+/// 应答当成播完。
+///
+/// 上行还带连接代数：服务端每个连接从 1 重新编号，旧连接留下的确认不能落到新
+/// 连接上（那个编号可能正好是新连接正在等的应答）。代数只由连接线程改。
+struct Output {
+    playback: protocol::JitterBuffer,
+    epoch: u64,
+    items: VecDeque<(u64, UplinkItem)>,
+    /// 喇叭写失败过：这条连接不再回播完确认，因为音频没有真正放出来。
+    faulted: bool,
+}
+
+static OUTPUT: Mutex<Output> = Mutex::new(Output {
+    playback: protocol::JitterBuffer::new(),
+    epoch: 0,
+    items: VecDeque::new(),
+    faulted: false,
+});
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static WAITING: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
 
@@ -130,23 +157,50 @@ pub fn status() -> String {
 
 /// 20 ms 一帧持续喂喇叭。
 ///
-/// 锁只包住 JitterBuffer 的取帧，I2S 写在锁外。写满一整帧是必须的：
-/// 驱动在 DMA 满时阻塞，这条循环的节拍就是这么来的，不会空转抽干队列。
-/// 缺包时 `pull_frame` 自己补静音，所以这里没有静音分支。
+/// 锁只包住取帧，I2S 写在锁外：写满一整帧是必须的，驱动在 DMA 满时阻塞，
+/// 这条循环的节拍就是这么来的。缺包时 `pull_frame` 自己补静音。
+/// 播完确认挂在这条硬件节拍上：写完这一帧再回 `played`，不需要计时器。
 fn playback() {
     let frame_samples = protocol::SAMPLES_PER_FRAME;
     loop {
-        let (frame, playing) = {
-            let mut queue = PLAYBACK.lock().expect("playback");
-            let frame = queue.pull_frame(frame_samples);
-            (frame, queue.is_playing())
+        let (frame, playing, serial) = {
+            let mut out = OUTPUT.lock().expect("output");
+            let frame = out.playback.pull_frame(frame_samples);
+            let playing = out.playback.is_playing();
+            let serial = out.playback.clear_serial();
+            (frame, playing, serial)
         };
         PLAYING.store(playing, Ordering::SeqCst);
+        // 取帧之后可能刚来了 clear：这一帧已经作废，不再写喇叭。
+        if OUTPUT.lock().expect("output").playback.clear_serial() != serial {
+            continue;
+        }
         let wrote = unsafe { ursa_audio_write(frame.as_ptr(), frame.len() as i32) };
         if wrote != 0 {
             log::error!("喇叭写入失败 {wrote}");
+            let mut out = OUTPUT.lock().expect("output");
+            // 已经交给设备的不保证放出来，这条连接不再回播完确认。
+            out.faulted = true;
+            out.playback.clear();
+            drop(out);
             // 写失败时这一拍没有阻塞，歇一下免得空转并抽干队列。
             std::thread::sleep(Duration::from_millis(protocol::FRAME_MS as u64));
+            continue;
+        }
+        // 编号与连接代数在同一把锁里取和入队：打断也拿这把锁，所以确认要么
+        // 排在打断信令之前（那次应答确实播完了），要么已经被打断作废。
+        // JitterBuffer 只在连续 500 ms 排空后才交编号。写入一直成功时，板级 I2S
+        // 的 DMA 队列是默认 6 个描述符 × 240 帧 ≈ 90 ms @16k（auto_clear 补零，
+        // 驱动满时阻塞），所以 500 ms 远在 DMA 尾巴之后，此刻缓冲也已放完。
+        let mut out = OUTPUT.lock().expect("output");
+        let linked = LINK.load(Ordering::SeqCst);
+        while let Some(id) = out.playback.poll_played() {
+            if !out.faulted && linked {
+                // 带上打断代数：排队期间来了 clear 或本地打断，这一条就不再发送。
+                let serial = out.playback.clear_serial();
+                enqueue_uplink(&mut out, UplinkItem::Played { id, serial });
+                log::info!("播完确认 {id}");
+            }
         }
     }
 }
@@ -195,9 +249,8 @@ fn capture() {
                 button_hold_frames = 0;
                 crate::screen::note_activity();
                 if mode == protocol::IntercomMode::Button && linked {
-                    // 按键就是打断：立刻丢掉没播完的合成，并告诉服务端。
-                    PLAYBACK.lock().expect("playback").clear();
-                    push_uplink_text(protocol::interrupt_text().to_string());
+                    // 按键就是打断：丢音频、作废待确认的播完、排 interrupt，一次做完。
+                    interrupt_playback();
                     log::info!("BOOT 按键按下：即时打断");
                 }
             } else if !raw_pressed && button_pressed {
@@ -364,19 +417,55 @@ fn peak(samples: &[i16]) -> u16 {
 }
 
 fn push_uplink_binary(frame: Vec<u8>) {
-    let mut queue = UPLINK.lock().expect("uplink");
-    if queue.len() >= UPLINK_CAP {
-        queue.pop_front();
-    }
-    queue.push_back(UplinkItem::Binary(frame));
+    push_uplink(UplinkItem::Binary(frame));
 }
 
 fn push_uplink_text(text: String) {
-    let mut queue = UPLINK.lock().expect("uplink");
+    push_uplink(UplinkItem::Text(text));
+}
+
+fn push_uplink(item: UplinkItem) {
+    let mut out = OUTPUT.lock().expect("output");
+    enqueue_uplink(&mut out, item);
+}
+
+/// 打断：丢掉没播的音频与还没上行的播完确认，再把 interrupt 排进上行。
+///
+/// 只拿 `OUTPUT`，不碰网络，所以按键与采集不会被发送拖住。上行只有连接线程在发，
+/// 而播完确认在发送前一刻会在同一把锁下重核打断代数：打断先到，确认就作废；
+/// 确认先过核，说明音频确实已放完，服务端提交它是对的。
+fn interrupt_playback() {
+    let mut out = OUTPUT.lock().expect("output");
+    out.playback.clear();
+    out.items
+        .retain(|(_, item)| !matches!(item, UplinkItem::Played { .. }));
+    enqueue_uplink(
+        &mut out,
+        UplinkItem::Text(protocol::interrupt_text().to_string()),
+    );
+}
+
+/// 队列满时先丢最旧的一帧音频，控制信令（打断、播完确认）不能被音频挤掉；
+/// 全是控制信令时，新来的音频这一帧直接丢。
+fn enqueue_uplink(out: &mut Output, item: UplinkItem) {
+    let epoch = out.epoch;
+    let queue = &mut out.items;
     if queue.len() >= UPLINK_CAP {
-        queue.pop_front();
+        match queue
+            .iter()
+            .position(|(_, queued)| matches!(queued, UplinkItem::Binary(_)))
+        {
+            Some(index) => {
+                let _ = queue.remove(index);
+            }
+            // 全是控制信令：新的音频这一帧直接丢，不再挤占；控制信令本身才走最旧的。
+            None if matches!(&item, UplinkItem::Binary(_)) => return,
+            None => {
+                let _ = queue.pop_front();
+            }
+        }
     }
-    queue.push_back(UplinkItem::Text(text));
+    queue.push_back((epoch, item));
 }
 
 fn link() {
@@ -428,6 +517,9 @@ fn link() {
         if live.is_none() {
             if let Some(url) = url {
                 log::info!("连接 {url}");
+                // 先换代数再建连接：连接回调可能在 `connect` 返回前就送来下行音频，
+                // 那批音频的播完确认必须已经带上新代数。
+                begin_link_epoch();
                 match connect(&url) {
                     Ok(client) => {
                         live = Some(Live {
@@ -489,13 +581,23 @@ fn handle_event(
                 log::info!("会话已连接");
             }
             WebSocketEventType::Binary(data) => match protocol::decode_pcm(data) {
-                Some(pcm) => PLAYBACK.lock().expect("playback").enqueue(&pcm),
+                Some(pcm) => OUTPUT.lock().expect("output").playback.enqueue(&pcm),
                 None => log::warn!("下行帧长度不对 {}", data.len()),
             },
-            WebSocketEventType::Text(text) if text.trim() == protocol::clear_text() => {
-                log::info!("清空播放");
-                // JitterBuffer 会从 last_sample 软淡出，不会垂直切零。
-                PLAYBACK.lock().expect("playback").clear();
+            WebSocketEventType::Text(text) => {
+                let text = text.trim();
+                if text == protocol::clear_text() {
+                    log::info!("清空播放");
+                    // 服务端的 clear 也是打断：丢音频、作废播完确认，同一把锁里做完。
+                    let mut out = OUTPUT.lock().expect("output");
+                    // JitterBuffer 会从 last_sample 软淡出，不会垂直切零。
+                    out.playback.clear();
+                    out.items
+                        .retain(|(_, item)| !matches!(item, UplinkItem::Played { .. }));
+                } else if let Some(id) = protocol::parse_audio_end(text) {
+                    // 这条应答的 PCM 已全部到达；等本地放完再由播放线程回 played。
+                    OUTPUT.lock().expect("output").playback.mark_end(id);
+                }
             }
             WebSocketEventType::Disconnected
             | WebSocketEventType::Closed
@@ -508,28 +610,80 @@ fn handle_event(
     }
 }
 
+/// 一次取一条上行发出去。
+///
+/// 只有连接线程发送，上行在线上本来就串行，所以这里不需要为「确认 vs 打断」再
+/// 加一把网络锁：能排进队列的播完确认，都是 JitterBuffer 走完 500 ms 排空判定
+/// 之后才产生的，即那条应答确实放完了；本地打断只作废还没走完的应答。
+/// 发送前一刻再核一次打断代数（见 `confirm_played`）：入队后来了 clear 或按键
+/// 打断，这条确认就丢掉。网络发送期间不持任何播放锁，按键与采集不受影响。
 fn drain_uplink(client: &mut EspWebSocketClient<'static>) {
-    let items: Vec<UplinkItem> = {
-        let mut queue = UPLINK.lock().expect("uplink");
-        queue.drain(..).collect()
-    };
-    for item in items {
+    loop {
+        let Some(item) = next_uplink() else {
+            return;
+        };
         let res = match item {
+            UplinkItem::Played { id, serial } => {
+                if !confirm_played(serial) {
+                    continue;
+                }
+                client.send(FrameType::Text(false), protocol::played_text(id).as_bytes())
+            }
             UplinkItem::Binary(frame) => client.send(FrameType::Binary(false), &frame),
             UplinkItem::Text(text) => client.send(FrameType::Text(false), text.as_bytes()),
         };
         if res.is_err() {
             log::error!("上行发送失败");
             LINK.store(false, Ordering::SeqCst);
-            break;
+            return;
         }
     }
 }
 
+/// 发送前的最后核对：入队之后没有来过 clear 或本地打断，喇叭也没有出过错。
+fn confirm_played(serial: u64) -> bool {
+    let out = OUTPUT.lock().expect("output");
+    out.playback.clear_serial() == serial && !out.faulted
+}
+
+/// 取下一条可发的上行：丢掉旧连接的、以及已被打断作废的播完确认。
+fn next_uplink() -> Option<UplinkItem> {
+    let mut out = OUTPUT.lock().expect("output");
+    let epoch = out.epoch;
+    loop {
+        let (item_epoch, item) = out.items.pop_front()?;
+        if item_epoch != epoch {
+            // 旧连接留下的上行：丢掉。
+            continue;
+        }
+        if let UplinkItem::Played { serial, .. } = item {
+            // 入队之后来了 clear 或本地打断，这条确认作废。
+            if serial != out.playback.clear_serial() || out.faulted {
+                continue;
+            }
+        }
+        return Some(item);
+    }
+}
+
+/// 新连接建立：代数加一，旧连接的上行与播完确认全部作废。
+///
+/// 服务端每个连接从 1 重新编号，旧连接的 `played` 若落到新连接上，可能正好
+/// 命中新连接正在等的应答，把没播完的应答当成播完提交。断线期间攒下的音频也
+/// 一并丢掉：它属于已经结束的那个会话。
+fn begin_link_epoch() {
+    let mut out = OUTPUT.lock().expect("output");
+    out.epoch = out.epoch.wrapping_add(1);
+    out.items.clear();
+    out.faulted = false;
+    out.playback.clear();
+}
+
 fn forget_link() {
     LINK.store(false, Ordering::SeqCst);
-    UPLINK.lock().expect("uplink").clear();
-    PLAYBACK.lock().expect("playback").clear();
+    let mut out = OUTPUT.lock().expect("output");
+    out.items.clear();
+    out.playback.clear();
 }
 
 fn note_wait(message: &str) {

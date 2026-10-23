@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, SessionDoubles};
+use server::{CompletionStream, SessionDoubles, sync1, sync4};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -28,7 +28,7 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn answering(transcribe: Arc<AtomicUsize>, complete: Arc<AtomicUsize>) -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(move |pcm| {
+        transcribe: sync1(move |pcm: Arc<[i16]>| {
             if !pcm.contains(&SPEECH) {
                 return Ok(String::new());
             }
@@ -43,15 +43,15 @@ fn answering(transcribe: Arc<AtomicUsize>, complete: Arc<AtomicUsize>) -> Sessio
                 Ok(REPLY.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             if text == REPLY {
                 Ok(vec![i16::from_le_bytes([REPLY_LO, REPLY_HI]); 320])
             } else {
                 Ok(vec![1; 320])
             }
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -115,6 +115,30 @@ async fn next_binary(socket: &mut Socket) -> Option<Vec<u8>> {
     None
 }
 
+/// Tell the server this client played everything up to the next `audio_end`.
+///
+/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+async fn ack_playback(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for audio_end")
+            .expect("session closed before audio_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_audio_end(&text)
+        {
+            socket
+                .send(Message::Text(protocol::played_text(id).into()))
+                .await
+                .unwrap();
+            return;
+        }
+    }
+}
+
 /// Turns already written to 记忆, as `(听写, 应答)`.
 fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
     let Ok(bytes) = std::fs::read(dir.join("memory.json")) else {
@@ -165,8 +189,10 @@ async fn finish_after_speech_answers_at_once_and_commits_to_memory() {
     assert_eq!(heard, reply_pcm());
     assert_eq!(transcribe.load(Ordering::SeqCst), 1);
     assert_eq!(complete.load(Ordering::SeqCst), 1);
+    ack_playback(&mut socket).await;
 
-    // 记忆 is written when that playback ends, not when the text ends.
+    // 记忆 is written when the client reports that playback ended, not when
+    // the text ends.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let turns = loop {
         let turns = turns_on_disk(&dir);

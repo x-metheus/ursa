@@ -7,11 +7,10 @@ use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -33,7 +32,7 @@ const LATER_SAMPLE: i16 = 12_000;
 fn interruptible(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(move |pcm| {
+        transcribe: sync1(move |pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.iter().all(|sample| *sample == 0) {
                     return String::new();
@@ -76,8 +75,8 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok((|| match text {
+        synthesize: sync1(|text: String| {
+            Ok((|| match text.as_str() {
                 PLAYING_REPLY => vec![0x1E61; 320],
                 CANCELLED_REPLY => vec![0x2B2B; 320],
                 FRESH_REPLY => vec![0x3C3C; 320],
@@ -85,8 +84,8 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 _ => Vec::new(),
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -227,7 +226,7 @@ async fn speech_during_playback_clears_before_stop_and_answers_after_the_next_st
 /// open. That 应答 must not stay in 记忆.
 #[tokio::test(flavor = "multi_thread")]
 async fn finished_text_interrupted_during_playback_is_not_remembered() {
-    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let release = Arc::new(Notify::new());
     let (bound, mut socket) = connect(finished_text(Arc::clone(&release))).await;
 
     send_frames(&mut socket, 8_000, onset_frames()).await;
@@ -247,9 +246,7 @@ async fn finished_text_interrupted_during_playback_is_not_remembered() {
         .expect("session closed before clear");
     assert_eq!(clear, Message::Text(r#"{"type":"clear"}"#.into()));
 
-    let (lock, condvar) = &*release;
-    *lock.lock().expect("合成") = true;
-    condvar.notify_one();
+    release.notify_one();
 
     send_frames(&mut socket, 0, stop_frames()).await;
 
@@ -262,10 +259,10 @@ async fn finished_text_interrupted_during_playback_is_not_remembered() {
     bound.shutdown().await;
 }
 
-fn finished_text(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
+fn finished_text(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(move |pcm| {
+        transcribe: sync1(move |pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.iter().all(|sample| *sample == 0) {
                     return String::new();
@@ -291,27 +288,25 @@ fn finished_text(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
             };
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: Arc::new(move |text| {
-            Ok((|| match text {
-                PLAYING_REPLY => vec![0x1E61; 320],
-                "More" => {
-                    let release = Arc::clone(&release);
-                    tokio::task::block_in_place(|| {
-                        let (lock, condvar) = &*release;
-                        let mut go = lock.lock().expect("合成");
-                        while !*go {
-                            go = condvar.wait(go).expect("合成");
-                        }
-                    });
-                    vec![0x2B2B; 320]
-                }
-                FRESH_REPLY => vec![0x3C3C; 320],
-                REMEMBERED_REPLY => vec![0x4D4D; 320],
-                _ => Vec::new(),
-            })())
+        // 合成 of "More" waits on a real async future, so a 打断 drops the wait.
+        synthesize: Arc::new(move |text: String| {
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                let pcm = match text.as_str() {
+                    PLAYING_REPLY => vec![0x1E61; 320],
+                    "More" => {
+                        release.notified().await;
+                        vec![0x2B2B; 320]
+                    }
+                    FRESH_REPLY => vec![0x3C3C; 320],
+                    REMEMBERED_REPLY => vec![0x4D4D; 320],
+                    _ => Vec::new(),
+                };
+                Ok(pcm)
+            })
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -321,7 +316,7 @@ fn finished_text(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupted_reply_stays_absent_after_the_server_restarts() {
     let dir = restart_dir();
-    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let release = Arc::new(Notify::new());
     let doubles = absent_after_restart(Arc::clone(&release));
     let bound = server::bind(doubles.clone(), &dir, "127.0.0.1:0")
         .await
@@ -346,9 +341,7 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
         .expect("session closed before clear");
     assert_eq!(clear, Message::Text(r#"{"type":"clear"}"#.into()));
 
-    let (lock, condvar) = &*release;
-    *lock.lock().expect("合成") = true;
-    condvar.notify_one();
+    release.notify_one();
 
     let leaked = timeout(Duration::from_millis(400), next_message(&mut socket)).await;
     assert!(
@@ -390,9 +383,9 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
     bound.shutdown().await;
 }
 
-fn absent_after_restart(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubles {
+fn absent_after_restart(release: Arc<Notify>) -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&FIRST_SAMPLE) {
                     FIRST_TRANSCRIPT.to_string()
@@ -421,28 +414,26 @@ fn absent_after_restart(release: Arc<(StdMutex<bool>, Condvar)>) -> SessionDoubl
             };
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: Arc::new(move |text| {
-            Ok((|| match text {
-                PLAYING_REPLY => vec![0x1E61; 320],
-                "More" => {
-                    let release = Arc::clone(&release);
-                    tokio::task::block_in_place(|| {
-                        let (lock, condvar) = &*release;
-                        let mut go = lock.lock().expect("合成");
-                        while !*go {
-                            go = condvar.wait(go).expect("合成");
-                        }
-                    });
-                    vec![0x2B2B; 320]
-                }
-                FRESH_REPLY => vec![0x3C3C; 320],
-                REMEMBERED_REPLY => vec![0x4D4D; 320],
-                LATER_REPLY => vec![0x5E5E; 320],
-                _ => Vec::new(),
-            })())
+        // 合成 of "More" waits on a real async future, so a 打断 drops the wait.
+        synthesize: Arc::new(move |text: String| {
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                let pcm = match text.as_str() {
+                    PLAYING_REPLY => vec![0x1E61; 320],
+                    "More" => {
+                        release.notified().await;
+                        vec![0x2B2B; 320]
+                    }
+                    FRESH_REPLY => vec![0x3C3C; 320],
+                    REMEMBERED_REPLY => vec![0x4D4D; 320],
+                    LATER_REPLY => vec![0x5E5E; 320],
+                    _ => Vec::new(),
+                };
+                Ok(pcm)
+            })
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -452,7 +443,7 @@ const PLAYBACK_FRAMES: usize = 50;
 
 fn already_sent() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&FIRST_SAMPLE) {
                     FIRST_TRANSCRIPT.to_string()
@@ -481,8 +472,8 @@ fn already_sent() -> SessionDoubles {
             };
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok((|| match text {
+        synthesize: sync1(|text: String| {
+            Ok((|| match text.as_str() {
                 PLAYING_REPLY => vec![0x1E61; 320 * PLAYBACK_FRAMES],
                 FRESH_REPLY => vec![0x3C3C; 320],
                 REMEMBERED_REPLY => vec![0x4D4D; 320],
@@ -490,8 +481,8 @@ fn already_sent() -> SessionDoubles {
                 _ => Vec::new(),
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -588,8 +579,11 @@ async fn next_reply(socket: &mut Socket) -> Message {
             .await
             .expect("timed out waiting for the reply after 停说")
             .expect("session closed before the next reply");
-        if message == Message::Text(r#"{"type":"clear"}"#.into()) {
-            continue;
+        if let Message::Text(text) = &message {
+            // Neither a clear nor the previous 应答's end marker is a reply.
+            if text.as_str() == r#"{"type":"clear"}"# || protocol::parse_audio_end(text).is_some() {
+                continue;
+            }
         }
         if let Message::Binary(payload) = &message {
             if payload.as_ref() == playing_pcm().as_slice() {
@@ -597,6 +591,30 @@ async fn next_reply(socket: &mut Socket) -> Message {
             }
         }
         return message;
+    }
+}
+
+/// Tell the server this client played everything up to the next `audio_end`.
+///
+/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+async fn ack_playback(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for audio_end")
+            .expect("session closed before audio_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_audio_end(&text)
+        {
+            socket
+                .send(Message::Text(protocol::played_text(id).into()))
+                .await
+                .unwrap();
+            return;
+        }
     }
 }
 
@@ -635,6 +653,7 @@ async fn a_single_loud_frame_during_playback_is_not_speech() {
     );
 
     release.notify_one();
+    ack_playback(&mut socket).await;
     bound.shutdown().await;
 }
 

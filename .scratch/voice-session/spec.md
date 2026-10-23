@@ -41,6 +41,8 @@ Status: ready-for-agent
 
 ## Implementation Decisions
 
+The original implementation decisions below are historical. ADR-0019 supersedes the connector and cancellation choices, adds `audio_end` / `played` response identifiers, and requires client playback confirmation before memory is committed. It also replaces the original process-local memory assumptions together with ADR-0003 and ADR-0004. A connection can restart without creating a new 会话. Board echo cancellation and button mode are defined by ADR-0013 and ADR-0016.
+
 - Three crates. `protocol` is the wire contract shared by the client and the server. `client` is the device program. `server` is the embedder of Flowcat.
 - A binary WebSocket frame is one 20 ms block of 16 kHz, 16-bit, little-endian, mono PCM (640 bytes). A text frame `{"type":"clear"}` tells the client to drop audio not yet played. No other control frame is required for this version.
 - The client connects at process start to the server's WebSocket and keeps that socket until the process exits or the socket drops. Reconnect is a new 会话.
@@ -78,5 +80,5 @@ Status: ready-for-agent
 ## Further Notes
 
 - Vocabulary is the repo glossary: 客户端, 服务端, 会话, 听写, 应答, 合成, 停说, 打断. Do not rename 服务端 to 网关, or the client to a simulator.
-- The pipeline choice is the accepted ADR "Flowcat 级联管道，Rig 只做流式补全".
+- The current pipeline and playback completion contract is ADR-0019, “语音流程以停说、打断和客户端播完为准”; ADR-0001 records the superseded initial plan.
 - Flowcat's README treats the Gemini Live telephony path as the one combination already run live against real services. The OpenAI-compatible 听写 and 合成 connectors are part of the catalogue but still need a real credentialed run when an operator fills in configuration. Automated tests use doubles, not that live run.

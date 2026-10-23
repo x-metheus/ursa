@@ -6,20 +6,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
 
 fn answering() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|_| Ok((|| "hello".to_string())())),
-        complete: Arc::new(|_, _| {
+        transcribe: sync1(|_: Arc<[i16]>| Ok((|| "hello".to_string())())),
+        complete: Arc::new(|_: String, _| {
             Box::pin(futures::stream::iter(std::iter::once(Ok(
                 "Yes.".to_string()
             )))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 if text == "Yes." {
                     vec![0x1E61; 320]
@@ -28,8 +28,8 @@ fn answering() -> SessionDoubles {
                 }
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -39,8 +39,8 @@ fn answering() -> SessionDoubles {
 fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
     let wait = Arc::clone(&release);
     SessionDoubles {
-        transcribe: Arc::new(|_| Ok((|| "hello".to_string())())),
-        complete: Arc::new(move |_, _| {
+        transcribe: sync1(|_: Arc<[i16]>| Ok((|| "hello".to_string())())),
+        complete: Arc::new(move |_: String, _| {
             let wait = Arc::clone(&wait);
             let stream = futures::stream::unfold(0u8, move |step| {
                 let wait = Arc::clone(&wait);
@@ -58,7 +58,7 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 if text == "Yes." {
                     vec![0x1E61; 320]
@@ -67,8 +67,8 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
                 }
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -150,6 +150,32 @@ async fn next_binary(
         }
     }
     None
+}
+
+/// Tell the server this client played everything up to the next `audio_end`.
+///
+/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+async fn ack_playback(
+    socket: &mut WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for audio_end")
+            .expect("session closed before audio_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_audio_end(&text)
+        {
+            socket
+                .send(Message::Text(protocol::played_text(id).into()))
+                .await
+                .unwrap();
+            return;
+        }
+    }
 }
 
 #[tokio::test]
@@ -248,9 +274,6 @@ async fn playback_starts_at_the_first_sentence() {
         .expect("timed out waiting for the rest of the reply")
         .expect("session closed before the second sentence");
     assert_eq!(second, second_sentence_pcm());
-    socket
-        .send(Message::Binary(pcm_frame(0).into()))
-        .await
-        .expect("session closed after the reply");
+    ack_playback(&mut socket).await;
     bound.shutdown().await;
 }

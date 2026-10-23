@@ -7,13 +7,13 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use protocol::{FRAME_BYTES, SAMPLES_PER_FRAME};
-use server::{CompletionStream, SessionDoubles};
+use server::{CompletionStream, SessionDoubles, sync1, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -56,12 +56,39 @@ async fn open(addr: SocketAddr) -> Socket {
 async fn send_frames(socket: &mut Socket, sample: i16, count: usize) {
     let frame = pcm_frame(sample);
     for _ in 0..count {
-        socket.send(Message::Binary(frame.clone().into())).await.unwrap();
+        socket
+            .send(Message::Binary(frame.clone().into()))
+            .await
+            .unwrap();
     }
 }
 
 async fn send_text(socket: &mut Socket, text: &'static str) {
     socket.send(Message::Text(text.into())).await.unwrap();
+}
+
+/// Tell the server this client played everything up to the next `audio_end`.
+///
+/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+async fn ack_playback(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for audio_end")
+            .expect("session closed before audio_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_audio_end(&text)
+        {
+            socket
+                .send(Message::Text(protocol::played_text(id).into()))
+                .await
+                .unwrap();
+            return;
+        }
+    }
 }
 
 fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
@@ -77,8 +104,14 @@ fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
         .iter()
         .map(|t| {
             (
-                t.get("heard").and_then(|h| h.as_str()).unwrap_or("").to_string(),
-                t.get("reply").and_then(|r| r.as_str()).unwrap_or("").to_string(),
+                t.get("heard")
+                    .and_then(|h| h.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                t.get("reply")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             )
         })
         .collect()
@@ -87,7 +120,7 @@ fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
 fn interruptible(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(move |pcm| {
+        transcribe: sync1(move |pcm: Arc<[i16]>| {
             if pcm.iter().all(|sample| *sample == 0) {
                 return Ok(String::new());
             }
@@ -129,16 +162,16 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok(match text {
+        synthesize: sync1(|text: String| {
+            Ok(match text.as_str() {
                 PLAYING_REPLY => vec![0x1E61; 320],
                 FRESH_REPLY => vec![0x3C3C; 320],
                 REMEMBERED_REPLY => vec![0x4D4D; 320],
                 _ => Vec::new(),
             })
         }),
-        summarize: Arc::new(|_, _, _, _| Ok(String::new())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_, _, _, _| Ok(String::new())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -160,7 +193,10 @@ async fn interrupt_during_playback_sends_clear_and_keeps_cancelled_turn_out_of_m
         .expect("timed out waiting for first audio frame")
         .unwrap()
         .unwrap();
-    assert!(matches!(first_msg, Message::Binary(_)), "expected binary audio frame");
+    assert!(
+        matches!(first_msg, Message::Binary(_)),
+        "expected binary audio frame, got {first_msg:?}"
+    );
 
     // Immediately send interrupt
     send_text(&mut socket, protocol::interrupt_text()).await;
@@ -197,10 +233,12 @@ async fn interrupt_during_playback_sends_clear_and_keeps_cancelled_turn_out_of_m
             _ => break,
         }
     }
-    assert!(got_second_audio, "second reply should arrive after interrupt");
-
-    // Wait briefly for memory persistence
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        got_second_audio,
+        "second reply should arrive after interrupt"
+    );
+    // Report the second reply played, so 记忆 has a chance to store it.
+    ack_playback(&mut socket).await;
 
     let turns = turns_on_disk(&dir);
     // The first turn MUST NOT be in memory
@@ -219,8 +257,8 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
     let wait = Arc::clone(&release);
 
     let doubles = SessionDoubles {
-        transcribe: Arc::new(|_| Ok("slow question".to_string())),
-        complete: Arc::new(move |_transcript, _view| {
+        transcribe: sync1(|_: Arc<[i16]>| Ok("slow question".to_string())),
+        complete: Arc::new(move |_transcript: String, _view| {
             let wait = Arc::clone(&wait);
             let stream = futures::stream::unfold(0u8, move |step| {
                 let wait = Arc::clone(&wait);
@@ -236,9 +274,9 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: Arc::new(|_| Ok(vec![3000; SAMPLES_PER_FRAME])),
-        summarize: Arc::new(|_, _, _, _| Ok(String::new())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        synthesize: sync1(|_: String| Ok(vec![3000; SAMPLES_PER_FRAME])),
+        summarize: sync4(|_, _, _, _| Ok(String::new())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     };
 
     let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
@@ -285,11 +323,20 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
         }
     }
 
-    assert!(received_clear, "expected clear message on interrupt while thinking");
-    assert!(!received_audio, "no audio should arrive when interrupted while thinking");
+    assert!(
+        received_clear,
+        "expected clear message on interrupt while thinking"
+    );
+    assert!(
+        !received_audio,
+        "no audio should arrive when interrupted while thinking"
+    );
 
     let turns = turns_on_disk(&dir);
-    assert!(turns.is_empty(), "interrupted turn must not be committed to memory");
+    assert!(
+        turns.is_empty(),
+        "interrupted turn must not be committed to memory"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

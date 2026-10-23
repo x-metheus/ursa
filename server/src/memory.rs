@@ -1,18 +1,26 @@
-//! 记忆 on disk: the 听写 and 应答 that finished playing, and one summary of
+//! 记忆 on disk: the 听写 and 应答 the client reported played, and one summary of
 //! what has fallen out of the latest 20 messages.
 //!
 //! The JSON document is the authority. A SQLite file beside it indexes
 //! 应答 texts after they leave that window, so a later 听写 can fetch them.
 //! If that file is missing, those texts are embedded again from the JSON.
+//!
+//! A turn is written only after the client acks its `audio_end`, and that write
+//! is a file save with no network in it. The 摘要 and index for turns that left
+//! the window are then folded by a background task, and again by the next prompt
+//! build if it has not finished: a provider that never answers holds no worker
+//! thread, and dropping that wait loses nothing because the turns are already in
+//! the document.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::json;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
-use crate::{FinishedTurn, PromptView};
+use crate::{BoxFuture, FinishedTurn, PromptView};
 
 /// Latest 听写 and 应答 kept beside the summary. Each finished turn is two messages.
 const RECENT_MESSAGES: usize = 20;
@@ -24,9 +32,22 @@ const MATCH_DISTANCE: f32 = 0.5;
 /// One 听写 brings back at most this many earlier 应答 texts.
 const MAX_RETRIEVED: usize = 5;
 
+/// How long shutdown waits for a 摘要 already started.
+const QUIESCE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default)]
 struct Document {
     summary: Option<String>,
     turns: Vec<FinishedTurn>,
+    /// Turns that left the latest 20 and still need folding into the summary
+    /// and the index. Persisted, so a dropped fold does not lose them.
+    pending: Vec<FinishedTurn>,
+    /// Bumped whenever `pending` changes, so a fold that started on an older
+    /// snapshot cannot overwrite a newer summary.
+    pending_epoch: u64,
+    /// Turns already summarized whose index write failed. Persisted, so a
+    /// restart retries them without summarizing them twice.
+    unindexed: Vec<FinishedTurn>,
     /// 应答 texts that have left the latest 20. The index is rebuilt from these.
     evicted: Vec<String>,
 }
@@ -44,31 +65,41 @@ pub(crate) struct MemoryStore {
     /// Writes and searches share this so a fetch waits for the rows just evicted.
     index: Mutex<()>,
     summarize: Arc<
-        dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> Result<String, String> + Send + Sync,
+        dyn Fn(
+                Option<String>,
+                Vec<FinishedTurn>,
+                String,
+                String,
+            ) -> BoxFuture<Result<String, String>>
+            + Send
+            + Sync,
     >,
-    embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
+    embed: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<f32>, String>> + Send + Sync>,
+    /// Background folds, so [`quiesce`](Self::quiesce) can wait for them.
+    folding: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl MemoryStore {
     pub(crate) fn open(
         dir: &Path,
         summarize: Arc<
-            dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> Result<String, String>
+            dyn Fn(
+                    Option<String>,
+                    Vec<FinishedTurn>,
+                    String,
+                    String,
+                ) -> BoxFuture<Result<String, String>>
                 + Send
                 + Sync,
         >,
-        embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
+        embed: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<f32>, String>> + Send + Sync>,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join("memory.json");
         let doc = if path.exists() {
             load(&path)?
         } else {
-            Document {
-                summary: None,
-                turns: Vec::new(),
-                evicted: Vec::new(),
-            }
+            Document::default()
         };
         Ok(Self {
             path,
@@ -77,25 +108,39 @@ impl MemoryStore {
             index: Mutex::new(()),
             summarize,
             embed,
+            folding: StdMutex::new(Vec::new()),
         })
     }
 
+    /// The prompt for a new 听写.
+    ///
+    /// Folds whatever left the window and fetches earlier 应答 first. Both are
+    /// awaits; the document is only changed after the summary call returns, so
+    /// dropping this future loses nothing.
     pub(crate) async fn view(&self, heard: &str) -> PromptView {
-        let (fallen, summary, recent) = {
-            let mut doc = self.doc.lock().await;
-            let fallen = drain_fallen(&mut doc);
-            if !fallen.is_empty() {
-                match self.fold(doc.summary.as_deref(), &fallen) {
-                    Ok(summary) => doc.summary = Some(summary),
-                    Err(err) => tracing::error!(%err, "摘要失败，保留已有摘要"),
-                }
-                if let Err(err) = save(&self.path, &doc) {
-                    tracing::error!(%err, "记忆没有写下");
-                }
-            }
-            (fallen, doc.summary.clone(), doc.turns.clone())
+        let (pending, unindexed, epoch, summary) = {
+            let doc = self.doc.lock().await;
+            (
+                doc.pending.clone(),
+                doc.unindexed.clone(),
+                doc.pending_epoch,
+                doc.summary.clone(),
+            )
         };
-        self.index_replies(&fallen).await;
+        if !pending.is_empty() {
+            self.maintain(pending, epoch, summary).await;
+        } else if !unindexed.is_empty() {
+            // Summarized already, but a row never reached the index: retry the
+            // write alone so retrieval can still find those 应答.
+            self.index_replies(&[]).await;
+        }
+        // Summary and recent are read together after the fold, so the prompt
+        // never shows a summary of turns that are still in `recent` (an ack may
+        // have landed during the fold).
+        let (summary, recent) = {
+            let doc = self.doc.lock().await;
+            (doc.summary.clone(), doc.turns.clone())
+        };
         let retrieved = self.retrieve(heard, &recent).await;
         let persona = self.contents(crate::TextTarget::Persona);
         let profile = self.contents(crate::TextTarget::Profile);
@@ -113,13 +158,112 @@ impl MemoryStore {
         read_text(&self.text_path(target))
     }
 
-    fn fold(&self, previous: Option<&str>, fallen: &[FinishedTurn]) -> Result<String, String> {
-        let persona = self.contents(crate::TextTarget::Persona);
-        let profile = self.contents(crate::TextTarget::Profile);
-        (self.summarize)(previous, fallen, &persona, &profile)
+    /// Fold whatever left the window: one 摘要, then the index rows.
+    ///
+    /// Both steps are idempotent, so the background task and a prompt build can
+    /// race without duplicating a fold or a row.
+    /// Index first, then fold. The index upsert is idempotent, and `pending` is
+    /// only cleared once the summary is stored, so a 打断 that drops this work
+    /// leaves the turns durable and the next prompt build retries both steps.
+    async fn maintain(&self, pending: Vec<FinishedTurn>, epoch: u64, previous: Option<String>) {
+        let indexed = self.index_replies(&pending).await;
+        self.fold_pending(pending, epoch, previous, indexed).await;
     }
 
-    /// Write staged 人格 and 档案 when playback finished without 打断.
+    /// Keep folding after an ack without making the socket wait for a provider.
+    ///
+    /// The snapshot is the whole `pending` list, not just this ack's evictions:
+    /// a fold that is still running when the next ack lands would otherwise
+    /// leave the older turns unfolded until the next prompt build.
+    fn spawn_maintenance(
+        self: &Arc<Self>,
+        pending: Vec<FinishedTurn>,
+        epoch: u64,
+        previous: Option<String>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let memory = Arc::clone(self);
+        let task = tokio::spawn(async move { memory.maintain(pending, epoch, previous).await });
+        let mut folding = self.folding.lock().expect("摘要");
+        folding.retain(|task| !task.is_finished());
+        folding.push(task);
+    }
+
+    /// Stop the background folds. A fold that is already inside a provider call
+    /// cannot be interrupted remotely, so its write is dropped by the epoch
+    /// guard instead.
+    pub(crate) fn abort_maintenance(&self) {
+        for task in self.folding.lock().expect("摘要").drain(..) {
+            task.abort();
+        }
+    }
+
+    /// Let the background folds finish when the server stops.
+    ///
+    /// Bounded: a provider that never answers must not hold shutdown, and the
+    /// turns are already durable in `pending`, so the next start folds them
+    /// again. Tasks still running when the bound passes are aborted.
+    ///
+    /// shortcut: a 摘要 that needs longer than [`QUIESCE_BOUND`] is finished by
+    /// the next start instead, which is slower but never loses the turns.
+    pub(crate) async fn quiesce(&self) {
+        let mut tasks: Vec<JoinHandle<()>> = self.folding.lock().expect("摘要").drain(..).collect();
+        let deadline = tokio::time::Instant::now() + QUIESCE_BOUND;
+        for index in 0..tasks.len() {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            // Await through `&mut` so the handle stays owned and can still be
+            // aborted when the bound passes.
+            if tokio::time::timeout(left, &mut tasks[index]).await.is_err() {
+                tracing::warn!("摘要还没写完，下次启动再折叠");
+                for task in tasks.drain(index..) {
+                    task.abort();
+                }
+                return;
+            }
+        }
+    }
+
+    /// Ask for one summary of `pending`, then store it.
+    ///
+    /// Nothing is mutated before the provider answers. A failure keeps the
+    /// previous summary and every pending turn, so the next prompt build retries
+    /// them; only the snapshot that is still current may clear `pending` and
+    /// write a summary, so an older, slower fold cannot overwrite a newer one.
+    async fn fold_pending(
+        &self,
+        pending: Vec<FinishedTurn>,
+        epoch: u64,
+        previous: Option<String>,
+        indexed: bool,
+    ) {
+        let persona = self.contents(crate::TextTarget::Persona);
+        let profile = self.contents(crate::TextTarget::Profile);
+        let folded = (self.summarize)(previous, pending.clone(), persona, profile).await;
+        let mut doc = self.doc.lock().await;
+        if doc.pending_epoch != epoch {
+            return;
+        }
+        match folded {
+            Ok(summary) => {
+                doc.summary = Some(summary);
+                doc.pending.clear();
+                doc.pending_epoch += 1;
+                if !indexed {
+                    // Summarized but not indexed: keep them for a retry that
+                    // only writes rows, so the summary is not folded twice.
+                    doc.unindexed.extend(pending);
+                }
+                if let Err(err) = save(&self.path, &doc) {
+                    tracing::error!(%err, "记忆没有写下");
+                }
+            }
+            Err(err) => tracing::error!(%err, "摘要失败，保留已有摘要和待折叠的轮次"),
+        }
+    }
+
+    /// Write staged 人格 and 档案 when the client reported that 应答 played.
     /// A file the user changed since the turn started is left as they left it.
     pub(crate) fn commit_texts(&self, mut texts: crate::StagedTexts) {
         for target in [crate::TextTarget::Persona, crate::TextTarget::Profile] {
@@ -145,45 +289,66 @@ impl MemoryStore {
         self.path.with_file_name(target.name())
     }
 
-    pub(crate) async fn append(&self, turn: FinishedTurn) {
-        let fallen = {
+    /// Store one 应答 the client says it played.
+    ///
+    /// A file save only, so an ack is durable before the socket reads anything
+    /// else. The 摘要 and index for turns that just left the window continue in
+    /// the background. `false` means the document was not written.
+    pub(crate) async fn append(self: &Arc<Self>, turn: FinishedTurn) -> bool {
+        let (written, pending, epoch, previous) = {
             let mut doc = self.doc.lock().await;
             doc.turns.push(turn);
             let fallen = drain_fallen(&mut doc);
             if !fallen.is_empty() {
-                match self.fold(doc.summary.as_deref(), &fallen) {
-                    Ok(summary) => doc.summary = Some(summary),
-                    Err(err) => tracing::error!(%err, "摘要失败，保留已有摘要"),
-                }
+                doc.pending.extend(fallen);
+                doc.pending_epoch += 1;
             }
+            let written = match save(&self.path, &doc) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(%err, "记忆没有写下");
+                    false
+                }
+            };
+            (
+                written,
+                doc.pending.clone(),
+                doc.pending_epoch,
+                doc.summary.clone(),
+            )
+        };
+        if written {
+            self.spawn_maintenance(pending, epoch, previous);
+        }
+        written
+    }
+
+    /// Write index rows for `fallen` and any turn left over from a failed
+    /// attempt. Returns whether every row is now in the index.
+    async fn index_replies(&self, fallen: &[FinishedTurn]) -> bool {
+        let mut rows: Vec<FinishedTurn> = fallen.to_vec();
+        rows.extend(self.doc.lock().await.unindexed.clone());
+        if rows.is_empty() {
+            return true;
+        }
+        let complete = match self.upsert(&rows).await {
+            Ok(complete) => complete,
+            Err(err) => {
+                tracing::error!(%err, "索引没有写下");
+                return false;
+            }
+        };
+        if !complete {
+            return false;
+        }
+        let mut doc = self.doc.lock().await;
+        if !doc.unindexed.is_empty() {
+            doc.unindexed.clear();
             if let Err(err) = save(&self.path, &doc) {
                 tracing::error!(%err, "记忆没有写下");
             }
-            fallen
-        };
-        self.index_replies(&fallen).await;
-    }
-
-    pub(crate) async fn forget(&self, turn: &FinishedTurn) {
-        let mut doc = self.doc.lock().await;
-        let ends = matches!(doc.turns.last(), Some(last) if last == turn);
-        if !ends {
-            return;
         }
-        doc.turns.pop();
-        if let Err(err) = save(&self.path, &doc) {
-            tracing::error!(%err, "记忆没有写下");
-        }
-    }
-
-    async fn index_replies(&self, fallen: &[FinishedTurn]) {
-        if fallen.is_empty() {
-            return;
-        }
-        let _gate = self.index.lock().await;
-        if let Err(err) = self.upsert(fallen).await {
-            tracing::error!(%err, "索引没有写下");
-        }
+        true
     }
 
     async fn retrieve(&self, heard: &str, recent: &[FinishedTurn]) -> Vec<String> {
@@ -192,13 +357,12 @@ impl MemoryStore {
             if evicted.is_empty() {
                 return Vec::new();
             }
-            let _gate = self.index.lock().await;
             if let Err(err) = self.upsert(&evicted).await {
                 tracing::error!(%err, "索引没有重建");
                 return Vec::new();
             }
         }
-        let vector = match (self.embed)(heard) {
+        let vector = match (self.embed)(heard.to_string()).await {
             Ok(vector) if !vector.is_empty() => vector,
             Ok(_) => return Vec::new(),
             Err(err) => {
@@ -239,22 +403,31 @@ impl MemoryStore {
             .collect()
     }
 
-    async fn upsert(&self, fallen: &[FinishedTurn]) -> Result<(), String> {
+    /// Write rows for `fallen`. `false` means at least one 应答 could not be
+    /// embedded, so it still needs a retry; the rows that did work are kept.
+    async fn upsert(&self, fallen: &[FinishedTurn]) -> Result<bool, String> {
         let mut rows = Vec::new();
+        let mut complete = true;
         for turn in fallen {
-            match (self.embed)(&turn.reply) {
+            match (self.embed)(turn.reply.clone()).await {
                 Ok(vector) if !vector.is_empty() => rows.push(IndexedReply {
                     id: reply_id(&turn.reply),
                     reply: turn.reply.clone(),
                     vector,
                 }),
-                Ok(_) => {}
-                Err(err) => tracing::error!(%err, reply = %turn.reply, "嵌入失败"),
+                Ok(_) => complete = false,
+                Err(err) => {
+                    tracing::error!(%err, reply = %turn.reply, "嵌入失败");
+                    complete = false;
+                }
             }
         }
         if rows.is_empty() {
-            return Ok(());
+            return Ok(complete);
         }
+        // Only the write needs the index gate: a provider that hangs while
+        // embedding must not hold it, or retrieval would wait forever.
+        let _gate = self.index.lock().await;
         let dim = rows[0].vector.len();
         rows.retain(|row| row.vector.len() == dim);
         let mut seen = std::collections::HashSet::new();
@@ -270,7 +443,7 @@ impl MemoryStore {
             .map_err(|err| err.to_string())?;
         }
         tx.commit().map_err(|err| err.to_string())?;
-        Ok(())
+        Ok(complete)
     }
 
     async fn search(&self, vector: &[f32], limit: usize) -> Result<Vec<String>, String> {
@@ -319,6 +492,7 @@ fn reply_id(reply: &str) -> String {
     format!("conversation\u{1e}{reply}")
 }
 
+/// Move turns past the latest 20 out of the window, into the summary and index.
 fn drain_fallen(doc: &mut Document) -> Vec<FinishedTurn> {
     let extra = doc
         .turns
@@ -381,20 +555,10 @@ fn load(path: &Path) -> std::io::Result<Document> {
         .get("summary")
         .and_then(|item| item.as_str())
         .map(str::to_owned);
-    let turns = value
-        .get("turns")
-        .and_then(|item| item.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let heard = item.get("heard")?.as_str()?.to_owned();
-                    let reply = item.get("reply")?.as_str()?.to_owned();
-                    Some(FinishedTurn { heard, reply })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let turns = turns_from(value.get("turns"));
+    // A document written before the fold moved out of `append` has no `pending`.
+    let pending = turns_from(value.get("pending"));
+    let unindexed = turns_from(value.get("unindexed"));
     let evicted = value
         .get("evicted")
         .and_then(|item| item.as_array())
@@ -408,8 +572,29 @@ fn load(path: &Path) -> std::io::Result<Document> {
     Ok(Document {
         summary,
         turns,
+        pending,
+        // Loaded pending work starts at epoch 0; any fold that captured it uses
+        // this value, so an older snapshot cannot claim it.
+        pending_epoch: 0,
+        unindexed,
         evicted,
     })
+}
+
+fn turns_from(value: Option<&serde_json::Value>) -> Vec<FinishedTurn> {
+    value
+        .and_then(|item| item.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let heard = item.get("heard")?.as_str()?.to_owned();
+                    let reply = item.get("reply")?.as_str()?.to_owned();
+                    Some(FinishedTurn { heard, reply })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn save(path: &Path, doc: &Document) -> std::io::Result<()> {
@@ -418,9 +603,21 @@ fn save(path: &Path, doc: &Document) -> std::io::Result<()> {
         .iter()
         .map(|turn| json!({"heard": turn.heard, "reply": turn.reply}))
         .collect();
+    let pending: Vec<_> = doc
+        .pending
+        .iter()
+        .map(|turn| json!({"heard": turn.heard, "reply": turn.reply}))
+        .collect();
+    let unindexed: Vec<_> = doc
+        .unindexed
+        .iter()
+        .map(|turn| json!({"heard": turn.heard, "reply": turn.reply}))
+        .collect();
     let body = json!({
         "summary": doc.summary,
         "turns": turns,
+        "pending": pending,
+        "unindexed": unindexed,
         "evicted": doc.evicted,
     });
     let bytes = serde_json::to_vec_pretty(&body)

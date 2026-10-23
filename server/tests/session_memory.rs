@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -24,7 +24,7 @@ const SECOND_SAMPLE: i16 = 12_000;
 
 fn remembering() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&FIRST_SAMPLE) {
                     FIRST_TRANSCRIPT.to_string()
@@ -52,15 +52,15 @@ fn remembering() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok((|| match text {
+        synthesize: sync1(|text: String| {
+            Ok((|| match text.as_str() {
                 MEMORY_REPLY => vec![0x5A5A; 320],
                 NO_MEMORY_REPLY => vec![0x1111; 320],
                 _ => vec![0x2222; 320],
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -128,13 +128,46 @@ async fn next_binary(socket: &mut Socket) -> Option<Vec<u8>> {
     None
 }
 
+/// Tell the server this client played everything up to the next `audio_end`.
+///
+/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+async fn ack_playback(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for audio_end")
+            .expect("session closed before audio_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_audio_end(&text)
+        {
+            socket
+                .send(Message::Text(protocol::played_text(id).into()))
+                .await
+                .unwrap();
+            return;
+        }
+    }
+}
+
+/// Read one reply frame without reporting it played. Used where the 应答 is
+/// deliberately left open, so nothing may be committed.
+async fn reply_only(socket: &mut Socket) -> Vec<u8> {
+    timeout(Duration::from_secs(3), next_binary(socket))
+        .await
+        .expect("timed out waiting for playback")
+        .expect("session closed before playback")
+}
+
+/// The reply played out: tell the server so 记忆 commits, as the client does.
 async fn playback(socket: &mut Socket) -> Vec<u8> {
     let pcm = timeout(Duration::from_secs(3), next_binary(socket))
         .await
         .expect("timed out waiting for playback")
         .expect("session closed before playback");
-    // One frame is 20 ms. The next 听写 has to start after that playback, or it is 打断.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ack_playback(socket).await;
     pcm
 }
 
@@ -226,7 +259,7 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
     let heard = Arc::new(AtomicUsize::new(0));
     let summaries = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(move |pcm| {
+        transcribe: sync1(move |pcm: Arc<[i16]>| {
             Ok((|| {
                 if !pcm.contains(&FILL_SAMPLE) {
                     return String::new();
@@ -240,7 +273,7 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
             })())
         }),
         complete: Arc::new(move |transcript, view| {
-            let reply = if follows_summary(transcript, view) {
+            let reply = if follows_summary(&transcript, &view) {
                 FOLLOWS_SUMMARY
             } else if transcript == PROBE_TRANSCRIPT || transcript == NEXT_PROBE_TRANSCRIPT {
                 MISSED_SUMMARY
@@ -271,14 +304,14 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok((|| match text {
+        synthesize: sync1(|text: String| {
+            Ok((|| match text.as_str() {
                 FOLLOWS_SUMMARY => vec![0x6B6B; 320],
                 MISSED_SUMMARY => vec![0x1111; 320],
                 _ => vec![0x2222; 320],
             })())
         }),
-        summarize: Arc::new(move |_previous, _fallen, _persona, _profile| {
+        summarize: sync4(move |_previous, _fallen, _persona, _profile| {
             Ok((|| {
                 if summaries.fetch_add(1, Ordering::SeqCst) == 0 {
                     SUMMARY_ONCE.to_string()
@@ -287,7 +320,7 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
                 }
             })())
         }),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -334,7 +367,8 @@ async fn next_reply_still_follows_the_same_summary() {
     }
 
     say(&mut first, FILL_SAMPLE).await;
-    let followed = playback(&mut first).await;
+    // Not acked: this 应答 is still open, so it is not stored.
+    let followed = reply_only(&mut first).await;
     assert_eq!(followed, follows_summary_pcm());
 
     let mut second = open(bound.local_addr).await;
@@ -350,7 +384,7 @@ async fn next_reply_still_follows_the_same_summary() {
 /// summary only when the server does not ask for another one.
 fn rewriting() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&FILL_SAMPLE) {
                     PROBE_TRANSCRIPT.to_string()
@@ -360,7 +394,7 @@ fn rewriting() -> SessionDoubles {
             })())
         }),
         complete: Arc::new(|transcript, view| {
-            let reply = if follows_summary(transcript, view) {
+            let reply = if follows_summary(&transcript, &view) {
                 FOLLOWS_SUMMARY
             } else {
                 MISSED_SUMMARY
@@ -369,16 +403,16 @@ fn rewriting() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok((|| match text {
+        synthesize: sync1(|text: String| {
+            Ok((|| match text.as_str() {
                 FOLLOWS_SUMMARY => vec![0x6B6B; 320],
                 _ => vec![0x1111; 320],
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| {
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok((|| SUMMARY_AGAIN.to_string())())
         }),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 

@@ -3,11 +3,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -39,7 +39,7 @@ fn fetching() -> SessionDoubles {
 fn fetching_at(next_heard: usize) -> SessionDoubles {
     let heard = Arc::new(AtomicUsize::new(next_heard));
     SessionDoubles {
-        transcribe: Arc::new(move |pcm| {
+        transcribe: sync1(move |pcm: Arc<[i16]>| {
             Ok((|| {
                 if !pcm.contains(&FILL_SAMPLE) {
                     return String::new();
@@ -74,18 +74,16 @@ fn fetching_at(next_heard: usize) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok((|| match text {
+        synthesize: sync1(|text: String| {
+            Ok((|| match text.as_str() {
                 FETCHED => vec![0x7C7C; 320],
                 FETCHED_TWICE => vec![0x5A5A; 320],
                 MISSED => vec![0x1111; 320],
                 _ => vec![0x2222; 320],
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| {
-            Ok((|| "folded".to_string())())
-        }),
-        embed: Arc::new(embed),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| "folded".to_string())())),
+        embed: sync1(|text: String| embed(&text)),
     }
 }
 
@@ -134,7 +132,7 @@ fn capped(retrieved: &[String]) -> bool {
 fn capping() -> SessionDoubles {
     let heard = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(move |pcm| {
+        transcribe: sync1(move |pcm: Arc<[i16]>| {
             Ok((|| {
                 if !pcm.contains(&FILL_SAMPLE) {
                     return String::new();
@@ -168,18 +166,16 @@ fn capping() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok((|| match text {
+        synthesize: sync1(|text: String| {
+            Ok((|| match text.as_str() {
                 CAPPED => vec![0x4E4E; 320],
                 MISSED => vec![0x1111; 320],
                 _ => vec![0x2222; 320],
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| {
-            Ok((|| "folded".to_string())())
-        }),
-        embed: Arc::new(|text| {
-            if text == RELATED_HEARD || MATCHES.contains(&text) {
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| "folded".to_string())())),
+        embed: sync1(|text: String| {
+            if text == RELATED_HEARD || MATCHES.contains(&text.as_str()) {
                 Ok(vec![1.0, 0.0])
             } else {
                 Ok(vec![0.0, 1.0])
@@ -234,13 +230,37 @@ async fn next_binary(socket: &mut Socket) -> Option<Vec<u8>> {
     None
 }
 
+/// Tell the server this client played everything up to the next `audio_end`.
+///
+/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+async fn ack_playback(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for audio_end")
+            .expect("session closed before audio_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_audio_end(&text)
+        {
+            socket
+                .send(Message::Text(protocol::played_text(id).into()))
+                .await
+                .unwrap();
+            return;
+        }
+    }
+}
+
+/// The reply played out: tell the server so 记忆 commits, as the client does.
 async fn playback(socket: &mut Socket) -> Vec<u8> {
     let pcm = timeout(Duration::from_secs(3), next_binary(socket))
         .await
         .expect("timed out waiting for playback")
         .expect("session closed before playback");
-    // One frame is 20 ms. The next 听写 has to start after that playback, or it is 打断.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ack_playback(socket).await;
     pcm
 }
 
@@ -313,6 +333,48 @@ async fn lost_index_still_fetches_the_evicted_reply_once() {
     bound.shutdown().await;
 }
 
+/// The embedding call refused the evicted 应答, so its row never reached the
+/// index. The next start retries that write; otherwise the 应答 that left the
+/// window could never be fetched again.
+#[tokio::test]
+async fn an_embedding_failure_is_retried_by_the_next_start() {
+    let dir = memory_dir();
+    let fail = Arc::new(AtomicBool::new(true));
+    let mut doubles = fetching();
+    let flag = Arc::clone(&fail);
+    doubles.embed = sync1(move |text: String| {
+        if flag.load(Ordering::SeqCst) && text == EVICTED_REPLY {
+            Err("embed refused (503)".to_string())
+        } else {
+            embed(&text)
+        }
+    });
+
+    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    for _ in 0..TURNS_THAT_OVERFLOW {
+        say(&mut socket, FILL_SAMPLE).await;
+        let _filled = playback(&mut socket).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bound.shutdown().await;
+
+    fail.store(false, Ordering::SeqCst);
+    let bound = server::bind(fetching_at(TURNS_THAT_OVERFLOW), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, FILL_SAMPLE).await;
+    let fetched = playback(&mut socket).await;
+    assert_eq!(
+        fetched,
+        fetched_pcm(),
+        "the unindexed 应答 was never retried"
+    );
+
+    bound.shutdown().await;
+}
+
 #[tokio::test]
 async fn one_fetch_returns_at_most_five_earlier_replies() {
     let bound = server::bind(capping(), memory_dir(), "127.0.0.1:0")
@@ -345,7 +407,7 @@ const TURNS_BEFORE_RECENT: usize = 12;
 fn leaving_recent() -> SessionDoubles {
     let heard = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(move |pcm| {
+        transcribe: sync1(move |pcm: Arc<[i16]>| {
             Ok((|| {
                 if !pcm.contains(&FILL_SAMPLE) {
                     return String::new();
@@ -377,17 +439,15 @@ fn leaving_recent() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
-            Ok((|| match text {
+        synthesize: sync1(|text: String| {
+            Ok((|| match text.as_str() {
                 LEFT_RECENT => vec![0x3D3D; 320],
                 MISSED => vec![0x1111; 320],
                 _ => vec![0x2222; 320],
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| {
-            Ok((|| "folded".to_string())())
-        }),
-        embed: Arc::new(|text| {
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| "folded".to_string())())),
+        embed: sync1(|text: String| {
             if text == STILL_HERE || text == OLD_FOUNTAIN || text == ASK_FOUNTAIN {
                 Ok(vec![1.0, 0.0])
             } else {

@@ -4,39 +4,37 @@
 //! plus `VadProcessor` marks 停说 after [`STOP_SILENCE`] of silence. The utterance
 //! is then 听写, completed, split into sentences, and 合成 back down the same socket.
 //!
-//! `build_cascaded_pipeline` speaks only when the whole 应答 is finished. This
-//! server composes the cascaded pieces itself and places
-//! `TextAggregatorProcessor<SimpleTextAggregator>` in front of `TtsProcessor` so
-//! the first sentence can play before the rest of the completion arrives.
+//! Every cloud stage is a future the pipeline awaits inside a `select!` on
+//! [`turn::TurnGate`], so 打断 drops the wait instead of waiting for the provider
+//! to answer or to send its next chunk. Frames carry the generation they were
+//! produced under, so a result already queued cannot reach the next 应答.
 //!
-//! Speech onset while that 应答 is still being sent is 打断. Flowcat broadcasts
-//! `Interruption` and bumps the barge-in flag; the socket task sends
-//! [`protocol::clear_text`] before 停说 and drops the rest of that playback. The
-//! in-flight completion is cancelled, so it is not stored as a finished turn.
+//! A 应答 is written to 记忆 only after the client reports it played everything
+//! up to that 应答's `audio_end` marker. There is no timer.
 
 mod memory;
 mod processors;
-mod services;
+mod turn;
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use flowcat_core::agent::text_filter::{SimpleTextAggregator, TextAggregatorProcessor};
 use flowcat_core::audio::{MockVad, VadProcessor};
 use flowcat_core::pipeline::{Pipeline, PipelineTask, PipelineTaskParams};
 use flowcat_core::processor::FrameProcessor;
 use flowcat_core::processor::frame::{AudioFrame, Frame, VadParams};
-use flowcat_core::service::adapters::{LlmProcessor, SttProcessor, TtsProcessor};
 use futures::{SinkExt, Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
+
+use turn::TurnGate;
 
 /// Silence after speech that ends the utterance (停说).
 ///
@@ -55,6 +53,12 @@ pub const STOP_SILENCE: std::time::Duration = std::time::Duration::from_millis(3
 /// 停说 (300 ms). 60 ms was inside the residual and cleared playback after
 /// about half a second of every 应答.
 pub const ONSET_SPEECH: std::time::Duration = std::time::Duration::from_millis(280);
+
+/// A future returned by a [`SessionDoubles`] cloud call.
+///
+/// Dropping it drops the local request. Over these HTTP APIs that cancels our
+/// wait and our output, not the provider's own work or billing.
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Stream of 应答 text chunks from the completion double.
 /// `Err` is a cloud failure. The session stays up and reports that error.
@@ -107,7 +111,7 @@ impl TextTarget {
 /// What a tool call did with one whole-text replace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOutcome {
-    /// Held until playback finishes without 打断.
+    /// Held until the client reports that 应答 played out.
     Staged,
     /// Longer than the limit. `current` is the text still in effect.
     OverLimit { current: String },
@@ -156,32 +160,76 @@ pub struct PromptView {
     writer: TextWriter,
 }
 
-/// In-process doubles for 听写, completion, and 合成. They do not open sockets.
-/// 记忆 is the server's, loaded from the directory passed to [`bind`].
+/// In-process doubles for 听写, completion, 合成, 摘要, and embedding. They do not
+/// open sockets. 记忆 is the server's, loaded from the directory passed to [`bind`].
+///
+/// Every call is a future: the pipeline awaits it inside a 打断-aware `select!`,
+/// so dropping the future is how a 打断 cancels the wait.
 #[derive(Clone)]
 pub struct SessionDoubles {
     /// PCM of one utterance → 听写 text, or the cloud error. Does not stop the process.
-    pub transcribe: Arc<dyn Fn(&[i16]) -> Result<String, String> + Send + Sync>,
+    pub transcribe: Arc<dyn Fn(Arc<[i16]>) -> BoxFuture<Result<String, String>> + Send + Sync>,
     /// New 听写 and the loaded 记忆 → streamed 应答. Does not write 记忆.
     /// A chunk `Err` is a cloud failure.
-    pub complete: Arc<dyn Fn(&str, &PromptView) -> CompletionStream + Send + Sync>,
+    pub complete: Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>,
     /// One sentence → 16 kHz mono PCM, or the cloud error. Does not stop the process.
-    pub synthesize: Arc<dyn Fn(&str) -> Result<Vec<i16>, String> + Send + Sync>,
+    pub synthesize: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<i16>, String>> + Send + Sync>,
     /// Previous summary, the 听写 and 应答 that just fell out of the latest
     /// 20 messages, and the current 人格 and 档案 → the one summary to store.
     /// Not called when nothing fell out. This call cannot write those texts.
     /// A cloud failure leaves the previous summary in place.
     pub summarize: Arc<
-        dyn Fn(Option<&str>, &[FinishedTurn], &str, &str) -> Result<String, String> + Send + Sync,
+        dyn Fn(
+                Option<String>,
+                Vec<FinishedTurn>,
+                String,
+                String,
+            ) -> BoxFuture<Result<String, String>>
+            + Send
+            + Sync,
     >,
     /// 应答 or 听写 text → a vector, or an error. Tests supply this; it does not
     /// call the network.
-    pub embed: Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
+    pub embed: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<f32>, String>> + Send + Sync>,
+}
+
+/// A future that is already finished, so a test double stays one line.
+pub fn ready<T: Send + 'static>(value: T) -> BoxFuture<T> {
+    Box::pin(std::future::ready(value))
+}
+
+/// [`ready`] behind a one-argument double that answers at once.
+///
+/// The field type is still the async contract; this only spares fixtures from
+/// writing `Box::pin(async move { .. })`. A fixture that keeps a provider
+/// unanswered writes the async closure out.
+pub fn sync1<A, R>(
+    answer: impl Fn(A) -> R + Send + Sync + 'static,
+) -> Arc<dyn Fn(A) -> BoxFuture<R> + Send + Sync>
+where
+    A: Send + 'static,
+    R: Send + 'static,
+{
+    Arc::new(move |input| ready(answer(input)))
+}
+
+/// [`sync1`] for the 摘要 double, which takes four arguments.
+pub fn sync4<A, B, C, D, R>(
+    answer: impl Fn(A, B, C, D) -> R + Send + Sync + 'static,
+) -> Arc<dyn Fn(A, B, C, D) -> BoxFuture<R> + Send + Sync>
+where
+    A: Send + 'static,
+    B: Send + 'static,
+    C: Send + 'static,
+    D: Send + 'static,
+    R: Send + 'static,
+{
+    Arc::new(move |a, b, c, d| ready(answer(a, b, c, d)))
 }
 
 impl PromptView {
-    /// Replace 人格 or 档案. The server keeps the new text until playback
-    /// finishes without 打断.
+    /// Replace 人格 or 档案. The server keeps the new text until the client
+    /// reports that playback finished.
     pub fn write(&self, target: TextTarget, body: &str) -> WriteOutcome {
         self.writer.write(target, body)
     }
@@ -199,13 +247,16 @@ impl PromptView {
     }
 }
 
-/// The 应答 in flight on one connection. Staged when its text ends, taken when
-/// that text is ready to wait out playback, dropped on 打断.
+/// The 应答 in flight on one connection: the finished turn and the text writes
+/// held until the client reports that 应答 played out.
 pub(crate) struct TurnSlot {
     inner: Mutex<TurnInner>,
 }
 
 struct TurnInner {
+    /// The 应答 these staged writes belong to. A late writer from an older
+    /// provider task cannot touch the current turn.
+    owner: Option<u64>,
     state: TurnState,
     texts: StagedTexts,
     /// File contents when this 应答 started, so a later edit is kept.
@@ -248,6 +299,7 @@ impl TurnSlot {
     pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new(TurnInner {
+                owner: None,
                 state: TurnState::Idle,
                 texts: StagedTexts::default(),
                 origins: [String::new(), String::new()],
@@ -255,19 +307,30 @@ impl TurnSlot {
         }
     }
 
-    /// Remember the files as they are at the start of this 应答.
-    pub(crate) fn begin(&self, persona: String, profile: String) {
-        self.inner.lock().expect("文本").origins = [persona, profile];
+    /// Start staging for `generation`. Anything left from an older 应答 is
+    /// dropped here, so a failed or interrupted turn cannot commit later.
+    pub(crate) fn begin(&self, generation: u64, persona: String, profile: String) {
+        let mut inner = self.inner.lock().expect("文本");
+        inner.owner = Some(generation);
+        inner.state = TurnState::Idle;
+        inner.texts = StagedTexts::default();
+        inner.origins = [persona, profile];
     }
 
-    pub(crate) fn stage(&self, turn: FinishedTurn) {
-        self.inner.lock().expect("记忆").state = TurnState::Staged(turn);
+    pub(crate) fn stage(&self, generation: u64, turn: FinishedTurn) {
+        let mut inner = self.inner.lock().expect("记忆");
+        if inner.owner == Some(generation) {
+            inner.state = TurnState::Staged(turn);
+        }
     }
 
     /// Last successful write for `target` this turn replaces the body.
     /// The origin stays the file from [`begin`](Self::begin).
-    pub(crate) fn stage_text(&self, target: TextTarget, body: String) {
+    pub(crate) fn stage_text(&self, generation: u64, target: TextTarget, body: String) {
         let mut inner = self.inner.lock().expect("文本");
+        if inner.owner != Some(generation) {
+            return;
+        }
         let origin = inner.origins[target.index()].clone();
         match &mut inner.texts.slots[target.index()] {
             Some(existing) => existing.body = body,
@@ -276,17 +339,24 @@ impl TurnSlot {
     }
 
     /// Body staged this turn, if a write already succeeded.
-    pub(crate) fn staged_body(&self, target: TextTarget) -> Option<String> {
+    pub(crate) fn staged_body(&self, generation: u64, target: TextTarget) -> Option<String> {
         let inner = self.inner.lock().expect("文本");
+        if inner.owner != Some(generation) {
+            return None;
+        }
         inner.texts.slots[target.index()]
             .as_ref()
             .map(|text| text.body.clone())
     }
 
-    /// The 应答 text has ended. The caller holds it until playback finishes.
+    /// The 应答 text has ended. The caller holds it until the client acks.
     /// A write still commits when the spoken 应答 was empty.
-    pub(crate) fn take(&self) -> Option<PendingPlayback> {
+    pub(crate) fn take(&self, generation: u64) -> Option<PendingPlayback> {
         let mut inner = self.inner.lock().expect("记忆");
+        if inner.owner != Some(generation) {
+            return None;
+        }
+        inner.owner = None;
         let texts = std::mem::take(&mut inner.texts);
         let turn = match std::mem::replace(&mut inner.state, TurnState::Idle) {
             TurnState::Staged(turn) => Some(turn),
@@ -300,12 +370,17 @@ impl TurnSlot {
         }
     }
 
-    /// 打断. A staged 应答 and its text writes are discarded.
-    pub(crate) fn cancel(&self) -> Option<FinishedTurn> {
+    /// 打断, or a provider failure: staged work of any 应答 but the live one is
+    /// dropped. The generation is monotonic, so `live` is the only one that may
+    /// still commit; an older provider task cannot write over it.
+    pub(crate) fn cancel_older_than(&self, live: u64) {
         let mut inner = self.inner.lock().expect("记忆");
+        if inner.owner == Some(live) {
+            return;
+        }
+        inner.owner = None;
         inner.state = TurnState::Idle;
         inner.texts = StagedTexts::default();
-        None
     }
 }
 
@@ -314,15 +389,18 @@ pub struct BoundSession {
     pub local_addr: SocketAddr,
     cancel: CancellationToken,
     join: Option<JoinHandle<()>>,
+    memory: Arc<memory::MemoryStore>,
 }
 
 impl BoundSession {
-    /// Stop accepting connections and close open sessions.
+    /// Stop accepting connections and close open sessions, then wait for the
+    /// 摘要 and index work an ack already started.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
         if let Some(join) = self.join.take() {
             let _ = join.await;
         }
+        self.memory.quiesce().await;
     }
 }
 
@@ -332,6 +410,9 @@ impl Drop for BoundSession {
         if let Some(join) = self.join.take() {
             join.abort();
         }
+        // Background folds hold their own `Arc` of the store, so dropping the
+        // session would otherwise leave them writing to the same files.
+        self.memory.abort_maintenance();
     }
 }
 
@@ -349,6 +430,7 @@ pub async fn bind(
         Arc::clone(&doubles.summarize),
         Arc::clone(&doubles.embed),
     )?);
+    let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
@@ -373,6 +455,7 @@ pub async fn bind(
         local_addr,
         cancel,
         join: Some(join),
+        memory: bound_memory,
     })
 }
 
@@ -391,9 +474,7 @@ fn build_pipeline(
     doubles: SessionDoubles,
     memory: Arc<memory::MemoryStore>,
     downlink: mpsc::UnboundedSender<processors::DownlinkMessage>,
-    interrupt: Arc<AtomicU64>,
-    interrupt_notify: Arc<Notify>,
-    suppress: Arc<AtomicBool>,
+    gate: Arc<TurnGate>,
     turns: Arc<TurnSlot>,
 ) -> Pipeline {
     let mut vad_params = VadParams::default();
@@ -407,24 +488,17 @@ fn build_pipeline(
         vad_params,
     );
     let processors: Vec<Box<dyn FrameProcessor>> = vec![
-        Box::new(
-            VadProcessor::new(vad, protocol::SAMPLES_PER_FRAME)
-                .with_interrupt_flag(Arc::clone(&interrupt))
-                .with_interrupt_notify(interrupt_notify),
+        Box::new(VadProcessor::new(vad, protocol::SAMPLES_PER_FRAME)),
+        processors::utterance_gate(Arc::clone(&gate)),
+        processors::listen(Arc::clone(&doubles.transcribe), Arc::clone(&gate)),
+        processors::answer(
+            Arc::clone(&doubles.complete),
+            Arc::clone(&memory),
+            Arc::clone(&turns),
+            Arc::clone(&gate),
         ),
-        processors::utterance_gate(),
-        Box::new(SttProcessor::new(doubles.transcript())),
-        Box::new(
-            LlmProcessor::new(doubles.completion(Arc::clone(&turns), Arc::clone(&memory)))
-                .with_interrupt_flag(interrupt),
-        ),
-        Box::new(TextAggregatorProcessor::new(
-            "sentences",
-            SimpleTextAggregator::new(),
-        )),
-        processors::speak_sentence(),
-        Box::new(TtsProcessor::new(doubles.synthesis())),
-        processors::downlink(downlink, suppress, turns, memory),
+        processors::speak_sentences(Arc::clone(&doubles.synthesize), Arc::clone(&gate)),
+        processors::downlink(downlink, gate, turns),
     ];
     Pipeline::new(processors)
 }
@@ -449,52 +523,11 @@ fn decode_frame(bytes: &[u8]) -> Option<Vec<i16>> {
     )
 }
 
-/// When audio already sent to the client finishes playing.
-///
-/// Frames that arrive while earlier audio is still queued extend that end.
-/// A frame that arrives after the queue would have drained is measured from
-/// its own send time. Anchoring the whole utterance on the first frame makes
-/// a slow synthesis look already finished, so memory would be written while
-/// the speaker is still playing.
-struct PlaybackClock {
-    ends_at: Option<tokio::time::Instant>,
-}
-
-impl PlaybackClock {
-    fn new() -> Self {
-        Self { ends_at: None }
-    }
-
-    fn clear(&mut self) {
-        self.ends_at = None;
-    }
-
-    fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.ends_at
-    }
-
-    /// `now` is when this frame is written to the socket.
-    fn note_frame(&mut self, now: tokio::time::Instant, samples: usize) {
-        if samples == 0 {
-            return;
-        }
-        let duration = samples_duration(samples);
-        let base = self.ends_at.filter(|end| *end > now).unwrap_or(now);
-        self.ends_at = Some(base + duration);
-    }
-}
-
-fn samples_duration(samples: usize) -> std::time::Duration {
-    let nanos =
-        (samples as u128).saturating_mul(1_000_000_000) / u128::from(protocol::SAMPLE_RATE_HZ);
-    std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
-}
-
-async fn commit_playback(memory: &memory::MemoryStore, pending: PendingPlayback) {
-    if let Some(turn) = pending.turn {
-        memory.append(turn).await;
-    }
-    memory.commit_texts(pending.texts);
+/// A 应答 the socket has announced and is waiting to have acknowledged.
+struct Unacked {
+    id: u64,
+    generation: u64,
+    pending: PendingPlayback,
 }
 
 async fn session(
@@ -510,18 +543,14 @@ async fn session(
     };
     tracing::info!(?peer, "会话接入");
     let (down_tx, mut down_rx) = mpsc::unbounded_channel();
-    let interrupt = Arc::new(AtomicU64::new(0));
-    let interrupt_notify = Arc::new(Notify::new());
-    let suppress = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(TurnGate::new());
     let turns = Arc::new(TurnSlot::new());
     let pipeline = build_pipeline(
         doubles,
         Arc::clone(&memory),
-        down_tx.clone(),
-        Arc::clone(&interrupt),
-        Arc::clone(&interrupt_notify),
-        Arc::clone(&suppress),
-        turns,
+        down_tx,
+        Arc::clone(&gate),
+        Arc::clone(&turns),
     );
     let task = PipelineTask::new(pipeline, pipeline_params(), vec![]);
     let queue = task.queue_sender();
@@ -532,33 +561,39 @@ async fn session(
         }
     });
 
-    // The frame-path Interruption sits behind the in-flight completion. Vad's
-    // notify fires at speech onset, so clear goes out before 停说. An uplink
-    // `interrupt` text frame notifies the same reactor.
-    let clear_tx = down_tx;
-    let suppress_now = Arc::clone(&suppress);
-    let clear_signal = Arc::clone(&interrupt_notify);
-    let reactor = tokio::spawn(async move {
-        loop {
-            clear_signal.notified().await;
-            suppress_now.store(true, Ordering::SeqCst);
-            if clear_tx.send(processors::DownlinkMessage::Clear).is_err() {
-                break;
-            }
-        }
-    });
-
     let (mut write, mut read) = ws.split();
+    let mut cancel_rx = gate.cancelled();
     let mut bot_playback = false;
     let mut hearing = false;
-    let mut playback = PlaybackClock::new();
-    let mut pending_turn: Option<PendingPlayback> = None;
+    let mut next_id = 0u64;
+    let mut unacked: Option<Unacked> = None;
+    // The generation the client has been told to clear. A newer one must not
+    // send PCM before its `clear`, even if the wake is still queued.
+    let mut cleared = gate.generation();
     loop {
-        // Rebased onto the last frame when a later chunk arrives after the
-        // client would have underrun.
-        let playback_deadline = pending_turn.as_ref().and_then(|_| playback.deadline());
         tokio::select! {
             _ = cancel.cancelled() => break,
+            changed = cancel_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                // 打断. Nothing from the old 应答 may commit or keep playing.
+                tracing::info!(?peer, "清空播放");
+                cleared = gate.generation();
+                unacked = None;
+                turns.cancel_older_than(cleared);
+                if bot_playback {
+                    bot_playback = false;
+                    let _ = queue.send(Frame::BotStoppedSpeaking);
+                }
+                if write
+                    .send(Message::Text(protocol::clear_text().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             incoming = read.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(payload))) => {
@@ -586,30 +621,49 @@ async fn session(
                     }
                     Some(Ok(Message::Text(text))) => {
                         let trimmed = text.trim();
-                        if trimmed == protocol::FINISH_TEXT || trimmed == r#"{"type":"finish"}"# {
-                            suppress.store(false, Ordering::SeqCst);
+                        if trimmed == protocol::FINISH_TEXT {
                             if queue
                                 .send(processors::utterance_wake(processors::UtteranceControl::Finish))
                                 .is_err()
                             {
                                 break;
                             }
-                        } else if trimmed == protocol::INTERRUPT_TEXT
-                            || trimmed == r#"{"type":"interrupt"}"#
-                        {
-                            suppress.store(true, Ordering::SeqCst);
-                            interrupt.fetch_add(1, Ordering::SeqCst);
-                            interrupt_notify.notify_one();
+                        } else if trimmed == protocol::INTERRUPT_TEXT {
+                            gate.cancel();
+                            // Ahead of the PCM this press starts, so that audio
+                            // is collected under the new turn.
                             if queue
-                                .send(processors::utterance_wake(
+                                .send(processors::utterance_press(
                                     processors::UtteranceControl::Interrupt,
                                 ))
                                 .is_err()
                             {
                                 break;
                             }
-                            if queue.send(Frame::Interruption).is_err() {
-                                break;
+                        } else if let Some(id) = protocol::parse_played(trimmed) {
+                            // Only the 应答 still waiting for this exact id, from
+                            // the generation that produced it, may commit.
+                            let current = gate.generation();
+                            let matched = unacked
+                                .as_ref()
+                                .is_some_and(|waiting| waiting.id == id && waiting.generation == current);
+                            if matched {
+                                let waiting = unacked.take().expect("应答");
+                                gate.end_turn(waiting.generation);
+                                tracing::info!(?peer, id, "播放完成");
+                                let pending = waiting.pending;
+                                if let Some(turn) = pending.turn
+                                    && !memory.append(turn).await
+                                {
+                                    tracing::error!("记忆没有写下");
+                                }
+                                memory.commit_texts(pending.texts);
+                                if bot_playback {
+                                    bot_playback = false;
+                                    let _ = queue.send(Frame::BotStoppedSpeaking);
+                                }
+                            } else {
+                                tracing::info!(?peer, id, "忽略过期或重复的播放确认");
                             }
                         } else {
                             tracing::debug!(%text, "忽略上行文本");
@@ -627,10 +681,30 @@ async fn session(
             }
             outgoing = down_rx.recv() => {
                 match outgoing {
-                    Some(processors::DownlinkMessage::Pcm(frame)) => {
-                        if suppress.load(Ordering::SeqCst) {
+                    Some(processors::DownlinkMessage::Pcm { generation, bytes }) => {
+                        if generation != gate.generation() {
                             continue;
                         }
+                        // Old audio was playing or awaited an ack, and a new turn
+                        // is speaking: the client must drop it before this one.
+                        // Nothing to clear at the start of a turn that never sent
+                        // audio, so a fresh connection does not clear first.
+                        if generation != cleared && (bot_playback || unacked.is_some()) {
+                            unacked = None;
+                            turns.cancel_older_than(generation);
+                            if bot_playback {
+                                bot_playback = false;
+                                let _ = queue.send(Frame::BotStoppedSpeaking);
+                            }
+                            if write
+                                .send(Message::Text(protocol::clear_text().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        cleared = generation;
                         if !bot_playback {
                             bot_playback = true;
                             tracing::info!(?peer, "开始播放");
@@ -641,105 +715,44 @@ async fn session(
                                 break;
                             }
                         }
-                        if write.send(Message::Binary(frame.clone().into())).await.is_err() {
+                        if write.send(Message::Binary(bytes.into())).await.is_err() {
                             break;
                         }
-                        playback.note_frame(tokio::time::Instant::now(), frame.len() / 2);
                     }
-                    Some(processors::DownlinkMessage::Clear) => {
-                        tracing::info!(?peer, "清空播放");
-                        pending_turn = None;
-                        playback.clear();
-                        bot_playback = false;
-                        let _ = queue.send(Frame::BotStoppedSpeaking);
+                    Some(processors::DownlinkMessage::AudioEnded { generation, pending }) => {
+                        if generation != gate.generation() {
+                            continue;
+                        }
+                        next_id += 1;
+                        let id = next_id;
+                        tracing::info!(?peer, id, "应答已交付，等播放确认");
+                        unacked = Some(Unacked { id, generation, pending });
                         if write
-                            .send(Message::Text(protocol::clear_text().into()))
+                            .send(Message::Text(protocol::audio_end_text(id).into()))
                             .await
                             .is_err()
                         {
                             break;
                         }
                     }
-                    Some(processors::DownlinkMessage::AudioEnded(turn)) => {
-                        if suppress.load(Ordering::SeqCst) {
-                            tracing::info!(?peer, "打断已发生，应答不记入记忆");
-                        } else if let Some(turn) = turn {
-                            pending_turn = Some(turn);
-                            if playback.deadline().is_none() {
-                                if let Some(pending) = pending_turn.take() {
-                                    commit_playback(&memory, pending).await;
-                                }
-                            }
+                    Some(processors::DownlinkMessage::Aborted { generation }) => {
+                        if generation != gate.generation() {
+                            continue;
+                        }
+                        // No `audio_end`: there is no complete 应答 to ack.
+                        tracing::info!(?peer, "应答没有交付，不提交记忆");
+                        if bot_playback {
+                            bot_playback = false;
+                            let _ = queue.send(Frame::BotStoppedSpeaking);
                         }
                     }
                     None => break,
-                }
-            }
-            _ = tokio::time::sleep_until(
-                playback_deadline.unwrap_or_else(tokio::time::Instant::now),
-            ), if playback_deadline.is_some() => {
-                tracing::info!(?peer, "应答播完");
-                if let Some(pending) = pending_turn.take() {
-                    commit_playback(&memory, pending).await;
-                }
-                playback.clear();
-                if bot_playback {
-                    bot_playback = false;
-                    let _ = queue.send(Frame::BotStoppedSpeaking);
                 }
             }
         }
     }
 
     tracing::info!(?peer, "会话结束");
-    reactor.abort();
     pipe_cancel.cancel();
     pipe.abort();
-}
-
-#[cfg(test)]
-mod playback_deadline_tests {
-    use super::{PlaybackClock, samples_duration};
-
-    fn frame() -> usize {
-        protocol::SAMPLES_PER_FRAME
-    }
-
-    #[test]
-    fn late_frame_is_measured_from_its_own_send_time() {
-        let mut clock = PlaybackClock::new();
-        let first = tokio::time::Instant::now();
-        clock.note_frame(first, frame());
-
-        // The next chunk arrives after the audio already sent would have ended.
-        let last = first + std::time::Duration::from_millis(500);
-        clock.note_frame(last, frame());
-        let deadline = clock.deadline().expect("deadline");
-
-        let anchored_on_first = first + samples_duration(frame() * 2);
-        assert!(
-            anchored_on_first < last,
-            "fixture: the old first-frame deadline would already have passed"
-        );
-        assert_eq!(deadline, last + samples_duration(frame()));
-        assert!(
-            deadline > last,
-            "the last frame is still playing, so memory must not be committed yet"
-        );
-    }
-
-    #[test]
-    fn burst_frames_extend_the_queue_instead_of_restarting() {
-        let mut clock = PlaybackClock::new();
-        let first = tokio::time::Instant::now();
-        clock.note_frame(first, frame());
-        let second = first + std::time::Duration::from_millis(1);
-        clock.note_frame(second, frame());
-
-        assert_eq!(
-            clock.deadline().expect("deadline"),
-            first + samples_duration(frame() * 2),
-            "frames sent while the client is still buffered play out from the first"
-        );
-    }
 }

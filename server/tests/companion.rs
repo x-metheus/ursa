@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, TextTarget, WriteOutcome};
+use server::{
+    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, TextTarget, WriteOutcome, sync1,
+    sync4,
+};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -24,7 +27,7 @@ const SPEECH: i16 = 7_000;
 
 fn doubles() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -45,9 +48,9 @@ fn doubles() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
-                let sample = match text {
+                let sample = match text.as_str() {
                     WITH_PERSONA => 0x5A5A,
                     WITH_PROFILE => 0x3C3C,
                     _ => 0x1111,
@@ -55,8 +58,8 @@ fn doubles() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -100,13 +103,38 @@ async fn say(socket: &mut Socket) {
     }
 }
 
+/// The reply played out: tell the server so 记忆 commits, as the client does.
 async fn playback(socket: &mut Socket) -> Vec<u8> {
     let pcm = timeout(Duration::from_secs(3), next_binary(socket))
         .await
         .expect("timed out waiting for playback")
         .expect("session closed before playback");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ack_playback(socket).await;
     pcm
+}
+
+/// Tell the server this client played everything up to the next `audio_end`.
+///
+/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+async fn ack_playback(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for audio_end")
+            .expect("session closed before audio_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_audio_end(&text)
+        {
+            socket
+                .send(Message::Text(protocol::played_text(id).into()))
+                .await
+                .unwrap();
+            return;
+        }
+    }
 }
 
 async fn next_binary(socket: &mut Socket) -> Option<Vec<u8>> {
@@ -161,7 +189,7 @@ async fn planted_profile_changes_playback() {
 
 fn writing() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -181,14 +209,14 @@ fn writing() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 let sample = if text == "kept" { 0x7777 } else { 0x2222 };
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -211,7 +239,7 @@ async fn persona_write_is_heard_on_the_next_connection() {
 fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -249,9 +277,9 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
-                let sample = match text {
+                let sample = match text.as_str() {
                     "kept" => 0x7777,
                     "Hold." => 0x1E61,
                     "dropped" => 0x2222,
@@ -260,8 +288,8 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -316,7 +344,7 @@ async fn interrupt_drops_the_persona_write() {
 fn over_limit() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -340,9 +368,9 @@ fn over_limit() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
-                let sample = match text {
+                let sample = match text.as_str() {
                     "returned" => 0x5A5A,
                     "kept" => 0x3C3C,
                     _ => 0x1111,
@@ -350,8 +378,8 @@ fn over_limit() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -380,7 +408,7 @@ async fn over_limit_write_leaves_the_next_playback_unchanged() {
 fn clearing() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -402,14 +430,14 @@ fn clearing() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 let sample = if text == "empty" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -434,7 +462,7 @@ async fn empty_write_clears_persona_for_the_next_playback() {
 
 fn profile_write() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -454,14 +482,14 @@ fn profile_write() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 let sample = if text == "kept" { 0x7777 } else { 0x2222 };
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -485,7 +513,7 @@ async fn profile_write_is_heard_on_the_next_connection() {
 fn last_write() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -508,14 +536,14 @@ fn last_write() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 let sample = if text == "last" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -539,7 +567,7 @@ async fn last_write_in_the_turn_is_what_the_next_playback_hears() {
 fn user_edit(dir: PathBuf) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -561,7 +589,7 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(move |text| {
+        synthesize: sync1(move |text: String| {
             Ok((|| {
                 if text == "speaking" {
                     std::fs::write(dir.join("人格"), "人改的").unwrap();
@@ -571,8 +599,8 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -591,6 +619,7 @@ async fn user_edit_during_playback_is_what_the_next_playback_hears() {
             .expect("session closed before playback");
         assert_eq!(frame, pcm_frame(0x1E61));
     }
+    ack_playback(&mut first).await;
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     first.close(None).await.unwrap();
 
@@ -604,7 +633,7 @@ async fn user_edit_during_playback_is_what_the_next_playback_hears() {
 fn write_without_speech() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -624,14 +653,14 @@ fn write_without_speech() -> SessionDoubles {
             };
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 let sample = if text == "kept" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -642,9 +671,20 @@ async fn write_commits_when_the_reply_says_nothing() {
         .unwrap();
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
-    let early = timeout(Duration::from_millis(400), next_binary(&mut first)).await;
-    assert!(early.is_err(), "empty 应答 still played");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Zero audio still carries `audio_end`; seeing any binary here is a failure.
+    let message = timeout(Duration::from_secs(3), first.next())
+        .await
+        .expect("timed out waiting for silent response end")
+        .expect("connection closed before silent response end")
+        .unwrap();
+    let Message::Text(text) = message else {
+        panic!("empty 应答 still played: {message:?}");
+    };
+    let id = protocol::parse_audio_end(&text).expect("silent response audio_end");
+    first
+        .send(Message::Text(protocol::played_text(id).into()))
+        .await
+        .unwrap();
     first.close(None).await.unwrap();
 
     let mut second = open(bound.local_addr).await;
@@ -657,7 +697,7 @@ async fn write_commits_when_the_reply_says_nothing() {
 fn edit_before_write(dir: PathBuf) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -680,14 +720,14 @@ fn edit_before_write(dir: PathBuf) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 let sample = if text == "user" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -711,7 +751,7 @@ async fn user_edit_before_the_tool_call_is_what_the_next_playback_hears() {
 
 fn summary_sees_persona() -> SessionDoubles {
     SessionDoubles {
-        transcribe: Arc::new(|pcm| {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
                 if pcm.contains(&SPEECH) {
                     HEARD.to_string()
@@ -730,13 +770,13 @@ fn summary_sees_persona() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(|text| {
+        synthesize: sync1(|text: String| {
             Ok((|| {
                 let sample = if text == "followed" { 0x6B6B } else { 0x2222 };
                 vec![sample; 320]
             })())
         }),
-        summarize: Arc::new(|_previous, _fallen, persona, _profile| {
+        summarize: sync4(|_previous, _fallen, persona, _profile| {
             Ok((|| {
                 if persona == "说话很短" {
                     "saw-persona".to_string()
@@ -745,7 +785,7 @@ fn summary_sees_persona() -> SessionDoubles {
                 }
             })())
         }),
-        embed: Arc::new(|_| Ok(vec![1.0, 0.0])),
+        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 

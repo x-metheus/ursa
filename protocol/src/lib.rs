@@ -2,6 +2,8 @@
 //!
 //! A binary frame is one 20 ms block of 16 kHz, 16-bit, little-endian, mono PCM.
 //! A text frame [`clear_text`] tells the client to drop audio not yet played.
+//! [`audio_end_text`] closes one 应答 after its last PCM; the client answers with
+//! [`played_text`] only once that 应答's audio has left its output.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -43,6 +45,65 @@ pub const INTERRUPT_TEXT: &str = r#"{"type":"interrupt"}"#;
 /// The interrupt text frame.
 pub fn interrupt_text() -> &'static str {
     INTERRUPT_TEXT
+}
+
+/// Downlink text frame after the last PCM of one completed 应答.
+///
+/// 服务端 sends it once every PCM of that 应答 has gone out; the id is positive
+/// and strictly increasing per connection. A 应答 with zero PCM still carries
+/// the marker, and the client acknowledges it right away.
+pub fn audio_end_text(id: u64) -> String {
+    format!(r#"{{"type":"audio_end","id":{id}}}"#)
+}
+
+/// Uplink text frame: the client played everything the marker `id` covers.
+pub fn played_text(id: u64) -> String {
+    format!(r#"{{"type":"played","id":{id}}}"#)
+}
+
+/// The `audio_end` marker in a downlink text frame, or None.
+pub fn parse_audio_end(text: &str) -> Option<u64> {
+    parse_end_marker("audio_end", text)
+}
+
+/// The `played` ack in an uplink text frame, or None.
+pub fn parse_played(text: &str) -> Option<u64> {
+    parse_end_marker("played", text)
+}
+
+/// `{"type":<kind>,"id":N}`; whitespace around the braces, keys, and values is
+/// tolerated, anything else is not. The id must be plain ASCII digits and
+/// positive. Shared by both end-marker parsers.
+fn parse_end_marker(kind: &str, text: &str) -> Option<u64> {
+    let body = text.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+
+    let mut fields = body.split(',');
+    let (type_key, type_value) = split_field(fields.next()?)?;
+    let (id_key, id_value) = split_field(fields.next()?)?;
+    if fields.next().is_some() || type_key != r#""type""# || id_key != r#""id""# {
+        return None;
+    }
+    if type_value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        != Some(kind)
+    {
+        return None;
+    }
+    if id_value.is_empty() || !id_value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // 前导零不是合法 JSON 数字写法, 也不该出现在编号里.
+    if id_value.len() > 1 && id_value.starts_with('0') {
+        return None;
+    }
+    let id: u64 = id_value.parse().ok()?;
+    (id > 0).then_some(id)
+}
+
+fn split_field(field: &str) -> Option<(&str, &str)> {
+    let (key, value) = field.split_once(':')?;
+    Some((key.trim(), value.trim()))
 }
 
 /// 对讲模式: 按键 (按住 BOOT 键上行) or 实时 (continuous 上行).
@@ -213,6 +274,12 @@ pub struct JitterBuffer {
     drain_timeout_frames: usize,
     fade_in_samples: usize,
     fade_out_samples: usize,
+    /// 已收到 `audio_end`、但音频还没真正播完的应答编号。
+    pending_ends: VecDeque<u64>,
+    /// 已播完、等上行确认的应答编号。
+    played_ends: VecDeque<u64>,
+    /// 每次 clear 加一。取帧到写喇叭之间若变了，那一帧已经作废。
+    clear_serial: u64,
 }
 
 /// Backward-compatible alias for [`JitterBuffer`].
@@ -248,6 +315,9 @@ impl JitterBuffer {
             drain_timeout_frames,
             fade_in_samples,
             fade_out_samples,
+            pending_ends: VecDeque::new(),
+            played_ends: VecDeque::new(),
+            clear_serial: 0,
         }
     }
 
@@ -264,6 +334,17 @@ impl JitterBuffer {
         self.starved = false;
         self.fade_in_remaining = 0;
         self.clear_fade_sample = self.last_sample;
+        // 打断作废这条应答的播完确认：没播完的，和已放完但还没上行的，都不再送。
+        self.pending_ends.clear();
+        self.played_ends.clear();
+        // 已经取走、还没写进喇叭的那一帧也作废（见 [`clear_serial`]）。
+        self.clear_serial = self.clear_serial.wrapping_add(1);
+    }
+
+    /// 当前的打断代数。取帧时记下，写喇叭前再比一次：变了就说明这中间来了
+    /// clear，手里那一帧不该再响。
+    pub fn clear_serial(&self) -> u64 {
+        self.clear_serial
     }
 
     pub fn len(&self) -> usize {
@@ -293,6 +374,28 @@ impl JitterBuffer {
         }
         let take = count.min(self.samples.len());
         Some(self.samples.drain(..take).collect())
+    }
+
+    /// 记下 `audio_end`：该应答的 PCM 已全部交付。
+    ///
+    /// 队列早已排空（零音频的应答）时直接进待确认；还在播或还欠着音频时先挂起，
+    /// 等 `pull_frame` 的排空判定退播才算播完。
+    ///
+    /// shortcut: 按整条队列排空判定，不按每条应答的样本数。服务端在收到 `played`
+    /// 之前不会送下一条应答的 PCM（新回合只能从停说开始，而未确认时的停说是打断
+    /// 加 clear），所以队列排空就等于这条应答播完；若将来允许提前推送，需改成
+    /// 按应答计数。
+    pub fn mark_end(&mut self, id: u64) {
+        if self.primed || !self.samples.is_empty() {
+            self.pending_ends.push_back(id);
+        } else {
+            self.played_ends.push_back(id);
+        }
+    }
+
+    /// 下一个已播完、待上行确认的应答编号。
+    pub fn poll_played(&mut self) -> Option<u64> {
+        self.played_ends.pop_front()
     }
 
     /// Pull one playback frame with jitter buffering and anti-pop smoothing.
@@ -353,6 +456,9 @@ impl JitterBuffer {
                 self.empty_frames = 0;
                 self.starved = false;
                 self.fade_in_remaining = 0;
+                // 排空判定按硬件节奏走满 25 帧（500 ms）才退播，早已超过 DMA
+                // 队列上限（默认 6×240 帧 ≈ 90 ms @16k），此刻才算真正播完。
+                self.played_ends.append(&mut self.pending_ends);
             }
             // Soft Zero / PLC: fade down last_sample if it was non-zero
             let fade_val = if self.clear_fade_sample != 0 {
@@ -729,6 +835,62 @@ mod tests {
     }
 
     #[test]
+    fn end_marker_waits_for_the_drain_timeout_not_the_empty_queue() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        for _ in 0..15 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        queue.mark_end(1);
+        // 队列空了但还在排空判定窗口内: 临时缺包不算播完.
+        assert_eq!(queue.poll_played(), None);
+        for _ in 0..(DRAIN_TIMEOUT_FRAMES - 1) {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+            assert_eq!(queue.poll_played(), None, "退播之前不得确认播完");
+        }
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_eq!(queue.poll_played(), Some(1));
+        assert_eq!(queue.poll_played(), None, "同一个编号只确认一次");
+    }
+
+    #[test]
+    fn end_marker_with_no_pcm_is_played_at_once() {
+        let mut queue = JitterBuffer::new();
+        queue.mark_end(4);
+        assert_eq!(queue.poll_played(), Some(4));
+    }
+
+    #[test]
+    fn clear_bumps_the_serial_so_a_pulled_frame_is_dropped() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        let pulled = queue.clear_serial();
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_eq!(queue.clear_serial(), pulled, "没打断时取帧前后代数不变");
+        queue.clear();
+        assert_ne!(
+            queue.clear_serial(),
+            pulled,
+            "打断后代数必须变, 播放线程据此丢掉手里那一帧"
+        );
+    }
+
+    #[test]
+    fn clear_discards_the_pending_end_marker() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        for _ in 0..15 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        queue.mark_end(2);
+        queue.clear();
+        for _ in 0..DRAIN_TIMEOUT_FRAMES {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        assert_eq!(queue.poll_played(), None, "被打断的应答不得确认播完");
+    }
+
+    #[test]
     fn fade_in_is_a_linear_400_sample_ramp_from_silence() {
         let mut queue = JitterBuffer::new();
         let silence = queue.pull_frame(SAMPLES_PER_FRAME);
@@ -998,6 +1160,48 @@ mod tests {
     fn interrupt_text_is_the_uplink_interrupt_marker() {
         assert_eq!(INTERRUPT_TEXT, r#"{"type":"interrupt"}"#);
         assert_eq!(interrupt_text(), INTERRUPT_TEXT);
+    }
+
+    #[test]
+    fn audio_end_and_played_round_trip_their_id() {
+        assert_eq!(audio_end_text(7), r#"{"type":"audio_end","id":7}"#);
+        assert_eq!(played_text(7), r#"{"type":"played","id":7}"#);
+        assert_eq!(parse_audio_end(&audio_end_text(7)), Some(7));
+        assert_eq!(parse_played(&played_text(7)), Some(7));
+        assert_eq!(parse_audio_end(&audio_end_text(u64::MAX)), Some(u64::MAX));
+    }
+
+    #[test]
+    fn end_markers_tolerate_whitespace_around_fields() {
+        assert_eq!(parse_played(" {\"type\":\"played\",\"id\":3}\n"), Some(3));
+        assert_eq!(
+            parse_audio_end("{ \"type\" : \"audio_end\" , \"id\" : 3 }"),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn end_markers_reject_anything_but_a_positive_strict_id() {
+        // 0 不是合法编号, 服务端只接受正数.
+        assert_eq!(parse_played(r#"{"type":"played","id":0}"#), None);
+        assert_eq!(parse_played(r#"{"type":"played","id":-1}"#), None);
+        assert_eq!(parse_played(r#"{"type":"played","id":1.5}"#), None);
+        assert_eq!(parse_played(r#"{"type":"played","id":"1"}"#), None);
+        assert_eq!(parse_played(r#"{"type":"played","id":}"#), None);
+        assert_eq!(parse_played(r#"{"type":"played","id":01}"#), None);
+        assert_eq!(parse_played(r#"{"type":"played","id":+1}"#), None);
+        assert_eq!(
+            parse_played(r#"{"type":"played","id":18446744073709551616}"#),
+            None
+        );
+        // 缺字段、多字段、字段顺序不对、类型不对都不算.
+        assert_eq!(parse_played(r#"{"type":"played"}"#), None);
+        assert_eq!(parse_played(r#"{"id":1,"type":"played"}"#), None);
+        assert_eq!(parse_played(r#"{"type":"played","id":1,"x":2}"#), None);
+        assert_eq!(parse_played(r#"{"type":"audio_end","id":1}"#), None);
+        assert_eq!(parse_audio_end(r#"{"type":"played","id":1}"#), None);
+        assert_eq!(parse_audio_end(CLEAR_TEXT), None);
+        assert_eq!(parse_played(""), None);
     }
 
     #[test]

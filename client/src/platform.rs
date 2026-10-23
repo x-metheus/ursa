@@ -1,5 +1,6 @@
 //! Capture, playback, and the socket behind the 会话 loop.
 
+use std::future::Future;
 use std::io;
 
 /// One downlink message the 会话 loop can see.
@@ -7,27 +8,37 @@ use std::io;
 pub enum Inbound {
     Pcm(Vec<i16>),
     Clear,
+    /// `{"type":"audio_end","id":N}`: that 应答's PCM is complete.
+    AudioEnd(u64),
     Closed,
 }
 
 /// Microphone frames of [`protocol::SAMPLES_PER_FRAME`] samples.
 pub trait Capture: Send {
-    fn next_frame(
-        &mut self,
-    ) -> impl std::future::Future<Output = io::Result<Option<Vec<i16>>>> + Send;
+    fn next_frame(&mut self) -> impl Future<Output = io::Result<Option<Vec<i16>>>> + Send;
 }
 
 /// Speaker queue. `clear` drops samples that have not been played.
 pub trait Playback: Send {
     fn enqueue(&mut self, pcm: &[i16]);
+    /// Drop everything not yet played, including any pending 播完 confirmation.
     fn clear(&mut self);
+    /// The 应答's PCM is complete; confirm it only once its audio has drained.
+    fn mark_end(&mut self, id: u64);
+    /// Next 应答 whose audio has left the output, at most once per id.
+    ///
+    /// Non-blocking: the 会话 loop asks again on every capture frame, so a
+    /// drained response is confirmed within one frame without a timer.
+    fn poll_played(&mut self) -> Option<u64>;
 }
 
-/// The kept WebSocket. Binary payloads are PCM; `{"type":"clear"}` is [`Inbound::Clear`].
+/// The kept WebSocket. Binary payloads are PCM; the text frames are
+/// `{"type":"clear"}` ([`Inbound::Clear`]) and `audio_end` ([`Inbound::AudioEnd`]).
 pub trait Socket: Send {
-    fn send_pcm(&mut self, pcm: &[i16])
-    -> impl std::future::Future<Output = io::Result<()>> + Send;
-    fn recv(&mut self) -> impl std::future::Future<Output = io::Result<Inbound>> + Send;
+    fn send_pcm(&mut self, pcm: &[i16]) -> impl Future<Output = io::Result<()>> + Send;
+    /// `{"type":"played","id":N}`.
+    fn send_played(&mut self, id: u64) -> impl Future<Output = io::Result<()>> + Send;
+    fn recv(&mut self) -> impl Future<Output = io::Result<Inbound>> + Send;
 }
 
 pub fn encode_pcm(samples: &[i16]) -> Vec<u8> {

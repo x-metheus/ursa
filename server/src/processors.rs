@@ -1,37 +1,118 @@
-//! Glue around Flowcat's cascaded processors.
+//! The pipeline stages this server owns, and the frames between them.
 //!
-//! `VadProcessor<MockVad>` decides 停说. `UtteranceGate` holds uplink PCM until
-//! that edge, then hands one utterance to `SttProcessor`. `TextAggregatorProcessor`
-//! emits `Frame::Text` at a sentence boundary; `TtsProcessor` speaks `TtsSpeak`
-//! and `LlmText`, so `SpeakSentence` turns each aggregated sentence into
-//! `TtsSpeak` before 合成.
+//! Flowcat supplies the VAD, the frame runtime, the sentence aggregator, and the
+//! barge-in broadcast. 听写, 应答, and 合成 are this server's own processors,
+//! because each one has to be awaited under the same [`TurnGate`] number:
+//! Flowcat's `SttService`/`LlmService`/`TtsService` adapters only notice a 打断
+//! between chunks (their interrupt flag is polled after `next().await`), and
+//! their trait methods take a bare string, so the 应答 a sentence belongs to
+//! could not travel with it.
 //!
-//! During playback, Flowcat's `Interruption` (and the shared suppress flag set
-//! at the same barge-in) stops further 合成 from reaching the socket.
+//! One number is taken at speech onset and travels in every frame of that turn
+//! (`Heard` → `HeardText` → `AnswerText`/`AnswerEnd` → `PlaybackAudio`). A stage
+//! drops its work when the number is no longer live, so nothing produced for a
+//! cancelled 应答 can be mistaken for the next one. The gate marks the turn busy
+//! from onset, and `replying` from its 听写 on, until the client confirms
+//! playback, so a 打断 can always cancel a stage that is still waiting while a
+//! VAD edge during capture is still the same utterance.
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use flowcat_core::Result;
-use flowcat_core::processor::frame::{AudioFrame, CustomFrame, Frame, FrameClass};
+use flowcat_core::agent::text_filter::{SimpleTextAggregator, TextAggregator};
+use flowcat_core::processor::frame::{CustomFrame, Frame, FrameClass};
 use flowcat_core::processor::{Envelope, FrameProcessor, Link};
+use futures::StreamExt;
 use tokio::sync::mpsc;
 
 use crate::memory::MemoryStore;
-use crate::protocol_frame;
-use crate::{FinishedTurn, TurnSlot};
+use crate::turn::TurnGate;
+use crate::{
+    BoxFuture, CompletionStream, FinishedTurn, PendingPlayback, PromptView, TurnSlot,
+    protocol_frame,
+};
+
+/// One collected utterance, tagged with the turn it was spoken in.
+#[derive(Debug)]
+pub(crate) struct Heard {
+    pub(crate) generation: u64,
+    pub(crate) pcm: Arc<[i16]>,
+}
+
+/// The 听写 of one utterance, in the same turn.
+#[derive(Debug)]
+pub(crate) struct HeardText {
+    pub(crate) generation: u64,
+    pub(crate) text: String,
+}
+
+/// One chunk of 应答 text, in the same turn.
+#[derive(Debug)]
+pub(crate) struct AnswerText {
+    pub(crate) generation: u64,
+    pub(crate) text: String,
+}
+
+/// The 应答 text ended. Its audio, if any, is complete after this.
+#[derive(Debug)]
+pub(crate) struct AnswerEnd {
+    pub(crate) generation: u64,
+}
+
+/// One sentence's 合成 audio.
+#[derive(Debug)]
+pub(crate) struct PlaybackAudio {
+    pub(crate) generation: u64,
+    pub(crate) pcm: Vec<i16>,
+}
+
+/// A provider refused part of this turn. It has no complete audio, so it must
+/// not be acknowledged as played or written to 记忆.
+#[derive(Debug)]
+pub(crate) struct ResponseFailed {
+    pub(crate) generation: u64,
+}
+
+macro_rules! custom_frame {
+    ($name:ident, $class:expr) => {
+        impl CustomFrame for $name {
+            fn frame_class(&self) -> FrameClass {
+                $class
+            }
+
+            fn name(&self) -> &'static str {
+                stringify!($name)
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+    };
+}
+
+custom_frame!(Heard, FrameClass::Data);
+custom_frame!(HeardText, FrameClass::Data);
+custom_frame!(AnswerText, FrameClass::Data);
+custom_frame!(AnswerEnd, FrameClass::Control);
+custom_frame!(PlaybackAudio, FrameClass::Data);
+custom_frame!(ResponseFailed, FrameClass::Control);
 
 /// What the socket task should send for one pipeline event.
 pub(crate) enum DownlinkMessage {
-    /// One 20 ms playback frame.
-    Pcm(Vec<u8>),
-    /// `{"type":"clear"}` — drop audio the client has not played.
-    Clear,
-    /// The 应答 text has ended. The socket remembers it after that audio
-    /// has finished playing, and not before.
-    AudioEnded(Option<crate::PendingPlayback>),
+    /// One 20 ms playback frame of the 应答 produced under `generation`.
+    Pcm { generation: u64, bytes: Vec<u8> },
+    /// The 应答 text and all its audio are done. The socket sends `audio_end`
+    /// and holds `pending` until the client acks it.
+    AudioEnded {
+        generation: u64,
+        pending: PendingPlayback,
+    },
+    /// The 应答 failed or said nothing, so no `audio_end` goes out and nothing
+    /// is written to 记忆. Releases the bot floor.
+    Aborted { generation: u64 },
 }
 
 /// A 对讲模式 button event from the socket task.
@@ -63,34 +144,37 @@ fn is_negligible(pcm: &[i16]) -> bool {
 /// into its channel. Frames and controls travel on different channels, so
 /// draining the controls per audio frame could `Finish` an utterance before all
 /// of its PCM arrived. This frame is queued behind that PCM; when the gate sees
-/// it, every earlier uplink frame has already been collected.
+/// it, every earlier uplink frame has already been collected. It is `Control`,
+/// not `System`, so it cannot overtake buffered audio in the normal channel.
 #[derive(Debug)]
 pub(crate) struct UtteranceWake(pub(crate) UtteranceControl);
 
-impl UtteranceWake {
-    const NAME: &'static str = "utterance-wake";
-}
-
-impl CustomFrame for UtteranceWake {
-    fn frame_class(&self) -> FrameClass {
-        FrameClass::System
-    }
-
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+custom_frame!(UtteranceWake, FrameClass::Control);
 
 pub(crate) fn utterance_wake(control: UtteranceControl) -> Frame {
     Frame::Custom(Arc::new(UtteranceWake(control)))
 }
 
+/// A button press, ahead of the PCM it starts. The press must reach the gate
+/// before the audio the client sends after it, so it takes the system channel
+/// the audio itself travels on; `Finish` cannot do that, because it must wait
+/// for that audio to be collected first.
+#[derive(Debug)]
+pub(crate) struct UtterancePress(pub(crate) UtteranceControl);
+
+custom_frame!(UtterancePress, FrameClass::System);
+
+pub(crate) fn utterance_press(control: UtteranceControl) -> Frame {
+    Frame::Custom(Arc::new(UtterancePress(control)))
+}
+
 struct UtteranceGate {
+    gate: Arc<TurnGate>,
     speaking: bool,
+    /// The turn this utterance belongs to, taken at onset or button press.
+    generation: u64,
+    /// This utterance already has its turn; a second onset is the same speech.
+    turn_open: bool,
     /// A button is held: PCM is collected until `Finish`, and a VAD pause
     /// during the hold does not end the utterance.
     button_mode: bool,
@@ -98,36 +182,84 @@ struct UtteranceGate {
 }
 
 impl UtteranceGate {
-    fn new() -> Self {
+    fn new(gate: Arc<TurnGate>) -> Self {
+        let generation = gate.generation();
         Self {
+            gate,
             speaking: false,
+            generation,
+            turn_open: false,
             button_mode: false,
             pcm: Vec::new(),
         }
     }
 
+    /// 停说. Hand the collected PCM on, tagged with the turn it was spoken in.
+    /// Silence is not an utterance, so it ends the turn instead.
     async fn release(&mut self, link: &Link) {
         let pcm = std::mem::take(&mut self.pcm);
-        if pcm.iter().any(|sample| *sample != 0) {
-            link.push_down(Frame::InputAudio(Arc::new(AudioFrame::mono(
-                pcm,
-                protocol::SAMPLE_RATE_HZ,
-            ))))
-            .await;
+        if !pcm.iter().any(|sample| *sample != 0) {
+            self.gate.end_turn(self.generation);
+            return;
         }
+        let generation = self.generation;
+        // From here the turn is being worked on, not captured: speech during a
+        // hung 听写 is 打断 of it, not the same utterance continuing.
+        self.gate.begin_reply(generation);
+        link.push_down(Frame::Custom(Arc::new(Heard {
+            generation,
+            pcm: pcm.into(),
+        })))
+        .await;
     }
 
     /// The button was released. Hand the collected PCM to 听写 at once: no
-    /// 300 ms 静音门限, and the 停说 frame makes SttProcessor flush its tail.
+    /// 300 ms 静音门限.
     async fn finish(&mut self, link: &Link) {
         self.button_mode = false;
         self.speaking = false;
         if is_negligible(&self.pcm) {
             self.pcm.clear();
+            self.gate.end_turn(self.generation);
             return;
         }
         self.release(link).await;
-        link.push_down(Frame::UserStoppedSpeaking).await;
+    }
+
+    /// Speech onset starts an utterance's turn, or is 打断 if a 应答 is already
+    /// under way (from 听写 through 合成 and delivery until the client confirms
+    /// playback). VAD only broadcasts `Interruption` once the bot holds the
+    /// floor; this covers the rest.
+    ///
+    /// A held button owns capture: its `Interrupt` already started the turn, and
+    /// the VAD's own rising edge is that same press, not a barge-in.
+    /// A button press: capture starts now, under a new turn.
+    fn press(&mut self, control: UtteranceControl) {
+        match control {
+            UtteranceControl::Interrupt => {
+                self.button_mode = true;
+                self.speaking = true;
+                self.pcm.clear();
+                self.generation = self.gate.begin_turn();
+                self.turn_open = true;
+            }
+            UtteranceControl::Finish => {
+                self.turn_open = false;
+            }
+        }
+    }
+
+    async fn onset(&mut self, link: &Link) {
+        if self.button_mode || self.turn_open {
+            return;
+        }
+        if self.gate.interruptible() && self.gate.cancel() {
+            tracing::info!("生成中的应答被打断");
+            link.broadcast(Frame::Interruption).await;
+        }
+        // This utterance is a new turn, with its own number.
+        self.generation = self.gate.begin_turn();
+        self.turn_open = true;
     }
 }
 
@@ -137,9 +269,31 @@ impl FrameProcessor for UtteranceGate {
         "utterance"
     }
 
+    /// A 打断 reached this stage. It never discards audio already collected for
+    /// an utterance still being captured: a held button owns its press, and a
+    /// VAD edge during that same press is not a second 打断. Only an utterance
+    /// whose turn is gone is dropped.
+    async fn on_interruption(&mut self) -> Result<()> {
+        if self.button_mode || self.turn_open {
+            return Ok(());
+        }
+        self.pcm.clear();
+        self.speaking = false;
+        self.turn_open = false;
+        self.generation = self.gate.generation();
+        Ok(())
+    }
+
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
+        if let Frame::Custom(custom) = &env.frame
+            && let Some(press) = custom.as_any().downcast_ref::<UtterancePress>()
+        {
+            self.press(press.0);
+            return Ok(());
+        }
         let forward = match &env.frame {
             Frame::UserStartedSpeaking => {
+                self.onset(link).await;
                 self.speaking = true;
                 true
             }
@@ -155,19 +309,23 @@ impl FrameProcessor for UtteranceGate {
                     false
                 } else {
                     self.speaking = false;
+                    self.turn_open = false;
                     self.release(link).await;
                     true
                 }
             }
-            Frame::Custom(custom) if custom.name() == UtteranceWake::NAME => {
+            Frame::Custom(custom) if custom.name() == "UtteranceWake" => {
                 if let Some(wake) = custom.as_any().downcast_ref::<UtteranceWake>() {
                     match wake.0 {
                         UtteranceControl::Interrupt => {
                             self.button_mode = true;
                             self.speaking = true;
                             self.pcm.clear();
+                            self.generation = self.gate.begin_turn();
+                            self.turn_open = true;
                         }
                         UtteranceControl::Finish => {
+                            self.turn_open = false;
                             self.finish(link).await;
                         }
                     }
@@ -183,102 +341,388 @@ impl FrameProcessor for UtteranceGate {
     }
 }
 
-struct SpeakSentence;
+/// 听写 one utterance, cancellable while the provider is still working.
+struct Listen {
+    transcribe:
+        Arc<dyn Fn(Arc<[i16]>) -> BoxFuture<std::result::Result<String, String>> + Send + Sync>,
+    gate: Arc<TurnGate>,
+}
 
 #[async_trait]
-impl FrameProcessor for SpeakSentence {
+impl FrameProcessor for Listen {
     fn name(&self) -> &str {
-        "speak-sentence"
+        "listen"
     }
 
     async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
-        if let Frame::Text(text) = &env.frame {
-            link.push_down(Frame::TtsSpeak {
-                text: text.clone(),
-                append_to_context: Some(false),
-            })
-            .await;
+        let Frame::Custom(custom) = &env.frame else {
+            return Ok(());
+        };
+        let Some(heard) = custom.as_any().downcast_ref::<Heard>() else {
+            return Ok(());
+        };
+        let generation = heard.generation;
+        if generation != self.gate.generation() {
+            tracing::info!("听写已过期，丢弃");
             return Ok(());
         }
-        link.push(env.meta, env.frame, env.direction).await;
+        let pcm = Arc::clone(&heard.pcm);
+        tracing::info!(samples = pcm.len(), "开始听写");
+        let text = tokio::select! {
+            biased;
+            _ = self.gate.stale(generation) => {
+                tracing::info!("听写被打断");
+                return Ok(());
+            }
+            text = (self.transcribe)(pcm) => text,
+        };
+        if generation != self.gate.generation() {
+            tracing::info!("听写结果已过期");
+            return Ok(());
+        }
+        let text = match text {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::error!(%err, "听写失败");
+                link.push_error(format!("stt: {err}"), false).await;
+                self.gate.end_turn(generation);
+                return Ok(());
+            }
+        };
+        if text.is_empty() {
+            tracing::info!("听写为空");
+            self.gate.end_turn(generation);
+            return Ok(());
+        }
+        tracing::info!(%text, "听写");
+        self.gate.begin_reply(generation);
+        link.push_down(Frame::Custom(Arc::new(HeardText { generation, text })))
+            .await;
         Ok(())
     }
 }
 
+/// Run the 应答, cancellable at every await, and stage the finished turn.
+struct Answer {
+    complete: Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>,
+    memory: Arc<MemoryStore>,
+    turns: Arc<TurnSlot>,
+    gate: Arc<TurnGate>,
+}
+
+impl Answer {
+    /// Stream one 应答. `Err` is a provider failure; the turn is not staged.
+    async fn stream(
+        &self,
+        generation: u64,
+        heard: &str,
+        link: &Link,
+    ) -> std::result::Result<String, String> {
+        let view = tokio::select! {
+            biased;
+            _ = self.gate.stale(generation) => return Ok(String::new()),
+            view = self.memory.view(heard) => view,
+        };
+        if generation != self.gate.generation() {
+            return Ok(String::new());
+        }
+        let view = install_writer(
+            generation,
+            view,
+            Arc::clone(&self.turns),
+            Arc::clone(&self.memory),
+        );
+        let mut chunks = (self.complete)(heard.to_string(), view);
+        let mut reply = String::new();
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = self.gate.stale(generation) => return Ok(reply),
+                next = chunks.next() => next,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
+            let text = match chunk {
+                Ok(text) => spoken_chars(&text),
+                Err(err) => return Err(err),
+            };
+            if text.is_empty() {
+                continue;
+            }
+            reply.push_str(&text);
+            link.push_down(Frame::Custom(Arc::new(AnswerText { generation, text })))
+                .await;
+        }
+        Ok(reply)
+    }
+}
+
+#[async_trait]
+impl FrameProcessor for Answer {
+    fn name(&self) -> &str {
+        "answer"
+    }
+
+    async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
+        let Frame::Custom(custom) = &env.frame else {
+            return Ok(());
+        };
+        let Some(heard) = custom.as_any().downcast_ref::<HeardText>() else {
+            return Ok(());
+        };
+        let generation = heard.generation;
+        if generation != self.gate.generation() {
+            tracing::info!("应答已过期，丢弃");
+            return Ok(());
+        }
+        tracing::info!(heard = %heard.text, "开始应答");
+        let reply = match self.stream(generation, &heard.text, link).await {
+            Ok(reply) => reply,
+            Err(err) => {
+                // No complete 应答: `Downlink` drops the staged turn and text,
+                // and no `audio_end` is announced for it.
+                tracing::error!(%err, "应答失败");
+                link.push_error(format!("llm: {err}"), false).await;
+                // `Downlink` owns the failure: it drops the staged turn and text
+                // and invalidates the generation, so this producer stops too.
+                link.push_down(Frame::Custom(Arc::new(ResponseFailed { generation })))
+                    .await;
+                return Ok(());
+            }
+        };
+        if generation != self.gate.generation() {
+            tracing::info!("应答被打断，不记入记忆");
+            return Ok(());
+        }
+        let reply = spoken_reply(&reply);
+        if reply.is_empty() {
+            tracing::info!("应答为空");
+        } else {
+            tracing::info!(%reply, "应答结束");
+            self.turns.stage(
+                generation,
+                FinishedTurn {
+                    heard: heard.text.clone(),
+                    reply,
+                },
+            );
+        }
+        link.push_down(Frame::Custom(Arc::new(AnswerEnd { generation })))
+            .await;
+        Ok(())
+    }
+}
+
+/// Splits the 应答 into sentences and awaits 合成 for each, in order.
+///
+/// 合成 returns a whole sentence's PCM at once, so this buffers per sentence and
+/// only the wait is cancellable.
+struct SpeakSentences {
+    aggregate: SimpleTextAggregator,
+    synthesize:
+        Arc<dyn Fn(String) -> BoxFuture<std::result::Result<Vec<i16>, String>> + Send + Sync>,
+    gate: Arc<TurnGate>,
+    /// The 应答 whose text is arriving, and whether it already failed. A text
+    /// from another turn starts a new buffer, so an unfinished sentence of a
+    /// cancelled 应答 is never spoken with the next one's words.
+    turn: Option<(u64, bool)>,
+}
+
+impl SpeakSentences {
+    /// `false` when this sentence could not be spoken, which leaves the 应答
+    /// without its complete audio.
+    async fn speak(&self, generation: u64, text: &str, link: &Link) -> bool {
+        let text = spoken_reply(text);
+        if text.is_empty() {
+            return true;
+        }
+        tracing::info!(%text, "开始合成");
+        let pcm = tokio::select! {
+            biased;
+            _ = self.gate.stale(generation) => {
+                tracing::info!(%text, "合成被打断");
+                return true;
+            }
+            pcm = (self.synthesize)(text.clone()) => pcm,
+        };
+        let pcm = match pcm {
+            Ok(pcm) => pcm,
+            Err(err) => {
+                tracing::error!(%err, %text, "合成失败");
+                link.push_error(format!("tts: {err}"), false).await;
+                return false;
+            }
+        };
+        if generation != self.gate.generation() {
+            return true;
+        }
+        if pcm.is_empty() {
+            // Asked to speak a sentence and got no audio: the 应答 would be
+            // incomplete, so it must not be stored as if it played.
+            tracing::error!(%text, "合成结果为空");
+            return false;
+        }
+        tracing::info!(%text, samples = pcm.len(), "合成完成");
+        link.push_down(Frame::Custom(Arc::new(PlaybackAudio { generation, pcm })))
+            .await;
+        true
+    }
+
+    async fn fail(&mut self, generation: u64, link: &Link) {
+        if let Some((_turn, failed)) = &mut self.turn {
+            *failed = true;
+        }
+        self.aggregate.reset();
+        link.push_down(Frame::Custom(Arc::new(ResponseFailed { generation })))
+            .await;
+    }
+}
+
+#[async_trait]
+impl FrameProcessor for SpeakSentences {
+    fn name(&self) -> &str {
+        "speak-sentences"
+    }
+
+    async fn on_interruption(&mut self) -> Result<()> {
+        self.aggregate.reset();
+        self.turn = None;
+        Ok(())
+    }
+
+    async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
+        let Frame::Custom(custom) = &env.frame else {
+            return Ok(());
+        };
+        if let Some(text) = custom.as_any().downcast_ref::<AnswerText>() {
+            let generation = text.generation;
+            if generation != self.gate.generation() {
+                // Text of a cancelled 应答: never let it join this one's buffer.
+                return Ok(());
+            }
+            let failed = match self.turn {
+                Some((known, failed)) if known == generation => failed,
+                _ => {
+                    self.aggregate.reset();
+                    self.turn = Some((generation, false));
+                    false
+                }
+            };
+            if failed || generation != self.gate.generation() {
+                return Ok(());
+            }
+            for sentence in self.aggregate.aggregate(&text.text) {
+                if !self.speak(generation, &sentence, link).await {
+                    self.fail(generation, link).await;
+                    return Ok(());
+                }
+            }
+            return Ok(());
+        }
+        if let Some(end) = custom.as_any().downcast_ref::<AnswerEnd>() {
+            let generation = end.generation;
+            let failed = matches!(self.turn, Some((known, true)) if known == generation);
+            if !failed
+                && let Some(tail) = self.aggregate.flush()
+                && !tail.is_empty()
+                && !self.speak(generation, &tail, link).await
+            {
+                self.fail(generation, link).await;
+                return Ok(());
+            }
+            self.turn = None;
+            if !failed {
+                link.push(env.meta, env.frame, env.direction).await;
+            }
+            return Ok(());
+        }
+        if let Some(failed) = custom.as_any().downcast_ref::<ResponseFailed>() {
+            // Drop the half-built sentence of that 应答 only; a newer one keeps
+            // its own buffer.
+            if self
+                .turn
+                .is_none_or(|(known, _)| known == failed.generation)
+            {
+                self.aggregate.reset();
+                self.turn = None;
+            }
+            link.push(env.meta, env.frame, env.direction).await;
+        }
+        Ok(())
+    }
+}
+
+/// Frames audio to one 20 ms cadence and reports when the 应答 is whole.
 struct Downlink {
     pending: Vec<i16>,
     tx: mpsc::UnboundedSender<DownlinkMessage>,
-    /// Set at 打断. Further PCM of the cancelled 应答 is not sent. Cleared when
-    /// the next 应答 starts (`LlmResponseStart`), so that reply can play.
-    suppress: Arc<AtomicBool>,
+    gate: Arc<TurnGate>,
     turns: Arc<TurnSlot>,
-    memory: Arc<MemoryStore>,
-    interrupted: bool,
+    /// The 应答 these bytes belong to.
+    generation: Option<u64>,
 }
 
 impl Downlink {
     fn new(
         tx: mpsc::UnboundedSender<DownlinkMessage>,
-        suppress: Arc<AtomicBool>,
+        gate: Arc<TurnGate>,
         turns: Arc<TurnSlot>,
-        memory: Arc<MemoryStore>,
     ) -> Self {
         Self {
             pending: Vec::new(),
             tx,
-            suppress,
+            gate,
             turns,
-            memory,
-            interrupted: false,
+            generation: None,
         }
     }
 
-    async fn forget(&self, turn: FinishedTurn) {
-        self.memory.forget(&turn).await;
-    }
-
-    fn push_pcm(&mut self, pcm: &[i16]) {
-        if self.suppress.load(Ordering::SeqCst) {
-            self.pending.clear();
-            return;
-        }
+    fn push_pcm(&mut self, generation: u64, pcm: &[i16]) {
         self.pending.extend_from_slice(pcm);
-        // A short tail stays buffered and joins the next chunk.
-        self.emit_frames(false);
+        self.emit_frames(generation, false);
     }
 
-    /// Zero-pad leftover samples. Only `LlmResponseEnd` calls this.
-    fn flush_tail(&mut self) {
-        if self.suppress.load(Ordering::SeqCst) {
-            self.pending.clear();
-            return;
-        }
-        self.emit_frames(true);
+    /// Zero-pad leftover samples. Only `AnswerEnd` calls this.
+    fn flush_tail(&mut self, generation: u64) {
+        self.emit_frames(generation, true);
     }
 
-    fn emit_frames(&mut self, align_tail: bool) {
+    fn emit_frames(&mut self, generation: u64, align_tail: bool) {
         while self.pending.len() >= protocol::SAMPLES_PER_FRAME {
-            if self.suppress.load(Ordering::SeqCst) {
-                self.pending.clear();
-                return;
-            }
             let frame: Vec<i16> = self.pending.drain(..protocol::SAMPLES_PER_FRAME).collect();
-            self.send(&frame);
+            self.send(generation, &frame);
         }
         if !align_tail || self.pending.is_empty() {
             return;
         }
-        if self.suppress.load(Ordering::SeqCst) {
-            self.pending.clear();
-            return;
-        }
         self.pending.resize(protocol::SAMPLES_PER_FRAME, 0);
         let frame = std::mem::take(&mut self.pending);
-        self.send(&frame);
+        self.send(generation, &frame);
     }
 
-    fn send(&self, samples: &[i16]) {
-        let _ = self.tx.send(DownlinkMessage::Pcm(protocol_frame(samples)));
+    fn send(&self, generation: u64, samples: &[i16]) {
+        let _ = self.tx.send(DownlinkMessage::Pcm {
+            generation,
+            bytes: protocol_frame(samples),
+        });
+    }
+
+    /// This 应答 cannot be delivered whole: drop its staged turn and text, and
+    /// invalidate the turn so nothing it still emits is mistaken for the next.
+    fn abort(&mut self, generation: u64) {
+        // A failure reported for a turn already replaced (by a later turn, or by
+        // this very failure a second time) says nothing about the turn now
+        // streaming, whose bytes must stay untouched.
+        if generation != self.gate.generation() {
+            return;
+        }
+        self.pending.clear();
+        self.generation = None;
+        self.gate.fail(generation);
+        let live = self.gate.generation();
+        self.turns.cancel_older_than(live);
+        let _ = self.tx.send(DownlinkMessage::Aborted { generation: live });
     }
 }
 
@@ -290,167 +734,195 @@ impl FrameProcessor for Downlink {
 
     async fn on_interruption(&mut self) -> Result<()> {
         tracing::info!("打断");
-        self.interrupted = true;
-        self.suppress.store(true, Ordering::SeqCst);
         self.pending.clear();
-        if let Some(turn) = self.turns.cancel() {
-            tracing::info!(heard = %turn.heard, reply = %turn.reply, "打断，应答不记入记忆");
-            self.forget(turn).await;
-        }
+        self.generation = None;
+        self.turns.cancel_older_than(self.gate.generation());
         Ok(())
     }
 
-    async fn process_frame(&mut self, env: Envelope, link: &Link) -> Result<()> {
-        match &env.frame {
-            Frame::LlmResponseStart => {
+    async fn process_frame(&mut self, env: Envelope, _link: &Link) -> Result<()> {
+        let Frame::Custom(custom) = &env.frame else {
+            return Ok(());
+        };
+        if let Some(audio) = custom.as_any().downcast_ref::<PlaybackAudio>() {
+            // Audio of a cancelled 应答 is dropped without touching the bytes
+            // of the turn that replaced it.
+            if audio.generation != self.gate.generation() {
+                return Ok(());
+            }
+            let generation = audio.generation;
+            // A partial frame left by an earlier 应答 must not be joined to this
+            // one's audio.
+            if self.generation != Some(generation) {
                 self.pending.clear();
-                self.suppress.store(false, Ordering::SeqCst);
+                self.generation = Some(generation);
             }
-            Frame::OutputAudio(audio) => {
-                if self.suppress.load(Ordering::SeqCst) {
-                    self.pending.clear();
-                } else {
-                    self.push_pcm(&audio.pcm);
-                }
-            }
-            Frame::LlmResponseEnd => {
-                if self.suppress.load(Ordering::SeqCst) {
-                    self.pending.clear();
-                    if let Some(turn) = self.turns.cancel() {
-                        tracing::info!(heard = %turn.heard, reply = %turn.reply, "打断，应答不记入记忆");
-                        self.forget(turn).await;
-                    }
-                } else {
-                    self.flush_tail();
-                    if let Some(pending) = self.turns.take() {
-                        if let Some(turn) = &pending.turn {
-                            tracing::info!(heard = %turn.heard, reply = %turn.reply, "应答文本结束，等播放完");
-                        }
-                        let _ = self.tx.send(DownlinkMessage::AudioEnded(Some(pending)));
-                    }
-                }
-            }
-            _ => {}
+            self.push_pcm(generation, &audio.pcm);
+            return Ok(());
         }
-        link.push(env.meta, env.frame, env.direction).await;
+        if let Some(end) = custom.as_any().downcast_ref::<AnswerEnd>() {
+            // An 应答 with no audio at all still ends here: its marker lets the
+            // client confirm right away and the staged write commit.
+            if end.generation != self.gate.generation() {
+                self.pending.clear();
+                self.generation = None;
+                return Ok(());
+            }
+            let generation = end.generation;
+            self.flush_tail(generation);
+            match self.turns.take(generation) {
+                Some(pending) => {
+                    if let Some(turn) = &pending.turn {
+                        tracing::info!(
+                            heard = %turn.heard,
+                            reply = %turn.reply,
+                            "应答文本结束，等客户端确认播放完"
+                        );
+                    } else {
+                        tracing::info!("应答只有文本写入，等客户端确认");
+                    }
+                    // The turn stays active until the client confirms playback:
+                    // speech during those bytes is still 打断.
+                    let _ = self.tx.send(DownlinkMessage::AudioEnded {
+                        generation,
+                        pending,
+                    });
+                }
+                // Nothing to acknowledge, so no `audio_end` goes out and
+                // nothing is written to 记忆.
+                None => {
+                    tracing::info!("应答没有可提交的内容");
+                    self.gate.end_turn(generation);
+                    let _ = self.tx.send(DownlinkMessage::Aborted { generation });
+                }
+            }
+            self.generation = None;
+            return Ok(());
+        }
+        if let Some(failed) = custom.as_any().downcast_ref::<ResponseFailed>() {
+            self.abort(failed.generation);
+        }
         Ok(())
     }
 }
 
-pub(crate) fn utterance_gate() -> Box<dyn FrameProcessor> {
-    Box::new(UtteranceGate::new())
+pub(crate) fn utterance_gate(gate: Arc<TurnGate>) -> Box<dyn FrameProcessor> {
+    Box::new(UtteranceGate::new(gate))
 }
 
-pub(crate) fn speak_sentence() -> Box<dyn FrameProcessor> {
-    Box::new(SpeakSentence)
+pub(crate) fn listen(
+    transcribe: Arc<
+        dyn Fn(Arc<[i16]>) -> BoxFuture<std::result::Result<String, String>> + Send + Sync,
+    >,
+    gate: Arc<TurnGate>,
+) -> Box<dyn FrameProcessor> {
+    Box::new(Listen { transcribe, gate })
+}
+
+pub(crate) fn answer(
+    complete: Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>,
+    memory: Arc<MemoryStore>,
+    turns: Arc<TurnSlot>,
+    gate: Arc<TurnGate>,
+) -> Box<dyn FrameProcessor> {
+    Box::new(Answer {
+        complete,
+        memory,
+        turns,
+        gate,
+    })
+}
+
+pub(crate) fn speak_sentences(
+    synthesize: Arc<
+        dyn Fn(String) -> BoxFuture<std::result::Result<Vec<i16>, String>> + Send + Sync,
+    >,
+    gate: Arc<TurnGate>,
+) -> Box<dyn FrameProcessor> {
+    Box::new(SpeakSentences {
+        aggregate: SimpleTextAggregator::new(),
+        synthesize,
+        gate,
+        turn: None,
+    })
 }
 
 pub(crate) fn downlink(
     tx: mpsc::UnboundedSender<DownlinkMessage>,
-    suppress: Arc<AtomicBool>,
+    gate: Arc<TurnGate>,
+    turns: Arc<TurnSlot>,
+) -> Box<dyn FrameProcessor> {
+    Box::new(Downlink::new(tx, gate, turns))
+}
+
+/// The 应答 tool's writer: stage the text until the client confirms playback.
+fn install_writer(
+    generation: u64,
+    view: PromptView,
     turns: Arc<TurnSlot>,
     memory: Arc<MemoryStore>,
-) -> Box<dyn FrameProcessor> {
-    Box::new(Downlink::new(tx, suppress, turns, memory))
+) -> PromptView {
+    turns.begin(
+        generation,
+        memory.contents(crate::TextTarget::Persona),
+        memory.contents(crate::TextTarget::Profile),
+    );
+    view.with_writer(Arc::new(move |target, body| {
+        if body.chars().count() > crate::TEXT_CHAR_LIMIT {
+            let current = turns
+                .staged_body(generation, target)
+                .unwrap_or_else(|| memory.contents(target));
+            return crate::WriteOutcome::OverLimit { current };
+        }
+        turns.stage_text(generation, target, body.to_string());
+        crate::WriteOutcome::Staged
+    }))
+}
+
+/// Letters, numbers, and spoken punctuation. Markdown marks and emoji are not read aloud.
+fn spoken_chars(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            ch.is_alphanumeric()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '，' | '。'
+                        | '！'
+                        | '？'
+                        | '、'
+                        | '；'
+                        | '：'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | '\''
+                        | '"'
+                        | '-'
+                        | '—'
+                        | '…'
+                )
+        })
+        .collect()
+}
+
+fn spoken_reply(text: &str) -> String {
+    spoken_chars(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn test_downlink() -> (Downlink, mpsc::UnboundedReceiver<DownlinkMessage>) {
-        let dir = std::env::temp_dir().join(format!(
-            "ursa-downlink-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        let memory = Arc::new(
-            MemoryStore::open(
-                &dir,
-                Arc::new(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-                Arc::new(|_text| Ok(vec![1.0])),
-            )
-            .expect("memory"),
-        );
-        let (tx, rx) = mpsc::unbounded_channel();
-        let downlink = Downlink::new(
-            tx,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(TurnSlot::new()),
-            memory,
-        );
-        (downlink, rx)
-    }
-
-    fn drain_pcm(rx: &mut mpsc::UnboundedReceiver<DownlinkMessage>) -> Vec<Vec<i16>> {
-        let mut frames = Vec::new();
-        while let Ok(message) = rx.try_recv() {
-            match message {
-                DownlinkMessage::Pcm(bytes) => frames.push(decode_pcm(&bytes)),
-                DownlinkMessage::Clear | DownlinkMessage::AudioEnded(_) => {
-                    panic!("framing emitted a non-pcm message");
-                }
-            }
-        }
-        frames
-    }
-
-    fn decode_pcm(bytes: &[u8]) -> Vec<i16> {
-        bytes
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect()
-    }
+    use super::spoken_reply;
 
     #[test]
-    fn streaming_chunks_join_without_padding_until_response_end() {
-        let (mut downlink, mut rx) = test_downlink();
-        let ones = vec![1i16; 100];
-        let twos = vec![2i16; 50];
-        downlink.push_pcm(&ones);
-        downlink.push_pcm(&twos);
-        assert!(
-            drain_pcm(&mut rx).is_empty(),
-            "a short chunk must stay buffered, not be padded with silence"
-        );
-
-        let threes = vec![3i16; 200];
-        downlink.push_pcm(&threes);
-        let frames = drain_pcm(&mut rx);
-        assert_eq!(frames.len(), 1);
-        let mut joined = ones.clone();
-        joined.extend_from_slice(&twos);
-        joined.extend_from_slice(&threes[..170]);
-        assert_eq!(frames[0], joined);
-        assert!(
-            frames[0].iter().all(|sample| *sample != 0),
-            "the joined frame must not contain a silence pad"
-        );
-
-        // Same call `LlmResponseEnd` makes: align only the final leftover.
-        downlink.flush_tail();
-        let frames = drain_pcm(&mut rx);
-        assert_eq!(frames.len(), 1);
-        let mut tail = vec![3i16; 30];
-        tail.resize(protocol::SAMPLES_PER_FRAME, 0);
-        assert_eq!(frames[0], tail);
-        assert!(downlink.pending.is_empty());
-    }
-
-    #[test]
-    fn exact_frame_is_not_padded_again_when_the_response_ends() {
-        let (mut downlink, mut rx) = test_downlink();
-        downlink.push_pcm(&vec![7i16; protocol::SAMPLES_PER_FRAME]);
-        let frames = drain_pcm(&mut rx);
-        assert_eq!(frames, vec![vec![7i16; protocol::SAMPLES_PER_FRAME]]);
-
-        downlink.flush_tail();
-        assert!(
-            drain_pcm(&mut rx).is_empty(),
-            "an exact frame has no tail to pad"
-        );
+    fn spoken_reply_drops_markdown_and_emoji() {
+        assert_eq!(spoken_reply("哈喽！👋 你好呀。"), "哈喽！ 你好呀。");
+        assert_eq!(spoken_reply("**Good morning.**"), "Good morning.");
+        assert_eq!(spoken_reply("### 1."), "1.");
+        assert_eq!(spoken_reply("😊"), "");
     }
 }
