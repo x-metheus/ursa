@@ -155,7 +155,7 @@ fn transcribe(
                     api_key: endpoint.api_key.clone(),
                     resource_id: endpoint.model.clone(),
                 };
-                server::volcengine::asr::transcribe_volc_http(&http, &volc_ep, &pcm).await
+                server::volcengine::asr::transcribe_volc(&http, &volc_ep, &pcm).await
             } else {
                 transcribe_http(&http, &endpoint, &pcm).await
             }
@@ -186,7 +186,7 @@ fn synthesize(
                     resource_id: endpoint.model.clone(),
                     voice_type: voice.to_string(),
                 };
-                server::volcengine::tts::synthesize_volc_http(&http, &volc_ep, &text).await
+                server::volcengine::tts::synthesize_volc(&http, &volc_ep, &text).await
             } else {
                 synthesize_http(&http, &endpoint, voice.as_deref(), &text).await
             }

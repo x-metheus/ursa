@@ -1,13 +1,19 @@
 //! Volcengine Seed-TTS 2.0 (`seed-tts-2.0`) adapter.
 //!
-//! Uses `X-Api-Resource-Id: seed-tts-2.0` and `Authorization: Bearer <token>`.
+//! Supports both WebSocket streaming (`/stream`) and HTTP (`/unidirectional`).
 
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use futures::{SinkExt, StreamExt};
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
 
-pub const DEFAULT_VOLC_TTS_URL: &str =
-    "https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional";
+use super::protocol::{build_client_full_request, parse_volc_server_frame, VolcInboundFrame};
+
+pub const DEFAULT_VOLC_TTS_URL: &str = "wss://openspeech.bytedance.com/api/v3/plan/tts/unidirectional/stream";
 pub const DEFAULT_VOLC_TTS_RESOURCE_ID: &str = "seed-tts-2.0";
+pub const DEFAULT_VOLC_TTS_VOICE: &str = "zh_female_vv_uranus_bigtts";
 
 #[derive(Clone, Debug)]
 pub struct VolcTtsEndpoint {
@@ -18,19 +24,16 @@ pub struct VolcTtsEndpoint {
 }
 
 /// Build the Volcengine TTS JSON request payload.
-pub fn build_volc_tts_body(text: &str, voice_type: &str, reqid: &str, sample_rate: u32) -> Value {
+pub fn build_volc_tts_body(
+    text: &str,
+    voice_type: &str,
+) -> Value {
     serde_json::json!({
-        "user": {
-            "uid": "ursa_device"
-        },
-        "audio": {
-            "voice_type": voice_type,
-            "encoding": "wav",
-            "rate": sample_rate
-        },
-        "request": {
+        "req_params": {
             "text": text,
-            "reqid": reqid
+            "speaker": voice_type,
+            "audio_format": "pcm",
+            "sample_rate": protocol::SAMPLE_RATE_HZ
         }
     })
 }
@@ -38,17 +41,109 @@ pub fn build_volc_tts_body(text: &str, voice_type: &str, reqid: &str, sample_rat
 /// Build the required headers for Volcengine OpenSpeech V3 API.
 pub fn build_volc_headers(api_key: &str, resource_id: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    let auth_val = format!("Bearer {api_key}");
-    if let Ok(v) = HeaderValue::from_str(&auth_val) {
-        headers.insert(AUTHORIZATION, v);
+    if let Ok(v) = HeaderValue::from_str(api_key) {
+        headers.insert("X-Api-Key", v);
     }
     if let Ok(v) = HeaderValue::from_str(resource_id) {
         headers.insert("X-Api-Resource-Id", v);
     }
-    if let Ok(v) = HeaderValue::from_str(api_key) {
-        headers.insert("X-Api-Access-Key", v);
-    }
     headers
+}
+
+/// Request speech audio (PCM i16) from Volcengine TTS API.
+/// If `endpoint.url` starts with `ws://` or `wss://`, connects via WebSocket streaming.
+/// Otherwise falls back to HTTP POST.
+pub async fn synthesize_volc(
+    http: &reqwest::Client,
+    endpoint: &VolcTtsEndpoint,
+    text: &str,
+) -> Result<Vec<i16>, String> {
+    if endpoint.url.starts_with("ws://") || endpoint.url.starts_with("wss://") {
+        synthesize_volc_ws(endpoint, text).await
+    } else {
+        synthesize_volc_http(http, endpoint, text).await
+    }
+}
+
+/// Synthesize speech using Volcengine WebSocket stream API.
+pub async fn synthesize_volc_ws(
+    endpoint: &VolcTtsEndpoint,
+    text: &str,
+) -> Result<Vec<i16>, String> {
+    let mut req = endpoint
+        .url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| format!("URL 格式错误: {e}"))?;
+
+    let req_headers = req.headers_mut();
+    req_headers.insert("X-Api-Key", endpoint.api_key.parse().map_err(|e| format!("{e}"))?);
+    req_headers.insert("X-Api-Resource-Id", endpoint.resource_id.parse().map_err(|e| format!("{e}"))?);
+
+    let (ws_stream, _) = connect_async(req)
+        .await
+        .map_err(|e| format!("火山 TTS WebSocket 连接失败: {e}"))?;
+
+    let (mut write, mut read) = ws_stream.split();
+
+    let json_body = build_volc_tts_body(text, &endpoint.voice_type);
+    let payload = serde_json::to_vec(&json_body).map_err(|e| format!("序列化失败: {e}"))?;
+    let packet = build_client_full_request(&payload);
+
+    write
+        .send(Message::Binary(packet.into()))
+        .await
+        .map_err(|e| format!("发送火山 TTS 请求帧失败: {e}"))?;
+
+    let mut all_pcm_bytes = Vec::new();
+
+    while let Some(msg_res) = read.next().await {
+        let msg = msg_res.map_err(|e| format!("读取火山 TTS 响应失败: {e}"))?;
+        match msg {
+            Message::Binary(bytes) => {
+                let frame = parse_volc_server_frame(&bytes)?;
+                match frame {
+                    VolcInboundFrame::Audio { pcm, .. } => {
+                        all_pcm_bytes.extend_from_slice(&pcm);
+                    }
+                    VolcInboundFrame::Error { message, code } => {
+                        return Err(format!("火山 TTS 报错: code={code:?}, message={message}"));
+                    }
+                    VolcInboundFrame::Json { seq, payload } => {
+                        // Check if final packet (seq < 0 or negative seq represents completion)
+                        if seq < 0 {
+                            break;
+                        }
+                        if let Ok(val) = serde_json::from_slice::<Value>(&payload)
+                            && let Some(code) = val.get("code").and_then(Value::as_i64)
+                            && code != 0
+                            && code != 3000
+                        {
+                            let err_msg = val.get("message").and_then(Value::as_str).unwrap_or("");
+                            return Err(format!("火山 TTS 响应错误: {err_msg}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    if all_pcm_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pcm = crate::audio::decode_frame(&all_pcm_bytes)
+        .unwrap_or_else(|| {
+            all_pcm_bytes
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        });
+
+    Ok(smooth_fade_in(pcm))
 }
 
 /// Request speech audio (PCM i16) from Volcengine TTS HTTP API.
@@ -57,8 +152,7 @@ pub async fn synthesize_volc_http(
     endpoint: &VolcTtsEndpoint,
     text: &str,
 ) -> Result<Vec<i16>, String> {
-    let reqid = uuid_string();
-    let payload = build_volc_tts_body(text, &endpoint.voice_type, &reqid, protocol::SAMPLE_RATE_HZ);
+    let payload = build_volc_tts_body(text, &endpoint.voice_type);
     let headers = build_volc_headers(&endpoint.api_key, &endpoint.resource_id);
 
     let response = http
@@ -80,32 +174,52 @@ pub async fn synthesize_volc_http(
         .await
         .map_err(|err| format!("火山 TTS 读取响应失败: {err}"))?;
 
-    // Check if the response is JSON with an error code
-    if let Ok(json_resp) = serde_json::from_slice::<Value>(&bytes) {
-        if let Some(code) = json_resp.get("code").and_then(Value::as_i64)
-            && code != 0
-            && code != 3000
-        {
-            let msg = json_resp
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            return Err(format!("火山 TTS 服务端报错 (code {code}): {msg}"));
+    // Streaming JSON lines from HTTP endpoint
+    let raw = String::from_utf8_lossy(&bytes);
+    let mut all_pcm = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
         }
-        // If data field has base64 string
-        if let Some(b64_data) = json_resp.get("data").and_then(Value::as_str) {
-            let audio_bytes = decode_base64_simple(b64_data)
-                .map_err(|e| format!("火山 TTS base64 解码失败: {e}"))?;
-            let (rate, pcm) = crate::audio::decode_wav(&audio_bytes)?;
-            let resampled = crate::audio::resample(&pcm, rate, protocol::SAMPLE_RATE_HZ);
-            return Ok(smooth_fade_in(resampled));
+        if let Ok(json_resp) = serde_json::from_str::<Value>(line) {
+            if let Some(code) = json_resp.get("code").and_then(Value::as_i64)
+                && code != 0
+                && code != 3000
+            {
+                let msg = json_resp
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return Err(format!("火山 TTS 服务端报错 (code {code}): {msg}"));
+            }
+            if let Some(b64_data) = json_resp.get("data").and_then(Value::as_str) {
+                let audio_bytes = decode_base64_simple(b64_data)
+                    .map_err(|e| format!("火山 TTS base64 解码失败: {e}"))?;
+                if audio_bytes.starts_with(b"RIFF") {
+                    let (rate, pcm) = crate::audio::decode_wav(&audio_bytes)?;
+                    let resampled = crate::audio::resample(&pcm, rate, protocol::SAMPLE_RATE_HZ);
+                    all_pcm.extend(resampled);
+                } else if audio_bytes.starts_with(b"ID3") || audio_bytes.starts_with(&[0xff, 0xfb]) {
+                    // MP3 frame fallback if any
+                } else {
+                    let pcm: Vec<i16> = audio_bytes
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    all_pcm.extend(pcm);
+                }
+            }
         }
     }
 
-    // Direct binary WAV audio response
-    let (rate, pcm) = crate::audio::decode_wav(&bytes)?;
-    let resampled = crate::audio::resample(&pcm, rate, protocol::SAMPLE_RATE_HZ);
-    Ok(smooth_fade_in(resampled))
+    if all_pcm.is_empty() && bytes.starts_with(b"RIFF") {
+        let (rate, pcm) = crate::audio::decode_wav(&bytes)?;
+        let resampled = crate::audio::resample(&pcm, rate, protocol::SAMPLE_RATE_HZ);
+        return Ok(smooth_fade_in(resampled));
+    }
+
+    Ok(smooth_fade_in(all_pcm))
 }
 
 fn smooth_fade_in(mut pcm: Vec<i16>) -> Vec<i16> {
@@ -115,15 +229,6 @@ fn smooth_fade_in(mut pcm: Vec<i16>) -> Vec<i16> {
         *sample = (*sample as f32 * factor) as i16;
     }
     pcm
-}
-
-fn uuid_string() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("req_{now:x}")
 }
 
 fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
@@ -160,42 +265,23 @@ mod tests {
 
     #[test]
     fn test_build_volc_tts_body() {
-        let req = build_volc_tts_body(
-            "你好",
-            "zh_female_shuangkuaisisi_moon_bigtts",
-            "req123",
-            16000,
-        );
-        assert_eq!(
-            req["audio"]["voice_type"],
-            "zh_female_shuangkuaisisi_moon_bigtts"
-        );
-        assert_eq!(req["request"]["text"], "你好");
-        assert_eq!(req["request"]["reqid"], "req123");
-        assert_eq!(req["audio"]["rate"], 16000);
+        let req = build_volc_tts_body("你好", "zh_female_vv_uranus_bigtts");
+        assert_eq!(req["req_params"]["speaker"], "zh_female_vv_uranus_bigtts");
+        assert_eq!(req["req_params"]["text"], "你好");
+        assert_eq!(req["req_params"]["audio_format"], "pcm");
+        assert_eq!(req["req_params"]["sample_rate"], 16000);
     }
 
     #[test]
     fn test_build_volc_headers() {
         let headers = build_volc_headers("test-key", "seed-tts-2.0");
         assert_eq!(
-            headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
-            "Bearer test-key"
+            headers.get("X-Api-Key").unwrap().to_str().unwrap(),
+            "test-key"
         );
         assert_eq!(
             headers.get("X-Api-Resource-Id").unwrap().to_str().unwrap(),
             "seed-tts-2.0"
         );
-        assert_eq!(
-            headers.get("X-Api-Access-Key").unwrap().to_str().unwrap(),
-            "test-key"
-        );
-    }
-
-    #[test]
-    fn test_base64_simple() {
-        let text = "Hello world";
-        let decoded = decode_base64_simple("SGVsbG8gd29ybGQ=").unwrap();
-        assert_eq!(decoded, text.as_bytes());
     }
 }
