@@ -109,7 +109,7 @@ pub async fn synthesize_volc_ws(
                     VolcInboundFrame::Error { message, code } => {
                         return Err(format!("火山 TTS 报错: code={code:?}, message={message}"));
                     }
-                    VolcInboundFrame::Json { seq, payload } => {
+                    VolcInboundFrame::Json { seq, payload, .. } => {
                         // Terminal packet check:
                         // Volcengine OpenSpeech V3 emits a terminal JSON packet when synthesis finishes:
                         // either seq < 0, or seq == 152 (0x98 finish event), or payload is empty JSON "{}"

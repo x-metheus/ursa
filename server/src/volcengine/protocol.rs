@@ -62,6 +62,7 @@ pub enum VolcInboundFrame {
     /// Full server response containing JSON payload
     Json {
         seq: i32,
+        flags: u8,
         payload: Vec<u8>,
     },
     /// Audio-only chunk returned from TTS
@@ -84,7 +85,7 @@ pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> 
         return Err("火山协议帧长度不足 8 字节".into());
     }
     let msg_type = data[1] >> 4;
-    let _flags = data[1] & 0x0f;
+    let flags = data[1] & 0x0f;
     let _serialization = data[2] >> 4;
 
     match msg_type {
@@ -111,6 +112,7 @@ pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> 
             if data.len() >= 9 && data[8] == b'{' {
                 return Ok(VolcInboundFrame::Json {
                     seq,
+                    flags,
                     payload: data[8..].to_vec(),
                 });
             }
@@ -121,6 +123,7 @@ pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> 
                 if data.len() > payload_start && data[payload_start] == b'{' {
                     return Ok(VolcInboundFrame::Json {
                         seq,
+                        flags,
                         payload: data[payload_start..].to_vec(),
                     });
                 }
@@ -129,11 +132,13 @@ pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> 
             if let Some(pos) = data.iter().position(|&b| b == b'{') {
                 return Ok(VolcInboundFrame::Json {
                     seq,
+                    flags,
                     payload: data[pos..].to_vec(),
                 });
             }
             Ok(VolcInboundFrame::Json {
                 seq,
+                flags,
                 payload: data[8..].to_vec(),
             })
         }

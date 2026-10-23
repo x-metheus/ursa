@@ -100,9 +100,9 @@ pub async fn transcribe_volc_ws(
             Message::Binary(bytes) => {
                 let frame = parse_volc_server_frame(&bytes)?;
                 match frame {
-                    VolcInboundFrame::Json { payload, .. } => {
+                    VolcInboundFrame::Json { flags, payload, .. } => {
                         if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
-                            tracing::debug!(?val, "火山 ASR 返回 JSON");
+                            tracing::debug!(?val, flags, "火山 ASR 返回 JSON");
                             if let Some(text) = val.pointer("/result/text").and_then(Value::as_str) {
                                 if !text.trim().is_empty() {
                                     final_text = text.trim().to_string();
@@ -116,10 +116,10 @@ pub async fn transcribe_volc_ws(
                                     final_text = text.trim().to_string();
                                 }
                             }
-                            // Check if final packet or end of utterance
-                            if val.pointer("/result/is_final").and_then(Value::as_bool) == Some(true)
+                            // Final packet is signaled by flags == 0x03 or is_final == true
+                            if flags == 0x03
+                                || val.pointer("/result/is_final").and_then(Value::as_bool) == Some(true)
                                 || val.pointer("/result/end").and_then(Value::as_bool) == Some(true)
-                                || val.pointer("/audio_info/duration").is_some()
                             {
                                 break;
                             }
