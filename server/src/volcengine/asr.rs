@@ -102,13 +102,25 @@ pub async fn transcribe_volc_ws(
                 match frame {
                     VolcInboundFrame::Json { payload, .. } => {
                         if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
+                            tracing::debug!(?val, "火山 ASR 返回 JSON");
                             if let Some(text) = val.pointer("/result/text").and_then(Value::as_str) {
-                                final_text = text.trim().to_string();
+                                if !text.trim().is_empty() {
+                                    final_text = text.trim().to_string();
+                                }
+                            } else if let Some(text) = val.pointer("/result/utterances/0/text").and_then(Value::as_str) {
+                                if !text.trim().is_empty() {
+                                    final_text = text.trim().to_string();
+                                }
                             } else if let Some(text) = val.get("text").and_then(Value::as_str) {
-                                final_text = text.trim().to_string();
+                                if !text.trim().is_empty() {
+                                    final_text = text.trim().to_string();
+                                }
                             }
-                            // Check if final result received
-                            if val.pointer("/result/is_final").and_then(Value::as_bool) == Some(true) {
+                            // Check if final packet or end of utterance
+                            if val.pointer("/result/is_final").and_then(Value::as_bool) == Some(true)
+                                || val.pointer("/result/end").and_then(Value::as_bool) == Some(true)
+                                || val.pointer("/audio_info/duration").is_some()
+                            {
                                 break;
                             }
                         }

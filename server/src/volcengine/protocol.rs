@@ -85,7 +85,7 @@ pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> 
     }
     let msg_type = data[1] >> 4;
     let _flags = data[1] & 0x0f;
-    let serialization = data[2] >> 4;
+    let _serialization = data[2] >> 4;
 
     match msg_type {
         MSG_TYPE_SERVER_ERROR => {
@@ -107,18 +107,30 @@ pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> 
             } else {
                 0
             };
-            if serialization == SERIALIZATION_JSON {
-                // Check if session ID prefix exists at byte 8..
-                if data.len() >= 12 {
-                    let session_len = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
-                    let payload_start = 12 + session_len;
-                    if data.len() >= payload_start {
-                        return Ok(VolcInboundFrame::Json {
-                            seq,
-                            payload: data[payload_start..].to_vec(),
-                        });
-                    }
+            // 1. Direct JSON starting at byte 8 (ASR response format)
+            if data.len() >= 9 && data[8] == b'{' {
+                return Ok(VolcInboundFrame::Json {
+                    seq,
+                    payload: data[8..].to_vec(),
+                });
+            }
+            // 2. TTS format with 4-byte session_id length prefix at byte 8
+            if data.len() >= 12 {
+                let session_len = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+                let payload_start = 12 + session_len;
+                if data.len() > payload_start && data[payload_start] == b'{' {
+                    return Ok(VolcInboundFrame::Json {
+                        seq,
+                        payload: data[payload_start..].to_vec(),
+                    });
                 }
+            }
+            // 3. Fallback: find first '{'
+            if let Some(pos) = data.iter().position(|&b| b == b'{') {
+                return Ok(VolcInboundFrame::Json {
+                    seq,
+                    payload: data[pos..].to_vec(),
+                });
             }
             Ok(VolcInboundFrame::Json {
                 seq,
