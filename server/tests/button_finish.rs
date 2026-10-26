@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, SessionDoubles, sync1, sync4};
+use server::{CompletionStream, SessionDoubles, sync1, sync3, sync4};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -43,7 +43,7 @@ fn answering(transcribe: Arc<AtomicUsize>, complete: Arc<AtomicUsize>) -> Sessio
                 Ok(REPLY.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             if text == REPLY {
                 Ok(vec![i16::from_le_bytes([REPLY_LO, REPLY_HI]); 320])
             } else {

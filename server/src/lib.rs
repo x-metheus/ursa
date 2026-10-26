@@ -174,8 +174,12 @@ pub struct SessionDoubles {
     /// New 听写 and the loaded 记忆 → streamed 应答. Does not write 记忆.
     /// A chunk `Err` is a cloud failure.
     pub complete: Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>,
-    /// One sentence → 16 kHz mono PCM, or the cloud error. Does not stop the process.
-    pub synthesize: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<i16>, String>> + Send + Sync>,
+    /// One sentence of the 应答, and the 听写 it answers, → 16 kHz mono PCM,
+    /// or the cloud error. Does not stop the process. The 听写 is not spoken;
+    /// a 火山引擎 合成 request sends it as `context_texts`. The `u64` is the
+    /// turn number, sent as `section_id` so the sentences of one 应答 stay together.
+    pub synthesize:
+        Arc<dyn Fn(String, String, u64) -> BoxFuture<Result<Vec<i16>, String>> + Send + Sync>,
     /// Previous summary, the 听写 and 应答 that just fell out of the latest
     /// 20 messages, and the current 人格 and 档案 → the one summary to store.
     /// Not called when nothing fell out. This call cannot write those texts.
@@ -213,6 +217,18 @@ where
     R: Send + 'static,
 {
     Arc::new(move |input| ready(answer(input)))
+}
+/// [`sync1`] for 合成, which takes the sentence, the 听写, and the turn number.
+pub fn sync3<A, B, C, R>(
+    answer: impl Fn(A, B, C) -> R + Send + Sync + 'static,
+) -> Arc<dyn Fn(A, B, C) -> BoxFuture<R> + Send + Sync>
+where
+    A: Send + 'static,
+    B: Send + 'static,
+    C: Send + 'static,
+    R: Send + 'static,
+{
+    Arc::new(move |a, b, c| ready(answer(a, b, c)))
 }
 
 /// [`sync1`] for the 摘要 double, which takes four arguments.

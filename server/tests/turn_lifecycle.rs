@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -184,7 +184,7 @@ fn hung_transcription(release: Arc<Notify>) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok(if text == SECOND_REPLY {
                 vec![0x3C3C; 320]
             } else {
@@ -230,7 +230,7 @@ fn hung_first_chunk(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok(if text == SECOND_REPLY {
                 vec![0x3C3C; 320]
             } else {
@@ -280,7 +280,7 @@ fn hung_later_chunk(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok(match text.as_str() {
                 SECOND_REPLY => vec![0x3C3C; 320],
                 "Gamma." => vec![0x4D4D; 320],
@@ -315,7 +315,7 @@ fn hung_synthesis(release: Arc<Notify>) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: Arc::new(move |text: String| {
+        synthesize: Arc::new(move |text: String, _: String, _: u64| {
             let release = Arc::clone(&release);
             Box::pin(async move {
                 if text == FIRST_REPLY {
@@ -353,7 +353,7 @@ fn failing_synthesis() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             if text == FAILING_REPLY {
                 Err("合成 refused (503)".to_string())
             } else {
@@ -382,7 +382,7 @@ fn failing_midway() -> SessionDoubles {
             ]);
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: sync1(|_text: String| Ok(vec![0x1E61; 320])),
+        synthesize: sync3(|_text: String, _: String, _: u64| Ok(vec![0x1E61; 320])),
         summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
         embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
@@ -735,7 +735,7 @@ fn trailing_fragment(heard: Arc<std::sync::Mutex<Vec<String>>>) -> SessionDouble
                 ) as CompletionStream
             }
         }),
-        synthesize: Arc::new(move |text: String| {
+        synthesize: Arc::new(move |text: String, _: String, _: u64| {
             heard.lock().unwrap().push(text.clone());
             Box::pin(std::future::ready(Ok(vec![0x3C3Ci16; 320]))) as BoxFuture<_>
         }),
@@ -770,7 +770,7 @@ fn partial_tail() -> SessionDoubles {
                 ) as CompletionStream
             }
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok(if text == "Old." {
                 vec![0x0111; 100]
             } else {
@@ -882,7 +882,7 @@ fn failing_summary_once() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok(if text == "Folded." {
                 vec![0x3C3C; 320]
             } else {

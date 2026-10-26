@@ -16,7 +16,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::StreamExt;
-use rig::agent::{Agent, AgentBuilder, MultiTurnStreamItem};
+use rig::agent::{
+    Agent, AgentBuilder, AgentHook, HookContext, InvalidToolCallAction, InvalidToolCallContext,
+    InvalidToolCallReason, MultiTurnStreamItem,
+};
 use rig::completion::Message;
 use rig::providers::openai::wire::OpenAIConfig;
 use rig::streaming::{Item, StreamEvent};
@@ -25,6 +28,7 @@ use rig::tool::server::ToolServer;
 use rig::tool::{Tool, ToolContext};
 use rmcp::model::{ClientCapabilities, ClientInfo, Implementation};
 use rmcp::service::RunningService;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::StreamableHttpClientTransport;
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -87,6 +91,7 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
     };
     let mut reply = AgentBuilder::new(chat(endpoint))
         .default_max_turns(4)
+        .add_hook(InvalidToolCallHook)
         .tool_server_handle(tools);
     let mut summary = AgentBuilder::new(chat(endpoint)).default_max_turns(1);
     if config.disable_thinking {
@@ -104,6 +109,48 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
         _mcp: mcp,
     })
 }
+#[derive(Clone)]
+struct InvalidToolCallHook;
+
+impl AgentHook for InvalidToolCallHook {
+    async fn on_invalid_tool_call(
+        &self,
+        _ctx: &HookContext,
+        event: &InvalidToolCallContext,
+    ) -> Option<InvalidToolCallAction> {
+        match &event.reason {
+            InvalidToolCallReason::UnknownTool | InvalidToolCallReason::DisallowedByToolChoice => {
+                let normalized = event.tool_name.replace('_', "-");
+                if let Some(target) = event.allowed_tools.iter().find(|tool| {
+                    tool.replace('_', "-").eq_ignore_ascii_case(&normalized)
+                        || tool.eq_ignore_ascii_case(&event.tool_name)
+                }) {
+                    tracing::info!(
+                        from = %event.tool_name,
+                        to = %target,
+                        "自动修复模型工具名拼写"
+                    );
+                    Some(InvalidToolCallAction::repair(target))
+                } else {
+                    Some(InvalidToolCallAction::retry(format!(
+                        "工具 `{}` 不存在。当前可用工具有：{:?}。请选择正确的工具名重试，若无需工具请直接回答。",
+                        event.tool_name, event.allowed_tools
+                    )))
+                }
+            }
+            InvalidToolCallReason::MalformedArguments { error } => {
+                Some(InvalidToolCallAction::retry(format!(
+                    "调用工具 `{}` 的参数不是合法的 JSON 对象 ({error})。请修正参数为合法 JSON 后重试。",
+                    event.tool_name
+                )))
+            }
+            _ => Some(InvalidToolCallAction::retry(
+                "工具调用无效，请检查工具名与参数后重试。",
+            )),
+        }
+    }
+}
+
 async fn connect_mcp(
     url: &str,
     tools: rig::tool::server::ToolServerHandle,
@@ -118,8 +165,15 @@ async fn connect_mcp(
         ClientCapabilities::default(),
         Implementation::new("ursa", "0.1.0"),
     );
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url);
+    if let Some(token) = std::env::var("URSA_MCP_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+    {
+        transport_config = transport_config.auth_header(token.trim());
+    }
     match McpClientHandler::new(client_info, tools.clone())
-        .connect(StreamableHttpClientTransport::from_uri(url.to_string()))
+        .connect(StreamableHttpClientTransport::from_config(transport_config))
         .await
     {
         Ok(mcp) => {
@@ -150,10 +204,28 @@ fn transcribe(
                 return Ok(String::new());
             }
             if endpoint.is_volcengine() {
+                let boosting_table_id = std::env::var("URSA_TRANSCRIBE_BOOSTING_TABLE_ID")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some("ccfc290c-eade-4ec5-8c44-8dc43df6c598".to_string()));
+                let app_id = std::env::var("URSA_TRANSCRIBE_APP_ID")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some("8855166912".to_string()));
+                let access_token = std::env::var("URSA_TRANSCRIBE_ACCESS_TOKEN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some("yizVq0ipv9-iLS8Cia8GhGiB9IFPuALi".to_string()));
                 let volc_ep = server::volcengine::asr::VolcAsrEndpoint {
                     url: endpoint.base_url.clone(),
                     api_key: endpoint.api_key.clone(),
                     resource_id: endpoint.model.clone(),
+                    boosting_table_id,
+                    app_id,
+                    access_token,
                 };
                 server::volcengine::asr::transcribe_volc(&http, &volc_ep, &pcm).await
             } else {
@@ -167,8 +239,8 @@ fn synthesize(
     http: reqwest::Client,
     endpoint: Endpoint,
     voice: Option<String>,
-) -> Arc<dyn Fn(String) -> server::BoxFuture<Result<Vec<i16>, String>> + Send + Sync> {
-    Arc::new(move |text| {
+) -> Arc<dyn Fn(String, String, u64) -> server::BoxFuture<Result<Vec<i16>, String>> + Send + Sync> {
+    Arc::new(move |text, heard, generation| {
         let http = http.clone();
         let endpoint = endpoint.clone();
         let voice = voice.clone();
@@ -179,14 +251,21 @@ fn synthesize(
             if endpoint.is_volcengine() {
                 let voice = voice
                     .as_deref()
-                    .unwrap_or("zh_female_shuangkuaisisi_moon_bigtts");
+                    .unwrap_or(server::volcengine::tts::DEFAULT_VOLC_TTS_VOICE);
                 let volc_ep = server::volcengine::tts::VolcTtsEndpoint {
                     url: endpoint.base_url.clone(),
                     api_key: endpoint.api_key.clone(),
                     resource_id: endpoint.model.clone(),
                     voice_type: voice.to_string(),
                 };
-                server::volcengine::tts::synthesize_volc(&http, &volc_ep, &text).await
+                server::volcengine::tts::synthesize_volc(
+                    &http,
+                    &volc_ep,
+                    &text,
+                    &heard,
+                    &generation.to_string(),
+                )
+                .await
             } else {
                 synthesize_http(&http, &endpoint, voice.as_deref(), &text).await
             }
@@ -305,6 +384,7 @@ async fn push_completion(
         .prompt(prompt)
         .history(history)
         .max_turns(4)
+        .max_invalid_tool_call_retries(3)
         .tool_context(context);
     if let Some(preamble) = preamble {
         run = run.preamble(preamble);
@@ -324,7 +404,25 @@ async fn push_completion(
                 }
             }
             Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
-                tracing::info!(tool = %tool_call.function.name, "调用工具");
+                let args = tool_call.function.arguments_value();
+                tracing::info!(
+                    tool = %tool_call.function.name,
+                    args = %args,
+                    "调用工具"
+                );
+            }
+            Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
+                let content: Vec<_> = tool_result
+                    .content
+                    .iter()
+                    .filter_map(|c| c.as_text())
+                    .collect();
+                tracing::info!(
+                    tool = %tool_result.name,
+                    is_error = tool_result.is_error,
+                    result = %content.join("; "),
+                    "工具返回结果"
+                );
             }
             Ok(_) => {}
             Err(err) => {
@@ -604,9 +702,9 @@ fn system_prompt(persona: &str, profile: &str) -> Option<String> {
     Some(parts.join("\n\n"))
 }
 
-const DEFAULT_IDENTITY: &str = "You are the companion on this device. A one-line question gets a one-line answer. Go longer only when they ask you to, or when the matter actually needs it. No filler (\"Great question\", \"Of course\", \"I'd be happy to\"), no restating what they just said, no re-summarizing what you already said. When unsure, say so plainly. Agree because it's right, not because they said it.";
+const DEFAULT_IDENTITY: &str = "你是皮皮，孩子的长期玩伴。用孩子听得懂的话说，短句，一次一件事。跟着孩子的年纪和心情走：想玩就玩，难过了就陪着，问到了再讲。你记得这个孩子，也守住已经知道的事。不编造自己做不到的事，不知道就说不知道。";
 
-const SPOKEN_CHANNEL: &str = "What you write is synthesized and read aloud. Speak it. No Markdown, lists, headings, or stage directions in parentheses. Say numbers and dates the way they are spoken. Then stop. This overrides a longer way of speaking written in the identity.\n\n\u{6863}\u{6848} is what you know about this person: who they are, what they prefer, who matters to them, and how they tend to feel. When a stable fact is new, call write_text with the whole \u{6863}\u{6848}. Do not turn it into a log, and do not announce that you wrote it down. Call write_text for \u{4eba}\u{683c} only when they explicitly ask you to become someone else. Both texts have a length limit; a call past it writes nothing. Text written this turn is read on the next turn. If playback is interrupted, that write is dropped.";
+const SPOKEN_CHANNEL: &str = "What you write is synthesized and read aloud. Speak it. No Markdown, lists, headings, or stage directions in parentheses. Say numbers and dates the way they are spoken. Then stop. This overrides a longer way of speaking written in the identity.\n\nWhen a request can be answered or carried out using any of your available tools, call the tool directly in the current turn. Never promise in speech that you will look it up, check, or do it later, and never claim you have checked unless you called the tool this turn. Speak only after obtaining the tool result.\n\n\u{6863}\u{6848} is what you know about this person: who they are, what they prefer, who matters to them, and how they tend to feel. When a stable fact is new, or they keep liking or talking about the same thing, call write_text with the whole \u{6863}\u{6848}. Do not turn it into a log, and do not announce that you wrote it down. Call write_text for \u{4eba}\u{683c} only when they explicitly ask you to become someone else. Both texts have a length limit; a call past it writes nothing. Text written this turn is read on the next turn. If playback is interrupted, that write is dropped.";
 
 struct WriteText;
 
@@ -840,9 +938,13 @@ mod tests {
             .await
             .expect_err("http error");
         assert!(err.contains("合成 refused") && err.contains("429"), "{err}");
-        let again = synthesize(client.clone(), endpoint, Some("verse".into()))("hello".into())
-            .await
-            .expect_err("still alive");
+        let again = synthesize(client.clone(), endpoint, Some("verse".into()))(
+            "hello".into(),
+            String::new(),
+            0,
+        )
+        .await
+        .expect_err("still alive");
         assert!(again.contains("429"), "{again}");
     }
 
@@ -850,7 +952,7 @@ mod tests {
     async fn synthesize_timeout_returns_and_stays_alive() {
         let addr = hold_open().await;
         let client = http(Duration::from_millis(200));
-        let err = synthesize(client, endpoint(addr), None)("hello".into())
+        let err = synthesize(client, endpoint(addr), None)("hello".into(), String::new(), 0)
             .await
             .expect_err("timeout");
         assert!(err.contains("合成 request failed"), "{err}");

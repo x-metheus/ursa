@@ -59,6 +59,8 @@ pub(crate) struct AnswerText {
 #[derive(Debug)]
 pub(crate) struct AnswerEnd {
     pub(crate) generation: u64,
+    /// The 听写 this 应答 answers. A tail sentence still waiting to be spoken uses it.
+    pub(crate) heard: String,
 }
 
 /// One sentence's 合成 audio.
@@ -508,8 +510,11 @@ impl FrameProcessor for Answer {
                 },
             );
         }
-        link.push_down(Frame::Custom(Arc::new(AnswerEnd { generation })))
-            .await;
+        link.push_down(Frame::Custom(Arc::new(AnswerEnd {
+            generation,
+            heard: heard.text.clone(),
+        })))
+        .await;
         Ok(())
     }
 }
@@ -520,19 +525,24 @@ impl FrameProcessor for Answer {
 /// only the wait is cancellable.
 struct SpeakSentences {
     aggregate: SimpleTextAggregator,
-    synthesize:
-        Arc<dyn Fn(String) -> BoxFuture<std::result::Result<Vec<i16>, String>> + Send + Sync>,
+    synthesize: Arc<
+        dyn Fn(String, String, u64) -> BoxFuture<std::result::Result<Vec<i16>, String>>
+            + Send
+            + Sync,
+    >,
     gate: Arc<TurnGate>,
     /// The 应答 whose text is arriving, and whether it already failed. A text
     /// from another turn starts a new buffer, so an unfinished sentence of a
     /// cancelled 应答 is never spoken with the next one's words.
     turn: Option<(u64, bool)>,
+    /// 听写 of the 应答 being spoken. Every sentence of that 应答 uses the same one.
+    heard: String,
 }
 
 impl SpeakSentences {
     /// `false` when this sentence could not be spoken, which leaves the 应答
     /// without its complete audio.
-    async fn speak(&self, generation: u64, text: &str, link: &Link) -> bool {
+    async fn speak(&self, generation: u64, heard: &str, text: &str, link: &Link) -> bool {
         let text = spoken_reply(text);
         if text.is_empty() {
             return true;
@@ -544,7 +554,7 @@ impl SpeakSentences {
                 tracing::info!(%text, "合成被打断");
                 return true;
             }
-            pcm = (self.synthesize)(text.clone()) => pcm,
+            pcm = (self.synthesize)(text.clone(), heard.to_string(), generation) => pcm,
         };
         let pcm = match pcm {
             Ok(pcm) => pcm,
@@ -588,6 +598,7 @@ impl FrameProcessor for SpeakSentences {
     async fn on_interruption(&mut self) -> Result<()> {
         self.aggregate.reset();
         self.turn = None;
+        self.heard.clear();
         Ok(())
     }
 
@@ -613,7 +624,7 @@ impl FrameProcessor for SpeakSentences {
                 return Ok(());
             }
             for sentence in self.aggregate.aggregate(&text.text) {
-                if !self.speak(generation, &sentence, link).await {
+                if !self.speak(generation, &self.heard, &sentence, link).await {
                     self.fail(generation, link).await;
                     return Ok(());
                 }
@@ -623,15 +634,21 @@ impl FrameProcessor for SpeakSentences {
         if let Some(end) = custom.as_any().downcast_ref::<AnswerEnd>() {
             let generation = end.generation;
             let failed = matches!(self.turn, Some((known, true)) if known == generation);
+            let heard = if self.heard.is_empty() {
+                end.heard.clone()
+            } else {
+                std::mem::take(&mut self.heard)
+            };
             if !failed
                 && let Some(tail) = self.aggregate.flush()
                 && !tail.is_empty()
-                && !self.speak(generation, &tail, link).await
+                && !self.speak(generation, &heard, &tail, link).await
             {
                 self.fail(generation, link).await;
                 return Ok(());
             }
             self.turn = None;
+            self.heard.clear();
             if !failed {
                 link.push(env.meta, env.frame, env.direction).await;
             }
@@ -646,6 +663,7 @@ impl FrameProcessor for SpeakSentences {
             {
                 self.aggregate.reset();
                 self.turn = None;
+                self.heard.clear();
             }
             link.push(env.meta, env.frame, env.direction).await;
         }
@@ -835,7 +853,9 @@ pub(crate) fn answer(
 
 pub(crate) fn speak_sentences(
     synthesize: Arc<
-        dyn Fn(String) -> BoxFuture<std::result::Result<Vec<i16>, String>> + Send + Sync,
+        dyn Fn(String, String, u64) -> BoxFuture<std::result::Result<Vec<i16>, String>>
+            + Send
+            + Sync,
     >,
     gate: Arc<TurnGate>,
 ) -> Box<dyn FrameProcessor> {
@@ -844,6 +864,7 @@ pub(crate) fn speak_sentences(
         synthesize,
         gate,
         turn: None,
+        heard: String::new(),
     })
 }
 

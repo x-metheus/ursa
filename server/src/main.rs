@@ -7,6 +7,7 @@ mod config;
 #[tokio::main]
 async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    load_dotenv();
     init_tracing();
     let config = match config::load() {
         Ok(config) => config,
@@ -29,6 +30,25 @@ fn init_tracing() {
         .with_writer(std::io::stderr)
         .init();
 }
+fn load_dotenv() {
+    if let Ok(content) = std::fs::read_to_string(".env") {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let k = k.trim();
+                let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
+                if std::env::var_os(k).is_none() {
+                    // SAFETY: single-threaded startup before worker threads spawn.
+                    unsafe { std::env::set_var(k, v) };
+                }
+            }
+        }
+    }
+}
+
 
 async fn run(config: config::Config) -> Result<(), String> {
     tracing::info!(url = %config.transcribe.base_url, model = %config.transcribe.model, "听写");

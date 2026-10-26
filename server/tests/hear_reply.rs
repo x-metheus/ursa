@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
@@ -19,7 +19,7 @@ fn answering() -> SessionDoubles {
                 "Yes.".to_string()
             )))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 if text == "Yes." {
                     vec![0x1E61; 320]
@@ -58,7 +58,7 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 if text == "Yes." {
                     vec![0x1E61; 320]

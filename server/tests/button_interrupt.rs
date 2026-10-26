@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use protocol::{FRAME_BYTES, SAMPLES_PER_FRAME};
-use server::{CompletionStream, SessionDoubles, sync1, sync4};
+use server::{CompletionStream, SessionDoubles, sync1, sync3, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -162,7 +162,7 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok(match text.as_str() {
                 PLAYING_REPLY => vec![0x1E61; 320],
                 FRESH_REPLY => vec![0x3C3C; 320],
@@ -274,7 +274,7 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: sync1(|_: String| Ok(vec![3000; SAMPLES_PER_FRAME])),
+        synthesize: sync3(|_: String, _: String, _: u64| Ok(vec![3000; SAMPLES_PER_FRAME])),
         summarize: sync4(|_, _, _, _| Ok(String::new())),
         embed: sync1(|_| Ok(vec![1.0, 0.0])),
     };

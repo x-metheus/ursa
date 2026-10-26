@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -52,7 +52,7 @@ fn remembering() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| match text.as_str() {
                 MEMORY_REPLY => vec![0x5A5A; 320],
                 NO_MEMORY_REPLY => vec![0x1111; 320],
@@ -304,7 +304,7 @@ fn windowed(hold_probe: Option<Arc<Notify>>) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| match text.as_str() {
                 FOLLOWS_SUMMARY => vec![0x6B6B; 320],
                 MISSED_SUMMARY => vec![0x1111; 320],
@@ -403,7 +403,7 @@ fn rewriting() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| match text.as_str() {
                 FOLLOWS_SUMMARY => vec![0x6B6B; 320],
                 _ => vec![0x1111; 320],

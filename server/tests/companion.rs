@@ -11,7 +11,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use server::{
     CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, TextTarget, WriteOutcome, sync1,
-    sync4,
+    sync3, sync4,
 };
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -48,7 +48,7 @@ fn doubles() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = match text.as_str() {
                     WITH_PERSONA => 0x5A5A,
@@ -209,7 +209,7 @@ fn writing() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = if text == "kept" { 0x7777 } else { 0x2222 };
                 vec![sample; 320]
@@ -277,7 +277,7 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = match text.as_str() {
                     "kept" => 0x7777,
@@ -368,7 +368,7 @@ fn over_limit() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = match text.as_str() {
                     "returned" => 0x5A5A,
@@ -430,7 +430,7 @@ fn clearing() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = if text == "empty" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
@@ -482,7 +482,7 @@ fn profile_write() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = if text == "kept" { 0x7777 } else { 0x2222 };
                 vec![sample; 320]
@@ -536,7 +536,7 @@ fn last_write() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = if text == "last" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
@@ -589,7 +589,7 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(move |text: String| {
+        synthesize: sync3(move |text: String, _: String, _: u64| {
             Ok((|| {
                 if text == "speaking" {
                     std::fs::write(dir.join("人格"), "人改的").unwrap();
@@ -653,7 +653,7 @@ fn write_without_speech() -> SessionDoubles {
             };
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = if text == "kept" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
@@ -720,7 +720,7 @@ fn edit_before_write(dir: PathBuf) -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = if text == "user" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
@@ -770,7 +770,7 @@ fn summary_sees_persona() -> SessionDoubles {
                 Ok(reply.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 let sample = if text == "followed" { 0x6B6B } else { 0x2222 };
                 vec![sample; 320]

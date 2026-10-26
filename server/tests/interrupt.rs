@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -75,7 +75,7 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
             });
             Box::pin(stream) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| match text.as_str() {
                 PLAYING_REPLY => vec![0x1E61; 320],
                 CANCELLED_REPLY => vec![0x2B2B; 320],
@@ -289,7 +289,7 @@ fn finished_text(release: Arc<Notify>) -> SessionDoubles {
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
         // 合成 of "More" waits on a real async future, so a 打断 drops the wait.
-        synthesize: Arc::new(move |text: String| {
+        synthesize: Arc::new(move |text: String, _: String, _: u64| {
             let release = Arc::clone(&release);
             Box::pin(async move {
                 let pcm = match text.as_str() {
@@ -415,7 +415,7 @@ fn absent_after_restart(release: Arc<Notify>) -> SessionDoubles {
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
         // 合成 of "More" waits on a real async future, so a 打断 drops the wait.
-        synthesize: Arc::new(move |text: String| {
+        synthesize: Arc::new(move |text: String, _: String, _: u64| {
             let release = Arc::clone(&release);
             Box::pin(async move {
                 let pcm = match text.as_str() {
@@ -472,7 +472,7 @@ fn already_sent() -> SessionDoubles {
             };
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| match text.as_str() {
                 PLAYING_REPLY => vec![0x1E61; 320 * PLAYBACK_FRAMES],
                 FRESH_REPLY => vec![0x3C3C; 320],

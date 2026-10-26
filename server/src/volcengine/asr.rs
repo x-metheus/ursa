@@ -21,6 +21,9 @@ pub struct VolcAsrEndpoint {
     pub url: String,
     pub api_key: String,
     pub resource_id: String,
+    pub boosting_table_id: Option<String>,
+    pub app_id: Option<String>,
+    pub access_token: Option<String>,
 }
 
 /// Request Volcengine ASR transcription.
@@ -30,7 +33,10 @@ pub async fn transcribe_volc(
     endpoint: &VolcAsrEndpoint,
     pcm: &[i16],
 ) -> Result<String, String> {
-    if endpoint.url.starts_with("ws://") || endpoint.url.starts_with("wss://") {
+    if endpoint.url.starts_with("ws://")
+        || endpoint.url.starts_with("wss://")
+        || endpoint.url.contains("/sauc/")
+    {
         transcribe_volc_ws(endpoint, pcm).await
     } else {
         transcribe_volc_http(http, endpoint, pcm).await
@@ -42,27 +48,45 @@ pub async fn transcribe_volc_ws(
     endpoint: &VolcAsrEndpoint,
     pcm: &[i16],
 ) -> Result<String, String> {
-    let mut req = endpoint
-        .url
+    let ws_url = if endpoint.url.starts_with("https://") {
+        endpoint.url.replacen("https://", "wss://", 1)
+    } else if endpoint.url.starts_with("http://") {
+        endpoint.url.replacen("http://", "ws://", 1)
+    } else {
+        endpoint.url.clone()
+    };
+
+    let mut req = ws_url
         .as_str()
         .into_client_request()
         .map_err(|e| format!("URL 格式错误: {e}"))?;
-
     let req_headers = req.headers_mut();
     req_headers.insert("X-Api-Key", endpoint.api_key.parse().map_err(|e| format!("{e}"))?);
     req_headers.insert("X-Api-Resource-Id", endpoint.resource_id.parse().map_err(|e| format!("{e}"))?);
-
     let (ws_stream, _) = connect_async(req)
         .await
         .map_err(|e| format!("火山 ASR WebSocket 连接失败: {e}"))?;
 
     let (mut write, mut read) = ws_stream.split();
 
-    // 1. Initial config JSON frame
+    // 1. Initial config JSON frame (Strictly following official documentation)
+    let mut corpus_obj = serde_json::Map::new();
+    if let Some(table_id) = &endpoint.boosting_table_id {
+        corpus_obj.insert("boosting_table_id".into(), serde_json::Value::String(table_id.clone()));
+    }
+    let request_obj = serde_json::json!({
+        "model_name": "bigmodel",
+        "enable_itn": true,
+        "enable_punc": true,
+        "enable_ddc": true,
+        "show_utterances": true,
+        "enable_nonstream": false,
+        "corpus": corpus_obj
+    });
     let config_payload = serde_json::json!({
         "user": { "uid": "ursa_device" },
         "audio": { "format": "pcm", "rate": protocol::SAMPLE_RATE_HZ, "bits": 16, "channel": 1 },
-        "request": { "model_name": "bigmodel", "enable_punc": true }
+        "request": request_obj
     });
     let config_bytes = serde_json::to_vec(&config_payload).map_err(|e| format!("{e}"))?;
     let first_packet = build_client_full_request(&config_bytes);
@@ -102,24 +126,32 @@ pub async fn transcribe_volc_ws(
                 match frame {
                     VolcInboundFrame::Json { flags, payload, .. } => {
                         if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
-                            tracing::debug!(?val, flags, "火山 ASR 返回 JSON");
+                            let mut extracted_text = None;
                             if let Some(text) = val.pointer("/result/text").and_then(Value::as_str) {
-                                if !text.trim().is_empty() {
-                                    final_text = text.trim().to_string();
+                                extracted_text = Some(text);
+                            } else if let Some(arr) = val.get("result").and_then(Value::as_array) {
+                                if let Some(first) = arr.first() {
+                                    if let Some(text) = first.get("text").and_then(Value::as_str) {
+                                        extracted_text = Some(text);
+                                    }
                                 }
                             } else if let Some(text) = val.pointer("/result/utterances/0/text").and_then(Value::as_str) {
-                                if !text.trim().is_empty() {
-                                    final_text = text.trim().to_string();
-                                }
+                                extracted_text = Some(text);
                             } else if let Some(text) = val.get("text").and_then(Value::as_str) {
-                                if !text.trim().is_empty() {
-                                    final_text = text.trim().to_string();
+                                extracted_text = Some(text);
+                            }
+
+                            if let Some(t) = extracted_text {
+                                if !t.trim().is_empty() {
+                                    final_text = t.trim().to_string();
                                 }
                             }
+
                             // Final packet is signaled by flags == 0x03 or is_final == true
                             if flags == 0x03
                                 || val.pointer("/result/is_final").and_then(Value::as_bool) == Some(true)
                                 || val.pointer("/result/end").and_then(Value::as_bool) == Some(true)
+                                || val.pointer("/result/0/is_final").and_then(Value::as_bool) == Some(true)
                             {
                                 break;
                             }
@@ -136,7 +168,9 @@ pub async fn transcribe_volc_ws(
         }
     }
 
-    Ok(final_text)
+    // Normalize frequent homophone misrecognitions for device name
+    let normalized = normalize_device_aliases(final_text);
+    Ok(normalized)
 }
 
 /// Request Volcengine ASR transcription via HTTP/WAV (or bridge proxy mode).
@@ -193,7 +227,19 @@ pub async fn transcribe_volc_http(
         .map(str::to_string)
         .ok_or_else(|| format!("火山听写响应没有文本: {body}"))?;
 
-    Ok(text)
+    Ok(normalize_device_aliases(text))
+}
+
+/// Post-processing normalization for common device name homophone misrecognitions.
+pub fn normalize_device_aliases(text: String) -> String {
+    text.replace("emo", "伊莫")
+        .replace("EMO", "伊莫")
+        .replace("Emo", "伊莫")
+        .replace("一抹", "伊莫")
+        .replace("一模", "伊莫")
+        .replace("一木", "伊莫")
+        .replace("依墨", "伊莫")
+        .replace("一墨", "伊莫")
 }
 
 #[cfg(test)]
@@ -206,6 +252,9 @@ mod tests {
             url: DEFAULT_VOLC_ASR_URL.to_string(),
             api_key: "k".into(),
             resource_id: DEFAULT_VOLC_ASR_RESOURCE_ID.into(),
+            boosting_table_id: Some("test-table-id".into()),
+            app_id: Some("app1".into()),
+            access_token: Some("token1".into()),
         };
         assert_eq!(ep.resource_id, "volc.seedasr.sauc.duration");
     }

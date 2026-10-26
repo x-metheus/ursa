@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync4};
+use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -33,7 +33,7 @@ fn embedding_refuses() -> SessionDoubles {
                 Ok(REPLY.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 if text == REPLY {
                     vec![0x5A5A; 320]
@@ -63,7 +63,7 @@ fn embedding_works() -> SessionDoubles {
                 Ok(REPLY.to_string()),
             ))) as CompletionStream
         }),
-        synthesize: sync1(|text: String| {
+        synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
                 if text == REPLY {
                     vec![0x5A5A; 320]
