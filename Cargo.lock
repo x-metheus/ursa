@@ -9027,6 +9027,7 @@ name = "server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "flowcat-core",
  "futures",
  "minimp3",
@@ -9036,6 +9037,7 @@ dependencies = [
  "rmcp",
  "rusqlite",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.26.2",

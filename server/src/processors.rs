@@ -410,6 +410,7 @@ struct Answer {
     memory: Arc<MemoryStore>,
     turns: Arc<TurnSlot>,
     gate: Arc<TurnGate>,
+    tasks: Arc<crate::tasks::TaskStore>,
 }
 
 impl Answer {
@@ -433,6 +434,7 @@ impl Answer {
             view,
             Arc::clone(&self.turns),
             Arc::clone(&self.memory),
+            Arc::clone(&self.tasks),
         );
         let mut chunks = (self.complete)(heard.to_string(), view);
         let mut reply = String::new();
@@ -842,12 +844,14 @@ pub(crate) fn answer(
     memory: Arc<MemoryStore>,
     turns: Arc<TurnSlot>,
     gate: Arc<TurnGate>,
+    tasks: Arc<crate::tasks::TaskStore>,
 ) -> Box<dyn FrameProcessor> {
     Box::new(Answer {
         complete,
         memory,
         turns,
         gate,
+        tasks,
     })
 }
 
@@ -877,17 +881,23 @@ pub(crate) fn downlink(
 }
 
 /// The 应答 tool's writer: stage the text until the client confirms playback.
-fn install_writer(
+pub(crate) fn install_writer(
     generation: u64,
     view: PromptView,
     turns: Arc<TurnSlot>,
     memory: Arc<MemoryStore>,
+    tasks: Arc<crate::tasks::TaskStore>,
 ) -> PromptView {
     turns.begin(
         generation,
-        memory.contents(crate::TextTarget::Persona),
-        memory.contents(crate::TextTarget::Profile),
+        view.persona.clone(),
+        view.profile.clone(),
+        tasks.snapshot(),
     );
+    let task_turns = turns.clone();
+    let view = view.with_tasks(crate::TaskTools::new(move |args| {
+        task_turns.task_call(generation, &tasks, args)
+    }));
     view.with_writer(Arc::new(move |target, body| {
         if body.chars().count() > crate::TEXT_CHAR_LIMIT {
             let current = turns

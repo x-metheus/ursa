@@ -935,3 +935,39 @@ async fn a_failed_summary_keeps_its_turns_for_the_next_turn() {
 
     bound.shutdown().await;
 }
+
+#[tokio::test]
+async fn dropping_server_cancels_a_blocked_provider_wait() {
+    struct Dropped(Arc<Notify>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(Notify::new());
+    let mut doubles = hung_transcription(Arc::new(Notify::new()));
+    let entered = started.clone();
+    let finished = dropped.clone();
+    doubles.transcribe = Arc::new(move |_| {
+        let entered = entered.clone();
+        let finished = finished.clone();
+        Box::pin(async move {
+            let _guard = Dropped(finished);
+            entered.notify_one();
+            std::future::pending().await
+        })
+    });
+    let dir = memory_dir();
+    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, SPEECH).await;
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    drop(bound);
+    timeout(Duration::from_secs(2), dropped.notified())
+        .await
+        .expect("dropping the server left its provider future alive");
+    let _ = std::fs::remove_dir_all(dir);
+}

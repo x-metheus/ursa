@@ -1,0 +1,599 @@
+//! Server-owned schedules and latest execution records. Voice mutations remain staged until played.
+use crate::{PromptView, SessionDoubles, TurnSlot, memory::MemoryStore, schedule::Schedule};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{sync::Notify, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+
+pub(crate) type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+pub(crate) fn system_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock precedes Unix epoch")
+        .as_millis()
+        .try_into()
+        .expect("system clock exceeds millisecond range")
+}
+
+/// Task-management tool scoped to one completion. Mutations are staged, reads are committed.
+#[derive(Clone)]
+pub struct TaskTools(Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>);
+impl Default for TaskTools {
+    fn default() -> Self {
+        Self(Arc::new(|_| {
+            Err("scheduled tasks are unavailable in this context".into())
+        }))
+    }
+}
+impl std::fmt::Debug for TaskTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TaskTools")
+    }
+}
+impl PartialEq for TaskTools {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for TaskTools {}
+impl TaskTools {
+    pub fn call(&self, args: Value) -> Result<Value, String> {
+        (self.0)(args)
+    }
+    pub(crate) fn new(
+        call: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(call))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Task {
+    id: String,
+    revision: u64,
+    prompt: String,
+    schedule: String,
+    next_run: Option<u64>,
+    cancelled: bool,
+    latest: Option<Execution>,
+    #[serde(default)]
+    commit_error: Option<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Execution {
+    started_at: u64,
+    finished_at: Option<u64>,
+    status: String,
+    result: Option<String>,
+    error: Option<String>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    next_id: u64,
+    tasks: Vec<Task>,
+}
+struct State {
+    doc: Document,
+    reserved: u64,
+    running: HashSet<String>,
+    error: Option<String>,
+}
+pub(crate) struct TaskStore {
+    path: PathBuf,
+    state: Mutex<State>,
+    pub(crate) changed: Notify,
+    clock: Clock,
+}
+#[derive(Default)]
+pub(crate) struct StagedTasks {
+    snapshot: Vec<Task>,
+    operations: Vec<Operation>,
+}
+enum Operation {
+    Create {
+        id: String,
+        schedule: String,
+        prompt: String,
+    },
+    Update {
+        id: String,
+        revision: u64,
+        schedule: Option<String>,
+        prompt: Option<String>,
+    },
+    Cancel {
+        id: String,
+        revision: u64,
+    },
+}
+impl StagedTasks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
+}
+
+impl TaskStore {
+    pub(crate) fn open(dir: &Path, clock: Clock) -> std::io::Result<Self> {
+        let path = dir.join("tasks.json");
+        let mut doc: Document = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Document::default(),
+            Err(error) => return Err(error),
+        };
+        let now = clock();
+        let mut ids = HashSet::new();
+        for task in &mut doc.tasks {
+            if task.id.is_empty() || !ids.insert(task.id.clone()) || task.prompt.trim().is_empty() {
+                return Err(std::io::Error::other("invalid persisted task"));
+            }
+            let number = task
+                .id
+                .strip_prefix("task-")
+                .and_then(|id| id.parse::<u64>().ok())
+                .ok_or_else(|| std::io::Error::other("invalid persisted task identifier"))?;
+            if number == 0 || number > doc.next_id || (task.cancelled && task.next_run.is_some()) {
+                return Err(std::io::Error::other("inconsistent persisted task state"));
+            }
+            if let Some(latest) = &task.latest
+                && !matches!(
+                    latest.status.as_str(),
+                    "running" | "succeeded" | "failed" | "interrupted" | "missed"
+                )
+            {
+                return Err(std::io::Error::other("invalid persisted execution status"));
+            }
+            let schedule = Schedule::parse(&task.schedule).map_err(std::io::Error::other)?;
+            if let Some(latest) = &mut task.latest
+                && latest.status == "running"
+            {
+                latest.status = "interrupted".into();
+                latest.finished_at = Some(now);
+                latest.error = Some("server stopped before completion; external actions may have taken effect; this execution will not be retried".into());
+            }
+            if let Some(due) = task.next_run
+                && due <= now
+            {
+                task.next_run = schedule.next(Some(due), now);
+                if task.next_run.is_none() {
+                    task.latest = Some(Execution {
+                        started_at: due,
+                        finished_at: Some(now),
+                        status: "missed".into(),
+                        result: None,
+                        error: Some("trigger missed while server was stopped".into()),
+                    });
+                }
+            }
+        }
+        let store = Self {
+            path,
+            state: Mutex::new(State {
+                reserved: doc.next_id,
+                doc,
+                running: HashSet::new(),
+                error: None,
+            }),
+            changed: Notify::new(),
+            clock,
+        };
+        {
+            let state = store.state.lock().expect("tasks");
+            store.save(&state.doc)?;
+        }
+        Ok(store)
+    }
+    fn save(&self, doc: &Document) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
+        let tmp = self.path.with_extension("json.tmp");
+        let mut file = fs::File::create(&tmp)?;
+        use std::io::Write;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(tmp, &self.path)?;
+        fs::File::open(self.path.parent().expect("task directory"))?.sync_all()
+    }
+    pub(crate) fn snapshot(&self) -> StagedTasks {
+        StagedTasks {
+            snapshot: self.state.lock().expect("tasks").doc.tasks.clone(),
+            operations: Vec::new(),
+        }
+    }
+    pub(crate) fn call(&self, staged: &mut StagedTasks, args: Value) -> Result<Value, String> {
+        let mut state = self.state.lock().expect("tasks");
+        if let Some(error) = &state.error {
+            return Err(format!("task storage error: {error}"));
+        }
+        let field = |name: &str| {
+            args[name]
+                .as_str()
+                .ok_or_else(|| format!("{name} must be a string"))
+        };
+        let object = args
+            .as_object()
+            .ok_or("scheduled task arguments must be an object")?;
+        let action = field("action")?;
+        let allowed: &[&str] = match action {
+            "create" => &["action", "schedule", "prompt"],
+            "list" => &["action"],
+            "get" | "cancel" => &["action", "id"],
+            "update" => &["action", "id", "schedule", "prompt"],
+            _ => return Err("unknown scheduled task action".into()),
+        };
+        if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+            return Err(format!("unexpected argument {key} for {action}"));
+        }
+        if action == "list" {
+            return serde_json::to_value(&state.doc.tasks).map_err(|e| e.to_string());
+        }
+        if action == "get" {
+            let id = field("id")?;
+            return serde_json::to_value(
+                state
+                    .doc
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .ok_or("task not found")?,
+            )
+            .map_err(|e| e.to_string());
+        }
+        let now = (self.clock)();
+        let operation = match action {
+            "create" => {
+                let schedule = field("schedule")?.to_string();
+                let prompt = field("prompt")?.to_string();
+                validate(&schedule, &prompt, now)?;
+                state.reserved = state
+                    .reserved
+                    .checked_add(1)
+                    .ok_or("task identifiers exhausted")?;
+                Operation::Create {
+                    id: format!("task-{}", state.reserved),
+                    schedule,
+                    prompt,
+                }
+            }
+            "update" | "cancel" => {
+                let id = field("id")?.to_string();
+                let task = staged
+                    .snapshot
+                    .iter()
+                    .find(|t| t.id == id)
+                    .ok_or("task not found in this completion's snapshot")?;
+                if action == "cancel" {
+                    Operation::Cancel {
+                        id,
+                        revision: task.revision,
+                    }
+                } else {
+                    let schedule = args
+                        .get("schedule")
+                        .map(|_| field("schedule").map(str::to_string))
+                        .transpose()?;
+                    let prompt = args
+                        .get("prompt")
+                        .map(|_| field("prompt").map(str::to_string))
+                        .transpose()?;
+                    if schedule.is_none() && prompt.is_none() {
+                        return Err("update requires schedule or prompt".into());
+                    }
+                    validate(
+                        schedule.as_deref().unwrap_or(&task.schedule),
+                        prompt.as_deref().unwrap_or(&task.prompt),
+                        now,
+                    )?;
+                    Operation::Update {
+                        id,
+                        revision: task.revision,
+                        schedule,
+                        prompt,
+                    }
+                }
+            }
+            _ => return Err("unknown scheduled task action".into()),
+        };
+        let id = match &operation {
+            Operation::Create { id, .. }
+            | Operation::Update { id, .. }
+            | Operation::Cancel { id, .. } => id.clone(),
+        };
+        // Validate against this completion's own earlier staged changes as well.
+        let mut preview = Document {
+            tasks: staged.snapshot.clone(),
+            next_id: state.reserved,
+        };
+        apply(&mut preview, &operation, now)?;
+        staged.snapshot = preview.tasks;
+        staged.operations.push(operation);
+        Ok(
+            json!({"id":id,"status":"staged","commit":"after playback, or successful background completion","next_run":null}),
+        )
+    }
+    pub(crate) fn commit(&self, staged: StagedTasks) -> Result<(), String> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().expect("tasks");
+        let mut doc = state.doc.clone();
+        let now = (self.clock)();
+        for operation in &staged.operations {
+            if let Err(error) = apply(&mut doc, operation, now) {
+                let id = match operation {
+                    Operation::Create { id, .. }
+                    | Operation::Update { id, .. }
+                    | Operation::Cancel { id, .. } => id,
+                };
+                let mut failed = state.doc.clone();
+                if let Some(task) = failed.tasks.iter_mut().find(|task| &task.id == id) {
+                    task.commit_error = Some(error.clone());
+                    self.save(&failed).map_err(|e| {
+                        state.error = Some(e.to_string());
+                        format!("task conflict record persistence failed: {e}")
+                    })?;
+                    state.doc = failed;
+                }
+                return Err(error);
+            }
+        }
+        doc.next_id = state.reserved;
+        self.save(&doc).map_err(|e| { state.error = Some(e.to_string()); format!("task commit failed: {e}; some other committed operations may already have taken effect") })?;
+        state.doc = doc;
+        self.changed.notify_one();
+        Ok(())
+    }
+    fn due(&self) -> Result<(Vec<Task>, Option<Duration>), String> {
+        let now = (self.clock)();
+        let mut state = self.state.lock().expect("tasks");
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        let next = state.doc.tasks.iter().filter_map(|t| t.next_run).min();
+        if next.is_none_or(|due| due > now) {
+            return Ok((
+                Vec::new(),
+                next.map(|due| Duration::from_millis(due.saturating_sub(now).min(1_000))),
+            ));
+        }
+        let mut doc = state.doc.clone();
+        let mut starts = Vec::new();
+        let mut changed = false;
+        for task in &mut doc.tasks {
+            if let Some(due) = task.next_run
+                && due <= now
+            {
+                changed = true;
+                task.next_run = Schedule::parse(&task.schedule)?.next(Some(due), now);
+                if !state.running.contains(&task.id) {
+                    task.latest = Some(Execution {
+                        started_at: now,
+                        finished_at: None,
+                        status: "running".into(),
+                        result: None,
+                        error: None,
+                    });
+                    starts.push(task.clone());
+                }
+            }
+        }
+        if changed {
+            self.save(&doc).map_err(|e| {
+                state.error = Some(e.to_string());
+                e.to_string()
+            })?;
+            state.doc = doc;
+            for task in &starts {
+                state.running.insert(task.id.clone());
+            }
+        }
+        let delay = state
+            .doc
+            .tasks
+            .iter()
+            .filter_map(|t| t.next_run)
+            .min()
+            .map(|due| Duration::from_millis(due.saturating_sub(now).min(1_000)));
+        Ok((starts, delay))
+    }
+    fn finish(&self, id: &str, result: Result<String, String>) {
+        let mut state = self.state.lock().expect("tasks");
+        let finished_at = (self.clock)();
+        let mut doc = state.doc.clone();
+        let task = doc
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .expect("running task");
+        if let Some(due) = task.next_run
+            && due <= finished_at
+        {
+            task.next_run = Schedule::parse(&task.schedule)
+                .expect("validated task schedule")
+                .next(Some(due), finished_at);
+        }
+        if let Some(latest) = &mut task.latest {
+            latest.finished_at = Some(finished_at);
+            match result {
+                Ok(result) => {
+                    latest.status = "succeeded".into();
+                    latest.result = Some(result);
+                }
+                Err(error) => {
+                    latest.status = "failed".into();
+                    latest.error = Some(format!(
+                        "{error}; external actions may have taken effect; this execution will not be retried"
+                    ));
+                }
+            }
+        }
+        match self.save(&doc) {
+            Ok(()) => state.doc = doc,
+            Err(error) => {
+                tracing::error!(%error, "task result persistence failed");
+                state.error = Some(error.to_string());
+            }
+        }
+        state.running.remove(id);
+        self.changed.notify_one();
+    }
+}
+fn validate(schedule: &str, prompt: &str, now: u64) -> Result<(), String> {
+    if prompt.trim().is_empty() {
+        return Err("prompt must not be empty".into());
+    }
+    Schedule::parse(schedule)?
+        .next(None, now)
+        .ok_or("schedule has no representable future trigger")?;
+    Ok(())
+}
+fn apply(doc: &mut Document, operation: &Operation, now: u64) -> Result<(), String> {
+    match operation {
+        Operation::Create {
+            id,
+            schedule,
+            prompt,
+        } => {
+            validate(schedule, prompt, now)?;
+            if doc.tasks.iter().any(|t| &t.id == id) {
+                return Err("task identifier conflict".into());
+            }
+            doc.tasks.push(Task {
+                id: id.clone(),
+                revision: 0,
+                prompt: prompt.clone(),
+                schedule: schedule.clone(),
+                next_run: Schedule::parse(schedule)?.next(None, now),
+                cancelled: false,
+                latest: None,
+                commit_error: None,
+            });
+        }
+        Operation::Update {
+            id,
+            revision,
+            schedule,
+            prompt,
+        } => {
+            let task = doc
+                .tasks
+                .iter_mut()
+                .find(|t| &t.id == id)
+                .ok_or("task not found")?;
+            if task.revision != *revision {
+                return Err(
+                    "task changed since this completion began; staged update discarded".into(),
+                );
+            }
+            if let Some(prompt) = prompt {
+                task.prompt = prompt.clone();
+            }
+            if let Some(schedule) = schedule {
+                task.schedule = schedule.clone();
+                task.next_run = Schedule::parse(schedule)?.next(None, now);
+                if task.next_run.is_none() {
+                    return Err("schedule has no representable future trigger".into());
+                }
+                task.cancelled = false;
+            }
+            task.revision = task
+                .revision
+                .checked_add(1)
+                .ok_or("task revision exhausted")?;
+            task.commit_error = None;
+        }
+        Operation::Cancel { id, revision } => {
+            let task = doc
+                .tasks
+                .iter_mut()
+                .find(|t| &t.id == id)
+                .ok_or("task not found")?;
+            if task.revision != *revision {
+                return Err(
+                    "task changed since this completion began; staged cancellation discarded"
+                        .into(),
+                );
+            }
+            task.next_run = None;
+            task.cancelled = true;
+            task.revision = task
+                .revision
+                .checked_add(1)
+                .ok_or("task revision exhausted")?;
+            task.commit_error = None;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn run(
+    store: Arc<TaskStore>,
+    memory: Arc<MemoryStore>,
+    doubles: SessionDoubles,
+    cancel: CancellationToken,
+) {
+    let mut jobs = JoinSet::new();
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let notified = store.changed.notified();
+        let delay = match store.due() {
+            Ok((starts, delay)) => {
+                for task in starts {
+                    let store = store.clone();
+                    let memory = memory.clone();
+                    let complete = doubles.complete.clone();
+                    let cancel = cancel.clone();
+                    jobs.spawn(async move {
+                        let turns = Arc::new(TurnSlot::new());
+                        struct Lease(Arc<TurnSlot>);
+                        impl Drop for Lease { fn drop(&mut self) { self.0.cancel_older_than(1); } }
+                        let _lease = Lease(turns.clone());
+                        let execution = async {
+                            let mut view: PromptView = memory.view(&task.prompt).await;
+                            view.background = true;
+                            let view = crate::processors::install_writer(0, view, turns.clone(), memory.clone(), store.clone());
+                            let mut chunks = complete(task.prompt, view);
+                            let mut output = String::new();
+                            while let Some(chunk) = chunks.next().await { output.push_str(&chunk?); }
+                            let pending = turns.take(0);
+                            if let Some(pending) = pending {
+                                memory.commit_texts(pending.texts).map_err(|e| format!("text commit failed: {e}; changes may be partially committed"))?;
+                                store.commit(pending.tasks)?;
+                            }
+                            Ok(output)
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {},
+                            result = execution => store.finish(&task.id, result),
+                        }
+                    });
+                }
+                delay
+            }
+            Err(error) => {
+                tracing::error!(%error, "task scheduling stopped by storage error");
+                None
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = notified => {},
+            _ = async { match delay { Some(delay) => tokio::time::sleep(delay).await, None => std::future::pending().await } } => {},
+            _ = jobs.join_next(), if !jobs.is_empty() => {},
+        }
+    }
+    while jobs.join_next().await.is_some() {}
+}

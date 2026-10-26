@@ -77,6 +77,7 @@ pub(crate) struct MemoryStore {
     embed: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<f32>, String>> + Send + Sync>,
     /// Background folds, so [`quiesce`](Self::quiesce) can wait for them.
     folding: StdMutex<Vec<JoinHandle<()>>>,
+    text_commit: StdMutex<()>,
 }
 
 impl MemoryStore {
@@ -109,6 +110,7 @@ impl MemoryStore {
             summarize,
             embed,
             folding: StdMutex::new(Vec::new()),
+            text_commit: StdMutex::new(()),
         })
     }
 
@@ -265,24 +267,44 @@ impl MemoryStore {
 
     /// Write staged 人格 and 档案 when the client reported that 应答 played.
     /// A file the user changed since the turn started is left as they left it.
-    pub(crate) fn commit_texts(&self, mut texts: crate::StagedTexts) {
+    pub(crate) fn commit_texts(&self, mut texts: crate::StagedTexts) -> std::io::Result<()> {
+        let _guard = self.text_commit.lock().expect("文本");
+        let mut errors = Vec::new();
         for target in [crate::TextTarget::Persona, crate::TextTarget::Profile] {
-            self.commit_one(target, texts.take(target));
+            if let Err(error) = self.commit_one(target, texts.take(target)) {
+                errors.push(format!("{}: {error}", target.name()));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(errors.join("; ")))
         }
     }
 
-    fn commit_one(&self, target: crate::TextTarget, staged: Option<crate::StagedText>) {
+    fn commit_one(
+        &self,
+        target: crate::TextTarget,
+        staged: Option<crate::StagedText>,
+    ) -> std::io::Result<()> {
         let Some(staged) = staged else {
-            return;
+            return Ok(());
         };
         let path = self.text_path(target);
-        if read_text(&path) != staged.origin {
+        let current = match fs::read_to_string(&path) {
+            Ok(current) => current,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        if current != staged.origin {
             tracing::info!("落盘前文件已改，保留人的版本");
-            return;
+            return Err(std::io::Error::other(
+                "text changed since completion began; retained the current version",
+            ));
         }
-        if let Err(err) = fs::write(&path, staged.body) {
-            tracing::error!(%err, "文本没有写下");
-        }
+        let tmp = path.with_extension("text.tmp");
+        fs::write(&tmp, staged.body)?;
+        fs::rename(tmp, path)
     }
 
     fn text_path(&self, target: crate::TextTarget) -> PathBuf {

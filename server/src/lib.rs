@@ -15,7 +15,10 @@
 pub mod audio;
 mod memory;
 mod processors;
+mod schedule;
+pub mod tasks;
 mod turn;
+pub use tasks::TaskTools;
 pub mod volcengine;
 
 use std::future::Future;
@@ -159,6 +162,9 @@ pub struct PromptView {
     pub persona: String,
     /// 档案 text, or empty when that file is missing.
     pub profile: String,
+    /// Scheduled completions execute without synthesis or playback.
+    pub background: bool,
+    tasks: TaskTools,
     writer: TextWriter,
 }
 
@@ -256,6 +262,15 @@ impl PromptView {
         self.writer.clone()
     }
 
+    pub fn tasks(&self) -> TaskTools {
+        self.tasks.clone()
+    }
+
+    pub(crate) fn with_tasks(mut self, tasks: TaskTools) -> Self {
+        self.tasks = tasks;
+        self
+    }
+
     pub(crate) fn with_writer(
         mut self,
         writer: Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>,
@@ -277,6 +292,7 @@ struct TurnInner {
     owner: Option<u64>,
     state: TurnState,
     texts: StagedTexts,
+    tasks: tasks::StagedTasks,
     /// File contents when this 应答 started, so a later edit is kept.
     origins: [String; 2],
 }
@@ -311,6 +327,7 @@ pub(crate) struct StagedText {
 pub(crate) struct PendingPlayback {
     pub(crate) turn: Option<FinishedTurn>,
     pub(crate) texts: StagedTexts,
+    pub(crate) tasks: tasks::StagedTasks,
 }
 
 impl TurnSlot {
@@ -320,6 +337,7 @@ impl TurnSlot {
                 owner: None,
                 state: TurnState::Idle,
                 texts: StagedTexts::default(),
+                tasks: tasks::StagedTasks::default(),
                 origins: [String::new(), String::new()],
             }),
         }
@@ -327,11 +345,18 @@ impl TurnSlot {
 
     /// Start staging for `generation`. Anything left from an older 应答 is
     /// dropped here, so a failed or interrupted turn cannot commit later.
-    pub(crate) fn begin(&self, generation: u64, persona: String, profile: String) {
+    pub(crate) fn begin(
+        &self,
+        generation: u64,
+        persona: String,
+        profile: String,
+        tasks: tasks::StagedTasks,
+    ) {
         let mut inner = self.inner.lock().expect("文本");
         inner.owner = Some(generation);
         inner.state = TurnState::Idle;
         inner.texts = StagedTexts::default();
+        inner.tasks = tasks;
         inner.origins = [persona, profile];
     }
 
@@ -356,6 +381,19 @@ impl TurnSlot {
         }
     }
 
+    pub(crate) fn task_call(
+        &self,
+        generation: u64,
+        store: &tasks::TaskStore,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let mut inner = self.inner.lock().expect("tasks");
+        if inner.owner != Some(generation) {
+            return Err("completion is no longer active; task operation discarded".into());
+        }
+        store.call(&mut inner.tasks, args)
+    }
+
     /// Body staged this turn, if a write already succeeded.
     pub(crate) fn staged_body(&self, generation: u64, target: TextTarget) -> Option<String> {
         let inner = self.inner.lock().expect("文本");
@@ -376,15 +414,16 @@ impl TurnSlot {
         }
         inner.owner = None;
         let texts = std::mem::take(&mut inner.texts);
+        let tasks = std::mem::take(&mut inner.tasks);
         let turn = match std::mem::replace(&mut inner.state, TurnState::Idle) {
             TurnState::Staged(turn) => Some(turn),
             TurnState::Idle => None,
         };
-        let wrote = !texts.is_empty();
+        let wrote = !texts.is_empty() || !tasks.is_empty();
         if turn.is_none() && !wrote {
             None
         } else {
-            Some(PendingPlayback { turn, texts })
+            Some(PendingPlayback { turn, texts, tasks })
         }
     }
 
@@ -399,6 +438,7 @@ impl TurnSlot {
         inner.owner = None;
         inner.state = TurnState::Idle;
         inner.texts = StagedTexts::default();
+        inner.tasks = tasks::StagedTasks::default();
     }
 }
 
@@ -408,6 +448,7 @@ pub struct BoundSession {
     cancel: CancellationToken,
     join: Option<JoinHandle<()>>,
     memory: Arc<memory::MemoryStore>,
+    tasks_job: Option<JoinHandle<()>>,
 }
 
 impl BoundSession {
@@ -418,6 +459,9 @@ impl BoundSession {
         if let Some(join) = self.join.take() {
             let _ = join.await;
         }
+        if let Some(job) = self.tasks_job.take() {
+            let _ = job.await;
+        }
         self.memory.quiesce().await;
     }
 }
@@ -427,6 +471,9 @@ impl Drop for BoundSession {
         self.cancel.cancel();
         if let Some(join) = self.join.take() {
             join.abort();
+        }
+        if let Some(job) = self.tasks_job.take() {
+            job.abort();
         }
         // Background folds hold their own `Arc` of the store, so dropping the
         // session would otherwise leave them writing to the same files.
@@ -443,37 +490,59 @@ pub async fn bind(
     memory_dir: impl AsRef<Path>,
     bind_addr: &str,
 ) -> std::io::Result<BoundSession> {
+    bind_with_clock(doubles, memory_dir, bind_addr, Arc::new(tasks::system_now)).await
+}
+
+/// Bind the production service with a supplied Unix-millisecond clock.
+pub async fn bind_with_clock(
+    doubles: SessionDoubles,
+    memory_dir: impl AsRef<Path>,
+    bind_addr: &str,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+) -> std::io::Result<BoundSession> {
     let memory = Arc::new(memory::MemoryStore::open(
         memory_dir.as_ref(),
         Arc::clone(&doubles.summarize),
         Arc::clone(&doubles.embed),
     )?);
+    let tasks = Arc::new(tasks::TaskStore::open(memory_dir.as_ref(), clock)?);
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let cancel_loop = cancel.clone();
+    let tasks_job = tokio::spawn(tasks::run(
+        tasks.clone(),
+        memory.clone(),
+        doubles.clone(),
+        cancel.clone(),
+    ));
     let join = tokio::spawn(async move {
+        let mut sessions = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = cancel_loop.cancelled() => break,
+                _ = sessions.join_next(), if !sessions.is_empty() => {},
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { break };
                     let doubles = doubles.clone();
                     let memory = Arc::clone(&memory);
+                    let tasks = tasks.clone();
                     let cancel = cancel_loop.clone();
-                    tokio::spawn(async move {
-                        session(socket, doubles, memory, cancel).await;
+                    sessions.spawn(async move {
+                        session(socket, doubles, memory, tasks, cancel).await;
                     });
                 }
             }
         }
+        while sessions.join_next().await.is_some() {}
     });
     Ok(BoundSession {
         local_addr,
         cancel,
         join: Some(join),
         memory: bound_memory,
+        tasks_job: Some(tasks_job),
     })
 }
 
@@ -494,6 +563,7 @@ fn build_pipeline(
     downlink: mpsc::UnboundedSender<processors::DownlinkMessage>,
     gate: Arc<TurnGate>,
     turns: Arc<TurnSlot>,
+    tasks: Arc<tasks::TaskStore>,
 ) -> Pipeline {
     let mut vad_params = VadParams::default();
     vad_params.start_secs = ONSET_SPEECH.as_secs_f32();
@@ -514,6 +584,7 @@ fn build_pipeline(
             Arc::clone(&memory),
             Arc::clone(&turns),
             Arc::clone(&gate),
+            tasks,
         ),
         processors::speak_sentences(Arc::clone(&doubles.synthesize), Arc::clone(&gate)),
         processors::downlink(downlink, gate, turns),
@@ -552,12 +623,17 @@ async fn session(
     socket: TcpStream,
     doubles: SessionDoubles,
     memory: Arc<memory::MemoryStore>,
+    tasks: Arc<tasks::TaskStore>,
     cancel: CancellationToken,
 ) {
     let peer = socket.peer_addr().ok();
-    let Ok(ws) = tokio_tungstenite::accept_async(socket).await else {
-        tracing::warn!(?peer, "会话握手失败");
-        return;
+    let ws = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = tokio_tungstenite::accept_async(socket) => match result {
+            Ok(ws) => ws,
+            Err(_) => { tracing::warn!(?peer, "会话握手失败"); return; }
+        },
     };
     tracing::info!(?peer, "会话接入");
     let (down_tx, mut down_rx) = mpsc::unbounded_channel();
@@ -569,6 +645,7 @@ async fn session(
         down_tx,
         Arc::clone(&gate),
         Arc::clone(&turns),
+        tasks.clone(),
     );
     let task = PipelineTask::new(pipeline, pipeline_params(), vec![]);
     let queue = task.queue_sender();
@@ -578,6 +655,14 @@ async fn session(
             tracing::error!(%err, "voice pipeline");
         }
     });
+    // A session can be aborted by the owning JoinSet before reaching its tail.
+    struct PipelineGuard(tokio::task::AbortHandle);
+    impl Drop for PipelineGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _pipeline_guard = PipelineGuard(pipe.abort_handle());
 
     let (mut write, mut read) = ws.split();
     let mut cancel_rx = gate.cancelled();
@@ -675,7 +760,12 @@ async fn session(
                                 {
                                     tracing::error!("记忆没有写下");
                                 }
-                                memory.commit_texts(pending.texts);
+                                if let Err(error) = memory.commit_texts(pending.texts) {
+                                    tracing::error!(%error, "文本没有写下，其他变更可能已生效");
+                                }
+                                if let Err(error) = tasks.commit(pending.tasks) {
+                                    tracing::error!(%error, "定时任务变更未提交");
+                                }
                                 if bot_playback {
                                     bot_playback = false;
                                     let _ = queue.send(Frame::BotStoppedSpeaking);
@@ -770,7 +860,10 @@ async fn session(
         }
     }
 
+    gate.cancel();
+    turns.cancel_older_than(u64::MAX);
     tracing::info!(?peer, "会话结束");
     pipe_cancel.cancel();
     pipe.abort();
+    let _ = pipe.await;
 }
