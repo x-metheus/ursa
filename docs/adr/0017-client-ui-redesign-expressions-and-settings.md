@@ -35,15 +35,17 @@ Error 最多显示 3 秒；提前开始重试时立即显示对应的 Connecting
 ## 视觉与动画驱动
 
 - 视觉引擎程序化生成身体轮廓与双眼，皮肤可换；第一版只锁一款自有默认皮，不做多 shape 或皮肤选择功能。
-- 默认皮为黑身、白眼的圆润熊脸，采用 2D 矢量；耳朵是身体轮廓的凸起，不做 3D。
-- 以时间采样 `sample(t) → { body, leftEye, rightEye }` 生成一帧参数；业务态、clip 和切换信息由引擎管理，Slint 只接收参数并绘制，不在界面里维护另一套动画时序。
-- 业务态切换先做轻量弹簧过冲；若 ESP32 软件渲染卡顿，再降为 ease-out。这里冻结实现顺序，不宣称板上性能已经验证。
-- 不做 53 态、120Hz 全量弹簧或球面眼；不搬 `grok-recipes.json` 或 anatomy 播放器，不抄官方轮廓数据。
+- 默认皮为黑身、白眼的圆润熊脸；耳朵属于同一轮廓。2026-10-28 按用户后续决定加入有界控制点形变、横纵压缩及球面眼投影，取代首版排除球面眼的范围约束；最终仍用 2D 绘制，不引入 3D 引擎。
+- 以时间采样 `sample(t) → { body, leftEye, rightEye }` 生成一帧参数；身体含横纵缩放及轮廓形变量，双眼含球面投影后的位置、尺寸与角度。Slint 只接收参数并绘制，不维护另一套动作时序。
+- 七态各自使用有限关键帧动作，包含入场、停留、循环或结束姿势；眨眼与侧看在业务态内叠加。切换和中途打断从当前显示姿势衔接，不排队播放已过期动作。Speaking 以共同律动及点头表达，Thinking 偏静且变换上方注视，Working 使用可辨认的扫描节奏。
+- 动画采样使用固定大小数据，无每帧堆分配。默认皮的自有矢量轮廓在构建期生成 33 张单通道遮罩，形变量按 1/16 就近选择；运行期着色及缩放，眼睛保留程序化矢量。身体与双眼使用独立界面属性，避免只动眼睛时使身体失效。固件依据 Slint 损坏区域传输像素，DMA 完成后再复用内部条带；性能以真实板上计时为准，不把定时器周期当实际帧率。
+- 轮廓缓存以约 1.4 MB 额外只读资源换取免除运行期轮廓光栅化；单通道白色遮罩由界面着黑色，避免四通道资源膨胀。缓存不会消除全身移动／缩放时的像素混合成本，不据 Listening 的局部更新成绩推断 Working／Speaking 的帧率。
+- 不做 53 个业务态、120Hz 全量弹簧、多皮肤选择或通用动画编辑器；不搬 `grok-recipes.json` 或 anatomy 播放器，不抄官方轮廓数据。
 
 ## 参考来源
 
 - [agent-robot-avatar](https://github.com/CX-ArtLab/agent-robot-avatar)：参考程序化表情、自动眨眼与细微空闲动作的表现方式，不引入其 Web Component 或完整动作目录。
-- [bloub](https://github.com/jeremy-prt/bloub)：参考身体与双眼分离及 [sample(t) 时间采样架构](https://github.com/jeremy-prt/bloub/blob/main/docs/architecture.md)。其主体状态转场采用 ease-out；Ursa 的轻量弹簧是自身选择。该项目说明 MIT 许可覆盖代码，不覆盖其模仿的设计，因此默认熊脸与轮廓由 Ursa 自行设计。
+- [bloub](https://github.com/jeremy-prt/bloub)：参考身体与双眼分离、球面投影、分层动作及 [sample(t) 时间采样架构](https://github.com/jeremy-prt/bloub/blob/main/docs/architecture.md)。Ursa 保留自有熊轮廓和业务生命周期。该项目说明 MIT 许可覆盖代码，不覆盖其模仿的设计。
 
 ## Considered Options
 
@@ -56,6 +58,6 @@ Error 最多显示 3 秒；提前开始重试时立即显示对应的 Connecting
 - `protocol::face::FaceAnimation` 共用固定大小采样参数；`client/src/face_ui.rs` 将同份采样接到桌面与固件。`client/ui/app.slint` 使用 `UrsaFace` 绘制黑身白眼和一体耳朵，主界面徽标与旧四态逻辑已移除。
 - 协议使用 `BusinessState` 与独立 `active` 生命周期事实，迁移连接、预览、活动和熄屏判断；预览支持指定状态、采样时间与连续切态。
 - 服务端在实际 tool call／tool result 事件切换 Working／Thinking；客户端依据本地输出优先显示 Speaking，合成重试恢复仍在运行的工具状态。片段与最终确认遵守 [ADR-0019](0019-voice-turn-cancellation-and-playback-ack.md)。
-- 桌面软件渲染验证七态、blink／glance、连续切态及原有设置导航；固件已启用软件渲染矢量路径并独立编译。ESP32 实际屏幕、背光与音频负载仍需板上验证，弹簧保留，未据主机结果宣称性能达标。
+- 桌面软件渲染验证七态、blink／glance、连续切态及原有设置导航；固件独立编译并在 ESP32-S3 测量。旧路径实测约百毫秒级光栅化后，切态改为 380 ms 平滑缓动，保留从当前姿态接续；实际屏幕观感、声音连续性及按键／触控仍需直接观察，串口计时不代替这些验收。
 - 触控交互优化为轻扫翻页，提升 360×360 圆屏在 MCU 上的流畅度。
 - 固件与客户端界面统一接入新的精简设置项与熄屏超时控制。

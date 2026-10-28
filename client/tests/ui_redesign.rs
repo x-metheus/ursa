@@ -265,10 +265,6 @@ fn face_states_and_decorative_motion_render_deterministically() {
     ] {
         ui.set_talk_state(state.into());
         let mut driver = face_ui::FaceDriver::new(state);
-        driver.render(&ui, 3.3);
-        let open = snapshot(&ui);
-        driver.render(&ui, 3.6);
-        let blink = snapshot(&ui);
         let white_pixels = |frame: &Frame| {
             (130..225)
                 .flat_map(|y| (100..260).map(move |x| (x, y)))
@@ -278,10 +274,15 @@ fn face_states_and_decorative_motion_render_deterministically() {
                 })
                 .count()
         };
-        assert!(
-            white_pixels(&blink) < white_pixels(&open) / 2,
-            "等待期间应眨眼"
-        );
+        let mut minimum = usize::MAX;
+        let mut maximum = 0;
+        for tick in 0..=180 {
+            driver.render(&ui, tick as f64 / 30.0);
+            let count = white_pixels(&snapshot(&ui));
+            minimum = minimum.min(count);
+            maximum = maximum.max(count);
+        }
+        assert!(minimum < maximum / 2, "等待期间应眨眼");
         assert_eq!(
             ui.get_talk_state(),
             UiBusinessState::from(state),
@@ -290,23 +291,167 @@ fn face_states_and_decorative_motion_render_deterministically() {
     }
     ui.set_talk_state(UiBusinessState::Listening);
     let mut driver = face_ui::FaceDriver::new(BusinessState::Listening);
-    driver.render(&ui, 6.0);
+    driver.render(&ui, 0.0);
     let looking = snapshot(&ui);
-    driver.render(&ui, 6.5);
-    assert_ne!(
-        looking.pixels.as_bytes(),
-        snapshot(&ui).pixels.as_bytes(),
-        "聆听时偶尔移开视线"
+    assert!(
+        (1..=30).any(|tick| {
+            driver.render(&ui, tick as f64 / 5.0);
+            looking.pixels.as_bytes() != snapshot(&ui).pixels.as_bytes()
+        }),
+        "聆听时应有装饰动作"
     );
     assert_eq!(ui.get_talk_state(), UiBusinessState::Listening);
 }
 
 #[test]
-fn error_eyes_slant_in_opposite_directions() {
+fn contour_morph_changes_the_outline_without_moving_the_eyes() {
     let ui = app();
-    ui.set_talk_state(UiBusinessState::Error);
-    let mut driver = face_ui::FaceDriver::new(protocol::BusinessState::Error);
-    driver.render(&ui, 0.25);
+    let neutral = ui.get_face_body();
+    let original = snapshot(&ui);
+    let body_pixels = |frame: &Frame| {
+        (70..280)
+            .flat_map(|y| (50..310).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b, _] = frame.pixel(x, y);
+                r < 25 && g < 25 && b < 25
+            })
+            .count()
+    };
+    for morph in [-1.0, 1.0] {
+        let mut pose = neutral.clone();
+        pose.morph = morph;
+        ui.set_face_body(pose);
+        let changed = snapshot(&ui);
+        assert_ne!(original.pixels.as_bytes(), changed.pixels.as_bytes());
+        assert!(
+            body_pixels(&changed).abs_diff(body_pixels(&original)) > 200,
+            "轮廓形变应改变身体轮廓，而非只改变眼睛"
+        );
+        for y in 150..210 {
+            for x in 110..250 {
+                assert_eq!(
+                    original.pixel(x, y),
+                    changed.pixel(x, y),
+                    "形变不改变眼睛与身体内部"
+                );
+            }
+        }
+    }
+    ui.set_face_body(neutral);
+    assert_eq!(original.pixels.as_bytes(), snapshot(&ui).pixels.as_bytes());
+}
+
+#[test]
+fn moving_eyes_preserves_the_solid_bear_contour() {
+    let ui = app();
+    let neutral = ui.get_face_frame();
+    for morph in [-1.0, 0.0, 1.0] {
+        let mut pose = neutral.clone();
+        let mut body = ui.get_face_body();
+        body.morph = morph;
+        ui.set_face_body(body);
+        ui.set_face_frame(pose.clone());
+        let before = snapshot(&ui);
+        pose.left_eye.x += 9.0;
+        pose.right_eye.x += 9.0;
+        ui.set_face_frame(pose);
+        let after = snapshot(&ui);
+        for y in 70..280 {
+            for x in 50..310 {
+                if !(115..255).contains(&x) || !(150..210).contains(&y) {
+                    assert_eq!(before.pixel(x, y), after.pixel(x, y), "眼动不改变熊的轮廓");
+                }
+            }
+        }
+        for y in 148..230 {
+            for x in 100..260 {
+                if (115..265).contains(&x) && (150..210).contains(&y) {
+                    continue;
+                }
+                let [r, g, b, _] = after.pixel(x, y);
+                assert!(r < 25 && g < 25 && b < 25, "身体内部不应出现拼接亮缝");
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_eyes_stay_inside_the_morphed_bear() {
+    use protocol::BusinessState;
+    let ui = app();
+    for state in [
+        BusinessState::Offline,
+        BusinessState::Connecting,
+        BusinessState::Listening,
+        BusinessState::Thinking,
+        BusinessState::Working,
+        BusinessState::Speaking,
+        BusinessState::Error,
+    ] {
+        ui.set_talk_state(state.into());
+        let mut driver = face_ui::FaceDriver::new(state);
+        for seconds in [0.0, 0.25, 0.7, 1.8, 3.6, 5.0] {
+            driver.render(&ui, seconds);
+            let pose = ui.get_face_frame();
+            let eyes = snapshot(&ui);
+            let mut silhouette = pose.clone();
+            silhouette.left_eye.width = 0.0;
+            silhouette.left_eye.height = 0.0;
+            silhouette.right_eye.width = 0.0;
+            silhouette.right_eye.height = 0.0;
+            ui.set_face_frame(silhouette);
+            let body = snapshot(&ui);
+            for y in 60..285 {
+                for x in 45..315 {
+                    let [r, g, b, _] = eyes.pixel(x, y);
+                    let [br, bg, bb, _] = body.pixel(x, y);
+                    if r > 240 && g > 240 && b > 240 && eyes.pixel(x, y) != body.pixel(x, y) {
+                        assert!(
+                            br < 25 && bg < 25 && bb < 25,
+                            "投影白眼应落在熊的黑色轮廓内"
+                        );
+                    }
+                }
+            }
+            ui.set_face_frame(pose);
+        }
+    }
+}
+
+#[test]
+fn body_axis_scaling_keeps_projected_eyes_in_the_same_coordinates() {
+    let ui = app();
+    let mut pose = ui.get_face_frame();
+    let mut body = ui.get_face_body();
+    body.scale_x = 0.8;
+    body.scale_y = 1.1;
+    ui.set_face_body(body);
+    pose.left_eye.width = 16.0;
+    pose.left_eye.height = 30.0;
+    pose.right_eye = pose.left_eye.clone();
+    pose.right_eye.x = 40.0;
+    ui.set_face_frame(pose);
+    let frame = snapshot(&ui);
+    let left = bounds(&frame, (130, 165), (150, 210), [8, 9, 11, 255], 100).expect("左眼");
+    let right = bounds(&frame, (195, 230), (150, 210), [8, 9, 11, 255], 100).expect("右眼");
+    assert!(((left.0 + left.2) as f32 / 2.0 - 148.0).abs() <= 1.0);
+    assert!(((right.0 + right.2) as f32 / 2.0 - 212.0).abs() <= 1.0);
+    assert!(((left.1 + left.3) as f32 / 2.0 - 180.8).abs() <= 1.0);
+    assert!((11..=14).contains(&(left.2 - left.0 + 1)));
+    assert!((31..=34).contains(&(left.3 - left.1 + 1)));
+}
+
+#[test]
+fn rotated_capsules_render_with_opposing_slopes() {
+    let ui = app();
+    let mut pose = ui.get_face_frame();
+    pose.left_eye.width = 34.0;
+    pose.left_eye.height = 8.0;
+    pose.left_eye.rotation = -25.0;
+    pose.right_eye.width = 34.0;
+    pose.right_eye.height = 8.0;
+    pose.right_eye.rotation = 25.0;
+    ui.set_face_frame(pose);
     let frame = snapshot(&ui);
     let white_center_y = |from, to| {
         let mut count = 0;
@@ -320,20 +465,16 @@ fn error_eyes_slant_in_opposite_directions() {
                 }
             }
         }
-        assert!(count > 0, "异常表情应画出白眼");
+        assert!(count > 0, "胶囊应画出白眼");
         total as f32 / count as f32
     };
-    assert!(
-        (white_center_y(143, 152) - white_center_y(128, 137)).abs() > 3.0,
-        "异常左眼应明显倾斜，而非睡着的水平眯眼"
-    );
-    assert!(
-        (white_center_y(223, 232) - white_center_y(208, 217)).abs() > 3.0,
-        "异常右眼应明显倾斜"
-    );
     let left_slope = white_center_y(143, 152) - white_center_y(128, 137);
     let right_slope = white_center_y(223, 232) - white_center_y(208, 217);
-    assert!(left_slope * right_slope < 0.0, "异常双眼应朝相反方向倾斜");
+    assert!(left_slope.abs() > 3.0 && right_slope.abs() > 3.0);
+    assert!(
+        left_slope * right_slope < 0.0,
+        "双眼应按投影角度朝相反方向倾斜"
+    );
 }
 
 #[test]
@@ -467,4 +608,91 @@ fn touch_wakes_the_screen_and_sleep_blanks_the_panel() {
 
     tap(&ui, (60.0, 60.0));
     assert_eq!(wakes.get(), 2, "熄屏后触摸仍应唤醒");
+}
+
+#[test]
+fn reused_framebuffer_matches_full_render_through_motion_and_navigation() {
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use std::cell::RefCell;
+
+    struct Backend {
+        windows: Rc<RefCell<Vec<Rc<MinimalSoftwareWindow>>>>,
+        clock: Rc<Cell<Duration>>,
+    }
+    impl slint::platform::Platform for Backend {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            let mode = if self.windows.borrow().is_empty() {
+                RepaintBufferType::ReusedBuffer
+            } else {
+                RepaintBufferType::NewBuffer
+            };
+            let window = MinimalSoftwareWindow::new(mode);
+            window.set_size(slint::PhysicalSize::new(360, 360));
+            self.windows.borrow_mut().push(window.clone());
+            Ok(window)
+        }
+
+        fn duration_since_start(&self) -> Duration {
+            self.clock.get()
+        }
+    }
+
+    let windows = Rc::new(RefCell::new(Vec::new()));
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(Backend {
+        windows: windows.clone(),
+        clock: clock.clone(),
+    }))
+    .unwrap();
+    let partial = AppWindow::new().unwrap();
+    let full = AppWindow::new().unwrap();
+    partial.show().unwrap();
+    full.show().unwrap();
+    let mut partial_driver = face_ui::FaceDriver::new(protocol::BusinessState::Offline);
+    let mut full_driver = face_ui::FaceDriver::new(protocol::BusinessState::Offline);
+    let mut retained = vec![slint::Rgb8Pixel::default(); 360 * 360];
+    let mut reference = retained.clone();
+    for (index, state) in [
+        UiBusinessState::Listening,
+        UiBusinessState::Working,
+        UiBusinessState::Speaking,
+        UiBusinessState::Error,
+        UiBusinessState::Thinking,
+        UiBusinessState::Offline,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        partial.set_talk_state(state);
+        full.set_talk_state(state);
+        for tick in 0..30 {
+            let time = index as f64 * 2.0 + tick as f64 / 30.0;
+            partial_driver.render(&partial, time);
+            full_driver.render(&full, time);
+            windows.borrow()[0].draw_if_needed(|renderer| {
+                renderer.render(&mut retained, 360);
+            });
+            windows.borrow()[1].draw_if_needed(|renderer| {
+                renderer.render(&mut reference, 360);
+            });
+            assert_eq!(retained, reference, "{state:?} tick {tick}: stale pixels");
+        }
+    }
+    for page in [1, 0] {
+        partial.set_page(page);
+        full.set_page(page);
+        for tick in 0..10 {
+            clock.set(clock.get() + Duration::from_millis(33));
+            slint::platform::update_timers_and_animations();
+            windows.borrow()[0].draw_if_needed(|renderer| {
+                renderer.render(&mut retained, 360);
+            });
+            windows.borrow()[1].draw_if_needed(|renderer| {
+                renderer.render(&mut reference, 360);
+            });
+            assert_eq!(retained, reference, "page {page} tick {tick}: stale pixels");
+        }
+    }
 }

@@ -41,6 +41,7 @@ static void vTaskDelay(TickType_t ticks)
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_io.h"
 #include "esp_lcd_touch.h"
 #include "esp_attr.h"
 #include "esp_rom_sys.h"
@@ -58,6 +59,7 @@ static void vTaskDelay(TickType_t ticks)
 static const char *TAG = "ursa";
 static esp_codec_dev_handle_t ursa_speaker;
 static esp_codec_dev_handle_t ursa_mic;
+static esp_lcd_panel_io_handle_t ursa_display_io;
 
 /* CST816S 自己开一个 I2C 设备句柄，读的时候用有限超时。
    面板驱动的 esp_lcd_panel_io 固定传 -1（等到底），总线一忙主线程就卡住，
@@ -127,9 +129,19 @@ esp_lcd_panel_handle_t ursa_display_new(void)
     if (bsp_display_new(&cfg, &panel, &io) != ESP_OK) {
         return NULL;
     }
+    ursa_display_io = io;
     bsp_display_brightness_init();
     bsp_display_brightness_set(80);
     return panel;
+}
+
+esp_err_t ursa_display_wait_idle(void)
+{
+    if (ursa_display_io == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* SPI tx_param drains every queued color chunk before this no-command call returns. */
+    return esp_lcd_panel_io_tx_param(ursa_display_io, -1, NULL, 0);
 }
 
 esp_lcd_touch_handle_t ursa_touch_new(void)

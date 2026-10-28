@@ -1,4 +1,5 @@
 import { Palette } from "std-widgets.slint";
+import { FaceSkin } from "@face-skin";
 import "./fonts/NotoSansSC-subset.otf";
 
 export struct SettingItem {
@@ -8,24 +9,30 @@ export struct SettingItem {
 
 export enum UiBusinessState { offline, connecting, listening, thinking, working, speaking, error }
 
-export struct FaceBody { x: float, y: float, scale: float }
+export struct FaceBody { x: float, y: float, scale-x: float, scale-y: float, morph: float }
 export struct FaceEye { x: float, y: float, width: float, height: float, rotation: float }
-export struct FaceFrame { body: FaceBody, left-eye: FaceEye, right-eye: FaceEye }
+export struct FaceFrame { left-eye: FaceEye, right-eye: FaceEye }
 
 component WhiteEye inherits Path {
     in property <FaceEye> pose;
-    in property <float> skin-scale: 1;
+    in property <float> scale-x: 1;
+    in property <float> scale-y: 1;
     private property <float> radius: min(root.pose.width, root.pose.height) / 2;
     private property <float> run: abs(root.pose.width - root.pose.height) / 2;
     private property <angle> direction: root.pose.rotation * 1deg + (root.pose.height > root.pose.width ? 90deg : 0deg);
     private property <float> dx: cos(root.direction);
     private property <float> dy: sin(root.direction);
-    x: (80 + root.pose.x) * root.skin-scale * 1px;
-    y: (60 + root.pose.y) * root.skin-scale * 1px;
-    width: 80px * root.skin-scale;
-    height: 80px * root.skin-scale;
-    viewbox-width: 80;
-    viewbox-height: 80;
+    private property <float> half-width: abs(root.run * root.dx) + root.radius + 1;
+    private property <float> half-height: abs(root.run * root.dy) + root.radius + 1;
+    x: (120 + root.pose.x - root.half-width) * root.scale-x * 1px;
+    y: (100 + root.pose.y - root.half-height) * root.scale-y * 1px;
+    width: 2 * root.half-width * root.scale-x * 1px;
+    height: 2 * root.half-height * root.scale-y * 1px;
+    viewbox-x: 40 - root.half-width;
+    viewbox-y: 40 - root.half-height;
+    viewbox-width: 2 * root.half-width;
+    viewbox-height: 2 * root.half-height;
+    fit: fill;
     fill: #ffffff;
     // Bake rotation into the vector contour: the software renderer ignores transforms.
     MoveTo {
@@ -57,37 +64,38 @@ component WhiteEye inherits Path {
     Close {}
 }
 
-// Default skin: one continuous, original contour includes both ears.
+// The build embeds contour rasters; animation never tessellates the body on the device.
 component UrsaFace inherits Rectangle {
+    in property <FaceBody> body;
     in property <FaceFrame> frame;
     width: 240px;
     height: 184px;
-    x: 60px + root.frame.body.x * 1px;
-    y: 80px + root.frame.body.y * 1px;
+    x: 60px + root.body.x * 1px;
+    y: 80px + root.body.y * 1px;
     Rectangle {
         x: (240px - self.width) / 2;
         y: (184px - self.height) / 2;
-        width: 240px * root.frame.body.scale;
-        height: 184px * root.frame.body.scale;
-        Path {
+        width: 240px * root.body.scale-x;
+        height: 184px * root.body.scale-y;
+        Image {
             x: 0px;
-            y: 0px;
+            y: -8px * root.body.scale-y;
             width: parent.width;
-            height: parent.height;
-            viewbox-width: 240;
-            viewbox-height: 184;
-            fill: #08090b;
-            commands: "M 120 27 C 104 27 90 30 78 36 C 75 13 62 0 44 0 C 21 0 12 18 18 42 C 21 52 27 61 32 67 C 13 84 4 106 4 130 C 4 164 46 184 120 184 C 194 184 236 164 236 130 C 236 106 227 84 208 67 C 213 61 219 52 222 42 C 228 18 219 0 196 0 C 178 0 165 13 162 36 C 150 30 136 27 120 27 Z";
+            height: 200px * root.body.scale-y;
+            image-fit: fill;
+            source: FaceSkin.body(root.body.morph);
+            colorize: #08090b;
         }
-        WhiteEye { pose: root.frame.left-eye; skin-scale: root.frame.body.scale; }
-        WhiteEye { pose: root.frame.right-eye; skin-scale: root.frame.body.scale; }
+        WhiteEye { pose: root.frame.left-eye; scale-x: root.body.scale-x; scale-y: root.body.scale-y; }
+        WhiteEye { pose: root.frame.right-eye; scale-x: root.body.scale-x; scale-y: root.body.scale-y; }
     }
 }
 
 component ChatPage inherits Rectangle {
     in property <FaceFrame> frame;
+    in property <FaceBody> body;
     background: Palette.background;
-    UrsaFace { frame: root.frame; }
+    UrsaFace { body: root.body; frame: root.frame; }
 }
 
 // 设置页顶部的电池状态：轮廓、按比例的电量填充与百分比（充电时显示「充电中」）。
@@ -341,8 +349,8 @@ export component AppWindow inherits Window {
     in-out property <string> wifi-name: "未接上";
     in-out property <string> wifi-signal: "未接上";
     in-out property <UiBusinessState> talk-state: UiBusinessState.offline;
+    in-out property <FaceBody> face-body: { x: 0, y: 0, scale-x: 1, scale-y: 1, morph: 0 };
     in-out property <FaceFrame> face-frame: {
-        body: { x: 0, y: 0, scale: 1 },
         left-eye: { x: -40, y: 0, width: 28, height: 5, rotation: 0 },
         right-eye: { x: 40, y: 0, width: 28, height: 5, rotation: 0 },
     };
@@ -402,6 +410,7 @@ export component AppWindow inherits Window {
                 width: 360px;
                 height: 100%;
                 frame: root.face-frame;
+                body: root.face-body;
             }
 
             settings-page := SettingsPage {

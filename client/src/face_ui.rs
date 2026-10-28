@@ -50,12 +50,17 @@ impl FaceDriver {
             height: eye.height,
             rotation: eye.rotation,
         };
+        let body = FaceBody {
+            x: frame.body.x,
+            y: frame.body.y,
+            scale_x: frame.body.scale_x,
+            scale_y: frame.body.scale_y,
+            morph: frame.body.morph,
+        };
+        if ui.get_face_body() != body {
+            ui.set_face_body(body);
+        }
         ui.set_face_frame(FaceFrame {
-            body: FaceBody {
-                x: frame.body.x,
-                y: frame.body.y,
-                scale: frame.body.scale,
-            },
             left_eye: eye(frame.left_eye),
             right_eye: eye(frame.right_eye),
         });

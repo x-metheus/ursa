@@ -4,8 +4,7 @@ use esp_idf_svc::sys::{esp_lcd_panel_draw_bitmap, esp_lcd_panel_handle_t, ESP_OK
 
 const WIDTH: usize = 360;
 const HEIGHT: usize = 360;
-// 整帧在 PSRAM 里。SPI 不能直接 DMA 这块内存，驱动会再要一块内部 DMA 缓冲；
-// 喇叭和麦占掉那块内存后，整帧拷贝就失败。先留两条内部条带，一条在送、另一条在填。
+// PSRAM 不能直接 DMA。两条内部条带交替填充，复用前显式等 SPI 完成。
 const BAND_ROWS: usize = 15;
 const PIXEL_BYTES: usize =
     core::mem::size_of::<slint::platform::software_renderer::Rgb565BigEndianPixel>();
@@ -14,6 +13,7 @@ const BAND_BYTES: usize = WIDTH * BAND_ROWS * PIXEL_BYTES;
 extern "C" {
     fn ursa_display_new() -> esp_lcd_panel_handle_t;
     fn ursa_touch_new() -> *mut core::ffi::c_void;
+    fn ursa_display_wait_idle() -> esp_idf_svc::sys::esp_err_t;
     fn ursa_touch_read(touch: *mut core::ffi::c_void, x: *mut u16, y: *mut u16) -> bool;
 }
 
@@ -91,8 +91,10 @@ impl slint::platform::Platform for Panel {
         };
         let mut touch_down = false;
         let mut last = slint::LogicalPosition::default();
+        let mut full_refresh = false;
 
         loop {
+            let iteration_started = std::time::Instant::now();
             slint::platform::update_timers_and_animations();
 
             if !self.touch.is_null() {
@@ -126,37 +128,89 @@ impl slint::platform::Platform for Panel {
                 }
             }
 
-            let handle = self.handle;
-            let band = self.band;
+            let mut draw_error = ESP_OK;
+            let mut drain_error = ESP_OK;
             self.window.draw_if_needed(|renderer| {
-                renderer.render(&mut buffer, WIDTH);
-                let pixels = buffer.as_ptr();
-                for (index, y) in (0..HEIGHT).step_by(BAND_ROWS).enumerate() {
-                    let rows = BAND_ROWS.min(HEIGHT - y);
-                    let slot = index % 2;
-                    let drawn = unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            pixels.add(y * WIDTH).cast::<u8>(),
-                            band[slot],
-                            rows * WIDTH * PIXEL_BYTES,
-                        );
+                let damage = renderer.render(&mut buffer, WIDTH);
+                // iter() 在 Slint 1.18 会分配 Vec；包围框覆盖全部 damage 且无需分配。
+                let origin = damage.bounding_box_origin();
+                let size = damage.bounding_box_size();
+                let (x, y, right, bottom) = if full_refresh {
+                    (0, 0, WIDTH, HEIGHT)
+                } else {
+                    // 偶数列边界让每条 RGB565 DMA 长度保持 4 字节对齐。
+                    (
+                        (origin.x.max(0) as usize).min(WIDTH) & !1,
+                        (origin.y.max(0) as usize).min(HEIGHT),
+                        ((origin.x as i64 + size.width as i64).clamp(0, WIDTH as i64) as usize + 1)
+                            & !1,
+                        (origin.y as i64 + size.height as i64).clamp(0, HEIGHT as i64) as usize,
+                    )
+                };
+                if x >= right || y >= bottom {
+                    return;
+                }
+                let width = right - x;
+                let band_rows = WIDTH * BAND_ROWS / width;
+                let mut pending = false;
+                for (index, top) in (y..bottom).step_by(band_rows).enumerate() {
+                    let rows = band_rows.min(bottom - top);
+                    let band = self.band[index % 2];
+                    unsafe {
+                        for row in 0..rows {
+                            core::ptr::copy_nonoverlapping(
+                                buffer.as_ptr().add((top + row) * WIDTH + x).cast::<u8>(),
+                                band.add(row * width * PIXEL_BYTES),
+                                width * PIXEL_BYTES,
+                            );
+                        }
+                    }
+                    if pending {
+                        drain_error = unsafe { ursa_display_wait_idle() };
+                        if drain_error != ESP_OK {
+                            return;
+                        }
+                    }
+                    draw_error = unsafe {
                         esp_lcd_panel_draw_bitmap(
-                            handle,
-                            0,
-                            y as i32,
-                            WIDTH as i32,
-                            (y + rows) as i32,
-                            band[slot].cast(),
+                            self.handle,
+                            x as i32,
+                            top as i32,
+                            right as i32,
+                            (top + rows) as i32,
+                            band.cast(),
                         )
                     };
-                    if drawn != ESP_OK {
-                        log::error!("刷屏失败 {drawn}");
+                    // 失败也可能已经排入部分 DMA，仍须 drain 后才能重用条带。
+                    pending = true;
+                    if draw_error != ESP_OK {
                         break;
                     }
                 }
+                if pending {
+                    drain_error = unsafe { ursa_display_wait_idle() };
+                }
             });
+            if drain_error != ESP_OK {
+                return Err(slint::PlatformError::Other(
+                    format!("等待刷屏完成失败 {drain_error}").into(),
+                ));
+            }
+            if draw_error != ESP_OK {
+                log::error!("刷屏失败 {draw_error}");
+                // Slint 已消费 damage；失败后从保留的帧缓冲完整补送。
+                full_refresh = true;
+                self.window.request_redraw();
+            } else {
+                full_refresh = false;
+            }
 
-            std::thread::sleep(core::time::Duration::from_millis(16));
+            let poll_deadline =
+                core::time::Duration::from_millis(16).saturating_sub(iteration_started.elapsed());
+            let sleep = slint::platform::duration_until_next_timer_update()
+                .map_or(poll_deadline, |timer| timer.min(poll_deadline));
+            // 过期帧也让出至少一个 RTOS tick，避免饿死音频和 idle task。
+            std::thread::sleep(sleep.max(core::time::Duration::from_millis(1)));
         }
     }
 }
