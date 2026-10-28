@@ -181,6 +181,17 @@ pub fn start() {
     }
 }
 
+#[cfg(feature = "face-debug")]
+pub fn debug_facts() -> (BusinessState, bool, bool, bool) {
+    let state = PRESENTATION.lock().expect("presentation");
+    (
+        state.state,
+        AUDIBLE.load(Ordering::SeqCst),
+        state.capturing,
+        state.active,
+    )
+}
+
 pub fn status() -> BusinessState {
     if !LINK.load(Ordering::SeqCst) {
         return if CONNECTING.load(Ordering::SeqCst) {

@@ -6,6 +6,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+default = []
+face-debug = []
+
 [[bin]]
 name = "ursa-firmware"
 path = "src/main.rs"

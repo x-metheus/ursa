@@ -1,4 +1,6 @@
 mod battery;
+#[cfg(feature = "face-debug")]
+mod face_debug;
 mod loopback;
 mod platform;
 mod provision;
@@ -86,7 +88,13 @@ fn main() {
                 screen::note_activity();
             }
             ui.set_screen_asleep(screen::is_asleep());
-            ui.set_talk_state(talk::status().into());
+            let state = talk::status();
+            ui.set_talk_state(state.into());
+            #[cfg(feature = "face-debug")]
+            face_debug::observe(
+                state,
+                ui.get_page() == 0 && !ui.get_wifi_open() && !ui.get_screen_asleep(),
+            );
         },
     );
 
