@@ -1,4 +1,4 @@
-//! Full acknowledged sources are authoritative; bounded observations are disposable context.
+//! Final inputs and acknowledged replies are authoritative; observations are disposable context.
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
@@ -14,10 +14,28 @@ use tokio::task::JoinHandle;
 use crate::context::{ContextBudget, estimate_tokens};
 use crate::{BoxFuture, FinishedTurn, PromptView, TextTarget};
 
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const MAX_RECALLED: usize = 5;
 const MAX_OBSERVATIONS: usize = 80;
 const QUIESCE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceState {
+    InProgress,
+    Completed,
+    Interrupted,
+    Failed,
+    Disconnected,
+    Restarted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySegment {
+    pub text: String,
+    pub at_ms: u64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +44,9 @@ pub struct MemorySource {
     pub at_ms: u64,
     pub heard: String,
     pub reply: String,
+    pub revision: u64,
+    pub state: SourceState,
+    pub segments: Vec<MemorySegment>,
 }
 impl MemorySource {
     fn turn(&self) -> FinishedTurn {
@@ -108,6 +129,12 @@ impl PartialEq for MemoryTools {
 }
 impl Eq for MemoryTools {}
 impl MemoryTools {
+    pub fn from_handler(
+        handler: impl Fn(Value) -> BoxFuture<Result<Value, String>> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(handler))
+    }
+
     pub async fn call(&self, args: Value) -> Result<Value, String> {
         (self.0)(args).await
     }
@@ -139,14 +166,51 @@ impl MemoryStore {
         let path = dir.join("memory.json");
         let mut doc = match fs::read(&path) {
             Ok(bytes) => {
-                let value: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
-                if value.get("schema_version").and_then(Value::as_u64) != Some(u64::from(SCHEMA)) {
-                    return Err(invalid(
-                        "unsupported memory schema; perform the approved memory reset before starting (preserve 人格 and tasks.json)",
-                    ));
+                let mut value: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+                match value.get("schema_version").and_then(Value::as_u64) {
+                    Some(2) => {
+                        let sources = value["sources"]
+                            .as_array_mut()
+                            .ok_or_else(|| invalid("missing memory sources"))?;
+                        for source in sources {
+                            let source = source
+                                .as_object_mut()
+                                .ok_or_else(|| invalid("invalid memory source"))?;
+                            if source.contains_key("state") || source.contains_key("revision") {
+                                return Err(invalid("schema 2 source contains schema 3 fields"));
+                            }
+                            source.insert("state".into(), json!("completed"));
+                            source.insert("revision".into(), json!(1));
+                            let text = source.get("reply").and_then(Value::as_str).unwrap_or("");
+                            let segments = if text.is_empty() {
+                                json!([])
+                            } else {
+                                json!([{"text":text,"at_ms":source["at_ms"]}])
+                            };
+                            source.insert("segments".into(), segments);
+                        }
+                        value["schema_version"] = json!(SCHEMA);
+                    }
+                    Some(version) if version == u64::from(SCHEMA) => {}
+                    _ => {
+                        return Err(invalid(
+                            "unsupported memory schema; restore a compatible memory.json without deleting existing data",
+                        ));
+                    }
                 }
-                let loaded: Document = serde_json::from_value(value).map_err(invalid)?;
+                let mut loaded: Document = serde_json::from_value(value).map_err(invalid)?;
                 validate_document(&loaded)?;
+                for source in &mut loaded.sources {
+                    if source.state == SourceState::InProgress {
+                        source.state = SourceState::Restarted;
+                        source.revision = source
+                            .revision
+                            .checked_add(1)
+                            .ok_or_else(|| invalid("source revision exhausted"))?;
+                        loaded.observed.remove(&source.id);
+                    }
+                }
+                save(&path, &loaded)?;
                 loaded
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Document::default(),
@@ -189,6 +253,14 @@ impl MemoryStore {
     }
 
     pub(crate) async fn view(self: &Arc<Self>, heard: &str) -> PromptView {
+        self.view_for(heard, None).await
+    }
+
+    pub(crate) async fn view_for(
+        self: &Arc<Self>,
+        heard: &str,
+        current_source_id: Option<&str>,
+    ) -> PromptView {
         let mut error = None;
         let mut doc = self.doc.lock().await;
         {
@@ -197,13 +269,17 @@ impl MemoryStore {
                 error = Some(message.to_string());
             }
         }
-        let recent_sources = select_recent(&doc, self.recent_budget());
+        let recent_sources = select_recent(&doc, self.recent_budget())
+            .into_iter()
+            .filter(|source| Some(source.id.as_str()) != current_source_id)
+            .collect::<Vec<_>>();
         let unobserved_source_ids = recent_sources
             .iter()
             .filter(|s| !doc.observed.contains(&s.id))
             .map(|s| s.id.clone())
             .collect();
-        let excluded: HashSet<_> = recent_sources.iter().map(|s| s.id.as_str()).collect();
+        let mut excluded: HashSet<_> = recent_sources.iter().map(|s| s.id.as_str()).collect();
+        excluded.extend(current_source_id);
         let retrieved = search_sources(&doc, heard, &excluded, MAX_RECALLED)
             .into_iter()
             .map(|s| source_value(s, 0, 1000))
@@ -226,10 +302,10 @@ impl MemoryStore {
         let epoch = doc.generation;
         drop(doc);
         let memory = Arc::clone(self);
-        let tools = MemoryTools(Arc::new(move |args| {
+        let tools = MemoryTools::from_handler(move |args| {
             let memory = Arc::clone(&memory);
             Box::pin(async move { memory.call(args).await })
-        }));
+        });
         self.spawn_maintenance();
         PromptView {
             recent: recent_sources.iter().map(MemorySource::turn).collect(),
@@ -242,6 +318,7 @@ impl MemoryStore {
             error,
             memory_epoch: epoch,
             memory: tools,
+            current_source_id: current_source_id.map(str::to_owned),
             ..Default::default()
         }
     }
@@ -261,9 +338,10 @@ impl MemoryStore {
                 }
                 let pending = {
                     let doc = memory.doc.lock().await;
-                    doc.sources
-                        .iter()
-                        .any(|source| !doc.observed.contains(&source.id))
+                    doc.sources.iter().any(|source| {
+                        (source.state != SourceState::InProgress || !source.reply.is_empty())
+                            && !doc.observed.contains(&source.id)
+                    })
                 };
                 if !pending {
                     break;
@@ -283,7 +361,10 @@ impl MemoryStore {
             let sources: Vec<_> = doc
                 .sources
                 .iter()
-                .filter(|s| !doc.observed.contains(&s.id))
+                .filter(|s| {
+                    (s.state != SourceState::InProgress || !s.reply.is_empty())
+                        && !doc.observed.contains(&s.id)
+                })
                 .take_while(|s| {
                     let fits = used == 0 || used.saturating_add(s.tokens()) <= self.recent_budget();
                     if fits {
@@ -320,7 +401,14 @@ impl MemoryStore {
         let extraction = parse_extraction(&result, self.reflection_budget())?;
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");
-        if doc.generation != epoch {
+        if doc.generation != epoch
+            || sources.iter().any(|snapshot| {
+                doc.sources
+                    .iter()
+                    .find(|source| source.id == snapshot.id)
+                    .is_none_or(|source| source.revision != snapshot.revision)
+            })
+        {
             return Ok(());
         }
         let mut next = doc.clone();
@@ -413,10 +501,123 @@ impl MemoryStore {
         recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())
     }
 
+    pub(crate) async fn record_input(
+        self: &Arc<Self>,
+        heard: &str,
+        gate: &crate::turn::TurnGate,
+        generation: u64,
+    ) -> std::io::Result<Option<String>> {
+        let mut doc = self.doc.lock().await;
+        if generation != gate.generation() {
+            return Ok(None);
+        }
+        let mut next = doc.clone();
+        let id = format!("source-{}", next.next_id);
+        next.next_id = next
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| invalid("memory ID exhausted"))?;
+        next.sources.push(MemorySource {
+            id: id.clone(),
+            at_ms: (self.clock)(),
+            heard: heard.to_owned(),
+            reply: String::new(),
+            revision: 1,
+            state: SourceState::InProgress,
+            segments: Vec::new(),
+        });
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        Ok(Some(id))
+    }
+
+    pub(crate) async fn finish_source(
+        self: &Arc<Self>,
+        id: &str,
+        state: SourceState,
+    ) -> std::io::Result<()> {
+        let mut doc = self.doc.lock().await;
+        let mut next = doc.clone();
+        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
+            return Ok(());
+        };
+        if source.state != SourceState::InProgress {
+            return Ok(());
+        }
+        source.state = state;
+        source.revision = source
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("source revision exhausted"))?;
+        next.observed.remove(id);
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        self.spawn_maintenance();
+        Ok(())
+    }
+
+    pub(crate) async fn append_segment(
+        self: &Arc<Self>,
+        epoch: u64,
+        id: &str,
+        text: &str,
+    ) -> std::io::Result<()> {
+        self.append_source_segment(epoch, id, text, SourceState::InProgress)
+            .await
+    }
+
+    pub(crate) async fn append_failure_notice(
+        self: &Arc<Self>,
+        epoch: u64,
+        id: &str,
+        text: &str,
+    ) -> std::io::Result<()> {
+        self.append_source_segment(epoch, id, text, SourceState::Failed)
+            .await
+    }
+
+    async fn append_source_segment(
+        self: &Arc<Self>,
+        epoch: u64,
+        id: &str,
+        text: &str,
+        state: SourceState,
+    ) -> std::io::Result<()> {
+        let mut doc = self.doc.lock().await;
+        if doc.generation != epoch {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
+            return Ok(());
+        };
+        if source.state != state {
+            return Ok(());
+        }
+        source.segments.push(MemorySegment {
+            text: text.to_owned(),
+            at_ms: (self.clock)(),
+        });
+        source.reply.push_str(text);
+        source.revision = source
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("source revision exhausted"))?;
+        next.observed.remove(id);
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        self.spawn_maintenance();
+        Ok(())
+    }
+
     pub(crate) async fn commit_playback_at(
         self: &Arc<Self>,
         epoch: u64,
-        turn: Option<FinishedTurn>,
+        source_id: Option<String>,
+        _turn: Option<FinishedTurn>,
         mut texts: crate::StagedTexts,
     ) -> std::io::Result<()> {
         let result = {
@@ -442,17 +643,20 @@ impl MemoryStore {
                     }
                 }
             }
-            let previous_id = doc.next_id;
-            let appended = turn.is_some();
-            if let Some(turn) = turn {
-                let id = format!("source-{}", doc.next_id);
-                doc.next_id += 1;
-                doc.sources.push(MemorySource {
-                    id,
-                    at_ms: (self.clock)(),
-                    heard: turn.heard,
-                    reply: turn.reply,
-                });
+            let previous = doc.clone();
+            if let Some(id) = source_id {
+                let Some(source) = doc.sources.iter_mut().find(|source| source.id == id) else {
+                    return Ok(());
+                };
+                if source.state != SourceState::InProgress {
+                    return Ok(());
+                }
+                source.state = SourceState::Completed;
+                source.revision = source
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("source revision exhausted"))?;
+                doc.observed.remove(&id);
             }
             if let Some(profile) = accepted[TextTarget::Profile.index()].take() {
                 doc.profile_commit = Some(TextCommit {
@@ -461,11 +665,7 @@ impl MemoryStore {
                 });
             }
             if let Err(error) = save(&self.path, &doc) {
-                if appended {
-                    doc.sources.pop();
-                }
-                doc.next_id = previous_id;
-                doc.profile_commit = None;
+                *doc = previous;
                 return Err(error);
             }
             if let Err(error) = recover_profile(&self.path, &mut doc) {
@@ -529,7 +729,10 @@ impl MemoryStore {
         loop {
             let pending = {
                 let doc = self.doc.lock().await;
-                doc.sources.iter().any(|s| !doc.observed.contains(&s.id))
+                doc.sources.iter().any(|s| {
+                    (s.state != SourceState::InProgress || !s.reply.is_empty())
+                        && !doc.observed.contains(&s.id)
+                })
             };
             if !pending {
                 break;
@@ -537,7 +740,11 @@ impl MemoryStore {
             self.maintain().await?;
         }
         let doc = self.doc.lock().await;
-        let recent_sources = select_recent(&doc, budget);
+        let current_source_id = args.get("current_source_id").and_then(Value::as_str);
+        let recent_sources = select_recent(&doc, budget)
+            .into_iter()
+            .filter(|source| Some(source.id.as_str()) != current_source_id)
+            .collect::<Vec<_>>();
         let summary = if doc.observations.is_empty() && doc.reflection.is_empty() {
             None
         } else {
@@ -775,7 +982,16 @@ fn source_value(source: &MemorySource, offset: usize, limit: usize) -> Value {
     let reply: String = source.reply.chars().skip(offset).take(limit).collect();
     let heard_chars = source.heard.chars().count();
     let reply_chars = source.reply.chars().count();
-    json!({"id":source.id,"at_ms":source.at_ms,"heard":heard,"reply":reply,"offset":offset,"heard_chars":heard_chars,"reply_chars":reply_chars,"truncated":heard_chars>offset.saturating_add(limit)||reply_chars>offset.saturating_add(limit)})
+    let mut start = 0usize;
+    let segments: Vec<_> = source.segments.iter().enumerate().filter_map(|(index, segment)| {
+        let count = segment.text.chars().count();
+        let end = start.saturating_add(count);
+        let from = offset.saturating_sub(start).min(count);
+        let to = offset.saturating_add(limit).saturating_sub(start).min(count);
+        start = end;
+        (from < to).then(|| json!({"index":index,"at_ms":segment.at_ms,"text":segment.text.chars().skip(from).take(to-from).collect::<String>(),"offset":from,"text_chars":count}))
+    }).collect();
+    json!({"id":source.id,"at_ms":source.at_ms,"heard":heard,"reply":reply,"segments":segments,"state":source.state,"revision":source.revision,"offset":offset,"heard_chars":heard_chars,"reply_chars":reply_chars,"truncated":heard_chars>offset.saturating_add(limit)||reply_chars>offset.saturating_add(limit)})
 }
 fn search_sources<'a>(
     doc: &'a Document,
@@ -843,6 +1059,20 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
     if ids.len() != doc.sources.len()
         || observation_ids.len() != doc.observations.len()
         || doc.next_id == 0
+        || doc.sources.iter().any(|source| source.revision == 0)
+        || doc.sources.iter().any(|source| {
+            source
+                .segments
+                .iter()
+                .map(|segment| segment.text.len())
+                .sum::<usize>()
+                != source.reply.len()
+                || !source
+                    .segments
+                    .iter()
+                    .flat_map(|segment| segment.text.bytes())
+                    .eq(source.reply.bytes())
+        })
         || doc.sources.iter().any(|s| !valid_counter(&s.id, "source-"))
         || doc
             .observations
@@ -858,7 +1088,7 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
         })
     {
         return Err(invalid(
-            "invalid memory source references/counter; restore a valid memory.json or perform the approved reset",
+            "invalid memory source references/counter; restore a valid memory.json without deleting existing data",
         ));
     }
     Ok(())

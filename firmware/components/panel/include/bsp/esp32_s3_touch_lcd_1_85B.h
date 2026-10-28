@@ -163,14 +163,9 @@ extern "C" {
  *
  * For speaker initialization use bsp_audio_codec_speaker_init() which is inside initialize I2S with bsp_audio_init().
  * For microphone initialization use bsp_audio_codec_microphone_init() which is inside initialize I2S with bsp_audio_init().
- * After speaker or microphone initialization, use functions from esp_codec_dev for play/record audio.
- * Example audio play:
- * \code{.c}
- * esp_codec_dev_set_out_vol(spk_codec_dev, DEFAULT_VOLUME);
- * esp_codec_dev_open(spk_codec_dev, &fs);
- * esp_codec_dev_write(spk_codec_dev, wav_bytes, wav_bytes_len);
- * esp_codec_dev_close(spk_codec_dev);
- * \endcode
+ * Generic codec playback is available when bsp_audio_init is called with NULL callbacks.
+ * Ursa playback instead uses ursa_audio_write: its EOF callback exclusively owns TX DMA,
+ * while esp_codec_dev continues to configure the speaker and its volume.
  **************************************************************************************************/
 
 /**
@@ -178,6 +173,7 @@ extern "C" {
  *
  * @note There is no deinit audio function. Users can free audio resources by calling i2s_del_channel()
  * @param[in]  i2s_config I2S configuration. Pass NULL to use default values (Mono, duplex, 16bit, 22050 Hz)
+ * @param[in] tx_callbacks Optional TX ISR callbacks, registered before enabling the channel
  * @return
  *      - ESP_OK                On success
  *      - ESP_ERR_NOT_SUPPORTED The communication mode is not supported on the current chip
@@ -186,7 +182,36 @@ extern "C" {
  *      - ESP_ERR_NO_MEM        No memory for storing the channel information
  *      - ESP_ERR_INVALID_STATE This channel has not initialized or already started
  */
-esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config);
+esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config, const i2s_event_callbacks_t *tx_callbacks);
+
+/** Enqueue mono PCM with the board's existing two-slot 32-bit sample packing.
+ * One playback task writes. A timeout may accept a prefix; only ESP_OK accepts the full call.
+ * A concurrent clear cancels a blocked write. No esp_codec_dev_write may run alongside this API.
+ */
+esp_err_t ursa_audio_write(const int16_t *mono, int samples);
+
+/** Capture alongside a caller's frame; clear invalidates admission before any PCM is accepted. */
+uint64_t ursa_audio_generation(void);
+esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t generation);
+
+/** Absolute accepted PCM frame endpoint, including explicitly written software silence. */
+uint64_t ursa_audio_write_position(void);
+
+/** Greatest endpoint proven past GDMA/I2S FIFOs by a subsequent descriptor EOF.
+ * Never estimated from time or queue emptiness; adds at most one descriptor's latency.
+ * Auto-clear silence can prove a prior endpoint but never creates a new PCM endpoint.
+ * After clear it may cross discarded frame ranges only on later actual PCM completion;
+ * callers must invalidate all pending pre-clear markers, including those already in DMA.
+ */
+uint64_t ursa_audio_output_position(void);
+
+/** Nonzero PCM in the descriptor currently traversing DMA/I2S, at EOF granularity.
+ * Independent of the deliberately delayed acknowledgement cursor; FIFO tail is sub-descriptor.
+ */
+bool ursa_audio_output_active(void);
+
+/** Discard staged PCM immediately; already assigned DMA descriptors may still play. */
+void ursa_audio_clear(void);
 
 /**
  * @brief Get codec I2S interface (initialized in bsp_audio_init)

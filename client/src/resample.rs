@@ -3,53 +3,80 @@
 use std::collections::VecDeque;
 
 pub struct LinearResampler {
-    same_rate: bool,
-    step: f64,
-    pos: f64,
+    from_rate: u64,
+    to_rate: u64,
+    phase: u64,
     incoming: VecDeque<f32>,
+    received: u64,
+    emitted: u64,
+    finalized: u64,
 }
 
 impl LinearResampler {
     pub fn new(from_rate: u32, to_rate: u32) -> Self {
-        let step = if to_rate == 0 {
-            1.0
-        } else {
-            f64::from(from_rate) / f64::from(to_rate)
-        };
         Self {
-            same_rate: from_rate == to_rate,
-            step,
-            pos: 0.0,
+            from_rate: u64::from(from_rate.max(1)),
+            to_rate: u64::from(to_rate.max(1)),
+            phase: 0,
             incoming: VecDeque::new(),
+            received: 0,
+            emitted: 0,
+            finalized: 0,
         }
     }
 
     pub fn push(&mut self, samples: impl IntoIterator<Item = f32>) {
+        let before = self.incoming.len();
         self.incoming.extend(samples);
+        self.received += (self.incoming.len() - before) as u64;
     }
 
     pub fn clear(&mut self) {
         self.incoming.clear();
-        self.pos = 0.0;
+        self.phase = 0;
+        self.received = 0;
+        self.emitted = 0;
+        self.finalized = 0;
+    }
+
+    /// Close the received source interval and return its cumulative output endpoint.
+    /// A closed tail holds its last sample for interpolation instead of waiting
+    /// for the next segment or inserting silence between segments.
+    pub fn mark_end(&mut self) -> u64 {
+        self.finalized = u64::try_from(
+            (u128::from(self.received) * u128::from(self.to_rate))
+                .div_ceil(u128::from(self.from_rate)),
+        )
+        .expect("resampled sample count");
+        self.finalized
+    }
+
+    pub fn emitted(&self) -> u64 {
+        self.emitted
     }
 
     pub fn pop(&mut self) -> Option<f32> {
-        if self.same_rate {
-            return self.incoming.pop_front();
+        if self.from_rate == self.to_rate {
+            let sample = self.incoming.pop_front()?;
+            self.emitted += 1;
+            return Some(sample);
         }
-        if self.incoming.len() < 2 || self.pos + 1.0 >= self.incoming.len() as f64 {
-            return None;
-        }
-        let index = self.pos.floor() as usize;
-        let frac = (self.pos - index as f64) as f32;
-        let sample = self.incoming[index] * (1.0 - frac) + self.incoming[index + 1] * frac;
-        self.pos += self.step;
-        let drop = self.pos.floor() as usize;
+        let index = usize::try_from(self.phase / self.to_rate).ok()?;
+        let first = *self.incoming.get(index)?;
+        let second = match self.incoming.get(index + 1) {
+            Some(sample) => *sample,
+            None if self.emitted < self.finalized => first,
+            None => return None,
+        };
+        let frac = (self.phase % self.to_rate) as f32 / self.to_rate as f32;
+        let sample = first * (1.0 - frac) + second * frac;
+        self.phase += self.from_rate;
+        let drop = (self.phase / self.to_rate).min(self.incoming.len() as u64);
         if drop > 0 {
-            let drop = drop.min(self.incoming.len());
-            self.incoming.drain(..drop);
-            self.pos -= drop as f64;
+            self.incoming.drain(..drop as usize);
         }
+        self.phase -= drop * self.to_rate;
+        self.emitted += 1;
         Some(sample)
     }
 
@@ -59,14 +86,6 @@ impl LinearResampler {
             out.push(sample);
         }
         out
-    }
-
-    /// No sample left that [`pop`](Self::pop) can still emit.
-    pub fn is_drained(&self) -> bool {
-        if self.same_rate {
-            return self.incoming.is_empty();
-        }
-        self.incoming.len() < 2 || self.pos + 1.0 >= self.incoming.len() as f64
     }
 }
 
@@ -89,22 +108,5 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out[0].abs() < 1e-5);
         assert!((out[1] - 0.5).abs() < 1e-5);
-    }
-
-    #[test]
-    fn is_drained_matches_what_pop_can_still_emit() {
-        let mut same = LinearResampler::new(16_000, 16_000);
-        same.push([0.5]);
-        assert!(!same.is_drained());
-        same.pop();
-        assert!(same.is_drained());
-
-        let mut upsampled = LinearResampler::new(48_000, 16_000);
-        upsampled.push([0.1]);
-        assert!(upsampled.is_drained(), "一个样本还不够插值, 不会再出声");
-        upsampled.push([0.2, 0.3, 0.4]);
-        assert!(!upsampled.is_drained());
-        upsampled.drain();
-        assert!(upsampled.is_drained());
     }
 }

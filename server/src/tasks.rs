@@ -565,7 +565,11 @@ pub(crate) async fn run(
                             let view = crate::processors::install_writer(0, view, turns.clone(), memory.clone(), store.clone());
                             let mut chunks = complete(task.prompt, view);
                             let mut output = String::new();
-                            while let Some(chunk) = chunks.next().await { output.push_str(&chunk?); }
+                            while let Some(chunk) = chunks.next().await {
+                                if let crate::CompletionEvent::Text(text) = chunk? {
+                                    output.push_str(&text);
+                                }
+                            }
                             let pending = turns.take(0);
                             if let Some(pending) = pending {
                                 if pending.memory_epoch != memory.epoch() {

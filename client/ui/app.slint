@@ -6,189 +6,88 @@ export struct SettingItem {
     detail: string,
 }
 
-// 一只眼睛：形状与颜色由状态决定，高光反射层叠在上面。
-component Eye inherits Rectangle {
-    in property <length> eye-width: 46px;
-    in property <length> eye-height: 6px;
-    in property <length> eye-radius: 3px;
-    in property <color> eye-color: #94a3b8;
-    in property <bool> glint: true;
-    in property <length> glint-x: 10px;
-    in property <length> glint-y: 8px;
-    in property <length> glint-width: 14px;
-    in property <length> glint-height: 18px;
+export enum UiBusinessState { offline, connecting, listening, thinking, working, speaking, error }
 
-    width: root.eye-width;
-    height: root.eye-height;
-    border-radius: root.eye-radius;
-    background: root.eye-color;
-    clip: true;
+export struct FaceBody { x: float, y: float, scale: float }
+export struct FaceEye { x: float, y: float, width: float, height: float, rotation: float }
+export struct FaceFrame { body: FaceBody, left-eye: FaceEye, right-eye: FaceEye }
 
-    animate width { duration: 200ms; easing: ease-out; }
-    animate height { duration: 200ms; easing: ease-out; }
-    animate border-radius { duration: 200ms; easing: ease-out; }
-    animate background { duration: 200ms; easing: ease-out; }
-
-    if root.glint: Rectangle {
-        x: root.glint-x;
-        y: root.glint-y;
-        width: root.glint-width;
-        height: root.glint-height;
-        border-radius: 6px;
-        background: #ffffff.transparentize(0.15);
-        animate x { duration: 200ms; easing: ease-out; }
-        animate y { duration: 200ms; easing: ease-out; }
+component WhiteEye inherits Path {
+    in property <FaceEye> pose;
+    in property <float> skin-scale: 1;
+    private property <float> radius: min(root.pose.width, root.pose.height) / 2;
+    private property <float> run: abs(root.pose.width - root.pose.height) / 2;
+    private property <angle> direction: root.pose.rotation * 1deg + (root.pose.height > root.pose.width ? 90deg : 0deg);
+    private property <float> dx: cos(root.direction);
+    private property <float> dy: sin(root.direction);
+    x: (80 + root.pose.x) * root.skin-scale * 1px;
+    y: (60 + root.pose.y) * root.skin-scale * 1px;
+    width: 80px * root.skin-scale;
+    height: 80px * root.skin-scale;
+    viewbox-width: 80;
+    viewbox-height: 80;
+    fill: #ffffff;
+    // Bake rotation into the vector contour: the software renderer ignores transforms.
+    MoveTo {
+        x: 40 - root.run * root.dx - root.radius * root.dy;
+        y: 40 - root.run * root.dy + root.radius * root.dx;
     }
+    LineTo {
+        x: 40 + root.run * root.dx - root.radius * root.dy;
+        y: 40 + root.run * root.dy + root.radius * root.dx;
+    }
+    ArcTo {
+        radius-x: root.radius;
+        radius-y: root.radius;
+        sweep: false;
+        x: 40 + root.run * root.dx + root.radius * root.dy;
+        y: 40 + root.run * root.dy - root.radius * root.dx;
+    }
+    LineTo {
+        x: 40 - root.run * root.dx + root.radius * root.dy;
+        y: 40 - root.run * root.dy - root.radius * root.dx;
+    }
+    ArcTo {
+        radius-x: root.radius;
+        radius-y: root.radius;
+        sweep: false;
+        x: 40 - root.run * root.dx - root.radius * root.dy;
+        y: 40 - root.run * root.dy + root.radius * root.dx;
+    }
+    Close {}
 }
 
-// 四态矢量眼睛：未接上、在听、在想、在说。
-// 形态在 200ms 内平滑形变；眨眼、呼吸与说话律动由 Timer 驱动，只重画眼睛那一小块。
-component UrsaEyes inherits Rectangle {
-    in property <string> status: "未接上";
-    width: 160px;
-    height: 90px;
-
-    private property <bool> is-sleep: root.status == "未接上" || root.status == "";
-    private property <bool> is-listening: root.status == "在听";
-    private property <bool> is-thinking: root.status == "在想";
-    private property <bool> is-speaking: root.status == "在说";
-
-    // 每一态的形状、颜色；在听与在说用青蓝，在想用深蓝并向上抬 8px。
-    private property <length> base-w: root.is-sleep ? 46px : (root.is-listening ? 44px : (root.is-thinking ? 38px : 46px));
-    private property <length> base-h: root.is-sleep ? 6px : (root.is-listening ? 64px : (root.is-thinking ? 40px : 54px));
-    private property <length> base-r: root.is-sleep ? 3px : (root.is-listening ? 22px : (root.is-thinking ? 19px : 23px));
-    private property <length> base-y: root.is-thinking ? -8px : 0px;
-    private property <color> base-c: root.is-sleep ? #94a3b8 : (root.is-thinking ? #2563eb : #0284c7);
-
-    animate base-r { duration: 200ms; easing: ease-out; }
-    animate base-c { duration: 200ms; easing: ease-out; }
-    animate base-y { duration: 200ms; easing: ease-out; }
-
-    // 眨眼：睁着眼的时候每隔几秒合一下。
-    private property <bool> blink: false;
-    Timer {
-        interval: 5s;
-        running: !root.is-sleep;
-        triggered() => { root.blink = true; }
-    }
-    Timer {
-        interval: 200ms;
-        running: root.blink;
-        triggered() => { root.blink = false; }
-    }
-
-    // 说话：跟着播放轻轻起伏。
-    private property <bool> pulse: false;
-    Timer {
-        interval: 380ms;
-        running: root.is-speaking;
-        triggered() => { root.pulse = !root.pulse; }
-    }
-
-    // 未接上：睡着时缓慢呼吸。
-    private property <bool> breath: false;
-    Timer {
-        interval: 1600ms;
-        running: root.is-sleep;
-        triggered() => { root.breath = !root.breath; }
-    }
-
-    private property <length> open-w: root.is-speaking && root.pulse ? root.base-w + 2px : root.base-w;
-    private property <length> open-h: root.base-h
-        + (root.is-speaking && root.pulse ? 3px : 0px)
-        + (root.is-sleep && root.breath ? 2px : 0px);
-
-    private property <length> eye-w: root.open-w;
-    private property <length> eye-h: root.blink ? 5px : root.open-h;
-    private property <length> eye-r: root.blink ? 3px : root.base-r;
-    private property <bool> glint-visible: !root.is-sleep && !root.blink;
-    // 在听：高光压在右上；在想：顶上一枚圆点；在说：左上斜光。
-    private property <length> glint-size: root.is-thinking ? 12px : 14px;
-    private property <length> glint-tall: root.is-thinking ? 12px : 18px;
-    private property <length> glint-x: root.is-thinking ? (root.eye-w - root.glint-size) / 2 : (root.is-listening ? root.eye-w - root.glint-size - 8px : 10px);
-    private property <length> glint-y: root.is-thinking ? 6px : 8px;
-
-    private property <length> pair-w: root.eye-w + root.eye-w + 28px;
-
-    // 左眼
-    Eye {
-        x: (root.width - root.pair-w) / 2;
-        y: (root.height - self.height) / 2 + root.base-y;
-        eye-width: root.eye-w;
-        eye-height: root.eye-h;
-        eye-radius: root.eye-r;
-        eye-color: root.base-c;
-        glint: root.glint-visible;
-        glint-x: root.glint-x;
-        glint-y: root.glint-y;
-        glint-width: root.glint-size;
-        glint-height: root.glint-tall;
-    }
-
-    // 右眼
-    Eye {
-        x: (root.width - root.pair-w) / 2 + root.eye-w + 28px;
-        y: (root.height - self.height) / 2 + root.base-y;
-        eye-width: root.eye-w;
-        eye-height: root.eye-h;
-        eye-radius: root.eye-r;
-        eye-color: root.base-c;
-        glint: root.glint-visible;
-        glint-x: root.glint-x;
-        glint-y: root.glint-y;
-        glint-width: root.glint-size;
-        glint-height: root.glint-tall;
-    }
-}
-
-// 主界面：正中一双眼睛，下面一枚状态徽标。没有状态栏，也没有屏幕上的对讲按钮。
-component ChatPage inherits Rectangle {
-    in property <string> status: "未接上";
-    background: Palette.background;
-
-    UrsaEyes {
-        width: 160px;
-        height: 90px;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        status: root.status;
-    }
-
-    HorizontalLayout {
-        y: 258px;
-        width: 100%;
-        height: 30px;
-        alignment: center;
-
-        Rectangle {
-            height: 30px;
-            border-radius: 15px;
-            background: Palette.control-background;
-
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 8px;
-                alignment: center;
-
-                Rectangle {
-                    width: 7px;
-                    height: 7px;
-                    border-radius: 4px;
-                    cross-axis-self-alignment: center;
-                    background: root.status == "未接上" ? #94a3b8 : (root.status == "在听" ? #10b981 : (root.status == "在想" ? #f59e0b : #0284c7));
-                }
-
-                Text {
-                    text: root.status;
-                    font-size: 0.95rem;
-                    font-weight: 600;
-                    color: Palette.foreground;
-                    vertical-alignment: center;
-                }
-            }
+// Default skin: one continuous, original contour includes both ears.
+component UrsaFace inherits Rectangle {
+    in property <FaceFrame> frame;
+    width: 240px;
+    height: 184px;
+    x: 60px + root.frame.body.x * 1px;
+    y: 80px + root.frame.body.y * 1px;
+    Rectangle {
+        x: (240px - self.width) / 2;
+        y: (184px - self.height) / 2;
+        width: 240px * root.frame.body.scale;
+        height: 184px * root.frame.body.scale;
+        Path {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: 240;
+            viewbox-height: 184;
+            fill: #08090b;
+            commands: "M 120 27 C 104 27 90 30 78 36 C 75 13 62 0 44 0 C 21 0 12 18 18 42 C 21 52 27 61 32 67 C 13 84 4 106 4 130 C 4 164 46 184 120 184 C 194 184 236 164 236 130 C 236 106 227 84 208 67 C 213 61 219 52 222 42 C 228 18 219 0 196 0 C 178 0 165 13 162 36 C 150 30 136 27 120 27 Z";
         }
+        WhiteEye { pose: root.frame.left-eye; skin-scale: root.frame.body.scale; }
+        WhiteEye { pose: root.frame.right-eye; skin-scale: root.frame.body.scale; }
     }
+}
+
+component ChatPage inherits Rectangle {
+    in property <FaceFrame> frame;
+    background: Palette.background;
+    UrsaFace { frame: root.frame; }
 }
 
 // 设置页顶部的电池状态：轮廓、按比例的电量填充与百分比（充电时显示「充电中」）。
@@ -441,7 +340,12 @@ export component AppWindow inherits Window {
     in-out property <bool> wifi-open: false;
     in-out property <string> wifi-name: "未接上";
     in-out property <string> wifi-signal: "未接上";
-    in-out property <string> talk-status: "未接上";
+    in-out property <UiBusinessState> talk-state: UiBusinessState.offline;
+    in-out property <FaceFrame> face-frame: {
+        body: { x: 0, y: 0, scale: 1 },
+        left-eye: { x: -40, y: 0, width: 28, height: 5, rotation: 0 },
+        right-eye: { x: 40, y: 0, width: 28, height: 5, rotation: 0 },
+    };
     in-out property <string> wifi-portal: "打开";
     in-out property <image> wifi-qr;
     in-out property <bool> qr-ready: false;
@@ -476,6 +380,7 @@ export component AppWindow inherits Window {
     }
 
     face := Rectangle {
+        visible: !root.screen-asleep;
         width: 360px;
         height: 360px;
         border-radius: 180px;
@@ -496,7 +401,7 @@ export component AppWindow inherits Window {
                 x: 0px;
                 width: 360px;
                 height: 100%;
-                status: root.talk-status;
+                frame: root.face-frame;
             }
 
             settings-page := SettingsPage {

@@ -1,8 +1,7 @@
 //! WebSocket 会话 seam for the async turn lifecycle.
 //!
-//! A provider that never answers must not hold the next turn: 打断 has to drop
-//! the wait. A 应答 is stored only when the client reports it played the audio
-//! up to that 应答's `audio_end`. A provider failure is never stored.
+//! A provider that never answers must not hold the next turn. Final 听写 is
+//! durable immediately; only confirmed playback is saved as assistant speech.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -144,6 +143,11 @@ fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
         .map(|turns| {
             turns
                 .iter()
+                .filter(|source| {
+                    source["reply"]
+                        .as_str()
+                        .is_some_and(|reply| !reply.is_empty())
+                })
                 .map(|turn| {
                     (
                         turn["heard"].as_str().unwrap_or_default().to_string(),
@@ -180,9 +184,9 @@ fn hung_transcription(release: Arc<Notify>) -> SessionDoubles {
             } else {
                 FIRST_REPLY
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok(if text == SECOND_REPLY {
@@ -212,9 +216,9 @@ fn hung_first_chunk(release: Arc<Notify>) -> SessionDoubles {
         }),
         complete: Arc::new(move |transcript, _view| {
             if transcript == SECOND_TRANSCRIPT {
-                return Box::pin(futures::stream::iter(std::iter::once(Ok(
-                    SECOND_REPLY.to_string()
-                )))) as CompletionStream;
+                return Box::pin(futures::stream::iter(std::iter::once(Ok(SECOND_REPLY
+                    .to_string()
+                    .into())))) as CompletionStream;
             }
             let release = Arc::clone(&release);
             let stream = futures::stream::unfold(0u8, move |step| {
@@ -223,7 +227,7 @@ fn hung_first_chunk(release: Arc<Notify>) -> SessionDoubles {
                     match step {
                         0 => {
                             release.notified().await;
-                            Some((Ok(FIRST_REPLY.to_string()), 1u8))
+                            Some((Ok(FIRST_REPLY.to_string().into()), 1u8))
                         }
                         _ => None,
                     }
@@ -260,9 +264,9 @@ fn hung_later_chunk(release: Arc<Notify>) -> SessionDoubles {
         }),
         complete: Arc::new(move |transcript, _view| {
             if transcript == SECOND_TRANSCRIPT {
-                return Box::pin(futures::stream::iter(std::iter::once(Ok(
-                    SECOND_REPLY.to_string()
-                )))) as CompletionStream;
+                return Box::pin(futures::stream::iter(std::iter::once(Ok(SECOND_REPLY
+                    .to_string()
+                    .into())))) as CompletionStream;
             }
             let release = Arc::clone(&release);
             let stream = futures::stream::unfold(0u8, move |step| {
@@ -271,10 +275,10 @@ fn hung_later_chunk(release: Arc<Notify>) -> SessionDoubles {
                     match step {
                         // The aggregator needs a following word to confirm the
                         // sentence boundary, so "Alpha." alone would stay buffered.
-                        0 => Some((Ok("Alpha. Beta".to_string()), 1u8)),
+                        0 => Some((Ok("Alpha. Beta".to_string().into()), 1u8)),
                         1 => {
                             release.notified().await;
-                            Some((Ok("Gamma.".to_string()), 2u8))
+                            Some((Ok("Gamma.".to_string().into()), 2u8))
                         }
                         _ => None,
                     }
@@ -314,9 +318,9 @@ fn hung_synthesis(release: Arc<Notify>) -> SessionDoubles {
             } else {
                 FIRST_REPLY
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: Arc::new(move |text: String, _: String, _: u64| {
             let release = Arc::clone(&release);
@@ -353,9 +357,9 @@ fn failing_synthesis() -> SessionDoubles {
             } else {
                 FAILING_REPLY
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             if text == FAILING_REPLY {
@@ -382,7 +386,7 @@ fn failing_midway() -> SessionDoubles {
         }),
         complete: Arc::new(|_transcript, _view| {
             let stream = futures::stream::iter(vec![
-                Ok(FIRST_REPLY.to_string()),
+                Ok(FIRST_REPLY.to_string().into()),
                 Err("text model refused the completion: 500".to_string()),
             ]);
             Box::pin(stream) as CompletionStream
@@ -537,7 +541,7 @@ async fn hung_synthesis_is_dropped_and_the_next_turn_answers() {
 }
 
 #[tokio::test]
-async fn a_turn_is_not_stored_before_the_client_reports_it_played() {
+async fn a_reply_is_not_stored_before_the_client_reports_it_played() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
     let bound = server::bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
@@ -555,11 +559,11 @@ async fn a_turn_is_not_stored_before_the_client_reports_it_played() {
 
     // The marker is out, but this client has not said it played anything.
     let id = audio_end(&mut socket).await;
-    assert_eq!(id, 1, "ids are positive and start at one per connection");
+    assert!(id > 0, "playback marker ids are positive");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         turns_on_disk(&dir).is_empty(),
-        "记忆 was written before the client reported playback"
+        "assistant speech was written before the client reported playback"
     );
 
     ack(&mut socket, id).await;
@@ -584,7 +588,7 @@ async fn a_turn_is_not_stored_before_the_client_reports_it_played() {
 }
 
 #[tokio::test]
-async fn a_stale_ack_after_clear_is_ignored_and_the_turn_stays_absent() {
+async fn a_stale_ack_after_clear_is_ignored_and_the_reply_stays_absent() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
     let bound = server::bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
@@ -707,7 +711,14 @@ async fn a_failure_midway_through_the_reply_is_never_stored() {
 async fn next_text(socket: &mut Socket) -> Option<String> {
     while let Some(message) = socket.next().await {
         match message.unwrap() {
+            Message::Text(payload)
+                if protocol::parse_segment_end(&payload).is_some()
+                    || protocol::parse_state(&payload)
+                        .is_some_and(|(_, state, _)| state != protocol::BusinessState::Error) => {}
             Message::Text(payload) => return Some(payload.to_string()),
+            Message::Binary(payload) => {
+                panic!("unexpected audio while waiting for clear: {payload:?}")
+            }
             Message::Close(_) => return None,
             _ => {}
         }
@@ -731,12 +742,12 @@ fn trailing_fragment(heard: Arc<std::sync::Mutex<Vec<String>>>) -> SessionDouble
         }),
         complete: Arc::new(|transcript, _view| {
             if transcript == SECOND_TRANSCRIPT {
-                Box::pin(futures::stream::iter(std::iter::once(Ok(
-                    SECOND_REPLY.to_string()
-                )))) as CompletionStream
+                Box::pin(futures::stream::iter(std::iter::once(Ok(SECOND_REPLY
+                    .to_string()
+                    .into())))) as CompletionStream
             } else {
                 Box::pin(
-                    futures::stream::iter(std::iter::once(Ok("old words".to_string())))
+                    futures::stream::iter(std::iter::once(Ok("old words".to_string().into())))
                         .chain(futures::stream::pending()),
                 ) as CompletionStream
             }
@@ -751,8 +762,8 @@ fn trailing_fragment(heard: Arc<std::sync::Mutex<Vec<String>>>) -> SessionDouble
     }
 }
 
-/// The first 应答 speaks one sentence and then holds a 100-sample tail that is
-/// never completed. The next 应答's audio must not be joined to it.
+/// The first 应答 speaks a 100-sample sentence and then never finishes.
+/// Its padded segment must not be joined to the next 应答's audio.
 fn partial_tail() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
@@ -767,12 +778,12 @@ fn partial_tail() -> SessionDoubles {
         }),
         complete: Arc::new(|transcript, _view| {
             if transcript == SECOND_TRANSCRIPT {
-                Box::pin(futures::stream::iter(std::iter::once(Ok(
-                    SECOND_REPLY.to_string()
-                )))) as CompletionStream
+                Box::pin(futures::stream::iter(std::iter::once(Ok(SECOND_REPLY
+                    .to_string()
+                    .into())))) as CompletionStream
             } else {
                 Box::pin(
-                    futures::stream::iter(std::iter::once(Ok("Old. More".to_string())))
+                    futures::stream::iter(std::iter::once(Ok("Old. More".to_string().into())))
                         .chain(futures::stream::pending()),
                 ) as CompletionStream
             }
@@ -837,10 +848,15 @@ async fn a_cancelled_partial_frame_is_not_joined_to_the_next_reply() {
         .unwrap();
     let mut socket = open(bound.local_addr).await;
 
-    // One sentence is spoken: 100 samples, less than a 20 ms frame, so nothing
-    // goes downlink and the samples stay pending in `Downlink`.
+    // Each complete sentence is independently framed, including its short tail.
     say(&mut socket, SPEECH).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = timeout(Duration::from_secs(3), next_binary(&mut socket))
+        .await
+        .expect("timed out waiting for the short first sentence")
+        .expect("session closed before the short first sentence");
+    let mut expected = vec![0; 640];
+    expected[..200].copy_from_slice(&[0x11, 0x01].repeat(100));
+    assert_eq!(first, expected);
 
     socket
         .send(Message::Text(protocol::interrupt_text().into()))
@@ -886,9 +902,9 @@ fn failing_summary_once() -> SessionDoubles {
             } else {
                 "Not folded."
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok(if text == "Folded." {

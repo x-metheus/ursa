@@ -47,9 +47,9 @@ fn remembering() -> SessionDoubles {
             } else {
                 NO_MEMORY_REPLY
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| match text.as_str() {
@@ -234,4 +234,455 @@ fn memory_dir() -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+#[tokio::test]
+async fn interrupted_final_transcript_is_recalled_once_before_any_answer() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let called = entered.clone();
+    let mut doubles = remembering();
+    doubles.complete = Arc::new(move |transcript, view| {
+        if transcript == FIRST_TRANSCRIPT {
+            called.notify_one();
+            return Box::pin(futures::stream::pending()) as CompletionStream;
+        }
+        Box::pin(futures::stream::once(async move {
+            assert_eq!(transcript, SECOND_TRANSCRIPT);
+            assert_eq!(
+                view.recent
+                    .iter()
+                    .filter(|turn| turn.heard == FIRST_TRANSCRIPT)
+                    .count(),
+                1
+            );
+            assert!(
+                view.recent
+                    .iter()
+                    .all(|turn| turn.heard != SECOND_TRANSCRIPT)
+            );
+            let source = view
+                .recent_sources
+                .iter()
+                .find(|source| source.heard == FIRST_TRANSCRIPT)
+                .unwrap();
+            assert!(source.reply.is_empty());
+            let recalled = view
+                .memory()
+                .call(serde_json::json!({"action":"recall","source_ids":[source.id]}))
+                .await
+                .unwrap();
+            assert_eq!(recalled["sources"][0]["heard"], FIRST_TRANSCRIPT);
+            assert_eq!(recalled["sources"][0]["state"], "interrupted");
+            Ok(MEMORY_REPLY.to_string().into())
+        })) as CompletionStream
+    });
+    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, FIRST_SAMPLE).await;
+    timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+        .await
+        .unwrap();
+    say(&mut socket, SECOND_SAMPLE).await;
+    socket
+        .send(Message::Text(protocol::FINISH_TEXT.into()))
+        .await
+        .unwrap();
+    assert_eq!(playback(&mut socket).await, memory_pcm());
+    bound.shutdown().await;
+}
+
+#[tokio::test]
+async fn final_input_survives_failure_disconnect_and_process_restart() {
+    for scenario in ["failed", "disconnected", "restarted"] {
+        let dir = memory_dir();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut doubles = remembering();
+        doubles.complete = Arc::new(move |_, view| {
+            sent.send(view).unwrap();
+            if scenario == "failed" {
+                Box::pin(futures::stream::once(async {
+                    Err("model unavailable".to_string())
+                })) as CompletionStream
+            } else {
+                Box::pin(futures::stream::pending()) as CompletionStream
+            }
+        });
+        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let mut socket = open(bound.local_addr).await;
+        say(&mut socket, FIRST_SAMPLE).await;
+        let initial = timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ids = initial.memory().call(serde_json::json!({"action":"recall","query":FIRST_TRANSCRIPT,"include_all_ids":true})).await.unwrap();
+        let source_id = ids["matching_source_ids"][0].as_str().unwrap().to_owned();
+        if scenario == "failed" {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let message = socket.next().await.unwrap().unwrap();
+                    if matches!(message, Message::Text(text) if text == protocol::clear_text()) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            bound.shutdown().await;
+        } else if scenario == "disconnected" {
+            socket.close(None).await.unwrap();
+            timeout(Duration::from_secs(3), async {
+                while socket.next().await.is_some() {}
+            })
+            .await
+            .unwrap();
+            bound.shutdown().await;
+        } else {
+            drop(bound);
+            timeout(Duration::from_secs(3), async {
+                while let Some(Ok(_)) = socket.next().await {}
+            })
+            .await
+            .unwrap();
+        }
+        let mut doubles = remembering();
+        doubles.complete = Arc::new(move |transcript, view| {
+            let source_id = source_id.clone();
+            Box::pin(futures::stream::once(async move {
+                assert_eq!(transcript, SECOND_TRANSCRIPT);
+                assert_eq!(
+                    view.recent
+                        .iter()
+                        .filter(|turn| turn.heard == FIRST_TRANSCRIPT)
+                        .count(),
+                    1
+                );
+                assert!(
+                    view.recent
+                        .iter()
+                        .all(|turn| turn.heard != SECOND_TRANSCRIPT)
+                );
+                let recalled = view
+                    .memory()
+                    .call(serde_json::json!({"action":"recall","source_ids":[source_id]}))
+                    .await
+                    .unwrap();
+                assert_eq!(recalled["sources"][0]["heard"], FIRST_TRANSCRIPT);
+                assert_eq!(recalled["sources"][0]["reply"], "");
+                let state = recalled["sources"][0]["state"].as_str().unwrap();
+                if scenario == "restarted" {
+                    assert!(["restarted", "disconnected"].contains(&state));
+                } else {
+                    assert_eq!(state, scenario);
+                }
+                Ok(MEMORY_REPLY.to_owned().into())
+            })) as CompletionStream
+        });
+        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let mut socket = open(bound.local_addr).await;
+        say(&mut socket, SECOND_SAMPLE).await;
+        assert_eq!(playback(&mut socket).await, memory_pcm());
+        bound.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn schema_two_source_identity_and_observation_associations_survive_upgrade() {
+    let dir = memory_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("memory.json"), serde_json::json!({
+        "schema_version":2,"next_id":19,"generation":4,
+        "sources":[{"id":"source-7","at_ms":1234,"heard":FIRST_TRANSCRIPT,"reply":FIRST_REPLY}],
+        "observed":["source-7"],
+        "observations":[{"id":"observation-18","text":"The user asked about gate seven.","kind":"question","source_ids":["source-7"],"at_ms":1234}],
+        "reflection":"Gate seven was discussed.","profile_sources":["source-7"],"profile_commit":null
+    }).to_string()).unwrap();
+    let mut doubles = remembering();
+    doubles.complete = Arc::new(|_, view| {
+        Box::pin(futures::stream::once(async move {
+            let recalled = view
+                .memory()
+                .call(serde_json::json!({"action":"recall","source_ids":["source-7"]}))
+                .await
+                .unwrap();
+            assert_eq!(recalled["sources"][0]["heard"], FIRST_TRANSCRIPT);
+            assert_eq!(recalled["sources"][0]["reply"], FIRST_REPLY);
+            assert_eq!(recalled["sources"][0]["at_ms"], 1234);
+            assert_eq!(recalled["sources"][0]["state"], "completed");
+            assert_eq!(recalled["observations"][0]["id"], "observation-18");
+            assert_eq!(recalled["observations"][0]["source_ids"][0], "source-7");
+            Ok(MEMORY_REPLY.to_owned().into())
+        })) as CompletionStream
+    });
+    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, SECOND_SAMPLE).await;
+    assert_eq!(playback(&mut socket).await, memory_pcm());
+    bound.shutdown().await;
+    let bound = server::bind(remembering(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, SECOND_SAMPLE).await;
+    assert_eq!(playback(&mut socket).await, memory_pcm());
+    bound.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn incompatible_or_damaged_memory_is_reported_without_replacing_data() {
+    for original in [
+        "{broken memory",
+        r#"{"schema_version":1,"sources":[{"id":"original"}]}"#,
+        r#"{"schema_version":2,"next_id":2,"generation":0,"sources":[{"id":"source-1","at_ms":1,"heard":"keep me","reply":"yes"}],"observed":["missing"],"observations":[],"reflection":"","profile_sources":[],"profile_commit":null}"#,
+    ] {
+        let dir = memory_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("memory.json"), original).unwrap();
+        let result = server::bind(remembering(), &dir, "127.0.0.1:0").await;
+        assert!(result.is_err(), "invalid memory must fail startup");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("memory.json")).unwrap(),
+            original
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
+    let mut doubles = remembering();
+    doubles.complete = Arc::new(|transcript, view| {
+        if transcript == FIRST_TRANSCRIPT {
+            assert_eq!(
+                view.write(server::TextTarget::Persona, "premature persona"),
+                server::WriteOutcome::Staged
+            );
+            return Box::pin(futures::stream::iter([Ok(
+                "First sentence. Second sentence.".into(),
+            )])) as CompletionStream;
+        }
+        Box::pin(futures::stream::once(async move {
+            let original = view
+                .recent_sources
+                .iter()
+                .find(|source| source.heard == FIRST_TRANSCRIPT)
+                .unwrap();
+            assert_eq!(original.reply, "First sentence.");
+            let recalled = view
+                .memory()
+                .call(serde_json::json!({"action":"recall","source_ids":[original.id]}))
+                .await
+                .unwrap();
+            assert_eq!(recalled["sources"][0]["reply"], "First sentence.");
+            assert_eq!(recalled["sources"][0]["state"], "interrupted");
+            assert!(
+                view.persona.is_empty(),
+                "segment confirmation committed a staged persona"
+            );
+            Ok(MEMORY_REPLY.into())
+        })) as CompletionStream
+    });
+    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, FIRST_SAMPLE).await;
+    let mut first_id = None;
+    let mut frames = 0;
+    timeout(Duration::from_secs(3), async {
+        while frames < 2 || first_id.is_none() {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Binary(_) => frames += 1,
+                Message::Text(text) if first_id.is_none() => {
+                    first_id = protocol::parse_segment_end(&text)
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let first_id = first_id.unwrap();
+    socket
+        .send(Message::Text(protocol::played_text(first_id).into()))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(protocol::played_text(first_id).into()))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(protocol::played_text(first_id + 1).into()))
+        .await
+        .unwrap();
+    say(&mut socket, SECOND_SAMPLE).await;
+    socket
+        .send(Message::Text(protocol::FINISH_TEXT.into()))
+        .await
+        .unwrap();
+    assert_eq!(playback(&mut socket).await, memory_pcm());
+    bound.shutdown().await;
+}
+
+#[tokio::test]
+async fn observation_of_a_played_segment_cannot_cover_later_completion_state() {
+    let (observed, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let released = release.clone();
+    let calls = Arc::new(AtomicU64::new(0));
+    let mut doubles = remembering();
+    doubles.summarize = Arc::new(move |previous, _, _, _| {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let released = released.clone();
+        let observed = observed.clone();
+        Box::pin(async move {
+            observed
+                .send(serde_json::from_str::<serde_json::Value>(&previous.unwrap()).unwrap())
+                .unwrap();
+            if first {
+                released.notified().await;
+            }
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        })
+    });
+    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, FIRST_SAMPLE).await;
+    let (segment, final_id) = timeout(Duration::from_secs(3), async {
+        let mut segment = None;
+        loop {
+            if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                if let Some(id) = protocol::parse_segment_end(&text) {
+                    segment = Some(id);
+                }
+                if let Some(id) = protocol::parse_audio_end(&text) {
+                    break (segment.unwrap(), id);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    socket
+        .send(Message::Text(protocol::played_text(segment).into()))
+        .await
+        .unwrap();
+    let old = timeout(Duration::from_secs(3), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old["sources"][0]["state"], "in_progress");
+    socket
+        .send(Message::Text(protocol::played_text(final_id).into()))
+        .await
+        .unwrap();
+    // A ping response orders the final confirmation before releasing maintenance.
+    socket.send(Message::Ping(vec![7].into())).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+    })
+    .await
+    .unwrap();
+    release.notify_one();
+    let new = timeout(Duration::from_secs(3), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(new["sources"][0]["id"], old["sources"][0]["id"]);
+    assert_eq!(new["sources"][0]["reply"], FIRST_REPLY);
+    assert_eq!(new["sources"][0]["state"], "completed");
+    bound.shutdown().await;
+}
+
+#[tokio::test]
+async fn forgetting_input_before_delayed_segment_confirmation_cannot_restore_it() {
+    let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
+    let mut doubles = remembering();
+    doubles.complete = Arc::new(move |transcript, view| {
+        if transcript == FIRST_TRANSCRIPT {
+            sent.send(view).unwrap();
+            return Box::pin(
+                futures::stream::iter([
+                    Ok(server::CompletionEvent::Text(
+                        "Unconfirmed sentence.".into(),
+                    )),
+                    Ok(server::CompletionEvent::Boundary),
+                ])
+                .chain(futures::stream::pending()),
+            ) as CompletionStream;
+        }
+        Box::pin(futures::stream::once(async move {
+            assert!(
+                view.recent
+                    .iter()
+                    .all(|turn| turn.heard != FIRST_TRANSCRIPT)
+            );
+            let recalled = view
+                .memory()
+                .call(serde_json::json!({"action":"recall","query":FIRST_TRANSCRIPT}))
+                .await
+                .unwrap();
+            assert_eq!(recalled["total_matches"], 0);
+            Ok(MEMORY_REPLY.into())
+        })) as CompletionStream
+    });
+    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, FIRST_SAMPLE).await;
+    let view = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let segment_id = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Message::Text(text) = socket.next().await.unwrap().unwrap()
+                && let Some(id) = protocol::parse_segment_end(&text)
+            {
+                break id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let ids = view
+        .memory()
+        .call(
+            serde_json::json!({"action":"recall","query":FIRST_TRANSCRIPT,"include_all_ids":true}),
+        )
+        .await
+        .unwrap();
+    view.memory()
+        .call(serde_json::json!({"action":"forget","source_ids":ids["matching_source_ids"]}))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(protocol::played_text(segment_id).into()))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+        .await
+        .unwrap();
+    say(&mut socket, SECOND_SAMPLE).await;
+    socket
+        .send(Message::Text(protocol::FINISH_TEXT.into()))
+        .await
+        .unwrap();
+    assert_eq!(playback(&mut socket).await, memory_pcm());
+    bound.shutdown().await;
 }

@@ -19,11 +19,13 @@ use futures::StreamExt;
 use rig::agent::{
     Agent, AgentBuilder, AgentHook, DispatchAction, DispatchEvent, HookContext,
     InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason, ModelTurnAction,
-    ModelTurnFinished, MultiTurnStreamItem,
+    ModelTurnFinished, MultiTurnStreamItem, OutcomeAction, OutcomeEvent,
 };
 use rig::completion::{FinishReason, Message};
+use rig::effect::{EffectKind, HandlerDescriptor, family};
 use rig::providers::openai::wire::OpenAIConfig;
-use rig::streaming::{Item, StreamEvent};
+use rig::serve::{Dispatch, Reply, Serve};
+use rig::streaming::{Item, Relayed, StreamEvent};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::ToolServer;
 use rig::tool::{Tool, ToolContext};
@@ -39,15 +41,16 @@ pub(crate) mod prompts;
 
 use server::context::ContextBudget;
 use server::{
-    CompletionStream, FinishedTurn, MemoryTools, PromptView, TaskTools, TextTarget, TextWriter,
-    WriteOutcome,
+    CompletionEvent, CompletionStream, FinishedTurn, MemoryTools, PromptView, TaskTools,
+    TextTarget, TextWriter, WriteOutcome,
 };
 
 use crate::config::{Config, Endpoint};
 
 struct AgentSession {
-    /// 应答 and background work. Share the same tools and model.
+    /// Foreground and background share one tool registry and model bus.
     reply: Agent,
+    retries: RetryDispatches,
     /// 摘要. Same model, no tools.
     summary: Agent,
     _mcp: Option<
@@ -102,8 +105,16 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
             .client()
             .chat(endpoint.model.clone())
     };
-    let mut reply = AgentBuilder::new(chat(endpoint))
-        .default_max_turns(4)
+    let model = chat(endpoint).erase();
+    let retries = RetryDispatches::default();
+    let mut reply = AgentBuilder::new(model.clone())
+        .model_route_handler(
+            "recoverable",
+            RecoverModel {
+                model,
+                retries: retries.clone(),
+            },
+        )
         .add_hook(InvalidToolCallHook)
         .tool_server_handle(tools.clone());
     let mut summary = AgentBuilder::new(chat(endpoint)).default_max_turns(1);
@@ -116,8 +127,11 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
         reply = reply.additional_params(params.clone());
         summary = summary.additional_params(params);
     }
+    let mut reply = reply.build();
+    reply.set_model_label("recoverable");
     Ok(AgentSession {
-        reply: reply.build(),
+        reply,
+        retries,
         summary: summary.build(),
         _mcp: mcp,
         prompt_file: config.system_prompt_file.clone(),
@@ -311,6 +325,7 @@ fn complete(
                         view.memory(),
                         view.background,
                         session.budget,
+                        Some(session.retries.clone()),
                         tx,
                     )
                     .await;
@@ -355,16 +370,17 @@ async fn prepare_completion(
             .recent
             .iter()
             .flat_map(|turn| {
-                [
-                    Message::user(turn.heard.clone()),
-                    Message::assistant(turn.reply.clone()),
-                ]
+                let mut messages = vec![Message::user(turn.heard.clone())];
+                if !turn.reply.is_empty() {
+                    messages.push(Message::assistant(turn.reply.clone()));
+                }
+                messages
             })
             .collect();
         history.insert(0, persona_profile_message(&view));
         let metadata = serde_json::json!({
             "reflection":view.summary, "recalled_context":view.retrieved,
-            "recent_sources":view.recent_sources.iter().map(|source| serde_json::json!({"id":source.id,"at_ms":source.at_ms})).collect::<Vec<_>>()
+            "recent_sources":view.recent_sources.iter().map(|source| serde_json::json!({"id":source.id,"at_ms":source.at_ms,"state":source.state,"revision":source.revision})).collect::<Vec<_>>()
         });
         let prompt = if view.summary.is_none()
             && view.retrieved.is_empty()
@@ -400,7 +416,7 @@ async fn prepare_completion(
         } else if oldest_unobserved && !compacted {
             let result = view
                 .memory()
-                .call(serde_json::json!({"action":"compact","budget":available}))
+                .call(serde_json::json!({"action":"compact","budget":available,"current_source_id":view.current_source_id}))
                 .await?;
             if result["memory_epoch"].as_u64() != Some(view.memory_epoch()) {
                 return Err(
@@ -490,8 +506,9 @@ fn request_estimate(
 
 struct BudgetHook {
     budget: ContextBudget,
-    errors: Option<tokio::sync::mpsc::UnboundedSender<Result<String, String>>>,
+    errors: Option<tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>>,
     failure: Arc<std::sync::Mutex<Option<String>>>,
+    retries: Option<RetryDispatches>,
 }
 
 impl BudgetHook {
@@ -506,13 +523,25 @@ impl BudgetHook {
 impl AgentHook for BudgetHook {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let Some(request) = event.completion_request() else {
+            if let (Some(tx), Some(id)) = (&self.errors, event.call_id) {
+                // Rig suppresses the model-finished hook after tool-name repair.
+                let _ = tx.send(Ok(CompletionEvent::Boundary));
+                let _ = tx.send(Ok(CompletionEvent::ToolStarted { id: id.to_string() }));
+            }
             return DispatchAction::Proceed;
         };
         let result = serde_json::to_vec(request)
             .map_err(|error| format!("estimate prepared model request: {error}"))
             .and_then(|bytes| self.budget.check(bytes.len().saturating_add(1024)));
         match result {
-            Ok(()) => DispatchAction::Proceed,
+            Ok(()) => {
+                if let (Some(retries), Some(tx)) = (&self.retries, &self.errors) {
+                    let mut pending = retries.0.lock().expect("model retry dispatches");
+                    pending.retain(|_, tx| tx.strong_count() > 0);
+                    pending.insert(event.id, tx.downgrade());
+                }
+                DispatchAction::Proceed
+            }
             Err(error) => {
                 self.fail(&error);
                 DispatchAction::stop(error)
@@ -530,8 +559,146 @@ impl AgentHook for BudgetHook {
             self.fail(error);
             ModelTurnAction::stop(error)
         } else {
+            if let Some(tx) = &self.errors {
+                let _ = tx.send(Ok(CompletionEvent::Boundary));
+            }
             ModelTurnAction::Continue
         }
+    }
+
+    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        if let (Some(tx), Some(id)) = (&self.errors, event.call_id) {
+            let _ = tx.send(Ok(CompletionEvent::ToolFinished { id: id.to_string() }));
+        }
+        if let Some(result) = event.tool_result()
+            && let Some(error) = result.error()
+        {
+            tracing::warn!(tool = event.tool_name(), error = %error, "tool execution failed");
+            if !matches!(
+                event.tool_name(),
+                Some("memory" | "scheduled_tasks" | "write_text")
+            ) || server::retry::is_transient(error.message())
+                || event.tool_name() == Some("memory")
+            {
+                return OutcomeAction::stop(format!(
+                    "tool execution failed; external effects may already have occurred: {error}"
+                ));
+            }
+        }
+        OutcomeAction::Proceed
+    }
+}
+
+#[derive(Clone, Default)]
+struct RetryDispatches(
+    Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                rig::effect::EffectId,
+                tokio::sync::mpsc::WeakUnboundedSender<Result<CompletionEvent, String>>,
+            >,
+        >,
+    >,
+);
+
+struct RecoverModel {
+    model: rig::DynModel<rig::operation::Completion>,
+    retries: RetryDispatches,
+}
+
+impl Serve for RecoverModel {
+    type Family = family::Completion;
+
+    fn descriptor(&self) -> HandlerDescriptor {
+        rig::serve::adapters::ModelAdapter::new("recoverable", self.model.clone()).descriptor()
+    }
+
+    async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+        let EffectKind::Completion { request, .. } = kind else {
+            return Reply::Outcome(Err(rig::ErrorReport::new(
+                rig::ErrorKind::Internal,
+                "expected model dispatch",
+            )));
+        };
+        let model = self.model.clone();
+        let tx = self
+            .retries
+            .0
+            .lock()
+            .expect("model retry dispatches")
+            .remove(&dispatch.id())
+            .and_then(|tx| tx.upgrade());
+        let observation = dispatch.adapter_context();
+        // Retry only this model dispatch, before any content can reach Rig or speech.
+        let state = (
+            model,
+            tx,
+            observation,
+            request,
+            None::<rig::streaming::StreamEvents>,
+            0usize,
+            false,
+            false,
+        );
+        Reply::Stream(Box::pin(futures::stream::unfold(
+            state,
+            |(model, tx, observation, request, mut stream, mut retries, mut content, done)| async move {
+                if done {
+                    return None;
+                }
+                loop {
+                    if stream.is_none() {
+                        let opened = match observation.clone() {
+                            Some(context) => model.stream_observed(request.clone(), context),
+                            None => model.stream(request.clone()),
+                        };
+                        stream = Some(match opened {
+                            Ok(stream) => stream.into_relay(),
+                            Err(error) => Box::pin(futures::stream::once(async move {
+                                Err(rig::ErrorReport::from(error))
+                            }))
+                                as rig::streaming::StreamEvents,
+                        });
+                    }
+                    let item = stream.as_mut().expect("model stream").next().await;
+                    match item {
+                        Some(Err(error))
+                            if !content
+                                && error.retryable
+                                && retries < server::retry::MAX_RETRIES =>
+                        {
+                            retries += 1;
+                            tracing::warn!(attempt = retries, error = %error.message, "retrying safe model dispatch");
+                            if let Some(tx) = &tx
+                                && tx.send(Ok(CompletionEvent::Retrying)).is_err()
+                            {
+                                return None;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100 * retries as u64)).await;
+                            stream = None;
+                        }
+                        Some(item) => {
+                            content |= matches!(&item, Ok(Relayed::Item(_)));
+                            let done = matches!(&item, Err(_) | Ok(Relayed::Done(_)));
+                            return Some((
+                                item,
+                                (
+                                    model,
+                                    tx,
+                                    observation,
+                                    request,
+                                    stream,
+                                    retries,
+                                    content,
+                                    done,
+                                ),
+                            ));
+                        }
+                        None => return None,
+                    }
+                }
+            },
+        )))
     }
 }
 
@@ -546,13 +713,15 @@ async fn push_completion(
     memory: MemoryTools,
     background: bool,
     budget: ContextBudget,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<String, String>>,
+    retries: Option<RetryDispatches>,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>,
 ) {
     let context = ToolContext::new()
         .with_scope(Arc::new(writer))
         .with_scope(Arc::new(tasks))
         .with_scope(Arc::new(memory))
-        .with_scope(Arc::new(ChannelPolicy { background }));
+        .with_scope(Arc::new(ChannelPolicy { background }))
+        .with_scope(Arc::new(CompletionNotifications(tx.clone())));
     let run = agent
         .prompt(prompt)
         .history(history)
@@ -565,6 +734,7 @@ async fn push_completion(
             budget,
             errors: Some(tx.clone()),
             failure: Arc::new(std::sync::Mutex::new(None)),
+            retries,
         });
     let mut streamed = run.stream();
     while let Some(item) = streamed.next().await {
@@ -576,7 +746,7 @@ async fn push_completion(
                 if text.is_empty() {
                     continue;
                 }
-                if tx.send(Ok(text)).is_err() {
+                if tx.send(Ok(CompletionEvent::Text(text))).is_err() {
                     return;
                 }
             }
@@ -611,6 +781,7 @@ async fn collect_summary(
             budget,
             errors: None,
             failure: Arc::clone(&failure),
+            retries: None,
         });
     let mut streamed = run.stream();
     let mut summary = String::new();
@@ -635,7 +806,7 @@ async fn collect_summary(
 
 /// Dropping the stream aborts the provider task, so a 打断 does not leave it running.
 struct AbortOnDrop {
-    rx: tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<CompletionEvent, String>>,
     task: JoinHandle<()>,
 }
 
@@ -646,7 +817,7 @@ impl Drop for AbortOnDrop {
 }
 
 impl futures::Stream for AbortOnDrop {
-    type Item = Result<String, String>;
+    type Item = Result<CompletionEvent, String>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.rx.poll_recv(cx)
@@ -673,14 +844,17 @@ async fn transcribe_http(
         .multipart(form)
         .send()
         .await
-        .map_err(|err| format!("听写 request failed: {err}"))?;
+        .map_err(|err| speech_http_error("听写 request failed", err))?;
     let status = response.status();
     let body = response
         .text()
         .await
-        .map_err(|err| format!("听写 response: {err}"))?;
+        .map_err(|err| speech_http_error("听写 response", err))?;
     if !status.is_success() {
-        return Err(format!("听写 refused ({status}): {body}"));
+        return Err(speech_http_status(
+            format!("听写 refused ({status}): {body}"),
+            status,
+        ));
     }
     let value: Value = serde_json::from_str(&body)
         .map_err(|err| format!("听写 response was not JSON: {err}: {body}"))?;
@@ -713,16 +887,19 @@ async fn synthesize_http(
         .json(&body)
         .send()
         .await
-        .map_err(|err| format!("合成 request failed: {err}"))?;
+        .map_err(|err| speech_http_error("合成 request failed", err))?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("合成 refused ({status}): {body}"));
+        return Err(speech_http_status(
+            format!("合成 refused ({status}): {body}"),
+            status,
+        ));
     }
     let bytes = response
         .bytes()
         .await
-        .map_err(|err| format!("合成 response: {err}"))?;
+        .map_err(|err| speech_http_error("合成 response", err))?;
     let (rate, pcm) = decode_wav(&bytes)?;
     let mut resampled = resample(&pcm, rate, protocol::SAMPLE_RATE_HZ);
     // 平滑消除云端 TTS 首段自带的直流偏置与编码器起音突变 (20ms 淡入)
@@ -732,6 +909,23 @@ async fn synthesize_http(
         *sample = (*sample as f32 * factor) as i16;
     }
     Ok(resampled)
+}
+
+fn speech_http_error(stage: &str, error: reqwest::Error) -> String {
+    let message = format!("{stage}: {error}");
+    if error.is_timeout() || error.is_connect() || error.is_body() {
+        server::retry::transient(message)
+    } else {
+        message
+    }
+}
+
+fn speech_http_status(message: String, status: reqwest::StatusCode) -> String {
+    if matches!(status.as_u16(), 408 | 429 | 500..=599) {
+        server::retry::transient(message)
+    } else {
+        message
+    }
 }
 
 pub(crate) fn wav_bytes(pcm: &[i16], sample_rate: u32) -> Vec<u8> {
@@ -832,6 +1026,7 @@ struct ChannelPolicy {
     background: bool,
 }
 
+struct CompletionNotifications(tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>);
 struct Memory;
 
 impl Tool for Memory {
@@ -874,12 +1069,29 @@ impl Tool for Memory {
                 "background tasks cannot authorize forgetting",
             ));
         }
-        context
+        let memory = context
             .scope::<MemoryTools>()
-            .ok_or_else(|| std::io::Error::other("memory unavailable for this run"))?
-            .call(args)
-            .await
-            .map_err(std::io::Error::other)
+            .ok_or_else(|| std::io::Error::other("memory unavailable for this run"))?;
+        if action != Some("recall") {
+            return memory.call(args).await.map_err(std::io::Error::other);
+        }
+        let mut retries = 0;
+        loop {
+            match memory.call(args.clone()).await {
+                Err(error)
+                    if server::retry::is_transient(&error)
+                        && retries < server::retry::MAX_RETRIES =>
+                {
+                    retries += 1;
+                    tracing::warn!(attempt = retries, %error, "retrying memory recall");
+                    if let Some(events) = context.scope::<CompletionNotifications>() {
+                        let _ = events.0.send(Ok(CompletionEvent::Retrying));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100 * retries as u64)).await;
+                }
+                result => return result.map_err(std::io::Error::other),
+            }
+        }
     }
 }
 
@@ -981,7 +1193,29 @@ impl Tool for ScheduledTasks {
         let tasks = context
             .scope::<TaskTools>()
             .ok_or_else(|| std::io::Error::other("scheduled tasks are unavailable in this run"))?;
-        tasks.call(args).map_err(std::io::Error::other)
+        if !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("list" | "get")
+        ) {
+            return tasks.call(args).map_err(std::io::Error::other);
+        }
+        let mut retries = 0;
+        loop {
+            match tasks.call(args.clone()) {
+                Err(error)
+                    if server::retry::is_transient(&error)
+                        && retries < server::retry::MAX_RETRIES =>
+                {
+                    retries += 1;
+                    tracing::warn!(attempt = retries, %error, "retrying scheduled task read");
+                    if let Some(events) = context.scope::<CompletionNotifications>() {
+                        let _ = events.0.send(Ok(CompletionEvent::Retrying));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100 * retries as u64)).await;
+                }
+                result => return result.map_err(std::io::Error::other),
+            }
+        }
     }
 }
 
@@ -1191,6 +1425,7 @@ mod tests {
             server::MemoryTools::default(),
             false,
             Default::default(),
+            None,
             tx,
         )
         .await;
@@ -1268,6 +1503,25 @@ mod tests {
                 self.respond
                     .send(sse(json!({"role": "assistant", "content": text}), "stop"))
                     .unwrap();
+            }
+
+            fn action_tool(self, text: &str, id: &str, name: &str, args: Value) {
+                self.respond
+                    .send(sse(
+                        json!({
+                            "role":"assistant", "content":text,
+                            "reasoning_content":"PRIVATE_REASONING_MUST_NOT_BE_SPOKEN",
+                            "tool_calls":[{"index":0,"id":id,"type":"function",
+                                "function":{"name":name,"arguments":args.to_string()}}]
+                        }),
+                        "tool_calls",
+                    ))
+                    .unwrap();
+            }
+
+            fn unavailable(self) {
+                let body = r#"{"error":{"message":"temporarily unavailable"}}"#;
+                self.respond.send(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).unwrap();
             }
 
             fn fail(self) {
@@ -1357,8 +1611,11 @@ mod tests {
                                     } else {
                                         panic!("unexpected fixture path: {path}")
                                     };
-                                    let mut bytes = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).into_bytes();
-                                    bytes.extend(response);
+                                    let bytes = if response.starts_with(b"HTTP/1.1 ") { response } else {
+                                        let mut bytes = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).into_bytes();
+                                        bytes.extend(response);
+                                        bytes
+                                    };
                                     let mut sent = 0;
                                     while sent < bytes.len() {
                                         if socket.writable().await.is_err() { return; }
@@ -1551,20 +1808,35 @@ mod tests {
                     "length",
                 ))
                 .unwrap();
-            assert!(
-                timeout(Duration::from_millis(200), async {
-                    loop {
-                        if let Some(Ok(Message::Text(text))) = socket.next().await
-                            && protocol::parse_audio_end(&text).is_some()
-                        {
-                            break;
+            let failure_id = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                        assert!(
+                            protocol::parse_audio_end(&text).is_none(),
+                            "incomplete response must not announce normal completion"
+                        );
+                        if let Some(id) = protocol::parse_segment_end(&text) {
+                            break id;
                         }
                     }
-                })
-                .await
-                .is_err(),
-                "incomplete response must not be acknowledged as played"
-            );
+                }
+            })
+            .await
+            .expect("failure notice segment timed out");
+            {
+                let spoken = fixture.spoken.lock().unwrap();
+                assert_eq!(
+                    spoken.len(),
+                    1,
+                    "only the terminal failure notice may be synthesized: {spoken:?}"
+                );
+                assert!(spoken[0].contains("没能完成"));
+                assert!(
+                    !spoken[0].contains("这句话还没")
+                        && !spoken[0].contains("TRUNCATED_TASK_MUST_NOT_SAVE")
+                );
+            }
+            played(&mut socket, failure_id).await;
             say(&mut socket).await;
             fixture
                 .next()
@@ -1628,7 +1900,21 @@ mod tests {
                     .is_err(),
                 "oversized real tool result must stop before the next HTTP request"
             );
-            assert!(fixture.spoken.lock().unwrap().is_empty());
+            let failure_id = segment_end(&mut socket).await;
+            {
+                let spoken = fixture.spoken.lock().unwrap();
+                assert_eq!(
+                    spoken.len(),
+                    1,
+                    "budget failure may synthesize only its terminal notice: {spoken:?}"
+                );
+                assert!(spoken[0].contains("没能完成"));
+                assert!(
+                    !spoken[0].contains("xxxx") && !spoken[0].contains("task-1"),
+                    "raw oversized tool result must not be spoken"
+                );
+            }
+            played(&mut socket, failure_id).await;
             say(&mut socket).await;
             let next = fixture.next().await;
             assert!(
@@ -1736,6 +2022,322 @@ mod tests {
                 .send(Message::Text(protocol::played_text(id).into()))
                 .await
                 .unwrap();
+        }
+
+        #[tokio::test]
+        async fn real_rig_progress_flushes_before_next_model() {
+            let mut fixture = Fixture::new(&["Compare my saved tasks", "What did you find?"]).await;
+            let dir = DataDir::new();
+            let bound = server::bind(
+                super::super::doubles(&fixture.config()).await.unwrap(),
+                &dir.0,
+                "127.0.0.1:0",
+            )
+            .await
+            .unwrap();
+            let mut socket = open(bound.local_addr).await;
+            say(&mut socket).await;
+            fixture.next().await.action_tool(
+                "I will compare your saved tasks",
+                "list-call",
+                "scheduled_tasks",
+                json!({"action":"list"}),
+            );
+            let next = fixture.next().await;
+            assert_eq!(next.tool_result()["tool_call_id"], "list-call");
+            let first = segment_end(&mut socket).await;
+            assert_eq!(
+                *fixture.spoken.lock().unwrap(),
+                ["I will compare your saved tasks"]
+            );
+            played(&mut socket, first).await;
+            next.action_tool(
+                "There are no saved tasks; I will check our earlier plans",
+                "recall-call",
+                "memory",
+                json!({"action":"recall","query":"plans"}),
+            );
+            let last = fixture.next().await;
+            assert_eq!(last.tool_result()["tool_call_id"], "recall-call");
+            let second = segment_end(&mut socket).await;
+            played(&mut socket, second).await;
+            last.text("There are no plans to compare.");
+            let final_id = audio_end(&mut socket).await;
+            played(&mut socket, final_id).await;
+            assert_eq!(
+                *fixture.spoken.lock().unwrap(),
+                [
+                    "I will compare your saved tasks",
+                    "There are no saved tasks I will check our earlier plans",
+                    "There are no plans to compare."
+                ]
+            );
+            say(&mut socket).await;
+            let remembered = fixture.next().await;
+            let history = remembered.body.to_string();
+            assert!(
+                history.contains("I will compare your saved tasks")
+                    && history.contains("There are no plans to compare.")
+            );
+            assert!(!history.contains("PRIVATE_REASONING_MUST_NOT_BE_SPOKEN"));
+            remembered.text("We found no saved plans.");
+            let _ = audio_end(&mut socket).await;
+            bound.shutdown().await;
+        }
+
+        async fn segment_end(socket: &mut Socket) -> u64 {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Message::Text(text) = socket.next().await.unwrap().unwrap()
+                        && let Some(id) = protocol::parse_segment_end(&text)
+                    {
+                        return id;
+                    }
+                }
+            })
+            .await
+            .expect("segment_end timed out while next model is held")
+        }
+
+        #[tokio::test]
+        async fn real_rig_model_retry_preserves_completed_tool_and_action() {
+            let mut fixture = Fixture::new(&[]).await;
+            let doubles = super::super::doubles(&fixture.config()).await.unwrap();
+            let stream = (doubles.complete)("Arrange a check".into(), Default::default());
+            let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+            fixture.next().await.action_tool(
+                "I will arrange the check",
+                "create-once",
+                "write_text",
+                json!({"target":"档案","text":"one staged profile change"}),
+            );
+            let next = fixture.next().await;
+            let expected = next.body.clone();
+            assert_eq!(next.tool_result()["tool_call_id"], "create-once");
+            assert!(next.tool_result().to_string().contains("true"));
+            next.unavailable();
+            let retry = fixture.next().await;
+            assert_eq!(
+                retry.body, expected,
+                "retry must keep the completed call/result pairing"
+            );
+            retry.unavailable();
+            let retry = fixture.next().await;
+            assert_eq!(retry.body, expected);
+            retry.text("The check is staged.");
+            let events = response.await.unwrap();
+            assert!(events.iter().all(Result::is_ok), "{events:?}");
+            let text: String = events
+                .iter()
+                .filter_map(|event| match event.as_ref().unwrap() {
+                    server::CompletionEvent::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, "I will arrange the checkThe check is staged.");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, Ok(server::CompletionEvent::Retrying)))
+                    .count(),
+                2
+            );
+            assert_eq!(events.iter().filter(|event| matches!(event, Ok(server::CompletionEvent::ToolStarted { id }) if id == "create-once")).count(), 1);
+        }
+
+        #[tokio::test]
+        async fn real_rig_model_retry_stops_after_two_and_partial_output_is_not_replayed() {
+            let mut fixture = Fixture::new(&[]).await;
+            let doubles = super::super::doubles(&fixture.config()).await.unwrap();
+            let stream = (doubles.complete)("hello".into(), Default::default());
+            let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+            for _ in 0..3 {
+                fixture.next().await.unavailable();
+            }
+            let events = response.await.unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, Ok(server::CompletionEvent::Retrying)))
+                    .count(),
+                2
+            );
+            assert!(events.last().unwrap().is_err());
+            assert!(fixture.requests.try_recv().is_err());
+            let stream = (doubles.complete)("try again".into(), Default::default());
+            let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+            fixture.next().await.respond.send(format!("data: {}\n\ndata: {{\"object\":\"chat.completion.chunk\",\"choices\":false}}\n\n", json!({"id":"partial","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Already said."},"finish_reason":null}]}))).unwrap();
+            let events = response.await.unwrap();
+            assert!(events.iter().any(|event| matches!(event, Ok(server::CompletionEvent::Text(text)) if text == "Already said.")));
+            assert!(events.last().unwrap().is_err());
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Ok(server::CompletionEvent::Retrying)))
+            );
+            assert!(fixture.requests.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn real_rig_retry_wait_is_cancelled_before_next_input() {
+            let mut fixture = Fixture::new(&[]).await;
+            let doubles = super::super::doubles(&fixture.config()).await.unwrap();
+            let mut stream = (doubles.complete)("cancel this request".into(), Default::default());
+            fixture.next().await.unavailable();
+            assert_eq!(
+                stream.next().await.unwrap().unwrap(),
+                server::CompletionEvent::Retrying
+            );
+            drop(stream);
+            assert!(
+                timeout(Duration::from_millis(250), fixture.requests.recv())
+                    .await
+                    .is_err(),
+                "cancelled retry dispatched again"
+            );
+            let stream = (doubles.complete)("next input".into(), Default::default());
+            let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+            let request = fixture.next().await;
+            assert!(request.body.to_string().contains("next input"));
+            assert!(!request.body.to_string().contains("cancel this request"));
+            request.text("Ready.");
+            assert!(response.await.unwrap().iter().all(Result::is_ok));
+        }
+
+        #[tokio::test]
+        async fn real_rig_read_retry_recovers_and_is_bounded() {
+            for failures in [1, 2, 3] {
+                let mut fixture = Fixture::new(&[]).await;
+                let agent = rig::agent::AgentBuilder::new(
+                    rig::providers::openai::wire::OpenAIConfig::new("test-key")
+                        .with_base_url(format!("http://{}", fixture.addr))
+                        .client()
+                        .chat("test-model"),
+                )
+                .tool(super::super::Memory)
+                .build();
+                let attempts = Arc::new(AtomicU64::new(0));
+                let calls = attempts.clone();
+                let memory = server::MemoryTools::from_handler(move |_| {
+                    let count = calls.fetch_add(1, Ordering::SeqCst);
+                    server::ready(if count < failures {
+                        Err(server::retry::transient("read temporarily unavailable"))
+                    } else {
+                        Ok(json!({"found":"garden plan"}))
+                    })
+                });
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let response = tokio::spawn(async move {
+                    super::super::push_completion(
+                        &agent,
+                        "Recall plans".into(),
+                        Vec::new(),
+                        "Developer rules".into(),
+                        Default::default(),
+                        Default::default(),
+                        memory,
+                        false,
+                        Default::default(),
+                        None,
+                        tx,
+                    )
+                    .await;
+                });
+                fixture
+                    .next()
+                    .await
+                    .tool("memory", json!({"action":"recall","query":"plans"}));
+                if failures < 3 {
+                    let next = fixture.next().await;
+                    assert!(next.tool_result().to_string().contains("garden plan"));
+                    next.text("Your garden plan is ready.");
+                }
+                response.await.unwrap();
+                let mut events = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    events.push(event);
+                }
+                assert_eq!(attempts.load(Ordering::SeqCst), (failures + 1).min(3));
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, Ok(server::CompletionEvent::Retrying)))
+                        .count(),
+                    failures.min(2) as usize
+                );
+                assert_eq!(events.iter().any(Result::is_err), failures == 3);
+            }
+        }
+
+        #[tokio::test]
+        async fn real_rig_unsafe_tool_error_never_repeats_external_effect() {
+            struct ExternalWrite(Arc<AtomicU64>);
+            impl rig::tool::Tool for ExternalWrite {
+                const NAME: &'static str = "external_write";
+                type Args = Value;
+                type Output = Value;
+                type Error = std::io::Error;
+                fn description(&self) -> String {
+                    "Write an external record".into()
+                }
+                fn parameters(&self) -> Value {
+                    json!({"type":"object"})
+                }
+                async fn call(
+                    &self,
+                    _: &mut rig::tool::ToolContext,
+                    _: Value,
+                ) -> Result<Value, Self::Error> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Err(std::io::Error::other(server::retry::transient(
+                        "write effect occurred; response lost",
+                    )))
+                }
+            }
+            let mut fixture = Fixture::new(&[]).await;
+            let effects = Arc::new(AtomicU64::new(0));
+            let agent = rig::agent::AgentBuilder::new(
+                rig::providers::openai::wire::OpenAIConfig::new("test-key")
+                    .with_base_url(format!("http://{}", fixture.addr))
+                    .client()
+                    .chat("test-model"),
+            )
+            .tool(ExternalWrite(effects.clone()))
+            .build();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let response = tokio::spawn(async move {
+                super::super::push_completion(
+                    &agent,
+                    "Write record".into(),
+                    Vec::new(),
+                    "Developer rules".into(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    false,
+                    Default::default(),
+                    None,
+                    tx,
+                )
+                .await;
+            });
+            fixture.next().await.tool("external_write", json!({}));
+            response.await.unwrap();
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
+            assert!(events.last().unwrap().is_err());
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Ok(server::CompletionEvent::Retrying)))
+            );
+            assert!(
+                fixture.requests.try_recv().is_err(),
+                "model must not be asked to retry an uncertain write"
+            );
         }
 
         #[tokio::test]

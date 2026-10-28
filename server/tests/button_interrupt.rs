@@ -2,7 +2,7 @@
 //!
 //! An uplink `{"type":"interrupt"}` text frame from the client must:
 //! 1. Immediately drop in-flight playback, cancel completion, and send `clear` downlink.
-//! 2. Drop the cancelled 应答 from 记忆.
+//! 2. Preserve final input while saving only confirmed assistant speech.
 //! 3. Allow a fresh speech + finish to be answered and remembered.
 
 use std::net::SocketAddr;
@@ -67,9 +67,24 @@ async fn send_text(socket: &mut Socket, text: &'static str) {
     socket.send(Message::Text(text.into())).await.unwrap();
 }
 
+async fn next_message(socket: &mut Socket) -> Option<Message> {
+    while let Some(message) = socket.next().await {
+        let message = message.unwrap();
+        if let Message::Text(text) = &message
+            && (protocol::parse_segment_end(text).is_some()
+                || protocol::parse_state(text)
+                    .is_some_and(|(_, state, _)| state != protocol::BusinessState::Error))
+        {
+            continue;
+        }
+        return Some(message);
+    }
+    None
+}
+
 /// Tell the server this client played everything up to the next `audio_end`.
 ///
-/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+/// Confirmed assistant speech and staged changes wait for playback acknowledgment.
 async fn ack_playback(socket: &mut Socket) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -141,20 +156,20 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 } else {
                     FRESH_REPLY
                 };
-                return Box::pin(futures::stream::iter(std::iter::once(
-                    Ok(reply.to_string()),
-                ))) as CompletionStream;
+                return Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                    .to_string()
+                    .into())))) as CompletionStream;
             }
             let wait = Arc::clone(&release);
             let stream = futures::stream::unfold(0u8, move |step| {
                 let wait = Arc::clone(&wait);
                 async move {
                     match step {
-                        0 => Some((Ok(PLAYING_REPLY.to_string()), 1u8)),
-                        1 => Some((Ok("B".to_string()), 2u8)),
+                        0 => Some((Ok(PLAYING_REPLY.to_string().into()), 1u8)),
+                        1 => Some((Ok("B".to_string().into()), 2u8)),
                         2 => {
                             wait.notified().await;
-                            Some((Ok("eta.".to_string()), 3u8))
+                            Some((Ok("eta.".to_string().into()), 3u8))
                         }
                         _ => None,
                     }
@@ -177,7 +192,7 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
 }
 
 #[tokio::test]
-async fn interrupt_during_playback_sends_clear_and_keeps_cancelled_turn_out_of_memory() {
+async fn interrupt_during_playback_preserves_input_without_unconfirmed_reply() {
     let dir = memory_dir();
     let release = Arc::new(Notify::new());
     let doubles = interruptible(Arc::clone(&release));
@@ -189,30 +204,21 @@ async fn interrupt_during_playback_sends_clear_and_keeps_cancelled_turn_out_of_m
     send_text(&mut socket, protocol::finish_text()).await;
 
     // Wait for the first binary playback frame
-    let first_msg = timeout(Duration::from_secs(3), socket.next())
+    let first_msg = timeout(Duration::from_secs(3), next_message(&mut socket))
         .await
         .expect("timed out waiting for first audio frame")
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(first_msg, Message::Binary(_)),
-        "expected binary audio frame, got {first_msg:?}"
-    );
+        .expect("session closed before first audio frame");
+    assert_eq!(first_msg, Message::Binary(pcm_frame(0x1E61).into()));
 
     // Immediately send interrupt
     send_text(&mut socket, protocol::interrupt_text()).await;
 
     // Must receive a `clear` message
-    let mut received_clear = false;
-    while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(1), socket.next()).await {
-        if let Message::Text(text) = msg {
-            if text.contains("clear") {
-                received_clear = true;
-                break;
-            }
-        }
-    }
-    assert!(received_clear, "expected clear text frame on interrupt");
+    let clear = timeout(Duration::from_secs(1), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for clear on interrupt")
+        .expect("session closed before clear");
+    assert_eq!(clear, Message::Text(protocol::clear_text().into()));
 
     // Release the blocked completion stream so it can exit cleanly
     release.notify_one();
@@ -223,29 +229,32 @@ async fn interrupt_during_playback_sends_clear_and_keeps_cancelled_turn_out_of_m
     send_text(&mut socket, protocol::finish_text()).await;
 
     // Second reply should arrive
-    let mut got_second_audio = false;
-    while let Ok(msg) = timeout(Duration::from_secs(3), socket.next()).await {
-        match msg {
-            Some(Ok(Message::Binary(pcm))) if pcm.len() == FRAME_BYTES => {
-                got_second_audio = true;
-                break;
-            }
-            Some(Ok(_)) => continue,
-            _ => break,
-        }
-    }
-    assert!(
-        got_second_audio,
-        "second reply should arrive after interrupt"
-    );
+    let second_audio = timeout(Duration::from_secs(3), next_message(&mut socket))
+        .await
+        .expect("timed out waiting for second reply after interrupt")
+        .expect("session closed before second reply");
+    assert_eq!(second_audio, Message::Binary(pcm_frame(0x3C3C).into()));
     // Report the second reply played, so 记忆 has a chance to store it.
     ack_playback(&mut socket).await;
 
+    socket.send(Message::Ping(vec![1].into())).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for acknowledged reply to commit");
     let turns = turns_on_disk(&dir);
-    // The first turn MUST NOT be in memory
-    assert!(
-        turns.iter().all(|(h, _)| h != FIRST_TRANSCRIPT),
-        "interrupted turn must not be stored in memory: {turns:?}"
+    assert_eq!(
+        turns,
+        vec![
+            (FIRST_TRANSCRIPT.to_owned(), String::new()),
+            (NEXT_TRANSCRIPT.to_owned(), FRESH_REPLY.to_owned()),
+        ],
+        "final inputs survive and only confirmed assistant speech is saved"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -267,7 +276,7 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
                     match step {
                         0 => {
                             wait.notified().await;
-                            Some((Ok("Slow reply.".to_string()), 1u8))
+                            Some((Ok("Slow reply.".to_string().into()), 1u8))
                         }
                         _ => None,
                     }
@@ -311,14 +320,21 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
         tokio::select! {
             _ = &mut drain_timeout => break,
             msg = socket.next() => {
-                eprintln!("RECEIVED MSG IN DRAIN: {:?}", msg);
-                match msg {
-                    Some(Ok(Message::Text(t))) if t.contains("clear") => {
+                let message = msg.expect("session closed while waiting for clear").unwrap();
+                match message {
+                    Message::Text(t) if t.as_str() == protocol::clear_text() => {
                         received_clear = true;
                     }
-                    Some(Ok(Message::Binary(_))) => {
+                    Message::Binary(_) => {
                         received_audio = true;
                     }
+                    Message::Text(t) => assert!(
+                        protocol::parse_state(&t)
+                            .is_some_and(|(_, state, _)| state != protocol::BusinessState::Error)
+                            || protocol::parse_segment_end(&t).is_some(),
+                        "unexpected control while waiting for clear: {t}"
+                    ),
+                    Message::Close(_) => panic!("session closed while waiting for clear"),
                     _ => {}
                 }
             }
@@ -335,9 +351,10 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
     );
 
     let turns = turns_on_disk(&dir);
-    assert!(
-        turns.is_empty(),
-        "interrupted turn must not be committed to memory"
+    assert_eq!(
+        turns,
+        vec![("slow question".to_owned(), String::new())],
+        "thinking interruption must preserve the final input"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

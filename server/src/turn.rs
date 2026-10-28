@@ -33,22 +33,53 @@ pub(crate) struct TurnGate {
     /// The active turn has its 听写 and is producing a 应答. Speech before that
     /// is the same utterance still being captured, not 打断.
     replying: AtomicBool,
+    working: AtomicBool,
+    presentation: watch::Sender<(u64, protocol::BusinessState, bool)>,
 }
 
 impl TurnGate {
     pub(crate) fn new() -> Self {
         let (generation, _) = watch::channel(0);
         let (cancel_epoch, _) = watch::channel(0);
+        let (presentation, _) = watch::channel((0, protocol::BusinessState::Listening, false));
         Self {
             generation,
             cancel_epoch,
             active: AtomicU64::new(IDLE),
             replying: AtomicBool::new(false),
+            working: AtomicBool::new(false),
+            presentation,
         }
     }
 
     pub(crate) fn generation(&self) -> u64 {
         *self.generation.borrow()
+    }
+
+    pub(crate) fn present(&self, generation: u64, state: protocol::BusinessState, active: bool) {
+        if generation == self.generation() {
+            self.presentation.send_replace((generation, state, active));
+        }
+    }
+
+    pub(crate) fn presentation(&self) -> watch::Receiver<(u64, protocol::BusinessState, bool)> {
+        self.presentation.subscribe()
+    }
+
+    pub(crate) fn set_working(&self, generation: u64, working: bool) {
+        if generation == self.generation() {
+            self.working.store(working, Ordering::SeqCst);
+            self.resume_processing(generation);
+        }
+    }
+
+    pub(crate) fn resume_processing(&self, generation: u64) {
+        let state = if self.working.load(Ordering::SeqCst) {
+            protocol::BusinessState::Working
+        } else {
+            protocol::BusinessState::Thinking
+        };
+        self.present(generation, state, true);
     }
 
     /// 打断. Returns false when no turn was in progress, so the caller does not
@@ -60,6 +91,7 @@ impl TurnGate {
         }
         self.generation.send_modify(|live| *live += 1);
         self.cancel_epoch.send_modify(|epoch| *epoch += 1);
+        self.present(self.generation(), protocol::BusinessState::Listening, false);
         true
     }
 
@@ -78,14 +110,27 @@ impl TurnGate {
         self.active.store(IDLE, Ordering::SeqCst);
         self.generation.send_modify(|live| *live += 1);
         self.cancel_epoch.send_modify(|epoch| *epoch += 1);
+        self.present(self.generation(), protocol::BusinessState::Error, false);
+    }
+
+    pub(crate) fn begin_failure_notice(&self, generation: u64) -> bool {
+        if generation != self.generation() {
+            return false;
+        }
+        self.active.store(generation, Ordering::SeqCst);
+        self.replying.store(true, Ordering::SeqCst);
+        self.present(generation, protocol::BusinessState::Error, true);
+        true
     }
 
     /// Start a new turn and return its number.
     pub(crate) fn begin_turn(&self) -> u64 {
         self.replying.store(false, Ordering::SeqCst);
+        self.working.store(false, Ordering::SeqCst);
         self.generation.send_modify(|live| *live += 1);
         let generation = self.generation();
         self.active.store(generation, Ordering::SeqCst);
+        self.present(generation, protocol::BusinessState::Listening, true);
         generation
     }
 
@@ -93,6 +138,7 @@ impl TurnGate {
     pub(crate) fn begin_reply(&self, generation: u64) {
         if self.active.load(Ordering::SeqCst) == generation {
             self.replying.store(true, Ordering::SeqCst);
+            self.present(generation, protocol::BusinessState::Thinking, true);
         }
     }
 
@@ -105,9 +151,13 @@ impl TurnGate {
     /// That turn is over: played and confirmed, empty, or failed. A newer turn
     /// keeps its own mark.
     pub(crate) fn end_turn(&self, generation: u64) {
-        let _ = self
+        if self
             .active
-            .compare_exchange(generation, IDLE, Ordering::SeqCst, Ordering::SeqCst);
+            .compare_exchange(generation, IDLE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.present(generation, protocol::BusinessState::Listening, false);
+        }
     }
 
     /// For the socket task: wakes on every 打断.

@@ -31,7 +31,7 @@ fn doubles(script: Vec<String>, hold: Option<(Arc<Notify>, Arc<Notify>)>) -> Ses
         complete: Arc::new(|heard, view| {
             Box::pin(futures::stream::once(async move {
                 if heard.starts_with("filler") {
-                    return Ok("Unrelated scenery. ".repeat(400));
+                    return Ok("Unrelated scenery. ".repeat(400).into());
                 }
                 if heard == FACT {
                     return Ok("I will remember.".into());
@@ -251,7 +251,7 @@ async fn corrected_observation_replaces_prior_claim_by_observation_id_after_rest
         adapter.complete = Arc::new(move |heard, view| {
             Box::pin(futures::stream::once(async move {
                 if heard != ASK {
-                    return Ok("Understood.".to_owned());
+                    return Ok("Understood.".to_owned().into());
                 }
                 let recalled = view
                     .memory()
@@ -276,9 +276,9 @@ async fn corrected_observation_replaces_prior_claim_by_observation_id_after_rest
                         && replay_saved
                         && view.profile.contains("Nori")
                     {
-                        "Your cat is Nori.".to_owned()
+                        "Your cat is Nori.".into()
                     } else {
-                        "The correction was not retained.".to_owned()
+                        "The correction was not retained.".into()
                     },
                 )
             }))
@@ -393,7 +393,7 @@ async fn profile_write_after_foreground_compaction_commits_against_refreshed_sna
             let release = release.clone();
             Box::pin(futures::stream::once(async move {
                 if heard == "seed" {
-                    return Ok("Understood.".to_owned());
+                    return Ok("Understood.".to_owned().into());
                 }
                 if heard == "edit" {
                     release.notify_one();
@@ -410,14 +410,14 @@ async fn profile_write_after_foreground_compaction_commits_against_refreshed_sna
                     {
                         return Err("profile edit was not staged".to_owned());
                     }
-                    return Ok("Changed.".to_owned());
+                    return Ok("Changed.".to_owned().into());
                 }
                 Ok(if view.profile == "Likes tea. Prefers mornings." {
                     "Profile retained."
                 } else {
                     "Profile missing."
                 }
-                .to_owned())
+                .into())
             }))
         })
     };
@@ -463,14 +463,14 @@ async fn pending_raw_above_recent_allocation_does_not_block_an_ordinary_next_tur
     adapter.complete = Arc::new(|heard, view| {
         Box::pin(futures::stream::once(async move {
             if heard == "seed" {
-                return Ok("Recorded context. ".repeat(720));
+                return Ok("Recorded context. ".repeat(720).into());
             }
             Ok(if view.recent.iter().any(|turn| turn.heard == "seed") {
                 "Raw context available."
             } else {
                 "Raw context missing."
             }
-            .to_owned())
+            .into())
         }))
     });
     adapter.synthesize = sync3(|text: String, _, _| {

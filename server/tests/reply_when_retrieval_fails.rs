@@ -26,9 +26,9 @@ fn observation_refuses() -> SessionDoubles {
             })())
         }),
         complete: Arc::new(|_transcript, _view| {
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(REPLY.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(REPLY
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {

@@ -15,9 +15,9 @@ fn answering() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|_: Arc<[i16]>| Ok((|| "hello".to_string())())),
         complete: Arc::new(|_: String, _| {
-            Box::pin(futures::stream::iter(std::iter::once(Ok(
-                "Yes.".to_string()
-            )))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok("Yes."
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -47,11 +47,11 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
                 let wait = Arc::clone(&wait);
                 async move {
                     match step {
-                        0 => Some((Ok("Yes.".to_string()), 1u8)),
-                        1 => Some((Ok("N".to_string()), 2u8)),
+                        0 => Some((Ok("Yes.".to_string().into()), 1u8)),
+                        1 => Some((Ok("N".to_string().into()), 2u8)),
                         2 => {
                             wait.notified().await;
-                            Some((Ok("ext.".to_string()), 3u8))
+                            Some((Ok("ext.".to_string().into()), 3u8))
                         }
                         _ => None,
                     }

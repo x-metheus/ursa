@@ -49,6 +49,7 @@ static uint8_t brightness;
 static i2s_chan_handle_t i2s_tx_chan = NULL;
 static i2s_chan_handle_t i2s_rx_chan = NULL;
 static const audio_codec_data_if_t *i2s_data_if = NULL;  /* Codec data interface */
+static i2s_isr_callback_t audio_tx_callback;
 
 #define LCD_OPCODE_READ_CMD         (0x0BULL)
 #define LCD_LEDC_CH            CONFIG_BSP_DISPLAY_BRIGHTNESS_LEDC_CH
@@ -633,17 +634,21 @@ esp_err_t bsp_sdcard_unmount(void)
     return ret;
 }
 
-esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
+esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config, const i2s_event_callbacks_t *tx_callbacks)
 {
     esp_err_t ret = ESP_FAIL;
-    if (i2s_tx_chan && i2s_rx_chan) {
-        /* Audio was initialized before */
-        return ESP_OK;
+    if (i2s_data_if != NULL) {
+        return audio_tx_callback == (tx_callbacks ? tx_callbacks->on_sent : NULL)
+            ? ESP_OK : ESP_ERR_INVALID_STATE;
     }
 
     /* Setup I2S peripheral */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
-    chan_cfg.auto_clear = true; // Auto clear the legacy data in the DMA buffer
+    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_frame_num = 240;
+    /* Callback refill owns TX buffers; never clear freshly supplied PCM afterward. */
+    chan_cfg.auto_clear_after_cb = tx_callbacks == NULL;
+    chan_cfg.auto_clear_before_cb = tx_callbacks != NULL;
     BSP_ERROR_CHECK_RETURN_ERR(i2s_new_channel(&chan_cfg, &i2s_tx_chan, &i2s_rx_chan));
 
     /* Setup I2S channels */
@@ -655,6 +660,9 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
 
     if (i2s_tx_chan != NULL) {
         ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(i2s_tx_chan, p_i2s_cfg), err, TAG, "I2S channel initialization failed");
+        if (tx_callbacks != NULL) {
+            ESP_GOTO_ON_ERROR(i2s_channel_register_event_callback(i2s_tx_chan, tx_callbacks, NULL), err, TAG, "I2S callback registration failed");
+        }
         ESP_GOTO_ON_ERROR(i2s_channel_enable(i2s_tx_chan), err, TAG, "I2S enabling failed");
     }
     if (i2s_rx_chan != NULL) {
@@ -669,15 +677,20 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
     };
     i2s_data_if = audio_codec_new_i2s_data(&i2s_cfg);
     BSP_NULL_CHECK_GOTO(i2s_data_if, err);
+    audio_tx_callback = tx_callbacks ? tx_callbacks->on_sent : NULL;
 
     return ESP_OK;
 
 err:
     if (i2s_tx_chan) {
+        i2s_channel_disable(i2s_tx_chan);
         i2s_del_channel(i2s_tx_chan);
+        i2s_tx_chan = NULL;
     }
     if (i2s_rx_chan) {
+        i2s_channel_disable(i2s_rx_chan);
         i2s_del_channel(i2s_rx_chan);
+        i2s_rx_chan = NULL;
     }
 
     return ret;
@@ -695,7 +708,7 @@ esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void)
         /* Initilize I2C */
         BSP_ERROR_CHECK_RETURN_NULL(bsp_i2c_init());
         /* Configure I2S peripheral and Power Amplifier */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_audio_init(NULL));
+        BSP_ERROR_CHECK_RETURN_NULL(bsp_audio_init(NULL, NULL));
         i2s_data_if = bsp_audio_get_codec_itf();
     }
     assert(i2s_data_if);
@@ -746,7 +759,7 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
         /* Initilize I2C */
         BSP_ERROR_CHECK_RETURN_NULL(bsp_i2c_init());
         /* Configure I2S peripheral and Power Amplifier */
-        BSP_ERROR_CHECK_RETURN_NULL(bsp_audio_init(NULL));
+        BSP_ERROR_CHECK_RETURN_NULL(bsp_audio_init(NULL, NULL));
         i2s_data_if = bsp_audio_get_codec_itf();
     }
     assert(i2s_data_if);

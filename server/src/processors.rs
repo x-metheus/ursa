@@ -17,6 +17,7 @@
 //! VAD edge during capture is still the same utterance.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -33,6 +34,45 @@ use crate::{
     BoxFuture, CompletionStream, FinishedTurn, PendingPlayback, PromptView, TurnSlot,
     protocol_frame,
 };
+
+type Synthesize = Arc<
+    dyn Fn(String, String, u64) -> BoxFuture<std::result::Result<Vec<i16>, String>> + Send + Sync,
+>;
+
+async fn announce_failure(
+    gate: &TurnGate,
+    generation: u64,
+    synthesize: &Synthesize,
+    tx: &mpsc::UnboundedSender<DownlinkMessage>,
+    source_id: Option<String>,
+    memory_epoch: u64,
+    text: &str,
+    heard: &str,
+) {
+    if !gate.begin_failure_notice(generation) {
+        return;
+    }
+    let result = tokio::select! {
+        biased;
+        _ = gate.stale(generation) => return,
+        result = synthesize(text.to_owned(), heard.to_owned(), generation) => result,
+    };
+    match result {
+        Ok(pcm) if !pcm.is_empty() && generation == gate.generation() => {
+            let _ = tx.send(DownlinkMessage::FailureNotice {
+                generation,
+                pcm,
+                text: text.to_owned(),
+                source_id,
+                memory_epoch,
+            });
+        }
+        _ => {
+            gate.end_turn(generation);
+            gate.present(generation, protocol::BusinessState::Error, false);
+        }
+    }
+}
 
 /// One collected utterance, tagged with the turn it was spoken in.
 #[derive(Debug)]
@@ -55,6 +95,11 @@ pub(crate) struct AnswerText {
     pub(crate) text: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct AnswerBoundary {
+    pub(crate) generation: u64,
+}
+
 /// The 应答 text ended. Its audio, if any, is complete after this.
 #[derive(Debug)]
 pub(crate) struct AnswerEnd {
@@ -68,13 +113,15 @@ pub(crate) struct AnswerEnd {
 pub(crate) struct PlaybackAudio {
     pub(crate) generation: u64,
     pub(crate) pcm: Vec<i16>,
+    pub(crate) text: String,
 }
 
-/// A provider refused part of this turn. It has no complete audio, so it must
-/// not be acknowledged as played or written to 记忆.
+/// A provider refused part of this turn. Preserve confirmed speech and mark
+/// the source failed; no final success marker or staged changes may commit.
 #[derive(Debug)]
 pub(crate) struct ResponseFailed {
     pub(crate) generation: u64,
+    pub(crate) announce: bool,
 }
 
 macro_rules! custom_frame {
@@ -98,6 +145,7 @@ macro_rules! custom_frame {
 custom_frame!(Heard, FrameClass::Data);
 custom_frame!(HeardText, FrameClass::Data);
 custom_frame!(AnswerText, FrameClass::Data);
+custom_frame!(AnswerBoundary, FrameClass::Data);
 custom_frame!(AnswerEnd, FrameClass::Control);
 custom_frame!(PlaybackAudio, FrameClass::Data);
 custom_frame!(ResponseFailed, FrameClass::Control);
@@ -105,7 +153,21 @@ custom_frame!(ResponseFailed, FrameClass::Control);
 /// What the socket task should send for one pipeline event.
 pub(crate) enum DownlinkMessage {
     /// One 20 ms playback frame of the 应答 produced under `generation`.
-    Pcm { generation: u64, bytes: Vec<u8> },
+    Pcm {
+        generation: u64,
+        bytes: Vec<u8>,
+    },
+    SegmentEnded {
+        generation: u64,
+        text: String,
+    },
+    FailureNotice {
+        generation: u64,
+        pcm: Vec<i16>,
+        text: String,
+        source_id: Option<String>,
+        memory_epoch: u64,
+    },
     /// The 应答 text and all its audio are done. The socket sends `audio_end`
     /// and holds `pending` until the client acks it.
     AudioEnded {
@@ -114,7 +176,9 @@ pub(crate) enum DownlinkMessage {
     },
     /// The 应答 failed or said nothing, so no `audio_end` goes out and nothing
     /// is written to 记忆. Releases the bot floor.
-    Aborted { generation: u64 },
+    Aborted {
+        generation: u64,
+    },
 }
 
 /// A 对讲模式 button event from the socket task.
@@ -348,6 +412,10 @@ struct Listen {
     transcribe:
         Arc<dyn Fn(Arc<[i16]>) -> BoxFuture<std::result::Result<String, String>> + Send + Sync>,
     gate: Arc<TurnGate>,
+    memory: Arc<MemoryStore>,
+    turns: Arc<TurnSlot>,
+    synthesize: Synthesize,
+    tx: mpsc::UnboundedSender<DownlinkMessage>,
 }
 
 #[async_trait]
@@ -370,13 +438,33 @@ impl FrameProcessor for Listen {
         }
         let pcm = Arc::clone(&heard.pcm);
         tracing::info!(samples = pcm.len(), "开始听写");
-        let text = tokio::select! {
-            biased;
-            _ = self.gate.stale(generation) => {
-                tracing::info!("听写被打断");
-                return Ok(());
+        self.gate
+            .present(generation, protocol::BusinessState::Thinking, true);
+        let mut attempt = 0;
+        let text = loop {
+            let result = tokio::select! {
+                biased;
+                _ = self.gate.stale(generation) => return Ok(()),
+                text = (self.transcribe)(Arc::clone(&pcm)) => text,
+            };
+            match result {
+                Err(error)
+                    if crate::retry::is_transient(&error)
+                        && attempt < crate::retry::MAX_RETRIES =>
+                {
+                    attempt += 1;
+                    self.gate
+                        .present(generation, protocol::BusinessState::Error, true);
+                    tokio::select! {
+                        biased;
+                        _ = self.gate.stale(generation) => return Ok(()),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250 * attempt as u64)) => {}
+                    }
+                    self.gate
+                        .present(generation, protocol::BusinessState::Thinking, true);
+                }
+                result => break result,
             }
-            text = (self.transcribe)(pcm) => text,
         };
         if generation != self.gate.generation() {
             tracing::info!("听写结果已过期");
@@ -387,17 +475,64 @@ impl FrameProcessor for Listen {
             Err(err) => {
                 tracing::error!(%err, "听写失败");
                 link.push_error(format!("stt: {err}"), false).await;
-                self.gate.end_turn(generation);
+                self.gate.fail(generation);
+                announce_failure(
+                    &self.gate,
+                    generation + 1,
+                    &self.synthesize,
+                    &self.tx,
+                    None,
+                    self.memory.epoch(),
+                    "刚才没能听清，请再说一次。",
+                    "",
+                )
+                .await;
                 return Ok(());
             }
         };
-        if text.is_empty() {
+        if text.trim().is_empty() {
             tracing::info!("听写为空");
             self.gate.end_turn(generation);
             return Ok(());
         }
         tracing::info!(characters = text.chars().count(), "听写完成");
         self.gate.begin_reply(generation);
+        if let Some(id) = self.turns.take_source_older_than(generation) {
+            if let Err(error) = self
+                .memory
+                .finish_source(&id, crate::SourceState::Interrupted)
+                .await
+            {
+                link.push_error(format!("memory: {error}"), false).await;
+                self.gate.end_turn(generation);
+                return Ok(());
+            }
+        }
+        let source_id = match self
+            .memory
+            .record_input(&text, &self.gate, generation)
+            .await
+        {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::error!(%error, "最终听写保存失败");
+                link.push_error(format!("memory: {error}"), false).await;
+                self.gate.end_turn(generation);
+                return Ok(());
+            }
+        };
+        self.turns.set_source(generation, source_id.clone());
+        if generation != self.gate.generation() {
+            if let Err(error) = self
+                .memory
+                .finish_source(&source_id, crate::SourceState::Interrupted)
+                .await
+            {
+                link.push_error(format!("memory: {error}"), false).await;
+            }
+            return Ok(());
+        }
         link.push_down(Frame::Custom(Arc::new(HeardText { generation, text })))
             .await;
         Ok(())
@@ -421,10 +556,11 @@ impl Answer {
         heard: &str,
         link: &Link,
     ) -> std::result::Result<String, String> {
+        let source_id = self.turns.source(generation);
         let view = tokio::select! {
             biased;
             _ = self.gate.stale(generation) => return Ok(String::new()),
-            view = self.memory.view(heard) => view,
+            view = self.memory.view_for(heard, source_id.as_deref()) => view,
         };
         if generation != self.gate.generation() {
             return Ok(String::new());
@@ -438,6 +574,7 @@ impl Answer {
         );
         let mut chunks = (self.complete)(heard.to_string(), view);
         let mut reply = String::new();
+        let mut tools = HashSet::new();
         loop {
             let next = tokio::select! {
                 biased;
@@ -448,7 +585,26 @@ impl Answer {
                 break;
             };
             let text = match chunk {
-                Ok(text) => spoken_chars(&text),
+                Ok(crate::CompletionEvent::Text(text)) => spoken_chars(&text),
+                Ok(crate::CompletionEvent::Boundary) => {
+                    link.push_down(Frame::Custom(Arc::new(AnswerBoundary { generation })))
+                        .await;
+                    continue;
+                }
+                Ok(crate::CompletionEvent::ToolStarted { id }) => {
+                    tools.insert(id);
+                    self.gate.set_working(generation, true);
+                    continue;
+                }
+                Ok(crate::CompletionEvent::ToolFinished { id }) => {
+                    tools.remove(&id);
+                    self.gate.set_working(generation, !tools.is_empty());
+                    continue;
+                }
+                Ok(crate::CompletionEvent::Retrying) => {
+                    self.gate.resume_processing(generation);
+                    continue;
+                }
                 Err(err) => return Err(err),
             };
             if text.is_empty() {
@@ -490,8 +646,11 @@ impl FrameProcessor for Answer {
                 link.push_error(format!("llm: {err}"), false).await;
                 // `Downlink` owns the failure: it drops the staged turn and text
                 // and invalidates the generation, so this producer stops too.
-                link.push_down(Frame::Custom(Arc::new(ResponseFailed { generation })))
-                    .await;
+                link.push_down(Frame::Custom(Arc::new(ResponseFailed {
+                    generation,
+                    announce: true,
+                })))
+                .await;
                 return Ok(());
             }
         };
@@ -550,13 +709,30 @@ impl SpeakSentences {
             return true;
         }
         tracing::info!(characters = text.chars().count(), "开始合成");
-        let pcm = tokio::select! {
-            biased;
-            _ = self.gate.stale(generation) => {
-                tracing::info!(generation, "合成被打断");
-                return true;
+        let mut attempt = 0;
+        let pcm = loop {
+            let result = tokio::select! {
+                biased;
+                _ = self.gate.stale(generation) => return true,
+                pcm = (self.synthesize)(text.clone(), heard.to_string(), generation) => pcm,
+            };
+            match result {
+                Err(error)
+                    if crate::retry::is_transient(&error)
+                        && attempt < crate::retry::MAX_RETRIES =>
+                {
+                    attempt += 1;
+                    self.gate
+                        .present(generation, protocol::BusinessState::Error, true);
+                    tokio::select! {
+                        biased;
+                        _ = self.gate.stale(generation) => return true,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250 * attempt as u64)) => {}
+                    }
+                    self.gate.resume_processing(generation);
+                }
+                result => break result,
             }
-            pcm = (self.synthesize)(text.clone(), heard.to_string(), generation) => pcm,
         };
         let pcm = match pcm {
             Ok(pcm) => pcm,
@@ -576,8 +752,12 @@ impl SpeakSentences {
             return false;
         }
         tracing::info!(samples = pcm.len(), "合成完成");
-        link.push_down(Frame::Custom(Arc::new(PlaybackAudio { generation, pcm })))
-            .await;
+        link.push_down(Frame::Custom(Arc::new(PlaybackAudio {
+            generation,
+            pcm,
+            text,
+        })))
+        .await;
         true
     }
 
@@ -586,8 +766,11 @@ impl SpeakSentences {
             *failed = true;
         }
         self.aggregate.reset();
-        link.push_down(Frame::Custom(Arc::new(ResponseFailed { generation })))
-            .await;
+        link.push_down(Frame::Custom(Arc::new(ResponseFailed {
+            generation,
+            announce: false,
+        })))
+        .await;
     }
 }
 
@@ -630,6 +813,18 @@ impl FrameProcessor for SpeakSentences {
                     self.fail(generation, link).await;
                     return Ok(());
                 }
+            }
+            return Ok(());
+        }
+        if let Some(boundary) = custom.as_any().downcast_ref::<AnswerBoundary>() {
+            let generation = boundary.generation;
+            if generation == self.gate.generation()
+                && !matches!(self.turn, Some((known, true)) if known == generation)
+                && let Some(tail) = self.aggregate.flush()
+                && !tail.is_empty()
+                && !self.speak(generation, &self.heard, &tail, link).await
+            {
+                self.fail(generation, link).await;
             }
             return Ok(());
         }
@@ -679,6 +874,8 @@ struct Downlink {
     tx: mpsc::UnboundedSender<DownlinkMessage>,
     gate: Arc<TurnGate>,
     turns: Arc<TurnSlot>,
+    memory: Arc<MemoryStore>,
+    synthesize: Synthesize,
     /// The 应答 these bytes belong to.
     generation: Option<u64>,
 }
@@ -688,12 +885,16 @@ impl Downlink {
         tx: mpsc::UnboundedSender<DownlinkMessage>,
         gate: Arc<TurnGate>,
         turns: Arc<TurnSlot>,
+        memory: Arc<MemoryStore>,
+        synthesize: Synthesize,
     ) -> Self {
         Self {
             pending: Vec::new(),
             tx,
             gate,
             turns,
+            memory,
+            synthesize,
             generation: None,
         }
     }
@@ -703,7 +904,7 @@ impl Downlink {
         self.emit_frames(generation, false);
     }
 
-    /// Zero-pad leftover samples. Only `AnswerEnd` calls this.
+    /// Zero-pad the final PCM frame of each independently confirmed sentence.
     fn flush_tail(&mut self, generation: u64) {
         self.emit_frames(generation, true);
     }
@@ -730,7 +931,7 @@ impl Downlink {
 
     /// This 应答 cannot be delivered whole: drop its staged turn and text, and
     /// invalidate the turn so nothing it still emits is mistaken for the next.
-    fn abort(&mut self, generation: u64) {
+    async fn abort(&mut self, generation: u64, announce: bool) {
         // A failure reported for a turn already replaced (by a later turn, or by
         // this very failure a second time) says nothing about the turn now
         // streaming, whose bytes must stay untouched.
@@ -739,10 +940,39 @@ impl Downlink {
         }
         self.pending.clear();
         self.generation = None;
+        let source_id = self.turns.source(generation);
+        let memory_epoch = self
+            .turns
+            .source_epoch(generation)
+            .unwrap_or_else(|| self.memory.epoch());
+        if let Some(id) = self.turns.source(generation)
+            && let Err(error) = self
+                .memory
+                .finish_source(&id, crate::SourceState::Failed)
+                .await
+        {
+            tracing::error!(%error, "失败状态保存失败");
+        }
+        if generation != self.gate.generation() {
+            return;
+        }
         self.gate.fail(generation);
         let live = self.gate.generation();
         self.turns.cancel_older_than(live);
         let _ = self.tx.send(DownlinkMessage::Aborted { generation: live });
+        if announce {
+            announce_failure(
+                &self.gate,
+                generation + 1,
+                &self.synthesize,
+                &self.tx,
+                source_id,
+                memory_epoch,
+                "刚才处理没能完成，请再试一次。",
+                "",
+            )
+            .await;
+        }
     }
 }
 
@@ -778,6 +1008,11 @@ impl FrameProcessor for Downlink {
                 self.generation = Some(generation);
             }
             self.push_pcm(generation, &audio.pcm);
+            self.flush_tail(generation);
+            let _ = self.tx.send(DownlinkMessage::SegmentEnded {
+                generation,
+                text: audio.text.clone(),
+            });
             return Ok(());
         }
         if let Some(end) = custom.as_any().downcast_ref::<AnswerEnd>() {
@@ -812,6 +1047,14 @@ impl FrameProcessor for Downlink {
                 // nothing is written to 记忆.
                 None => {
                     tracing::info!("应答没有可提交的内容");
+                    if let Some(id) = self.turns.source(generation)
+                        && let Err(error) = self
+                            .memory
+                            .finish_source(&id, crate::SourceState::Completed)
+                            .await
+                    {
+                        tracing::error!(%error, "完成状态保存失败");
+                    }
                     self.gate.end_turn(generation);
                     let _ = self.tx.send(DownlinkMessage::Aborted { generation });
                 }
@@ -820,7 +1063,7 @@ impl FrameProcessor for Downlink {
             return Ok(());
         }
         if let Some(failed) = custom.as_any().downcast_ref::<ResponseFailed>() {
-            self.abort(failed.generation);
+            self.abort(failed.generation, failed.announce).await;
         }
         Ok(())
     }
@@ -835,8 +1078,19 @@ pub(crate) fn listen(
         dyn Fn(Arc<[i16]>) -> BoxFuture<std::result::Result<String, String>> + Send + Sync,
     >,
     gate: Arc<TurnGate>,
+    memory: Arc<MemoryStore>,
+    turns: Arc<TurnSlot>,
+    synthesize: Synthesize,
+    tx: mpsc::UnboundedSender<DownlinkMessage>,
 ) -> Box<dyn FrameProcessor> {
-    Box::new(Listen { transcribe, gate })
+    Box::new(Listen {
+        transcribe,
+        gate,
+        memory,
+        turns,
+        synthesize,
+        tx,
+    })
 }
 
 pub(crate) fn answer(
@@ -876,8 +1130,10 @@ pub(crate) fn downlink(
     tx: mpsc::UnboundedSender<DownlinkMessage>,
     gate: Arc<TurnGate>,
     turns: Arc<TurnSlot>,
+    memory: Arc<MemoryStore>,
+    synthesize: Synthesize,
 ) -> Box<dyn FrameProcessor> {
-    Box::new(Downlink::new(tx, gate, turns))
+    Box::new(Downlink::new(tx, gate, turns, memory, synthesize))
 }
 
 /// The 应答 tool's writer: stage the text until the client confirms playback.

@@ -2,8 +2,8 @@
 //!
 //! Uplink frames leave as soon as a microphone frame is ready. Downlink PCM is
 //! queued for playback. A clear message drops that queue before the next frame.
-//! `audio_end` is only an acknowledgement request: the 会话 answers `played` once
-//! the platform says that 应答's audio has actually left the output.
+//! `segment_end` and final `audio_end` request acknowledgement at their PCM
+//! endpoints. The platform confirms each once its audio actually left the output.
 //!
 //! A host 连接 never outlives this loop (the process exits when the socket drops),
 //! so an ack cannot carry over into a new 连接, where 服务端 numbering restarts.
@@ -25,7 +25,7 @@ where
                 match incoming? {
                     Inbound::Pcm(pcm) => playback.enqueue(&pcm),
                     Inbound::Clear => playback.clear(),
-                    Inbound::AudioEnd(id) => playback.mark_end(id),
+                    Inbound::SegmentEnd(id) | Inbound::AudioEnd(id) => playback.mark_end(id),
                     Inbound::Closed => return Ok(()),
                 }
             }
@@ -252,6 +252,25 @@ mod tests {
             *played.lock().expect("played"),
             vec![protocol::played_text(9)]
         );
+    }
+
+    #[tokio::test]
+    async fn segment_and_final_barriers_preserve_ids_and_keep_capture_running() {
+        let (_, played, sent) = script(
+            vec![
+                Inbound::Pcm(vec![1, 2, 3]),
+                Inbound::SegmentEnd(10),
+                Inbound::AudioEnd(11),
+            ],
+            3,
+            8,
+        )
+        .await;
+        assert_eq!(
+            *played.lock().expect("played"),
+            vec![protocol::played_text(10), protocol::played_text(11)]
+        );
+        assert_eq!(sent.lock().expect("sent").len(), 8);
     }
 
     #[tokio::test]

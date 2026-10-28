@@ -54,20 +54,20 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 } else {
                     FRESH_REPLY
                 };
-                return Box::pin(futures::stream::iter(std::iter::once(
-                    Ok(reply.to_string()),
-                ))) as CompletionStream;
+                return Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                    .to_string()
+                    .into())))) as CompletionStream;
             }
             let wait = Arc::clone(&release);
             let stream = futures::stream::unfold(0u8, move |step| {
                 let wait = Arc::clone(&wait);
                 async move {
                     match step {
-                        0 => Some((Ok(PLAYING_REPLY.to_string()), 1u8)),
-                        1 => Some((Ok("B".to_string()), 2u8)),
+                        0 => Some((Ok(PLAYING_REPLY.to_string().into()), 1u8)),
+                        1 => Some((Ok("B".to_string().into()), 2u8)),
                         2 => {
                             wait.notified().await;
-                            Some((Ok("eta.".to_string()), 3u8))
+                            Some((Ok("eta.".to_string().into()), 3u8))
                         }
                         _ => None,
                     }
@@ -164,7 +164,18 @@ async fn send_frames(socket: &mut Socket, sample: i16, count: usize) {
 }
 
 async fn next_message(socket: &mut Socket) -> Option<Message> {
-    socket.next().await.transpose().unwrap()
+    while let Some(message) = socket.next().await {
+        let message = message.unwrap();
+        if let Message::Text(text) = &message
+            && (protocol::parse_segment_end(text).is_some()
+                || protocol::parse_state(text)
+                    .is_some_and(|(_, state, _)| state != protocol::BusinessState::Error))
+        {
+            continue;
+        }
+        return Some(message);
+    }
+    None
 }
 
 #[tokio::test]
@@ -287,7 +298,7 @@ fn finished_text(release: Arc<Notify>) -> SessionDoubles {
             } else {
                 format!("{PLAYING_REPLY} More")
             };
-            Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply.into())))) as CompletionStream
         }),
         // 合成 of "More" waits on a real async future, so a 打断 drops the wait.
         synthesize: Arc::new(move |text: String, _: String, _: u64| {
@@ -414,7 +425,7 @@ fn absent_after_restart(release: Arc<Notify>) -> SessionDoubles {
             } else {
                 format!("{PLAYING_REPLY} More")
             };
-            Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply.into())))) as CompletionStream
         }),
         // 合成 of "More" waits on a real async future, so a 打断 drops the wait.
         synthesize: Arc::new(move |text: String, _: String, _: u64| {
@@ -473,7 +484,7 @@ fn already_sent() -> SessionDoubles {
             } else {
                 PLAYING_REPLY.to_string()
             };
-            Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply.into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| match text.as_str() {
@@ -515,9 +526,10 @@ async fn audio_already_sent_is_still_interruptible_and_absent_after_restart() {
     let mut saw_clear = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
-        let message = timeout(Duration::from_millis(200), next_message(&mut socket)).await;
-        let Ok(Some(message)) = message else {
-            continue;
+        let message = match timeout(Duration::from_millis(200), next_message(&mut socket)).await {
+            Ok(Some(message)) => message,
+            Ok(None) => panic!("session closed before clear"),
+            Err(_) => continue,
         };
         if message == Message::Text(r#"{"type":"clear"}"#.into()) {
             saw_clear = true;
@@ -528,6 +540,11 @@ async fn audio_already_sent_is_still_interruptible_and_absent_after_restart() {
         {
             break;
         }
+        assert!(
+            message == Message::Binary(playing_pcm().into())
+                || matches!(&message, Message::Text(text) if protocol::parse_audio_end(text).is_some()),
+            "unexpected message before clear: {message:?}"
+        );
     }
     assert!(
         saw_clear,
@@ -600,7 +617,7 @@ async fn next_reply(socket: &mut Socket) -> Message {
 
 /// Tell the server this client played everything up to the next `audio_end`.
 ///
-/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+/// Confirmed assistant speech and staged changes wait for playback acknowledgment.
 async fn ack_playback(socket: &mut Socket) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {

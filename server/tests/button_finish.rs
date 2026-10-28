@@ -39,9 +39,9 @@ fn answering(transcribe: Arc<AtomicUsize>, complete: Arc<AtomicUsize>) -> Sessio
             if transcript == HEARD {
                 complete.fetch_add(1, Ordering::SeqCst);
             }
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(REPLY.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(REPLY
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             if text == REPLY {
@@ -118,7 +118,7 @@ async fn next_binary(socket: &mut Socket) -> Option<Vec<u8>> {
 
 /// Tell the server this client played everything up to the next `audio_end`.
 ///
-/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+/// Confirmed assistant speech waits for playback acknowledgment.
 async fn ack_playback(socket: &mut Socket) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -140,7 +140,7 @@ async fn ack_playback(socket: &mut Socket) {
     }
 }
 
-/// Turns already written to 记忆, as `(听写, 应答)`.
+/// Confirmed assistant replies already written to 记忆, as `(听写, 应答)`.
 fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
     let Ok(bytes) = std::fs::read(dir.join("memory.json")) else {
         return Vec::new();
@@ -153,6 +153,11 @@ fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
         .map(|turns| {
             turns
                 .iter()
+                .filter(|source| {
+                    source["reply"]
+                        .as_str()
+                        .is_some_and(|reply| !reply.is_empty())
+                })
                 .map(|turn| {
                     (
                         turn["heard"].as_str().unwrap_or_default().to_string(),
@@ -192,8 +197,7 @@ async fn finish_after_speech_answers_at_once_and_commits_to_memory() {
     assert_eq!(complete.load(Ordering::SeqCst), 1);
     ack_playback(&mut socket).await;
 
-    // 记忆 is written when the client reports that playback ended, not when
-    // the text ends.
+    // Assistant speech is written when the client reports playback ended.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let turns = loop {
         let turns = turns_on_disk(&dir);
@@ -248,6 +252,51 @@ async fn finish_on_a_short_silent_tap_is_dropped() {
         .expect("timed out waiting for playback after the dropped tap")
         .expect("session closed before playback");
     assert_eq!(heard, reply_pcm());
+    assert_eq!(transcribe.load(Ordering::SeqCst), 1);
+    bound.shutdown().await;
+}
+
+#[tokio::test]
+async fn discarded_short_hold_closes_capture_and_allows_the_next_press() {
+    let dir = memory_dir();
+    let transcribe = Arc::new(AtomicUsize::new(0));
+    let complete = Arc::new(AtomicUsize::new(0));
+    let bound = server::bind(answering(transcribe.clone(), complete), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
+    send_text(&mut socket, protocol::interrupt_text()).await;
+    send_frames(&mut socket, SPEECH, 5).await;
+    send_text(&mut socket, protocol::interrupt_text()).await;
+    send_text(&mut socket, protocol::finish_text()).await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Binary(_) => panic!("discarded hold produced audio"),
+                Message::Text(text) => {
+                    if let Some((_, protocol::BusinessState::Listening, false)) =
+                        protocol::parse_state(&text)
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("short release left capture active");
+    assert_eq!(transcribe.load(Ordering::SeqCst), 0);
+    send_text(&mut socket, protocol::interrupt_text()).await;
+    send_frames(&mut socket, SPEECH, 20).await;
+    send_text(&mut socket, protocol::finish_text()).await;
+    assert_eq!(
+        timeout(Duration::from_secs(3), next_binary(&mut socket))
+            .await
+            .unwrap()
+            .unwrap(),
+        reply_pcm()
+    );
     assert_eq!(transcribe.load(Ordering::SeqCst), 1);
     bound.shutdown().await;
 }

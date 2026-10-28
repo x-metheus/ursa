@@ -7,6 +7,10 @@
 
 slint::include_modules!();
 
+#[path = "../face_ui.rs"]
+mod face_ui;
+use protocol::BusinessState;
+
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -58,7 +62,9 @@ fn main() {
     ui.on_volume_tapped({
         let weak = ui.as_weak();
         move || {
-            let Some(ui) = weak.upgrade() else { return; };
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
             let volume = step(&VOLUME, &VOLUME_STEPS);
             set_setting_detail(&ui, "喇叭音量", &volume.to_string());
         }
@@ -66,14 +72,18 @@ fn main() {
     ui.on_clock_format_tapped({
         let weak = ui.as_weak();
         move || {
-            let Some(ui) = weak.upgrade() else { return; };
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
             toggle_setting_detail(&ui, "时钟", "24小时制", "12小时制");
         }
     });
     ui.on_brightness_tapped({
         let weak = ui.as_weak();
         move || {
-            let Some(ui) = weak.upgrade() else { return; };
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
             let brightness = step(&BRIGHTNESS, &BRIGHTNESS_STEPS);
             ui.set_screen_brightness(brightness);
             set_setting_detail(&ui, "屏幕亮度", &format!("{brightness}%"));
@@ -83,14 +93,35 @@ fn main() {
     ui.on_screen_wake({
         let weak = ui.as_weak();
         move || {
-            let Some(ui) = weak.upgrade() else { return; };
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
             note_activity(&ui);
         }
     });
 
-    if let Ok(status) = std::env::var("URSA_UI_STATUS") {
-        ui.set_talk_status(status.into());
-    }
+    let initial = std::env::var("URSA_UI_STATE")
+        .map(|value| parse_state(&value))
+        .unwrap_or(Ok(BusinessState::Offline))
+        .unwrap_or_else(preview_error);
+    ui.set_talk_state(initial.into());
+    let frozen = std::env::var("URSA_UI_TIME")
+        .ok()
+        .map(|value| parse_time(&value).unwrap_or_else(preview_error));
+    let transitions = std::env::var("URSA_UI_TRANSITIONS")
+        .ok()
+        .map(|value| parse_transitions(&value))
+        .unwrap_or(Ok(Vec::new()))
+        .unwrap_or_else(preview_error);
+    let mut driver = face_ui::FaceDriver::new(initial);
+    let mut transition_index = 0;
+    render_scene(
+        &ui,
+        &mut driver,
+        &transitions,
+        &mut transition_index,
+        frozen.unwrap_or(0.0),
+    );
     if let Ok(page) = std::env::var("URSA_UI_PAGE")
         && let Ok(page) = page.parse()
     {
@@ -110,13 +141,10 @@ fn main() {
 
     if let Some(path) = screenshot {
         ui.window().set_size(slint::LogicalSize::new(360.0, 360.0));
-        let image = ui
-            .window()
-            .take_snapshot()
-            .unwrap_or_else(|err| {
-                eprintln!("{err}");
-                std::process::exit(1);
-            });
+        let image = ui.window().take_snapshot().unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        });
         if let Err(err) = image::save_buffer(
             &path,
             image.as_bytes(),
@@ -130,13 +158,43 @@ fn main() {
         return;
     }
 
+    let animation = slint::Timer::default();
+    if frozen.is_none() {
+        let weak = ui.as_weak();
+        let epoch = Instant::now();
+        animation.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(33),
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                if ui.window().is_visible()
+                    && ui.get_page() == 0
+                    && !ui.get_wifi_open()
+                    && !ui.get_screen_asleep()
+                {
+                    render_scene(
+                        &ui,
+                        &mut driver,
+                        &transitions,
+                        &mut transition_index,
+                        epoch.elapsed().as_secs_f64(),
+                    );
+                }
+            },
+        );
+    }
+
     let sleepy = ui.as_weak();
     let timer = slint::Timer::default();
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(250),
         move || {
-            let Some(ui) = sleepy.upgrade() else { return; };
+            let Some(ui) = sleepy.upgrade() else {
+                return;
+            };
             poll_idle(&ui);
         },
     );
@@ -147,6 +205,66 @@ fn main() {
         std::process::exit(1);
     }
     std::mem::forget(timer);
+}
+
+fn preview_error<T>(message: String) -> T {
+    eprintln!("{message}");
+    std::process::exit(1);
+}
+
+fn parse_state(value: &str) -> Result<BusinessState, String> {
+    match value {
+        "Offline" => Ok(BusinessState::Offline),
+        "Connecting" => Ok(BusinessState::Connecting),
+        "Listening" => Ok(BusinessState::Listening),
+        "Thinking" => Ok(BusinessState::Thinking),
+        "Working" => Ok(BusinessState::Working),
+        "Speaking" => Ok(BusinessState::Speaking),
+        "Error" => Ok(BusinessState::Error),
+        _ => Err(format!("Invalid face state: {value}")),
+    }
+}
+
+fn parse_time(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|time| time.is_finite() && *time >= 0.0)
+        .ok_or_else(|| format!("Invalid nonnegative face time: {value}"))
+}
+
+fn parse_transitions(value: &str) -> Result<Vec<(f64, BusinessState)>, String> {
+    let mut transitions = Vec::new();
+    for event in value.split(',') {
+        let (time, state) = event
+            .split_once(':')
+            .ok_or_else(|| format!("Invalid transition: {event}"))?;
+        let time = parse_time(time)?;
+        if transitions
+            .last()
+            .is_some_and(|(previous, _)| *previous > time)
+        {
+            return Err("Face transitions must be chronological".into());
+        }
+        transitions.push((time, parse_state(state)?));
+    }
+    Ok(transitions)
+}
+
+fn render_scene(
+    ui: &AppWindow,
+    driver: &mut face_ui::FaceDriver,
+    transitions: &[(f64, BusinessState)],
+    index: &mut usize,
+    time: f64,
+) {
+    while let Some(&(at, state)) = transitions.get(*index).filter(|(at, _)| *at <= time) {
+        driver.render(ui, at);
+        ui.set_talk_state(state.into());
+        driver.render(ui, at);
+        *index += 1;
+    }
+    driver.render(ui, time);
 }
 
 /// 一档一档地走；未接上的值落到第一档。
@@ -174,7 +292,7 @@ fn note_activity(ui: &AppWindow) {
 fn poll_idle(ui: &AppWindow) {
     let idle = {
         let mut last = LAST_ACTIVITY.lock().expect("idle");
-        if ui.get_talk_status() != "未接上" {
+        if ui.get_talk_state() != UiBusinessState::Offline {
             *last = Instant::now();
         }
         last.elapsed()

@@ -44,9 +44,9 @@ fn doubles() -> SessionDoubles {
             } else {
                 WITHOUT_PERSONA
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -116,7 +116,7 @@ async fn playback(socket: &mut Socket) -> Vec<u8> {
 
 /// Tell the server this client played everything up to the next `audio_end`.
 ///
-/// 记忆 is written only after this, so a test that expects a stored turn sends it.
+/// Confirmed assistant speech and staged changes wait for playback acknowledgment.
 async fn ack_playback(socket: &mut Socket) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -206,9 +206,9 @@ fn writing() -> SessionDoubles {
                 let _ = view.write(TextTarget::Persona, "新的人格");
                 "first"
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -252,14 +252,14 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
         }),
         complete: Arc::new(move |_transcript, view| {
             if view.persona == "新的人格" {
-                return Box::pin(futures::stream::iter(std::iter::once(Ok(
-                    "kept".to_string()
-                )))) as CompletionStream;
+                return Box::pin(futures::stream::iter(std::iter::once(Ok("kept"
+                    .to_string()
+                    .into())))) as CompletionStream;
             }
             if calls.fetch_add(1, Ordering::SeqCst) > 0 {
-                return Box::pin(futures::stream::iter(std::iter::once(Ok(
-                    "dropped".to_string()
-                )))) as CompletionStream;
+                return Box::pin(futures::stream::iter(std::iter::once(Ok("dropped"
+                    .to_string()
+                    .into())))) as CompletionStream;
             }
             let _ = view.write(TextTarget::Persona, "新的人格");
             let wait = Arc::clone(&release);
@@ -267,11 +267,11 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
                 let wait = Arc::clone(&wait);
                 async move {
                     match step {
-                        0 => Some((Ok("Hold.".to_string()), 1u8)),
-                        1 => Some((Ok("T".to_string()), 2u8)),
+                        0 => Some((Ok("Hold.".to_string().into()), 1u8)),
+                        1 => Some((Ok("T".to_string().into()), 2u8)),
                         2 => {
                             wait.notified().await;
-                            Some((Ok("ail.".to_string()), 3u8))
+                            Some((Ok("ail.".to_string().into()), 3u8))
                         }
                         _ => None,
                     }
@@ -367,9 +367,9 @@ fn over_limit() -> SessionDoubles {
             } else {
                 "changed"
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -430,9 +430,9 @@ fn clearing() -> SessionDoubles {
             } else {
                 "still"
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -483,9 +483,9 @@ fn profile_write() -> SessionDoubles {
                 let _ = view.write(TextTarget::Profile, "新的档案");
                 "first"
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -538,9 +538,9 @@ fn last_write() -> SessionDoubles {
             } else {
                 "other"
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -592,9 +592,9 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
             } else {
                 "model"
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(move |text: String, _: String, _: u64| {
             Ok((|| {
@@ -659,7 +659,7 @@ fn write_without_speech() -> SessionDoubles {
             } else {
                 "dropped".to_string()
             };
-            Box::pin(futures::stream::iter(std::iter::once(Ok(reply)))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply.into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -681,15 +681,26 @@ async fn write_commits_when_the_reply_says_nothing() {
     let mut first = open(bound.local_addr).await;
     say(&mut first).await;
     // Zero audio still carries `audio_end`; seeing any binary here is a failure.
-    let message = timeout(Duration::from_secs(3), first.next())
-        .await
-        .expect("timed out waiting for silent response end")
-        .expect("connection closed before silent response end")
-        .unwrap();
-    let Message::Text(text) = message else {
-        panic!("empty 应答 still played: {message:?}");
-    };
-    let id = protocol::parse_audio_end(&text).expect("silent response audio_end");
+    let id = timeout(Duration::from_secs(3), async {
+        loop {
+            let message = first
+                .next()
+                .await
+                .expect("connection closed before silent response end")
+                .unwrap();
+            let Message::Text(text) = message else {
+                panic!("empty 应答 still played: {message:?}");
+            };
+            if protocol::parse_state(&text)
+                .is_some_and(|(_, state, _)| state != protocol::BusinessState::Error)
+            {
+                continue;
+            }
+            break protocol::parse_audio_end(&text).expect("silent response audio_end");
+        }
+    })
+    .await
+    .expect("timed out waiting for silent response end");
     first
         .send(Message::Text(protocol::played_text(id).into()))
         .await
@@ -725,9 +736,9 @@ fn edit_before_write(dir: PathBuf) -> SessionDoubles {
             } else {
                 "model"
             };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
+            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
+                .to_string()
+                .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
             Ok((|| {
@@ -762,8 +773,14 @@ async fn user_edit_before_the_tool_call_is_what_the_next_playback_hears() {
 async fn next_text(socket: &mut Socket) -> Option<String> {
     while let Some(message) = socket.next().await {
         match message.unwrap() {
+            Message::Text(payload)
+                if protocol::parse_segment_end(&payload).is_some()
+                    || protocol::parse_state(&payload)
+                        .is_some_and(|(_, state, _)| state != protocol::BusinessState::Error) => {}
             Message::Text(payload) => return Some(payload.to_string()),
-            Message::Binary(_) => {}
+            Message::Binary(payload) => {
+                panic!("unexpected audio while waiting for clear: {payload:?}")
+            }
             Message::Close(_) => return None,
             _ => {}
         }

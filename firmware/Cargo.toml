@@ -28,7 +28,7 @@ protocol = { path = "../protocol" }
 qrcode = "0.14"
 ursa-loopback = { path = "../loopback" }
 ursa-provision = { path = "../provision" }
-slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
+slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software", "software-renderer-path"] }
 
 [build-dependencies]
 embuild = "0.33"

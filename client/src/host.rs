@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, StreamConfig};
@@ -32,19 +32,24 @@ pub struct HostPlayback {
 
 struct PlaybackState {
     resampler: LinearResampler,
-    /// `audio_end` 已到、音频还没从设备里放完的应答编号。
-    pending: VecDeque<u64>,
-    /// 已放完、等上行确认的应答编号。
-    ready: VecDeque<u64>,
-    /// 最后一个样本预计放完的时刻；没有音频写过就是 None。
-    audio_until: Option<Instant>,
-    /// 最近一次输出回调发生的本地时刻。回调只在驱动要数据时发生，所以它晚于
-    /// `audio_until` 才说明设备确实又走了一轮。
-    last_callback_at: Option<Instant>,
-    /// 最后一个样本之后已经用回调实测的积压重算过一次放完时刻。
-    reanchored: bool,
-    /// 扬声器流报过错：之后的播完确认都不可信，不再送。
+    pending: VecDeque<PlaybackEnd>,
+    /// Deadline of the most recently submitted sample, in the driver's clock.
+    last_sample_until: Option<(Duration, u64)>,
+    last_callback_at: Option<Duration>,
+    callbacks: u64,
     faulted: bool,
+}
+
+struct PlaybackEnd {
+    id: u64,
+    sample: u64,
+    deadline: Option<(Duration, u64)>,
+}
+
+/// The output-driver boundary shared by CPAL and deterministic playback tests.
+pub struct HostOutput {
+    state: Arc<Mutex<PlaybackState>>,
+    rate: u32,
 }
 
 enum Outbound {
@@ -160,25 +165,11 @@ impl HostPlayback {
             rate = device_rate,
             "扬声器"
         );
-        let state = Arc::new(Mutex::new(PlaybackState {
-            resampler: LinearResampler::new(protocol::SAMPLE_RATE_HZ, device_rate),
-            pending: VecDeque::new(),
-            ready: VecDeque::new(),
-            audio_until: None,
-            last_callback_at: None,
-            reanchored: false,
-            faulted: false,
-        }));
+        let (playback, output) = Self::with_output(device_rate);
         let stream = match format {
-            SampleFormat::F32 => {
-                build_output::<f32>(&device, &config, channels, device_rate, Arc::clone(&state))?
-            }
-            SampleFormat::I16 => {
-                build_output::<i16>(&device, &config, channels, device_rate, Arc::clone(&state))?
-            }
-            SampleFormat::U16 => {
-                build_output::<u16>(&device, &config, channels, device_rate, Arc::clone(&state))?
-            }
+            SampleFormat::F32 => build_output::<f32>(&device, &config, channels, output)?,
+            SampleFormat::I16 => build_output::<i16>(&device, &config, channels, output)?,
+            SampleFormat::U16 => build_output::<u16>(&device, &config, channels, output)?,
             other => {
                 return Err(io::Error::other(format!(
                     "unsupported speaker sample format {other}"
@@ -189,10 +180,29 @@ impl HostPlayback {
             .play()
             .map_err(|err| io::Error::other(format!("speaker: {err}")))?;
         std::mem::forget(stream);
-        Ok(Self {
-            state,
-            announced: false,
-        })
+        Ok(playback)
+    }
+
+    /// Construct playback with an explicit device-output boundary.
+    pub fn with_output(device_rate: u32) -> (Self, HostOutput) {
+        let state = Arc::new(Mutex::new(PlaybackState {
+            resampler: LinearResampler::new(protocol::SAMPLE_RATE_HZ, device_rate),
+            pending: VecDeque::new(),
+            last_sample_until: None,
+            last_callback_at: None,
+            callbacks: 0,
+            faulted: false,
+        }));
+        (
+            Self {
+                state: Arc::clone(&state),
+                announced: false,
+            },
+            HostOutput {
+                state,
+                rate: device_rate.max(1),
+            },
+        )
     }
 }
 
@@ -203,6 +213,9 @@ impl crate::platform::Playback for HostPlayback {
             tracing::info!("正在播放");
         }
         let mut state = self.state.lock().expect("playback");
+        if state.faulted {
+            return;
+        }
         state.resampler.push(pcm.iter().copied().map(i16_to_unit));
     }
 
@@ -210,50 +223,105 @@ impl crate::platform::Playback for HostPlayback {
         tracing::info!("清空播放");
         let mut state = self.state.lock().expect("playback");
         state.resampler.clear();
-        // 打断作废这条应答的播完确认：没播完的，和已放完但还没上行的，都不再送。
+        // Clear also revokes confirmations not yet handed to the socket.
+        // Keep the hardware deadline: samples already submitted cannot be recalled.
         state.pending.clear();
-        state.ready.clear();
-        // 被取消的那次应答不再等设备放完, 免得它的时刻拖住下一条。
-        state.audio_until = None;
-        state.reanchored = false;
     }
 
     fn mark_end(&mut self, id: u64) {
-        self.state.lock().expect("playback").pending.push_back(id);
+        let mut state = self.state.lock().expect("playback");
+        if state.faulted {
+            return;
+        }
+        let sample = state.resampler.mark_end();
+        let deadline = if sample == state.resampler.emitted() {
+            state.last_sample_until
+        } else {
+            None
+        };
+        state.pending.push_back(PlaybackEnd {
+            id,
+            sample,
+            deadline,
+        });
     }
 
     fn poll_played(&mut self) -> Option<u64> {
-        take_played(&mut self.state.lock().expect("playback"))
+        let mut state = self.state.lock().expect("playback");
+        if state.faulted {
+            return None;
+        }
+        let end = state.pending.front()?;
+        if end.sample > state.resampler.emitted()
+            || end.deadline.is_some_and(|(deadline, submitted)| {
+                state.callbacks <= submitted
+                    || state.last_callback_at.is_none_or(|at| at < deadline)
+            })
+        {
+            return None;
+        }
+        state.pending.pop_front().map(|end| end.id)
     }
 }
 
-/// 已经交给设备的音频放完、重采样队列也空了, 才轮到播完确认。
-///
-/// 放完的证据是时间加回调：最后一个样本之后的第一次回调会用驱动实测的积压重算
-/// 放完时刻，之后再有回调越过它才算播完。回调只在驱动消费缓冲时发生，所以它证明
-/// 设备确实又往前走了一轮；连续喂静音时队列不会归零，不能等它空。
-/// shortcut: 只算到驱动/DMA 队列; 蓝牙或声卡后的额外缓冲看不到。
-/// shortcut: 按整个重采样队列为空判定; 服务端在收到确认前不会送下一条应答的
-/// PCM（新回合只能从停说开始，而停说在未确认时就是打断 + clear），所以队列
-/// 排空等同于这条应答播完。若将来允许提前推送下一条应答，改成按应答计数。
-fn take_played(state: &mut PlaybackState) -> Option<u64> {
-    if state.faulted {
-        // 扬声器流过错: 音频不一定真的放出来了, 宁可让服务端不提交这次应答。
-        state.pending.clear();
-        state.ready.clear();
-        return None;
-    }
-    if !state.resampler.is_drained() {
-        return None;
-    }
-    if let Some(until) = state.audio_until {
-        // 还没用实测积压重算过, 或重算之后没有回调越过它: 都还不算播完。
-        if !state.reanchored || state.last_callback_at.is_none_or(|at| at < until) {
-            return None;
+impl HostOutput {
+    /// Submit one device buffer using CPAL's callback and playback timestamps.
+    /// A later callback must cross each sample endpoint before it can be acknowledged.
+    /// shortcut: buffering beyond the driver's playback timestamp is not observable.
+    pub fn render<T>(
+        &mut self,
+        data: &mut [T],
+        channels: usize,
+        callback: Duration,
+        playback: Duration,
+    ) where
+        T: cpal::SizedSample + FromSample<f32>,
+    {
+        let mut state = self.state.lock().expect("playback");
+        state.callbacks += 1;
+        state.last_callback_at = Some(callback);
+        if channels == 0 || state.faulted {
+            data.fill(T::from_sample(0.0));
+            return;
+        }
+        let before = state.resampler.emitted();
+        for frame in data.chunks_mut(channels) {
+            let sample = T::from_sample(state.resampler.pop().unwrap_or(0.0));
+            frame.fill(sample);
+        }
+        let after = state.resampler.emitted();
+        if after == before {
+            return;
+        }
+        let rate = self.rate;
+        let submitted = state.callbacks;
+        let deadline = |samples: u64| {
+            (
+                playback
+                    + Duration::from_nanos(
+                        u64::try_from(
+                            (u128::from(samples) * 1_000_000_000).div_ceil(u128::from(rate)),
+                        )
+                        .expect("device buffer duration"),
+                    ),
+                submitted,
+            )
+        };
+        state.last_sample_until = Some(deadline(after - before));
+        for end in &mut state.pending {
+            if end.sample > before && end.sample <= after {
+                end.deadline = Some(deadline(end.sample - before));
+            }
         }
     }
-    state.ready.append(&mut state.pending);
-    state.ready.pop_front()
+
+    /// A driver failure invalidates every unreported endpoint for this stream.
+    pub fn fault(&mut self) {
+        let mut state = self.state.lock().expect("playback");
+        state.faulted = true;
+        state.pending.clear();
+        state.resampler.clear();
+    }
 }
 
 impl HostSocket {
@@ -284,9 +352,9 @@ impl HostSocket {
                     Ok(Message::Text(text)) if text.trim() == protocol::clear_text() => {
                         Some(Inbound::Clear)
                     }
-                    Ok(Message::Text(text)) => {
-                        protocol::parse_audio_end(&text).map(Inbound::AudioEnd)
-                    }
+                    Ok(Message::Text(text)) => protocol::parse_segment_end(&text)
+                        .map(Inbound::SegmentEnd)
+                        .or_else(|| protocol::parse_audio_end(&text).map(Inbound::AudioEnd)),
                     Ok(Message::Close(_)) | Err(_) => break,
                     Ok(_) => None,
                 };
@@ -377,70 +445,65 @@ where
         .map_err(|err| io::Error::other(format!("microphone: {err}")))
 }
 
+#[derive(Default)]
+struct OutputClock {
+    callbacks: u64,
+    elapsed: Duration,
+}
+
+impl OutputClock {
+    fn advance(&mut self, step: Option<Duration>, delay: Duration) -> Option<(Duration, Duration)> {
+        self.callbacks += 1;
+        match step {
+            Some(step) => self.elapsed = self.elapsed.checked_add(step)?,
+            // ALSA changes from a pre-start absolute clock to its running clock on callback two.
+            // Pause elapsed time across that reset so submitted samples keep their deadlines.
+            None if self.callbacks <= 2 => {}
+            None => return None,
+        }
+        Some((self.elapsed, self.elapsed.checked_add(delay)?))
+    }
+}
+
 fn build_output<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     channels: usize,
-    device_rate: u32,
-    state: Arc<Mutex<PlaybackState>>,
+    mut output: HostOutput,
 ) -> io::Result<cpal::Stream>
 where
     T: cpal::SizedSample + FromSample<f32>,
 {
-    let state_for_errors = Arc::clone(&state);
+    let mut errors = HostOutput {
+        state: Arc::clone(&output.state),
+        rate: output.rate,
+    };
+    let mut previous = None;
+    let mut clock = OutputClock::default();
     device
         .build_output_stream(
             config,
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-                let mut state = state.lock().expect("playback");
-                let now = Instant::now();
-                // 每次回调都记下本地时刻, 包括纯静音的回调: 最后一个样本之后正是
-                // 靠后续回调越过放完时刻来证明设备真的走到了那里。
-                state.last_callback_at = Some(now);
-                let frames = if channels == 0 {
-                    0
-                } else {
-                    data.len() / channels
-                };
-                let mut emitted = 0usize;
-                for frame in 0..frames {
-                    let sample = match state.resampler.pop() {
-                        Some(sample) => {
-                            emitted += 1;
-                            T::from_sample(sample)
-                        }
-                        None => T::from_sample(0.0),
-                    };
-                    for channel in 0..channels {
-                        data[frame * channels + channel] = sample;
-                    }
-                }
-                // playback − callback 是驱动队列里还有多少音频没放出去。它是当下
-                // 的相对量, 不受触发时刻或欠载恢复影响。
                 let stamp = info.timestamp();
-                let queued = stamp
+                let step = previous.and_then(|previous| stamp.callback.duration_since(&previous));
+                previous = Some(stamp.callback);
+                let normalized = stamp
                     .playback
                     .duration_since(&stamp.callback)
-                    .unwrap_or_default();
-                if emitted > 0 {
-                    // 刚写进音频: 最后一个样本的放完时刻 = 排队时长 + 本批时长。
-                    let audible =
-                        Duration::from_secs_f64(emitted as f64 / f64::from(device_rate.max(1)));
-                    state.audio_until = Some(now + queued + audible);
-                    state.reanchored = false;
-                    return;
-                }
-                // 最后一个样本之后的第一次回调: 提交可能延迟过, 之前的推算作废,
-                // 改用此刻驱动实测的积压重算一次, 之后要等回调越过它。
-                if state.audio_until.is_some() && !state.reanchored {
-                    state.audio_until = Some(now + queued);
-                    state.reanchored = true;
+                    .and_then(|delay| clock.advance(step, delay));
+                match normalized {
+                    Some((callback, playback)) => {
+                        output.render(data, channels, callback, playback);
+                    }
+                    _ => {
+                        output.fault();
+                        data.fill(T::from_sample(0.0));
+                    }
                 }
             },
             move |err| {
                 tracing::error!(%err, "扬声器");
-                // 流出错后已写入的音频不保证放出来, 之后的播完确认一律不发。
-                state_for_errors.lock().expect("playback").faulted = true;
+                errors.fault();
             },
             None,
         )
@@ -477,78 +540,221 @@ fn i16_to_unit(sample: i16) -> f32 {
 mod tests {
     use super::*;
 
-    fn state() -> PlaybackState {
-        PlaybackState {
-            resampler: LinearResampler::new(16_000, 16_000),
-            pending: VecDeque::new(),
-            ready: VecDeque::new(),
-            audio_until: None,
-            last_callback_at: None,
-            reanchored: false,
-            faulted: false,
+    use crate::platform::Playback;
+
+    #[test]
+    fn first_segment_plays_while_later_audio_is_still_queued() {
+        let (mut playback, mut output) = HostPlayback::with_output(16_000);
+        playback.enqueue(&[100; 160]);
+        playback.mark_end(1);
+        playback.enqueue(&[200; 640]);
+        playback.mark_end(2);
+        let mut samples = [0.0f32; 160];
+        output.render(&mut samples, 1, Duration::ZERO, Duration::from_millis(20));
+        assert_eq!(playback.poll_played(), None);
+        output.render(
+            &mut samples,
+            1,
+            Duration::from_millis(29),
+            Duration::from_millis(49),
+        );
+        assert_eq!(
+            playback.poll_played(),
+            None,
+            "driver deadline has not passed"
+        );
+        output.render(
+            &mut samples,
+            1,
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+        );
+        assert_eq!(playback.poll_played(), Some(1));
+        assert_eq!(
+            playback.poll_played(),
+            None,
+            "later segment is still queued"
+        );
+    }
+
+    #[test]
+    fn resampling_preserves_segment_endpoints_with_later_audio_queued() {
+        for rate in [8_000, 44_100, 48_000] {
+            let (mut playback, mut output) = HostPlayback::with_output(rate);
+            playback.enqueue(&[100; 160]);
+            playback.mark_end(1);
+            playback.enqueue(&[200; 800]);
+            playback.mark_end(2);
+            let mut samples = vec![0.0f32; (rate / 100) as usize];
+            output.render(&mut samples, 1, Duration::ZERO, Duration::from_millis(20));
+            assert!(samples.iter().all(|sample| *sample > 0.0));
+            assert_eq!(playback.poll_played(), None);
+            output.render(
+                &mut samples,
+                1,
+                Duration::from_millis(29),
+                Duration::from_millis(49),
+            );
+            assert_eq!(playback.poll_played(), None);
+            output.render(
+                &mut samples,
+                1,
+                Duration::from_millis(30),
+                Duration::from_millis(50),
+            );
+            assert_eq!(playback.poll_played(), Some(1), "output rate {rate}");
+            assert_eq!(playback.poll_played(), None);
         }
     }
 
     #[test]
-    fn pending_end_waits_for_the_resampler_queue_to_empty() {
-        let mut state = state();
-        state.pending.push_back(3);
-        state.resampler.push([0.5, 0.5]);
-        assert_eq!(take_played(&mut state), None);
-        state.resampler.clear();
-        assert_eq!(take_played(&mut state), Some(3));
-    }
-
-    #[test]
-    fn ack_waits_for_a_callback_after_the_reanchored_deadline() {
-        let mut state = state();
-        state.pending.push_back(5);
-        let deadline = Instant::now() + Duration::from_millis(30);
-        state.audio_until = Some(deadline);
-        // 只有初算的截止时刻, 还没有静音回调按实测积压重算过: 不算播完.
-        state.last_callback_at = Some(deadline + Duration::from_millis(5));
-        assert_eq!(take_played(&mut state), None);
-        // 重算之后仍没有回调越过新的截止时刻.
-        state.reanchored = true;
-        state.last_callback_at = Some(deadline - Duration::from_millis(1));
-        assert_eq!(take_played(&mut state), None);
-        state.last_callback_at = Some(deadline);
-        assert_eq!(take_played(&mut state), Some(5));
-    }
-
-    #[test]
-    fn zero_audio_end_needs_no_callback() {
-        let mut state = state();
-        // 一次回调都没发生过, 也没有任何音频: 零音频应答必须立刻确认.
-        state.pending.push_back(2);
-        assert_eq!(take_played(&mut state), Some(2));
-    }
-
-    #[test]
-    fn output_fault_stops_playback_confirmation() {
-        let mut state = state();
-        state.pending.push_back(6);
-        state.faulted = true;
-        assert_eq!(take_played(&mut state), None, "扬声器出错后不得确认播完");
-        assert_eq!(take_played(&mut state), None);
-    }
-
-    #[test]
-    fn clear_drops_the_pending_end() {
-        let mut playback = HostPlayback {
-            state: Arc::new(Mutex::new(state())),
-            announced: true,
-        };
-        let mut state = playback.state.lock().expect("playback");
-        state.pending.push_back(4);
-        state.ready.push_back(2);
-        state.resampler.push([0.5]);
-        drop(state);
-        crate::platform::Playback::clear(&mut playback);
-        assert_eq!(
-            crate::platform::Playback::poll_played(&mut playback),
-            None,
-            "打断之后不得再确认播完"
+    fn late_end_marker_flushes_a_resampled_tail_after_underrun() {
+        let (mut playback, mut output) = HostPlayback::with_output(48_000);
+        playback.enqueue(&[100]);
+        let mut samples = [1.0f32; 48];
+        output.render(&mut samples, 1, Duration::ZERO, Duration::from_millis(10));
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+        playback.mark_end(7);
+        assert_eq!(playback.poll_played(), None);
+        output.render(
+            &mut samples,
+            1,
+            Duration::from_millis(1),
+            Duration::from_millis(11),
         );
+        assert!(samples[..3].iter().all(|sample| *sample > 0.0));
+        assert!(samples[3..].iter().all(|sample| *sample == 0.0));
+        assert_eq!(playback.poll_played(), None);
+        output.render(
+            &mut samples,
+            1,
+            Duration::from_millis(12),
+            Duration::from_millis(22),
+        );
+        assert_eq!(playback.poll_played(), Some(7));
+    }
+
+    #[test]
+    fn end_after_audio_submission_still_waits_for_the_device() {
+        let (mut playback, mut output) = HostPlayback::with_output(16_000);
+        playback.enqueue(&[100; 160]);
+        let mut samples = [0.0f32; 160];
+        output.render(&mut samples, 1, Duration::ZERO, Duration::from_millis(20));
+        playback.mark_end(3);
+        playback.mark_end(4);
+        assert_eq!(playback.poll_played(), None);
+        output.render(
+            &mut samples,
+            1,
+            Duration::from_millis(29),
+            Duration::from_millis(49),
+        );
+        assert_eq!(playback.poll_played(), None);
+        output.render(
+            &mut samples,
+            1,
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+        );
+        assert_eq!(playback.poll_played(), Some(3));
+        assert_eq!(playback.poll_played(), Some(4));
+        assert_eq!(playback.poll_played(), None);
+    }
+
+    #[test]
+    fn clear_and_fault_revoke_unreported_endpoints() {
+        for fault in [false, true] {
+            let (mut playback, mut output) = HostPlayback::with_output(16_000);
+            playback.enqueue(&[100; 160]);
+            playback.mark_end(1);
+            playback.enqueue(&[200; 160]);
+            playback.mark_end(2);
+            let mut samples = [0.0f32; 160];
+            output.render(&mut samples, 1, Duration::ZERO, Duration::from_millis(20));
+            output.render(
+                &mut samples,
+                1,
+                Duration::from_millis(30),
+                Duration::from_millis(50),
+            );
+            if fault {
+                output.fault();
+            } else {
+                playback.clear();
+            }
+            output.render(
+                &mut samples,
+                1,
+                Duration::from_millis(100),
+                Duration::from_millis(120),
+            );
+            assert_eq!(playback.poll_played(), None);
+            playback.mark_end(3);
+            assert_eq!(playback.poll_played(), if fault { None } else { Some(3) });
+        }
+    }
+
+    #[test]
+    fn zero_audio_needs_no_callback_but_clear_keeps_submitted_audio_barrier() {
+        let (mut playback, mut output) = HostPlayback::with_output(16_000);
+        playback.mark_end(1);
+        assert_eq!(playback.poll_played(), Some(1));
+        playback.enqueue(&[100; 160]);
+        let mut samples = [0.0f32; 160];
+        output.render(&mut samples, 1, Duration::ZERO, Duration::from_millis(20));
+        playback.clear();
+        playback.mark_end(2);
+        assert_eq!(playback.poll_played(), None);
+        output.render(
+            &mut samples,
+            1,
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+        );
+        assert_eq!(playback.poll_played(), Some(2));
+    }
+
+    #[test]
+    fn an_endpoint_marked_after_the_device_passed_it_is_ready_immediately() {
+        let (mut playback, mut output) = HostPlayback::with_output(16_000);
+        playback.enqueue(&[100; 160]);
+        let mut samples = [0.0f32; 160];
+        output.render(&mut samples, 1, Duration::ZERO, Duration::from_millis(20));
+        output.render(
+            &mut samples,
+            1,
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+        );
+        playback.mark_end(8);
+        assert_eq!(playback.poll_played(), Some(8));
+    }
+    #[test]
+    fn alsa_startup_clock_reset_preserves_playback_deadlines() {
+        let (mut playback, mut output) = HostPlayback::with_output(16_000);
+        let mut clock = OutputClock::default();
+        playback.enqueue(&[100; 160]);
+        playback.mark_end(1);
+        playback.enqueue(&[200; 640]);
+        playback.mark_end(2);
+        let mut samples = [0.0f32; 160];
+        // ALSA reports an absolute pre-start timestamp, then resets to stream-relative time.
+        for (step, expected) in [
+            (None, None),
+            (None, None),
+            (Some(Duration::from_millis(29)), None),
+            (Some(Duration::from_millis(1)), Some(1)),
+        ] {
+            let (callback, deadline) = clock.advance(step, Duration::from_millis(20)).unwrap();
+            output.render(&mut samples, 1, callback, deadline);
+            assert_eq!(playback.poll_played(), expected);
+        }
+        assert_eq!(playback.poll_played(), None, "later audio remains queued");
+        assert!(
+            clock.advance(None, Duration::ZERO).is_none(),
+            "later clock resets cannot prove output"
+        );
+        output.fault();
+        assert_eq!(playback.poll_played(), None);
     }
 }

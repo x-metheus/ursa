@@ -7,6 +7,9 @@ mod talk;
 mod volume;
 mod web;
 
+#[path = "../../client/src/face_ui.rs"]
+mod face_ui;
+
 slint::include_modules!();
 
 fn main() {
@@ -17,6 +20,7 @@ fn main() {
     slint::platform::set_platform(panel).expect("界面平台");
 
     let ui = AppWindow::new().expect("界面");
+    let _face_animation = face_ui::start(&ui);
     let weak = ui.as_weak();
     set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
     battery::refresh(&ui);
@@ -69,6 +73,23 @@ fn main() {
     provision::start();
     talk::start();
 
+    let presentation_timer = slint::Timer::default();
+    let presentation_ui = weak.clone();
+    presentation_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(33),
+        move || {
+            let Some(ui) = presentation_ui.upgrade() else {
+                return;
+            };
+            if talk::is_active() {
+                screen::note_activity();
+            }
+            ui.set_screen_asleep(screen::is_asleep());
+            ui.set_talk_state(talk::status().into());
+        },
+    );
+
     let battery_timer = slint::Timer::default();
     let battery_ui = weak.clone();
     battery_timer.start(
@@ -107,12 +128,7 @@ fn main() {
             if let Some(portal) = refresh.portal {
                 ui.set_wifi_portal(portal.into());
             }
-            let status = talk::status();
-            // 音频在流动时（听、想、说）算活动：不熄屏；静默等待按键时不阻止熄屏。
-            let streaming = status == "在听" || status == "在说" || status == "在想";
-            screen::tick(streaming);
-            ui.set_screen_asleep(screen::is_asleep());
-            ui.set_talk_status(status.into());
+            screen::tick(talk::is_active());
         },
     );
 

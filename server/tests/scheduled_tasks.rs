@@ -23,6 +23,7 @@ struct Fixture {
     view: Arc<Mutex<PromptView>>,
     release: Arc<tokio::sync::Semaphore>,
     complete: Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>,
+    last_audio_end: u64,
 }
 impl Fixture {
     fn new() -> Self {
@@ -65,7 +66,7 @@ impl Fixture {
                     count.fetch_add(1, Ordering::SeqCst);
                     return Box::pin(futures::stream::once(async move {
                         let _permit = wait.acquire().await.unwrap();
-                        Ok("result block".to_string())
+                        Ok("result block".to_string().into())
                     })) as CompletionStream;
                 }
                 let execution = count.fetch_add(1, Ordering::SeqCst);
@@ -82,7 +83,7 @@ impl Fixture {
                 if input == "fail" {
                     Err("provider failed".to_string())
                 } else {
-                    Ok(format!("result {input}"))
+                    Ok(format!("result {input}").into())
                 }
             } else {
                 *last_view.lock().unwrap() = view.clone();
@@ -91,7 +92,7 @@ impl Fixture {
                     Err(error) => json!({"error":error}),
                 };
                 tx.send(value).unwrap();
-                Ok("Acknowledged.".to_string())
+                Ok("Acknowledged.".to_string().into())
             };
             Box::pin(futures::stream::iter([result])) as CompletionStream
         });
@@ -104,6 +105,7 @@ impl Fixture {
             complete,
             view: view_seen,
             release,
+            last_audio_end: 0,
         }
     }
     async fn bind(&self) -> server::BoundSession {
@@ -159,6 +161,7 @@ impl Fixture {
         })
         .await
         .unwrap();
+        self.last_audio_end = id;
         if played {
             socket
                 .send(Message::Text(protocol::played_text(id).into()))
@@ -336,6 +339,7 @@ async fn editing_waits_for_playback_and_cancellation_survives_old_completion() {
             false,
         )
         .await;
+    let playback_id = f.last_audio_end;
     assert_eq!(edited["status"], "staged");
     // A second connection can still read the old committed task.
     let mut other = f.open(&server).await;
@@ -344,7 +348,7 @@ async fn editing_waits_for_playback_and_cancellation_survives_old_completion() {
         .await;
     assert_eq!(before["prompt"], "block");
     socket
-        .send(Message::Text(protocol::played_text(2).into()))
+        .send(Message::Text(protocol::played_text(playback_id).into()))
         .await
         .unwrap();
     socket.send(Message::Ping(vec![1].into())).await.unwrap();
@@ -531,6 +535,7 @@ async fn committed_delay_starts_at_playback_and_duplicate_confirmation_has_no_ef
             false,
         )
         .await;
+    let playback_id = f.last_audio_end;
     f.now.fetch_add(10_000, Ordering::SeqCst);
     let mut other = f.open(&server).await;
     assert_eq!(
@@ -539,11 +544,11 @@ async fn committed_delay_starts_at_playback_and_duplicate_confirmation_has_no_ef
     );
     assert_eq!(f.effects.load(Ordering::SeqCst), 0);
     socket
-        .send(Message::Text(protocol::played_text(1).into()))
+        .send(Message::Text(protocol::played_text(playback_id).into()))
         .await
         .unwrap();
     socket
-        .send(Message::Text(protocol::played_text(1).into()))
+        .send(Message::Text(protocol::played_text(playback_id).into()))
         .await
         .unwrap();
     socket.send(Message::Ping(vec![1].into())).await.unwrap();
@@ -586,6 +591,7 @@ async fn concurrent_staged_update_cannot_overwrite_later_committed_edit() {
         false,
     )
     .await;
+    let playback_id = f.last_audio_end;
     let mut second = f.open(&server).await;
     f.request(
         &mut second,
@@ -594,7 +600,7 @@ async fn concurrent_staged_update_cannot_overwrite_later_committed_edit() {
     )
     .await;
     first
-        .send(Message::Text(protocol::played_text(2).into()))
+        .send(Message::Text(protocol::played_text(playback_id).into()))
         .await
         .unwrap();
     first.send(Message::Ping(vec![1].into())).await.unwrap();

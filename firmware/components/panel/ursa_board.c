@@ -1,11 +1,48 @@
+#ifdef URSA_AUDIO_OUTPUT_SELF_TEST
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef int esp_err_t;
+typedef unsigned TickType_t;
+typedef int portMUX_TYPE;
+typedef void *i2s_chan_handle_t;
+typedef struct { void *dma_buf; size_t size; } i2s_event_data_t;
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_INVALID_ARG 1
+#define ESP_ERR_INVALID_STATE 2
+#define ESP_ERR_TIMEOUT 3
+#define IRAM_ATTR
+#define DRAM_ATTR
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(lock) ((void) (lock))
+#define portEXIT_CRITICAL(lock) ((void) (lock))
+#define portENTER_CRITICAL_ISR(lock) ((void) (lock))
+#define portEXIT_CRITICAL_ISR(lock) ((void) (lock))
+#define pdMS_TO_TICKS(ms) (ms)
+static TickType_t test_ticks;
+static TickType_t xTaskGetTickCount(void) { return test_ticks; }
+static void (*test_delay_hook)(void);
+static void vTaskDelay(TickType_t ticks)
+{
+    test_ticks += ticks;
+    if (test_delay_hook) {
+        void (*hook)(void) = test_delay_hook;
+        test_delay_hook = NULL;
+        hook();
+    }
+}
+#else
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
 #include "es7210_adc.h"
 #include "esp_err.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch.h"
+#include "esp_attr.h"
 #include "esp_rom_sys.h"
 #include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
@@ -14,6 +51,9 @@
 #include "bsp/display.h"
 #include "bsp/esp-bsp.h"
 #include "bsp/touch.h"
+#endif
+
+#ifndef URSA_AUDIO_OUTPUT_SELF_TEST
 
 static const char *TAG = "ursa";
 static esp_codec_dev_handle_t ursa_speaker;
@@ -178,20 +218,175 @@ bool ursa_touch_read(esp_lcd_touch_handle_t touch, uint16_t *x, uint16_t *y)
 #define URSA_CAPTURE_BITS 16
 #define URSA_CAPTURE_CHANNELS 4
 
-/* 喇叭开成两槽 32 bit，一个采样周期是 8 字节：左槽 4 字节 + 右槽 4 字节。 */
+#endif
+
 #define URSA_SLOT_BYTES 4
 #define URSA_PLAYBACK_SLOTS 2
 #define URSA_PLAYBACK_SAMPLE_BYTES (URSA_SLOT_BYTES * URSA_PLAYBACK_SLOTS)
+#define URSA_PLAYBACK_BUF_SAMPLES 512
+#define URSA_PLAYBACK_DMA_DESCRIPTORS 6
+#define URSA_PLAYBACK_DMA_FRAMES 240
+/* ESP32-S3 TRM v1.8 §§3.4.4/28.4: GDMA 24+128+16 bytes, I2S 64x32 bits.
+ * https://documentation.espressif.com/esp32-s3_technical_reference_manual_en.pdf
+ * A subsequent 1920-byte descriptor EOF drains those FIFOs and the serial frame. */
+_Static_assert(URSA_PLAYBACK_DMA_FRAMES * URSA_PLAYBACK_SAMPLE_BYTES >
+               24 + 128 + 16 + 64 * 4 + URSA_PLAYBACK_SAMPLE_BYTES,
+               "descriptor must exceed all downstream FIFO and serial buffering");
 
-/* 播放缓冲在 ursa_audio_start 里一次分配好，音频线程只往里填，运行期不再碰堆。
-   一帧 20ms = 320 采样 × 8 字节 = 2560 字节，4 KiB 装得下一帧还有余量。 */
-#define URSA_PLAYBACK_BUF_BYTES 4096
-#define URSA_PLAYBACK_BUF_SAMPLES (URSA_PLAYBACK_BUF_BYTES / URSA_PLAYBACK_SAMPLE_BYTES)
+static DRAM_ATTR portMUX_TYPE output_lock = portMUX_INITIALIZER_UNLOCKED;
+static DRAM_ATTR struct {
+    int16_t pcm[URSA_PLAYBACK_BUF_SAMPLES];
+    size_t head;
+    size_t count;
+    uint64_t written;
+    uint64_t dequeued;
+    uint64_t completed;
+    uint64_t deferred;
+    uint64_t generation;
+    struct { void *buffer; uint64_t endpoint; bool audible; } dma[URSA_PLAYBACK_DMA_DESCRIPTORS];
+    bool ready;
+    bool fault;
+    bool active;
+} output;
 
-/* 独立播放线程是唯一写入者：指针只在 ursa_audio_start 的初始化阶段赋值，
-   之后只读，所以填缓冲这一步不需要锁，也不会出现 realloc 把正在写的指针换掉。
-   要 DMA 能直接读的内存，4 KiB 留在片内，不去占 PSRAM 带宽。 */
-static unsigned char *playback;
+/* The only DMA writer: IDF clears before on_sent, never after it (v5.5.3). */
+static bool IRAM_ATTR ursa_audio_on_sent(i2s_chan_handle_t channel,
+                                       i2s_event_data_t *event, void *context)
+{
+    (void) channel;
+    (void) context;
+    portENTER_CRITICAL_ISR(&output_lock);
+    size_t index = 0;
+    while (index < URSA_PLAYBACK_DMA_DESCRIPTORS &&
+           output.dma[index].buffer != NULL && output.dma[index].buffer != event->dma_buf) {
+        index++;
+    }
+    if (index == URSA_PLAYBACK_DMA_DESCRIPTORS || event->dma_buf == NULL ||
+        event->size != URSA_PLAYBACK_DMA_FRAMES * URSA_PLAYBACK_SAMPLE_BYTES) {
+        output.fault = true;
+    }
+    if (!output.fault) {
+        output.dma[index].buffer = event->dma_buf;
+        /* EOF advances the cyclic DMA ring to the next descriptor, not this refill. */
+        size_t next = (index + 1) % URSA_PLAYBACK_DMA_DESCRIPTORS;
+        output.active = output.dma[next].buffer != NULL && output.dma[next].audible;
+        if (output.deferred > output.completed) {
+            output.completed = output.deferred;
+        }
+        /* This EOF can precede I2S serial output; wait for the next descriptor EOF. */
+        output.deferred = output.dma[index].endpoint;
+        size_t count = output.count < URSA_PLAYBACK_DMA_FRAMES
+            ? output.count : URSA_PLAYBACK_DMA_FRAMES;
+        unsigned char *dst = event->dma_buf;
+        bool audible = false;
+        for (size_t i = 0; i < count; i++) {
+            uint16_t sample = (uint16_t) output.pcm[output.head];
+            audible |= sample != 0;
+            for (int slot = 0; slot < URSA_PLAYBACK_SLOTS; slot++) {
+                unsigned char *at = dst + i * URSA_PLAYBACK_SAMPLE_BYTES + slot * URSA_SLOT_BYTES;
+                at[0] = 0;
+                at[1] = 0;
+                at[2] = (unsigned char) sample;
+                at[3] = (unsigned char) (sample >> 8);
+            }
+            output.head = (output.head + 1) % URSA_PLAYBACK_BUF_SAMPLES;
+        }
+        output.count -= count;
+        output.dequeued += count;
+        /* Silence, including a clear's discarded range, proves no new endpoint. */
+        output.dma[index].endpoint = count ? output.dequeued : 0;
+        output.dma[index].audible = audible;
+    }
+    portEXIT_CRITICAL_ISR(&output_lock);
+    return false;
+}
+
+uint64_t ursa_audio_write_position(void)
+{
+    portENTER_CRITICAL(&output_lock);
+    uint64_t position = output.written;
+    portEXIT_CRITICAL(&output_lock);
+    return position;
+}
+
+uint64_t ursa_audio_output_position(void)
+{
+    portENTER_CRITICAL(&output_lock);
+    uint64_t position = output.completed;
+    portEXIT_CRITICAL(&output_lock);
+    return position;
+}
+
+bool ursa_audio_output_active(void)
+{
+    portENTER_CRITICAL(&output_lock);
+    bool active = output.active && !output.fault;
+    portEXIT_CRITICAL(&output_lock);
+    return active;
+}
+
+uint64_t ursa_audio_generation(void)
+{
+    portENTER_CRITICAL(&output_lock);
+    uint64_t generation = output.generation;
+    portEXIT_CRITICAL(&output_lock);
+    return generation;
+}
+
+void ursa_audio_clear(void)
+{
+    portENTER_CRITICAL(&output_lock);
+    output.head = 0;
+    output.count = 0;
+    output.dequeued = output.written;
+    output.generation++;
+    portEXIT_CRITICAL(&output_lock);
+}
+
+/* One playback task writes; clear may run concurrently and cancels a blocked write. */
+esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t generation)
+{
+    if (mono == NULL || samples <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    TickType_t started = xTaskGetTickCount();
+    while (samples > 0) {
+        portENTER_CRITICAL(&output_lock);
+        if (!output.ready || output.fault || generation != output.generation) {
+            portEXIT_CRITICAL(&output_lock);
+            return ESP_ERR_INVALID_STATE;
+        }
+        size_t count = URSA_PLAYBACK_BUF_SAMPLES - output.count;
+        if (count > (size_t) samples) {
+            count = (size_t) samples;
+        }
+        size_t tail = (output.head + output.count) % URSA_PLAYBACK_BUF_SAMPLES;
+        size_t first = count < URSA_PLAYBACK_BUF_SAMPLES - tail
+            ? count : URSA_PLAYBACK_BUF_SAMPLES - tail;
+        memcpy(output.pcm + tail, mono, first * sizeof(*mono));
+        memcpy(output.pcm, mono + first, (count - first) * sizeof(*mono));
+        output.count += count;
+        output.written += count;
+        portEXIT_CRITICAL(&output_lock);
+        mono += count;
+        samples -= (int) count;
+        if (samples == 0) {
+            return ESP_OK;
+        }
+        if ((TickType_t) (xTaskGetTickCount() - started) >= pdMS_TO_TICKS(1000)) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(1);
+    }
+    return ESP_OK;
+}
+
+esp_err_t ursa_audio_write(const int16_t *mono, int samples)
+{
+    return ursa_audio_write_generation(mono, samples, ursa_audio_generation());
+}
+
+#ifndef URSA_AUDIO_OUTPUT_SELF_TEST
 
 esp_codec_dev_handle_t ursa_microphone_new(void)
 {
@@ -257,7 +452,8 @@ esp_err_t ursa_audio_start(int rate, int volume)
             },
         },
     };
-    err = bsp_audio_init(&i2s);
+    const i2s_event_callbacks_t callbacks = { .on_sent = ursa_audio_on_sent };
+    err = bsp_audio_init(&i2s, &callbacks);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2S init failed");
         return err;
@@ -302,15 +498,12 @@ esp_err_t ursa_audio_start(int rate, int volume)
         ESP_LOGE(TAG, "microphone gain failed");
         return ESP_FAIL;
     }
-    /* 播放缓冲在启动时一次分好：音频线程每 20ms 只填数据，运行期零分配，
-       不会出现 realloc 把正在写的指针换掉。重复 start 沿用已有缓冲。 */
-    if (playback == NULL) {
-        playback = (unsigned char *) heap_caps_aligned_alloc(
-            4, URSA_PLAYBACK_BUF_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        if (playback == NULL) {
-            ESP_LOGE(TAG, "播放缓冲没有分到 %d 字节", URSA_PLAYBACK_BUF_BYTES);
-            return ESP_ERR_NO_MEM;
-        }
+    portENTER_CRITICAL(&output_lock);
+    output.ready = !output.fault;
+    bool ready = output.ready;
+    portEXIT_CRITICAL(&output_lock);
+    if (!ready) {
+        return ESP_ERR_INVALID_STATE;
     }
     return ESP_OK;
 }
@@ -334,54 +527,6 @@ esp_err_t ursa_audio_read(uint8_t *data, int len)
     return esp_codec_dev_read(ursa_mic, data, len) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
 
-/* 单声道样本按两槽 32 bit 展开填进 `dst`，返回写满的字节数。 */
-static size_t playback_fill(unsigned char *dst, const int16_t *mono, int samples)
-{
-    for (int i = 0; i < samples; i++) {
-        unsigned char hi = (unsigned char) (mono[i] & 0xff);
-        unsigned char lo = (unsigned char) ((uint16_t) mono[i] >> 8);
-        unsigned char *sample = dst + (size_t) i * URSA_PLAYBACK_SAMPLE_BYTES;
-        for (int slot = 0; slot < URSA_PLAYBACK_SLOTS; slot++) {
-            unsigned char *at = sample + slot * URSA_SLOT_BYTES;
-            at[0] = 0;
-            at[1] = 0;
-            at[2] = hi;
-            at[3] = lo;
-        }
-    }
-    return (size_t) samples * URSA_PLAYBACK_SAMPLE_BYTES;
-}
-
-/* 单声道样本写进那条两槽 32 bit 的 I2S。喇叭一个采样周期是 8 字节，
-   所以一个样本要占满两个槽：两个槽都放同一个样本、都左对齐到高 16 bit。
-   ES8311 是单声道 DAC，两个槽一样，取哪一路都对。
-   写满整帧很要紧：只写一个槽的话 I2S 按位钟照样走完一帧，
-   剩下的靠 DMA auto-clear 补零，实际播出的是降了一半速率的声音。 */
-esp_err_t ursa_audio_write(const int16_t *mono, int samples)
-{
-    if (ursa_speaker == NULL || mono == NULL || samples <= 0) {
-        return ESP_FAIL;
-    }
-    if (playback == NULL) {
-        ESP_LOGE(TAG, "播放缓冲未初始化，先调用 ursa_audio_start");
-        return ESP_ERR_INVALID_STATE;
-    }
-    /* 一帧 20ms（320 采样 = 2560 字节）一次写完；调用方给了更大的块时
-       按预分配容量切片续写，仍然不碰堆。 */
-    while (samples > 0) {
-        int chunk = samples < (int) URSA_PLAYBACK_BUF_SAMPLES
-            ? samples
-            : (int) URSA_PLAYBACK_BUF_SAMPLES;
-        size_t len = playback_fill(playback, mono, chunk);
-        if (esp_codec_dev_write(ursa_speaker, playback, (int) len) != ESP_CODEC_DEV_OK) {
-            return ESP_FAIL;
-        }
-        mono += chunk;
-        samples -= chunk;
-    }
-    return ESP_OK;
-}
-
 esp_err_t ursa_button_init(void)
 {
     gpio_config_t io_conf = {
@@ -398,3 +543,115 @@ int ursa_button_pressed(void)
 {
     return gpio_get_level(GPIO_NUM_0) == 0 ? 1 : 0;
 }
+#endif
+#ifdef URSA_AUDIO_OUTPUT_SELF_TEST
+static void test_eof(unsigned char *dma, size_t bytes)
+{
+    /* IDF clears this descriptor before invoking on_sent. */
+    memset(dma, 0, bytes);
+    i2s_event_data_t event = { .dma_buf = dma, .size = bytes };
+    assert(!ursa_audio_on_sent(NULL, &event, NULL));
+}
+
+static void test_short_audio_activity(void)
+{
+    unsigned char dma[6][240 * 8];
+    int16_t pcm[320];
+    for (size_t i = 0; i < 320; i++) { pcm[i] = 1; }
+    output.ready = true;
+    assert(ursa_audio_write(pcm, 320) == ESP_OK);
+    for (size_t i = 0; i < 5; i++) {
+        test_eof(dma[i], sizeof(dma[i]));
+        assert(!ursa_audio_output_active());
+    }
+    test_eof(dma[5], sizeof(dma[5]));
+    assert(ursa_audio_output_active());
+    assert(ursa_audio_output_position() == 0);
+    test_eof(dma[0], sizeof(dma[0]));
+    assert(ursa_audio_output_active());
+    assert(ursa_audio_output_position() == 0);
+    test_eof(dma[1], sizeof(dma[1]));
+    assert(!ursa_audio_output_active());
+    assert(ursa_audio_output_position() == 240);
+    test_eof(dma[2], sizeof(dma[2]));
+    assert(ursa_audio_output_position() == 320);
+    memset(&output, 0, sizeof(output));
+}
+
+int main(void)
+{
+    test_short_audio_activity();
+    unsigned char dma[3][240 * 8];
+    int16_t pcm[512] = {0x1234, -1};
+    output.ready = true;
+    assert(ursa_audio_write_position() == 0);
+    test_eof(dma[0], sizeof(dma[0]));
+    assert(ursa_audio_output_position() == 0);
+
+    assert(ursa_audio_write(pcm, 320) == ESP_OK);
+    assert(ursa_audio_write_position() == 320);
+    test_eof(dma[1], sizeof(dma[1]));
+    assert(ursa_audio_output_position() == 0);
+    assert(dma[1][2] == 0x34 && dma[1][3] == 0x12);
+    assert(dma[1][6] == 0x34 && dma[1][7] == 0x12);
+    assert(dma[1][10] == 0xff && dma[1][11] == 0xff);
+    test_eof(dma[2], sizeof(dma[2]));
+    assert(ursa_audio_output_position() == 0);
+    assert(dma[2][80 * 8] == 0);
+
+    assert(ursa_audio_write(pcm, 320) == ESP_OK);
+    test_eof(dma[0], sizeof(dma[0]));
+    test_eof(dma[1], sizeof(dma[1]));
+    /* This EOF can leave a tail in the GDMA/I2S FIFOs. */
+    assert(ursa_audio_output_position() == 0);
+    test_eof(dma[2], sizeof(dma[2]));
+    assert(ursa_audio_output_position() == 240);
+    test_eof(dma[0], sizeof(dma[0]));
+    /* First segment completes while the next segment remains in DMA. */
+    assert(ursa_audio_output_position() == 320);
+    assert(ursa_audio_write_position() == 640);
+    test_eof(dma[1], sizeof(dma[1]));
+    assert(ursa_audio_output_position() == 560);
+    test_eof(dma[2], sizeof(dma[2]));
+    assert(ursa_audio_output_position() == 640);
+
+    assert(ursa_audio_write(pcm, 512) == ESP_OK);
+    assert(ursa_audio_write(pcm, 1) == ESP_ERR_TIMEOUT);
+    assert(ursa_audio_write_position() == 1152);
+    ursa_audio_clear();
+    assert(ursa_audio_output_position() == 640);
+    test_eof(dma[0], sizeof(dma[0]));
+    assert(ursa_audio_output_position() == 640);
+    assert(ursa_audio_write(pcm, 80) == ESP_OK);
+    test_eof(dma[1], sizeof(dma[1]));
+    assert(ursa_audio_output_position() == 640);
+    test_eof(dma[2], sizeof(dma[2]));
+    test_eof(dma[0], sizeof(dma[0]));
+    test_eof(dma[1], sizeof(dma[1]));
+    assert(ursa_audio_output_position() == 640);
+    test_eof(dma[2], sizeof(dma[2]));
+    assert(ursa_audio_output_position() == 1232);
+
+    /* A partially accepted large write still reports failure. */
+    assert(ursa_audio_write(pcm, 512) == ESP_OK);
+    test_eof(dma[0], sizeof(dma[0]));
+    assert(ursa_audio_write(pcm, 320) == ESP_ERR_TIMEOUT);
+    assert(ursa_audio_write_position() == 1984);
+    /* Clear during backpressure cancels the old writer before it can refill. */
+    test_delay_hook = ursa_audio_clear;
+    assert(ursa_audio_write(pcm, 1) == ESP_ERR_INVALID_STATE);
+    assert(ursa_audio_write_position() == 1984);
+    assert(output.count == 0);
+    /* A frame captured before clear cannot enter as a fresh post-clear write. */
+    uint64_t stale_generation = ursa_audio_generation();
+    ursa_audio_clear();
+    assert(ursa_audio_write_generation(pcm, 1, stale_generation) == ESP_ERR_INVALID_STATE);
+    assert(ursa_audio_write_position() == 1984);
+    /* Unexpected DMA geometry latches a fault and never fabricates completion. */
+    uint64_t completed = ursa_audio_output_position();
+    test_eof(dma[0], sizeof(dma[0]) - 8);
+    assert(ursa_audio_output_position() == completed);
+    assert(ursa_audio_write(pcm, 1) == ESP_ERR_INVALID_STATE);
+    return 0;
+}
+#endif

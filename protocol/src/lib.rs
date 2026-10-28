@@ -2,8 +2,10 @@
 //!
 //! A binary frame is one 20 ms block of 16 kHz, 16-bit, little-endian, mono PCM.
 //! A text frame [`clear_text`] tells the client to drop audio not yet played.
-//! [`audio_end_text`] closes one 应答 after its last PCM; the client answers with
-//! [`played_text`] only once that 应答's audio has left its output.
+//! [`segment_end_text`] marks a complete spoken segment; [`audio_end_text`]
+//! separately closes a successful 应答. [`played_text`] acknowledges each marker
+//! only after all preceding samples have left the output. `clear` invalidates
+//! pending markers. IDs increase within one connection and never cross it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -59,6 +61,15 @@ pub fn audio_end_text(id: u64) -> String {
 /// Uplink text frame: the client played everything the marker `id` covers.
 pub fn played_text(id: u64) -> String {
     format!(r#"{{"type":"played","id":{id}}}"#)
+}
+
+/// End of one speakable segment; `audio_end` separately closes the whole turn.
+pub fn segment_end_text(id: u64) -> String {
+    format!(r#"{{"type":"segment_end","id":{id}}}"#)
+}
+
+pub fn parse_segment_end(text: &str) -> Option<u64> {
+    parse_end_marker("segment_end", text)
 }
 
 /// The `audio_end` marker in a downlink text frame, or None.
@@ -274,11 +285,14 @@ pub struct JitterBuffer {
     drain_timeout_frames: usize,
     fade_in_samples: usize,
     fade_out_samples: usize,
-    /// 已收到 `audio_end`、但音频还没真正播完的应答编号。
-    pending_ends: VecDeque<u64>,
-    /// 已播完、等上行确认的应答编号。
-    played_ends: VecDeque<u64>,
-    /// 每次 clear 加一。取帧到写喇叭之间若变了，那一帧已经作废。
+    /// Marker endpoints in cumulative received PCM samples.
+    pending_ends: VecDeque<(u64, u64)>,
+    /// Endpoints in the output stream, including startup/underrun silence.
+    output_ends: VecDeque<(u64, u64)>,
+    received_samples: u64,
+    consumed_samples: u64,
+    output_samples: u64,
+    /// Invalidates any frame pulled before a clear.
     clear_serial: u64,
 }
 
@@ -316,12 +330,16 @@ impl JitterBuffer {
             fade_in_samples,
             fade_out_samples,
             pending_ends: VecDeque::new(),
-            played_ends: VecDeque::new(),
+            output_ends: VecDeque::new(),
+            received_samples: 0,
+            consumed_samples: 0,
+            output_samples: 0,
             clear_serial: 0,
         }
     }
 
     pub fn enqueue(&mut self, pcm: &[i16]) {
+        self.received_samples += pcm.len() as u64;
         self.samples.extend(pcm);
         self.idle_unprimed_frames = 0;
     }
@@ -336,7 +354,9 @@ impl JitterBuffer {
         self.clear_fade_sample = self.last_sample;
         // 打断作废这条应答的播完确认：没播完的，和已放完但还没上行的，都不再送。
         self.pending_ends.clear();
-        self.played_ends.clear();
+        self.output_ends.clear();
+        self.received_samples = 0;
+        self.consumed_samples = 0;
         // 已经取走、还没写进喇叭的那一帧也作废（见 [`clear_serial`]）。
         self.clear_serial = self.clear_serial.wrapping_add(1);
     }
@@ -376,30 +396,28 @@ impl JitterBuffer {
         Some(self.samples.drain(..take).collect())
     }
 
-    /// 记下 `audio_end`：该应答的 PCM 已全部交付。
-    ///
-    /// 队列早已排空（零音频的应答）时直接进待确认；还在播或还欠着音频时先挂起，
-    /// 等 `pull_frame` 的排空判定退播才算播完。
-    ///
-    /// shortcut: 按整条队列排空判定，不按每条应答的样本数。服务端在收到 `played`
-    /// 之前不会送下一条应答的 PCM（新回合只能从停说开始，而未确认时的停说是打断
-    /// 加 clear），所以队列排空就等于这条应答播完；若将来允许提前推送，需改成
-    /// 按应答计数。
+    /// Record the PCM endpoint. The output driver must still prove consumption.
     pub fn mark_end(&mut self, id: u64) {
-        if self.primed || !self.samples.is_empty() {
-            self.pending_ends.push_back(id);
+        if self.consumed_samples >= self.received_samples {
+            self.output_ends.push_back((id, self.output_samples));
         } else {
-            self.played_ends.push_back(id);
+            self.pending_ends.push_back((id, self.received_samples));
         }
     }
 
-    /// 下一个已播完、待上行确认的应答编号。
-    pub fn poll_played(&mut self) -> Option<u64> {
-        self.played_ends.pop_front()
+    /// Marker and stream sample position to await in the real output driver.
+    pub fn poll_output_end(&mut self) -> Option<(u64, u64)> {
+        self.output_ends.pop_front()
+    }
+
+    pub fn output_samples(&self) -> u64 {
+        self.output_samples
     }
 
     /// Pull one playback frame with jitter buffering and anti-pop smoothing.
     pub fn pull_frame(&mut self, frame_samples: usize) -> Vec<i16> {
+        let output_start = self.output_samples;
+        self.output_samples += frame_samples as u64;
         let mut out = vec![0i16; frame_samples];
 
         if !self.primed {
@@ -456,9 +474,7 @@ impl JitterBuffer {
                 self.empty_frames = 0;
                 self.starved = false;
                 self.fade_in_remaining = 0;
-                // 排空判定按硬件节奏走满 25 帧（500 ms）才退播，早已超过 DMA
-                // 队列上限（默认 6×240 帧 ≈ 90 ms @16k），此刻才算真正播完。
-                self.played_ends.append(&mut self.pending_ends);
+                // This only changes playback activity; output markers follow samples.
             }
             // Soft Zero / PLC: fade down last_sample if it was non-zero
             let fade_val = if self.clear_fade_sample != 0 {
@@ -497,6 +513,16 @@ impl JitterBuffer {
         let available = self.samples.len().min(frame_samples);
         for sample in out.iter_mut().take(available) {
             *sample = self.samples.pop_front().unwrap_or(0);
+        }
+        let consumed_before = self.consumed_samples;
+        self.consumed_samples += available as u64;
+        while let Some(&(id, end)) = self.pending_ends.front() {
+            if end > self.consumed_samples {
+                break;
+            }
+            self.pending_ends.pop_front();
+            self.output_ends
+                .push_back((id, output_start + end - consumed_before));
         }
 
         // If we ran out of samples mid-frame:
@@ -549,14 +575,96 @@ impl Default for JitterBuffer {
     }
 }
 
-/// Screen line for one 连接: 在听, 在想, 在说, or 未接上 when the link is down.
+pub mod face;
+
+/// The seven connection and dialogue facts presented by the face.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BusinessState {
+    #[default]
+    Offline,
+    Connecting,
+    Listening,
+    Thinking,
+    Working,
+    Speaking,
+    Error,
+}
+
+impl BusinessState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "Offline",
+            Self::Connecting => "Connecting",
+            Self::Listening => "Listening",
+            Self::Thinking => "Thinking",
+            Self::Working => "Working",
+            Self::Speaking => "Speaking",
+            Self::Error => "Error",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "Offline" => Self::Offline,
+            "Connecting" => Self::Connecting,
+            "Listening" => Self::Listening,
+            "Thinking" => Self::Thinking,
+            "Working" => Self::Working,
+            "Speaking" => Self::Speaking,
+            "Error" => Self::Error,
+            _ => return None,
+        })
+    }
+}
+
+pub fn state_text(turn: u64, state: BusinessState, active: bool) -> String {
+    format!(
+        r#"{{"type":"state","turn":{turn},"state":"{}","active":{active}}}"#,
+        state.as_str()
+    )
+}
+
+pub fn parse_state(text: &str) -> Option<(u64, BusinessState, bool)> {
+    let body = text.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+    let mut fields = body.split(',');
+    let (kind, value) = split_field(fields.next()?)?;
+    if kind != r#""type""# || value != r#""state""# {
+        return None;
+    }
+    let (key, value) = split_field(fields.next()?)?;
+    if key != r#""turn""#
+        || value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return None;
+    }
+    let turn = value.parse().ok()?;
+    let (key, value) = split_field(fields.next()?)?;
+    if key != r#""state""# {
+        return None;
+    }
+    let state = BusinessState::parse(value.strip_prefix('"')?.strip_suffix('"')?)?;
+    let (key, value) = split_field(fields.next()?)?;
+    if key != r#""active""# || fields.next().is_some() {
+        return None;
+    }
+    let active = match value {
+        "true" => true,
+        "false" => false,
+        _ => return None,
+    };
+    Some((turn, state, active))
+}
+
+/// Local capture/playback facts for one connection.
 #[derive(Debug)]
 pub struct TalkPhase {
     linked: bool,
     user_speaking: bool,
     playing: bool,
     spoke_during_playback: bool,
-    label: &'static str,
+    state: BusinessState,
 }
 
 impl TalkPhase {
@@ -566,12 +674,12 @@ impl TalkPhase {
             user_speaking: false,
             playing: false,
             spoke_during_playback: false,
-            label: "未接上",
+            state: BusinessState::Offline,
         }
     }
 
-    pub fn label(&self) -> &'static str {
-        self.label
+    pub fn state(&self) -> BusinessState {
+        self.state
     }
 
     pub fn set_link(&mut self, linked: bool) {
@@ -582,7 +690,11 @@ impl TalkPhase {
         self.user_speaking = false;
         self.playing = false;
         self.spoke_during_playback = false;
-        self.label = if linked { "在听" } else { "未接上" };
+        self.state = if linked {
+            BusinessState::Listening
+        } else {
+            BusinessState::Offline
+        };
     }
 
     pub fn note_user_speaking(&mut self, speaking: bool) {
@@ -594,10 +706,10 @@ impl TalkPhase {
             if self.playing {
                 self.spoke_during_playback = true;
             } else {
-                self.label = "在听";
+                self.state = BusinessState::Listening;
             }
         } else if !self.playing {
-            self.label = "在想";
+            self.state = BusinessState::Thinking;
         }
     }
 
@@ -608,14 +720,14 @@ impl TalkPhase {
         self.playing = playing;
         if playing {
             self.spoke_during_playback = self.user_speaking;
-            self.label = "在说";
+            self.state = BusinessState::Speaking;
         } else if self.user_speaking {
-            self.label = "在听";
+            self.state = BusinessState::Listening;
         } else if self.spoke_during_playback {
             self.spoke_during_playback = false;
-            self.label = "在想";
+            self.state = BusinessState::Thinking;
         } else {
-            self.label = "在听";
+            self.state = BusinessState::Listening;
         }
     }
 }
@@ -835,29 +947,23 @@ mod tests {
     }
 
     #[test]
-    fn end_marker_waits_for_the_drain_timeout_not_the_empty_queue() {
-        let mut queue = JitterBuffer::new();
-        queue.enqueue(&frames(AMP, 15));
-        for _ in 0..15 {
-            queue.pull_frame(SAMPLES_PER_FRAME);
-        }
+    fn segment_endpoint_is_available_while_later_audio_remains_queued() {
+        let mut queue = JitterBuffer::with_config(1, DRAIN_TIMEOUT_FRAMES, 0, 0);
+        queue.enqueue(&[1000; SAMPLES_PER_FRAME]);
         queue.mark_end(1);
-        // 队列空了但还在排空判定窗口内: 临时缺包不算播完.
-        assert_eq!(queue.poll_played(), None);
-        for _ in 0..(DRAIN_TIMEOUT_FRAMES - 1) {
-            queue.pull_frame(SAMPLES_PER_FRAME);
-            assert_eq!(queue.poll_played(), None, "退播之前不得确认播完");
-        }
+        queue.enqueue(&[2000; SAMPLES_PER_FRAME]);
+        assert_eq!(queue.poll_output_end(), None);
         queue.pull_frame(SAMPLES_PER_FRAME);
-        assert_eq!(queue.poll_played(), Some(1));
-        assert_eq!(queue.poll_played(), None, "同一个编号只确认一次");
+        assert_eq!(queue.poll_output_end(), Some((1, SAMPLES_PER_FRAME as u64)));
+        assert_eq!(queue.len(), SAMPLES_PER_FRAME);
+        assert_eq!(queue.poll_output_end(), None);
     }
 
     #[test]
-    fn end_marker_with_no_pcm_is_played_at_once() {
+    fn zero_audio_endpoint_does_not_require_a_playback_frame() {
         let mut queue = JitterBuffer::new();
         queue.mark_end(4);
-        assert_eq!(queue.poll_played(), Some(4));
+        assert_eq!(queue.poll_output_end(), Some((4, 0)));
     }
 
     #[test]
@@ -887,7 +993,11 @@ mod tests {
         for _ in 0..DRAIN_TIMEOUT_FRAMES {
             queue.pull_frame(SAMPLES_PER_FRAME);
         }
-        assert_eq!(queue.poll_played(), None, "被打断的应答不得确认播完");
+        assert_eq!(
+            queue.poll_output_end(),
+            None,
+            "被打断的片段不得交给输出确认"
+        );
     }
 
     #[test]
@@ -1097,7 +1207,7 @@ mod tests {
     fn connected_idle_is_listening() {
         let mut talk = TalkPhase::new();
         talk.set_link(true);
-        assert_eq!(talk.label(), "在听");
+        assert_eq!(talk.state(), BusinessState::Listening);
     }
 
     #[test]
@@ -1105,13 +1215,13 @@ mod tests {
         let mut talk = TalkPhase::new();
         talk.set_link(true);
         talk.note_user_speaking(true);
-        assert_eq!(talk.label(), "在听");
+        assert_eq!(talk.state(), BusinessState::Listening);
         talk.note_user_speaking(false);
-        assert_eq!(talk.label(), "在想");
+        assert_eq!(talk.state(), BusinessState::Thinking);
         talk.note_playing(true);
-        assert_eq!(talk.label(), "在说");
+        assert_eq!(talk.state(), BusinessState::Speaking);
         talk.note_playing(false);
-        assert_eq!(talk.label(), "在听");
+        assert_eq!(talk.state(), BusinessState::Listening);
     }
 
     #[test]
@@ -1120,11 +1230,11 @@ mod tests {
         talk.set_link(true);
         talk.note_playing(true);
         talk.note_user_speaking(true);
-        assert_eq!(talk.label(), "在说");
+        assert_eq!(talk.state(), BusinessState::Speaking);
         talk.note_playing(false);
-        assert_eq!(talk.label(), "在听");
+        assert_eq!(talk.state(), BusinessState::Listening);
         talk.note_user_speaking(false);
-        assert_eq!(talk.label(), "在想");
+        assert_eq!(talk.state(), BusinessState::Thinking);
     }
 
     #[test]
@@ -1134,9 +1244,9 @@ mod tests {
         talk.note_playing(true);
         talk.note_user_speaking(true);
         talk.note_user_speaking(false);
-        assert_eq!(talk.label(), "在说");
+        assert_eq!(talk.state(), BusinessState::Speaking);
         talk.note_playing(false);
-        assert_eq!(talk.label(), "在想");
+        assert_eq!(talk.state(), BusinessState::Thinking);
     }
 
     #[test]
@@ -1145,9 +1255,9 @@ mod tests {
         talk.set_link(true);
         talk.note_playing(true);
         talk.set_link(false);
-        assert_eq!(talk.label(), "未接上");
+        assert_eq!(talk.state(), BusinessState::Offline);
         talk.note_user_speaking(true);
-        assert_eq!(talk.label(), "未接上");
+        assert_eq!(talk.state(), BusinessState::Offline);
     }
 
     #[test]

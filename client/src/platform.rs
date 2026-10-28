@@ -8,7 +8,9 @@ use std::io;
 pub enum Inbound {
     Pcm(Vec<i16>),
     Clear,
-    /// `{"type":"audio_end","id":N}`: that 应答's PCM is complete.
+    /// `segment_end` closes one independently acknowledged 应答片段.
+    SegmentEnd(u64),
+    /// `audio_end` is the final barrier for the entire 应答, including zero audio.
     AudioEnd(u64),
     Closed,
 }
@@ -23,17 +25,19 @@ pub trait Playback: Send {
     fn enqueue(&mut self, pcm: &[i16]);
     /// Drop everything not yet played, including any pending 播完 confirmation.
     fn clear(&mut self);
-    /// The 应答's PCM is complete; confirm it only once its audio has drained.
+    /// Mark the cumulative received PCM endpoint for a segment or final barrier.
+    /// Confirm once its last sample has actually left the device, even while
+    /// subsequent audio remains queued. A zero-audio barrier covers earlier audio.
     fn mark_end(&mut self, id: u64);
-    /// Next 应答 whose audio has left the output, at most once per id.
+    /// Next endpoint proven played by the output driver, at most once per marker.
     ///
-    /// Non-blocking: the 会话 loop asks again on every capture frame, so a
-    /// drained response is confirmed within one frame without a timer.
+    /// Non-blocking: the 会话 loop asks again on every capture frame, so an
+    /// endpoint is confirmed within one frame without a timer.
     fn poll_played(&mut self) -> Option<u64>;
 }
 
-/// The kept WebSocket. Binary payloads are PCM; the text frames are
-/// `{"type":"clear"}` ([`Inbound::Clear`]) and `audio_end` ([`Inbound::AudioEnd`]).
+/// The kept WebSocket. Binary payloads are PCM; control frames include `clear`,
+/// segment boundaries (`segment_end`), and the final response barrier (`audio_end`).
 pub trait Socket: Send {
     fn send_pcm(&mut self, pcm: &[i16]) -> impl Future<Output = io::Result<()>> + Send;
     /// `{"type":"played","id":N}`.

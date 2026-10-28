@@ -1,6 +1,8 @@
 //! Volcengine Seed-TTS 2.0 (`seed-tts-2.0`) adapter.
 //!
 //! Supports both WebSocket streaming (`/stream`) and HTTP (`/unidirectional`).
+//! Only typed transport failures and HTTP 408/429/5xx are marked retryable;
+//! incomplete WebSocket audio is discarded before retrying the pure request.
 
 use futures::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -9,6 +11,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use super::asr::{http_error, websocket_closed, websocket_error};
 use super::protocol::{VolcInboundFrame, build_client_full_request, parse_volc_server_frame};
 
 pub const DEFAULT_VOLC_TTS_URL: &str =
@@ -113,7 +116,7 @@ pub async fn synthesize_volc_ws(
 
     let (ws_stream, _) = connect_async(req)
         .await
-        .map_err(|e| format!("火山 TTS WebSocket 连接失败: {e}"))?;
+        .map_err(|e| websocket_error("火山 TTS WebSocket 连接失败", e))?;
 
     let (mut write, mut read) = ws_stream.split();
 
@@ -124,51 +127,60 @@ pub async fn synthesize_volc_ws(
     write
         .send(Message::Binary(packet.into()))
         .await
-        .map_err(|e| format!("发送火山 TTS 请求帧失败: {e}"))?;
+        .map_err(|e| websocket_error("发送火山 TTS 请求帧失败", e))?;
 
     let mut all_pcm_bytes = Vec::new();
+    let mut completed = false;
 
     while let Some(msg_res) = read.next().await {
-        let msg = msg_res.map_err(|e| format!("读取火山 TTS 响应失败: {e}"))?;
+        let msg = msg_res.map_err(|e| websocket_error("读取火山 TTS 响应失败", e))?;
         match msg {
             Message::Binary(bytes) => {
                 let frame = parse_volc_server_frame(&bytes)?;
                 match frame {
-                    VolcInboundFrame::Audio { pcm, .. } => {
+                    VolcInboundFrame::Audio { seq, pcm } => {
                         all_pcm_bytes.extend_from_slice(&pcm);
+                        if seq < 0 {
+                            completed = true;
+                            break;
+                        }
                     }
                     VolcInboundFrame::Error { message, code } => {
                         return Err(format!("火山 TTS 报错: code={code:?}, message={message}"));
                     }
                     VolcInboundFrame::Json { seq, payload, .. } => {
-                        // Terminal packet check:
-                        // Volcengine OpenSpeech V3 emits a terminal JSON packet when synthesis finishes:
-                        // either seq < 0, or seq == 152 (0x98 finish event), or payload is empty JSON "{}"
+                        let val: Value = serde_json::from_slice(&payload)
+                            .map_err(|error| format!("火山 TTS 响应非 JSON: {error}"))?;
+                        if let Some(code) = val.get("code").and_then(Value::as_i64)
+                            && code != 0
+                            && code != 3000
+                        {
+                            let err_msg = val.get("message").and_then(Value::as_str).unwrap_or("");
+                            return Err(format!("火山 TTS 响应错误: {err_msg}"));
+                        }
+                        // Retain the existing terminal JSON markers.
                         let payload_trimmed = payload.as_slice();
                         if seq < 0
                             || seq == 152
                             || payload_trimmed == b"{}"
                             || payload_trimmed == b"{\n}"
                         {
+                            completed = true;
                             break;
-                        }
-                        if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
-                            if let Some(code) = val.get("code").and_then(Value::as_i64)
-                                && code != 0
-                                && code != 3000
-                            {
-                                let err_msg =
-                                    val.get("message").and_then(Value::as_str).unwrap_or("");
-                                return Err(format!("火山 TTS 响应错误: {err_msg}"));
-                            }
                         }
                     }
                     _ => {}
                 }
             }
-            Message::Close(_) => break,
+            Message::Close(frame) => {
+                return Err(websocket_closed("火山 TTS 在完整结果前关闭连接", frame));
+            }
             _ => {}
         }
+    }
+
+    if !completed {
+        return Err(crate::retry::transient("火山 TTS 在完整结果前关闭连接"));
     }
 
     if all_pcm_bytes.is_empty() {
@@ -215,18 +227,23 @@ pub async fn synthesize_volc_http(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| format!("火山 TTS 请求失败: {err}"))?;
+        .map_err(|err| http_error("火山 TTS 请求失败", err))?;
 
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        return Err(format!("火山 TTS 拒绝 ({status}): {body}"));
+        let message = format!("火山 TTS 拒绝 ({status}): {body}");
+        return Err(if crate::retry::http_status_is_transient(status.as_u16()) {
+            crate::retry::transient(message)
+        } else {
+            message
+        });
     }
 
     let bytes = response
         .bytes()
         .await
-        .map_err(|err| format!("火山 TTS 读取响应失败: {err}"))?;
+        .map_err(|err| http_error("火山 TTS 读取响应失败", err))?;
 
     // Streaming JSON lines from HTTP endpoint
     let raw = String::from_utf8_lossy(&bytes);

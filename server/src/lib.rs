@@ -9,17 +9,19 @@
 //! to answer or to send its next chunk. Frames carry the generation they were
 //! produced under, so a result already queued cannot reach the next 应答.
 //!
-//! A 应答 is written to 记忆 only after the client reports it played everything
-//! up to that 应答's `audio_end` marker. There is no timer.
+//! Final 听写 is persisted independently; each confirmed `segment_end` saves
+//! spoken text. The final `audio_end` confirmation commits staged tool changes
+//! only after normal completion and all preceding segments are confirmed.
 
 pub mod audio;
 pub mod context;
 mod memory;
 mod processors;
+pub mod retry;
 mod schedule;
 pub mod tasks;
 mod turn;
-pub use memory::{MemorySource, MemoryTools};
+pub use memory::{MemorySegment, MemorySource, MemoryTools, SourceState};
 pub use tasks::TaskTools;
 pub mod volcengine;
 
@@ -67,9 +69,29 @@ pub const ONSET_SPEECH: std::time::Duration = std::time::Duration::from_millis(2
 /// wait and our output, not the provider's own work or billing.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Stream of 应答 text chunks from the completion double.
-/// `Err` is a cloud failure. The session stays up and reports that error.
-pub type CompletionStream = Pin<Box<dyn Stream<Item = Result<String, String>> + Send>>;
+/// Ordered model text and execution facts; only text is spoken or remembered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompletionEvent {
+    Text(String),
+    Boundary,
+    ToolStarted { id: String },
+    ToolFinished { id: String },
+    Retrying,
+}
+
+impl From<String> for CompletionEvent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for CompletionEvent {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_string())
+    }
+}
+
+pub type CompletionStream = Pin<Box<dyn Stream<Item = Result<CompletionEvent, String>> + Send>>;
 
 /// One 听写 and the 应答 that followed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +197,8 @@ pub struct PromptView {
     pub retrieved: Vec<String>,
     pub recent_sources: Vec<MemorySource>,
     pub unobserved_source_ids: Vec<String>,
+    /// The independently stored current input, excluded from recent history.
+    pub current_source_id: Option<String>,
     /// A durable read or required compaction failed; do not claim memory is empty.
     pub error: Option<String>,
     memory_epoch: u64,
@@ -325,6 +349,7 @@ struct TurnInner {
     /// File contents when this 应答 started, so a later edit is kept.
     origins: [String; 2],
     memory_epoch: u64,
+    source: Option<(u64, String)>,
 }
 
 enum TurnState {
@@ -359,6 +384,7 @@ pub(crate) struct PendingPlayback {
     pub(crate) texts: StagedTexts,
     pub(crate) tasks: tasks::StagedTasks,
     pub(crate) memory_epoch: u64,
+    pub(crate) source_id: Option<String>,
 }
 
 impl TurnSlot {
@@ -371,7 +397,44 @@ impl TurnSlot {
                 tasks: tasks::StagedTasks::default(),
                 origins: [String::new(), String::new()],
                 memory_epoch: 0,
+                source: None,
             }),
+        }
+    }
+
+    pub(crate) fn set_source(&self, generation: u64, id: String) {
+        self.inner.lock().expect("记忆").source = Some((generation, id));
+    }
+
+    pub(crate) fn source(&self, generation: u64) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("记忆")
+            .source
+            .as_ref()
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, id)| id.clone())
+    }
+
+    pub(crate) fn source_epoch(&self, generation: u64) -> Option<u64> {
+        let inner = self.inner.lock().expect("记忆");
+        inner
+            .source
+            .as_ref()
+            .filter(|(owner, _)| *owner == generation)
+            .map(|_| inner.memory_epoch)
+    }
+
+    pub(crate) fn take_source_older_than(&self, live: u64) -> Option<String> {
+        let mut inner = self.inner.lock().expect("记忆");
+        if inner
+            .source
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner < live)
+        {
+            inner.source.take().map(|(_, id)| id)
+        } else {
+            None
         }
     }
 
@@ -480,16 +543,19 @@ impl TurnSlot {
                 texts,
                 tasks,
                 memory_epoch: inner.memory_epoch,
+                source_id: inner
+                    .source
+                    .as_ref()
+                    .filter(|(owner, _)| *owner == generation)
+                    .map(|(_, id)| id.clone()),
             })
         }
     }
 
-    /// 打断, or a provider failure: staged work of any 应答 but the live one is
-    /// dropped. The generation is monotonic, so `live` is the only one that may
-    /// still commit; an older provider task cannot write over it.
+    /// Drop staged work strictly older than the cancellation snapshot.
     pub(crate) fn cancel_older_than(&self, live: u64) {
         let mut inner = self.inner.lock().expect("记忆");
-        if inner.owner == Some(live) {
+        if inner.owner.is_some_and(|owner| owner >= live) {
             return;
         }
         inner.owner = None;
@@ -635,7 +701,14 @@ fn build_pipeline(
     let processors: Vec<Box<dyn FrameProcessor>> = vec![
         Box::new(VadProcessor::new(vad, protocol::SAMPLES_PER_FRAME)),
         processors::utterance_gate(Arc::clone(&gate)),
-        processors::listen(Arc::clone(&doubles.transcribe), Arc::clone(&gate)),
+        processors::listen(
+            Arc::clone(&doubles.transcribe),
+            Arc::clone(&gate),
+            Arc::clone(&memory),
+            Arc::clone(&turns),
+            Arc::clone(&doubles.synthesize),
+            downlink.clone(),
+        ),
         processors::answer(
             Arc::clone(&doubles.complete),
             Arc::clone(&memory),
@@ -644,7 +717,13 @@ fn build_pipeline(
             tasks,
         ),
         processors::speak_sentences(Arc::clone(&doubles.synthesize), Arc::clone(&gate)),
-        processors::downlink(downlink, gate, turns),
+        processors::downlink(
+            downlink,
+            gate,
+            turns,
+            memory,
+            Arc::clone(&doubles.synthesize),
+        ),
     ];
     Pipeline::new(processors)
 }
@@ -674,6 +753,39 @@ struct Unacked {
     id: u64,
     generation: u64,
     pending: PendingPlayback,
+}
+
+struct UnackedSegment {
+    id: u64,
+    generation: u64,
+    source_id: Option<String>,
+    memory_epoch: u64,
+    text: String,
+    failure_notice: bool,
+}
+
+struct FailurePlayback {
+    pcm: Vec<i16>,
+    offset: usize,
+    segment: UnackedSegment,
+}
+
+async fn send_presentation(
+    write: &mut futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, Message>,
+    gate: &TurnGate,
+    presentation: &mut tokio::sync::watch::Receiver<(u64, protocol::BusinessState, bool)>,
+    sent: &mut Option<(u64, protocol::BusinessState, bool)>,
+) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+    let current = *presentation.borrow_and_update();
+    if current.0 == gate.generation() && *sent != Some(current) {
+        write
+            .send(Message::Text(
+                protocol::state_text(current.0, current.1, current.2).into(),
+            ))
+            .await?;
+        *sent = Some(current);
+    }
+    Ok(())
 }
 
 async fn session(
@@ -723,16 +835,50 @@ async fn session(
 
     let (mut write, mut read) = ws.split();
     let mut cancel_rx = gate.cancelled();
+    let mut presentation_rx = gate.presentation();
+    let mut sent_presentation = None;
     let mut bot_playback = false;
     let mut hearing = false;
     let mut next_id = 0u64;
     let mut unacked: Option<Unacked> = None;
+    let mut segments = std::collections::VecDeque::<UnackedSegment>::new();
+    let mut failure_playback: Option<FailurePlayback> = None;
     // The generation the client has been told to clear. A newer one must not
     // send PCM before its `clear`, even if the wake is still queued.
     let mut cleared = gate.generation();
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = std::future::ready(()), if failure_playback.is_some() => {
+                let notice = failure_playback.as_mut().expect("失败播报");
+                if notice.segment.generation != gate.generation() {
+                    failure_playback = None;
+                    continue;
+                }
+                if notice.offset < notice.pcm.len() {
+                    let end = (notice.offset + protocol::SAMPLES_PER_FRAME).min(notice.pcm.len());
+                    let samples = &notice.pcm[notice.offset..end];
+                    let bytes = if samples.len() == protocol::SAMPLES_PER_FRAME {
+                        protocol_frame(samples)
+                    } else {
+                        let mut frame = [0; protocol::SAMPLES_PER_FRAME];
+                        frame[..samples.len()].copy_from_slice(samples);
+                        protocol_frame(&frame)
+                    };
+                    notice.offset = end;
+                    if write.send(Message::Binary(bytes.into())).await.is_err() { break; }
+                } else {
+                    let mut segment = failure_playback.take().expect("失败播报").segment;
+                    next_id += 1;
+                    segment.id = next_id;
+                    segments.push_back(segment);
+                    if write.send(Message::Text(protocol::segment_end_text(next_id).into())).await.is_err() { break; }
+                }
+            }
+            changed = presentation_rx.changed() => {
+                if changed.is_err() { break; }
+                if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+            }
             changed = cancel_rx.changed() => {
                 if changed.is_err() {
                     break;
@@ -741,7 +887,13 @@ async fn session(
                 tracing::info!(?peer, "清空播放");
                 cleared = gate.generation();
                 unacked = None;
+                segments.clear();
+                failure_playback = None;
                 turns.cancel_older_than(cleared);
+                if let Some(id) = turns.take_source_older_than(cleared)
+                    && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await {
+                    tracing::error!(%error, "打断状态保存失败");
+                }
                 if bot_playback {
                     bot_playback = false;
                     let _ = queue.send(Frame::BotStoppedSpeaking);
@@ -753,6 +905,8 @@ async fn session(
                 {
                     break;
                 }
+                sent_presentation = None;
+                if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
             }
             incoming = read.next() => {
                 match incoming {
@@ -801,18 +955,51 @@ async fn session(
                                 break;
                             }
                         } else if let Some(id) = protocol::parse_played(trimmed) {
-                            // Only the 应答 still waiting for this exact id, from
-                            // the generation that produced it, may commit.
                             let current = gate.generation();
-                            let matched = unacked
-                                .as_ref()
-                                .is_some_and(|waiting| waiting.id == id && waiting.generation == current);
-                            if matched {
+                            let final_match = unacked.as_ref().is_some_and(|waiting| waiting.id == id && waiting.generation == current);
+                            let segment_match = segments.iter().any(|segment| segment.id == id && segment.generation == current);
+                            if !final_match && !segment_match {
+                                tracing::info!(?peer, id, "忽略过期或重复的播放确认");
+                                continue;
+                            }
+                            let mut saved = true;
+                            let mut notice_played = false;
+                            while segments.front().is_some_and(|segment| segment.id <= id && segment.generation == current) {
+                                let segment = segments.front().expect("片段");
+                                let result = match segment.source_id.as_deref() {
+                                    Some(source_id) if segment.failure_notice => memory.append_failure_notice(segment.memory_epoch, source_id, &segment.text).await,
+                                    Some(source_id) => memory.append_segment(segment.memory_epoch, source_id, &segment.text).await,
+                                    None => Ok(()),
+                                };
+                                if let Err(error) = result {
+                                    tracing::error!(%error, "片段记录保存失败");
+                                    saved = false;
+                                    break;
+                                }
+                                notice_played |= segment.failure_notice;
+                                segments.pop_front();
+                            }
+                            if !saved {
+                                if let Some(source_id) = turns.source(current)
+                                    && let Err(error) = memory.finish_source(&source_id, SourceState::Failed).await {
+                                    tracing::error!(%error, "失败状态保存失败");
+                                }
+                                gate.fail(current);
+                                continue;
+                            }
+                            if notice_played {
+                                gate.end_turn(current);
+                                if bot_playback {
+                                    bot_playback = false;
+                                    let _ = queue.send(Frame::BotStoppedSpeaking);
+                                }
+                            }
+                            if final_match {
                                 let waiting = unacked.take().expect("应答");
                                 gate.end_turn(waiting.generation);
                                 tracing::info!(?peer, id, "播放完成");
                                 let pending = waiting.pending;
-                                let committed = match memory.commit_playback_at(pending.memory_epoch, pending.turn, pending.texts).await {
+                                let committed = match memory.commit_playback_at(pending.memory_epoch, pending.source_id, pending.turn, pending.texts).await {
                                     Ok(()) => true,
                                     Err(error) => {
                                         tracing::error!(%error, "播放记录或文本提交失败");
@@ -827,8 +1014,6 @@ async fn session(
                                     bot_playback = false;
                                     let _ = queue.send(Frame::BotStoppedSpeaking);
                                 }
-                            } else {
-                                tracing::info!(?peer, id, "忽略过期或重复的播放确认");
                             }
                         } else {
                             tracing::debug!(%text, "忽略上行文本");
@@ -856,7 +1041,12 @@ async fn session(
                         // audio, so a fresh connection does not clear first.
                         if generation != cleared && (bot_playback || unacked.is_some()) {
                             unacked = None;
+                            segments.clear();
                             turns.cancel_older_than(generation);
+                            if let Some(id) = turns.take_source_older_than(generation)
+                                && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await {
+                                tracing::error!(%error, "打断状态保存失败");
+                            }
                             if bot_playback {
                                 bot_playback = false;
                                 let _ = queue.send(Frame::BotStoppedSpeaking);
@@ -868,8 +1058,10 @@ async fn session(
                             {
                                 break;
                             }
+                            sent_presentation = None;
                         }
                         cleared = generation;
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
                         if !bot_playback {
                             bot_playback = true;
                             tracing::info!(?peer, "开始播放");
@@ -884,10 +1076,51 @@ async fn session(
                             break;
                         }
                     }
+                    Some(processors::DownlinkMessage::SegmentEnded { generation, text }) => {
+                        if generation != gate.generation() { continue; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        let Some(source_id) = turns.source(generation) else { continue; };
+                        next_id += 1;
+                        let Some(memory_epoch) = turns.source_epoch(generation) else { continue; };
+                        segments.push_back(UnackedSegment { id: next_id, generation, source_id: Some(source_id), memory_epoch, text, failure_notice: false });
+                        if write.send(Message::Text(protocol::segment_end_text(next_id).into())).await.is_err() { break; }
+                    }
+                    Some(processors::DownlinkMessage::FailureNotice { generation, pcm, text, source_id, memory_epoch }) => {
+                        if generation != gate.generation() || pcm.is_empty() { continue; }
+                        // Consume the failure cancel here too: select may deliver the notice before its clear wake.
+                        cancel_rx.borrow_and_update();
+                        if generation != gate.generation() { continue; }
+                        if cleared != generation {
+                            unacked = None;
+                            segments.clear();
+                            turns.cancel_older_than(generation);
+                            if let Some(id) = turns.take_source_older_than(generation)
+                                && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await {
+                                tracing::error!(%error, "打断状态保存失败");
+                            }
+                            if bot_playback {
+                                bot_playback = false;
+                                let _ = queue.send(Frame::BotStoppedSpeaking);
+                            }
+                            if write.send(Message::Text(protocol::clear_text().into())).await.is_err() { break; }
+                            cleared = generation;
+                            sent_presentation = None;
+                        }
+                        if generation != gate.generation() { continue; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        bot_playback = true;
+                        if queue.send(Frame::BotStartedSpeaking).is_err() { break; }
+                        failure_playback = Some(FailurePlayback {
+                            pcm,
+                            offset: 0,
+                            segment: UnackedSegment { id: 0, generation, source_id, memory_epoch, text, failure_notice: true },
+                        });
+                    }
                     Some(processors::DownlinkMessage::AudioEnded { generation, pending }) => {
                         if generation != gate.generation() {
                             continue;
                         }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
                         next_id += 1;
                         let id = next_id;
                         tracing::info!(?peer, id, "应答已交付，等播放确认");
@@ -923,4 +1156,41 @@ async fn session(
     pipe_cancel.cancel();
     pipe.abort();
     let _ = pipe.await;
+    if let Some(id) = turns.take_source_older_than(u64::MAX)
+        && let Err(error) = memory.finish_source(&id, SourceState::Disconnected).await
+    {
+        tracing::error!(%error, "断线状态保存失败");
+    }
+}
+
+#[cfg(test)]
+mod turn_slot_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_cancellation_preserves_a_newer_turn_and_its_staged_write() {
+        let turns = TurnSlot::new();
+        turns.begin(
+            3,
+            String::new(),
+            String::new(),
+            tasks::StagedTasks::default(),
+            0,
+        );
+        turns.set_source(3, "new-input".into());
+        turns.stage_text(3, TextTarget::Persona, "new persona".into());
+        turns.cancel_older_than(2);
+        assert_eq!(turns.take_source_older_than(2), None);
+        assert_eq!(turns.source(3).as_deref(), Some("new-input"));
+        assert_eq!(
+            turns.staged_body(3, TextTarget::Persona).as_deref(),
+            Some("new persona")
+        );
+        turns.cancel_older_than(4);
+        assert_eq!(
+            turns.take_source_older_than(4).as_deref(),
+            Some("new-input")
+        );
+        assert_eq!(turns.staged_body(3, TextTarget::Persona), None);
+    }
 }
