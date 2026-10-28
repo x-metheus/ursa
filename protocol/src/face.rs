@@ -29,6 +29,7 @@ pub struct FaceFrame {
 }
 
 /// Time is seconds on one monotonic clock. Sampling never advances that clock.
+/// State changes blend for 100 ms while the new state's clip starts immediately.
 pub struct FaceAnimation {
     state: BusinessState,
     entered: f64,
@@ -54,11 +55,15 @@ impl FaceAnimation {
     }
 
     pub fn sample(&self, time: f64) -> FaceFrame {
+        // Finish before short tool calls and the first speaking/working entrance peaks.
+        const TRANSITION_SECONDS: f64 = 0.10;
         let elapsed = (clock(time) - self.entered).max(0.0);
         let target = pose(self.state, elapsed);
         match self.from {
             Some(from) if elapsed == 0.0 => from,
-            Some(from) if elapsed < 0.38 => blend(from, target, ease((elapsed / 0.38) as f32)),
+            Some(from) if elapsed < TRANSITION_SECONDS => {
+                blend(from, target, ease((elapsed / TRANSITION_SECONDS) as f32))
+            }
             _ => target,
         }
     }
@@ -884,6 +889,51 @@ mod tests {
             shown,
             interrupted.sample(4.0),
             "same state must not restart its clip"
+        );
+    }
+
+    #[test]
+    fn real_chat_short_working_state_is_visible_before_it_is_interrupted() {
+        let mut animation = FaceAnimation::new(BusinessState::Thinking);
+        let entered = 3.150;
+        let thinking = animation.sample(entered);
+        animation.set_state(BusinessState::Working, entered);
+        assert_eq!(animation.sample(entered), thinking);
+
+        // A 259 ms tool call must show open, lowered eyes in its first 120 ms.
+        for elapsed in [0.10, 0.12, 0.20] {
+            let frame = animation.sample(entered + elapsed);
+            for (eye, before) in [
+                (frame.left_eye, thinking.left_eye),
+                (frame.right_eye, thinking.right_eye),
+            ] {
+                assert!(eye.height > 32.0, "working must visibly open its eyes");
+                assert!(eye.y > before.y + 4.0, "working must lower thinking's gaze");
+            }
+        }
+
+        let finished = entered + 0.259;
+        let working = animation.sample(finished);
+        animation.set_state(BusinessState::Thinking, finished);
+        assert_eq!(animation.sample(finished), working);
+        let resumed = animation.sample(finished + 0.12);
+        assert!(resumed.left_eye.height < 26.0 && resumed.right_eye.height < 26.0);
+        assert!(resumed.left_eye.y < working.left_eye.y - 4.0);
+    }
+
+    #[test]
+    fn speaking_entry_pulse_is_visible_after_a_state_switch() {
+        let mut animation = FaceAnimation::new(BusinessState::Thinking);
+        let entered = 3.150;
+        animation.set_state(BusinessState::Speaking, entered);
+        assert!(
+            (12..=25).any(|step| {
+                let frame = animation.sample(entered + f64::from(step) * 0.01);
+                frame.left_eye.height > 42.0
+                    && frame.right_eye.height > 42.0
+                    && frame.body.morph > 0.18
+            }),
+            "speaking must show its opening eye pulse and contour lift"
         );
     }
 

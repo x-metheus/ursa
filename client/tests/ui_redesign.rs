@@ -376,6 +376,49 @@ fn moving_eyes_preserves_the_solid_bear_contour() {
 }
 
 #[test]
+fn contour_clips_have_no_seams_under_fractional_axis_scaling() {
+    let ui = app();
+    let mut eyes = ui.get_face_frame();
+    eyes.left_eye.width = 0.0;
+    eyes.left_eye.height = 0.0;
+    eyes.right_eye = eyes.left_eye.clone();
+    ui.set_face_frame(eyes);
+    for (scale_x, scale_y, offset_x, offset_y) in [
+        (1.0, 1.0, 0.0, 0.0),
+        (0.8, 1.1, 0.37, -0.23),
+        (1.07, 0.89, -0.41, 0.61),
+        (1.024_635_6, 0.975_364_45, 0.0, 1.970_845_5),
+    ] {
+        for index in 0..33 {
+            let mut body = ui.get_face_body();
+            body.scale_x = scale_x;
+            body.scale_y = scale_y;
+            body.x = offset_x;
+            body.y = offset_y;
+            body.morph = (index as f32 - 16.0) / 16.0;
+            ui.set_face_body(body);
+            let frame = snapshot(&ui);
+            let origin_x = 60.0 + offset_x + (240.0 - 240.0 * scale_x) / 2.0;
+            let origin_y = 80.0 + offset_y + (184.0 - 184.0 * scale_y) / 2.0;
+            // This solid area crosses every join, with a margin inside the curved contour.
+            for y in ((origin_y + 66.0 * scale_y).ceil() as u32)
+                ..((origin_y + 165.0 * scale_y).floor() as u32)
+            {
+                for x in ((origin_x + 39.0 * scale_x).ceil() as u32)
+                    ..((origin_x + 201.0 * scale_x).floor() as u32)
+                {
+                    assert_eq!(
+                        frame.pixel(x, y),
+                        [8, 9, 11, 255],
+                        "轮廓拼接不应在形变 {index}、缩放 ({scale_x}, {scale_y}) 时产生亮缝：({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn projected_eyes_stay_inside_the_morphed_bear() {
     use protocol::BusinessState;
     let ui = app();

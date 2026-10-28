@@ -64,6 +64,56 @@ component WhiteEye inherits Path {
     Close {}
 }
 
+component BodyContourPart inherits Rectangle {
+    in property <image> skin;
+    in property <length> skin-width;
+    in property <length> skin-height;
+    clip: true;
+    Image {
+        // Keep one source-to-screen mapping across all clips, including fractional scaling.
+        x: -root.x;
+        y: -root.y;
+        width: root.skin-width;
+        height: root.skin-height;
+        image-fit: fill;
+        source: root.skin;
+        colorize: #08090b;
+    }
+}
+
+component BodyContour inherits Rectangle {
+    in property <float> morph;
+    private property <image> skin: FaceSkin.body(root.morph);
+    private property <length> left: root.width / 6;
+    private property <length> right: root.width * 5 / 6;
+    private property <length> top: root.height * 76 / 200;
+    private property <length> bottom: root.height * 172 / 200;
+    // shortcut: overlap clips by 1px for software rounding; align physical edges if AA junctions become visible.
+    Rectangle {
+        x: root.left - 1px;
+        y: root.top - 1px;
+        width: root.right - root.left + 2px;
+        height: root.bottom - root.top + 2px;
+        background: #08090b;
+    }
+    BodyContourPart {
+        x: 0px; y: 0px; width: root.width; height: root.top + 1px;
+        skin: root.skin; skin-width: root.width; skin-height: root.height;
+    }
+    BodyContourPart {
+        x: 0px; y: root.bottom - 1px; width: root.width; height: root.height - root.bottom + 1px;
+        skin: root.skin; skin-width: root.width; skin-height: root.height;
+    }
+    BodyContourPart {
+        x: 0px; y: root.top - 1px; width: root.left + 1px; height: root.bottom - root.top + 2px;
+        skin: root.skin; skin-width: root.width; skin-height: root.height;
+    }
+    BodyContourPart {
+        x: root.right - 1px; y: root.top - 1px; width: root.width - root.right + 1px; height: root.bottom - root.top + 2px;
+        skin: root.skin; skin-width: root.width; skin-height: root.height;
+    }
+}
+
 // The build embeds contour rasters; animation never tessellates the body on the device.
 component UrsaFace inherits Rectangle {
     in property <FaceBody> body;
@@ -77,14 +127,12 @@ component UrsaFace inherits Rectangle {
         y: (184px - self.height) / 2;
         width: 240px * root.body.scale-x;
         height: 184px * root.body.scale-y;
-        Image {
+        BodyContour {
             x: 0px;
             y: -8px * root.body.scale-y;
             width: parent.width;
             height: 200px * root.body.scale-y;
-            image-fit: fill;
-            source: FaceSkin.body(root.body.morph);
-            colorize: #08090b;
+            morph: root.body.morph;
         }
         WhiteEye { pose: root.frame.left-eye; scale-x: root.body.scale-x; scale-y: root.body.scale-y; }
         WhiteEye { pose: root.frame.right-eye; scale-x: root.body.scale-x; scale-y: root.body.scale-y; }

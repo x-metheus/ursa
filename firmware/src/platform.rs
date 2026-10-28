@@ -134,6 +134,8 @@ impl slint::platform::Platform for Panel {
                 #[cfg(feature = "face-debug")]
                 let debug_started = std::time::Instant::now();
                 let damage = renderer.render(&mut buffer, WIDTH);
+                #[cfg(feature = "face-debug")]
+                let debug_rendered = std::time::Instant::now();
                 // iter() 在 Slint 1.18 会分配 Vec；包围框覆盖全部 damage 且无需分配。
                 let origin = damage.bounding_box_origin();
                 let size = damage.bounding_box_size();
@@ -194,7 +196,7 @@ impl slint::platform::Platform for Panel {
                 }
                 #[cfg(feature = "face-debug")]
                 if draw_error == ESP_OK && drain_error == ESP_OK {
-                    crate::face_debug::drawn(debug_started);
+                    crate::face_debug::drawn(debug_started, debug_rendered);
                 }
             });
             if drain_error != ESP_OK {
