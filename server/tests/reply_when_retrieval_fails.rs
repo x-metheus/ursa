@@ -1,7 +1,4 @@
-//! WebSocket 会话 seam for ticket 05. The test is the client.
-//!
-//! Embedding and the index are setup. The assertion is the playback that
-//! arrives after 停说.
+//! Ordinary playback remains available while observation extraction fails.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -17,7 +14,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const REPLY: &str = "Yes.";
 
-fn embedding_refuses() -> SessionDoubles {
+fn observation_refuses() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
             Ok((|| {
@@ -42,38 +39,9 @@ fn embedding_refuses() -> SessionDoubles {
                 }
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_text| Err("embedding refused".to_string())),
-    }
-}
-
-fn embedding_works() -> SessionDoubles {
-    SessionDoubles {
-        transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.iter().any(|sample| *sample != 0) {
-                    "hello".to_string()
-                } else {
-                    String::new()
-                }
-            })())
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Err("observation provider unavailable".to_string())
         }),
-        complete: Arc::new(|_transcript, _view| {
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(REPLY.to_string()),
-            ))) as CompletionStream
-        }),
-        synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
-                if text == REPLY {
-                    vec![0x5A5A; 320]
-                } else {
-                    vec![1; 320]
-                }
-            })())
-        }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_text| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -183,35 +151,18 @@ async fn playback(socket: &mut Socket) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn embedding_failure_still_plays_after_stop() {
+async fn observation_failure_does_not_block_next_playback() {
     let dir = memory_dir();
-    let bound = server::bind(embedding_refuses(), &dir, "127.0.0.1:0")
+    let bound = server::bind(observation_refuses(), &dir, "127.0.0.1:0")
         .await
         .unwrap();
-    // The index is present so this 听写 is embedded. The double refuses.
-    std::fs::write(dir.join("index.sqlite"), b"").unwrap();
     let mut socket = open(bound.local_addr).await;
 
     say(&mut socket).await;
     let heard = playback(&mut socket).await;
     assert_eq!(heard, reply_pcm());
-
-    bound.shutdown().await;
-}
-
-#[tokio::test]
-async fn index_that_will_not_open_still_plays_after_stop() {
-    let dir = memory_dir();
-    let bound = server::bind(embedding_works(), &dir, "127.0.0.1:0")
-        .await
-        .unwrap();
-    // Not a database, so this turn cannot open the index.
-    std::fs::write(dir.join("index.sqlite"), b"not an index").unwrap();
-    let mut socket = open(bound.local_addr).await;
-
     say(&mut socket).await;
-    let heard = playback(&mut socket).await;
-    assert_eq!(heard, reply_pcm());
+    assert_eq!(playback(&mut socket).await, reply_pcm());
 
     bound.shutdown().await;
 }

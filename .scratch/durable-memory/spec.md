@@ -1,81 +1,113 @@
 Status: ready-for-agent
 
+# 长期记忆、观察和可编辑提示词
+
 ## Problem Statement
 
-人关掉服务端再打开后，还想接着上一回的话往下说。现在的记忆只活在这一次服务端进程里，进程退出就没了。新的会话接不上已经发生的听写和应答。
+一台服务端服务一个主要用户，只有一份持续的会话。连接断开或服务端重启不开始新的会话。人希望继续以前的话、纠正错误、明确忘掉某件事，也希望故事中的角色和提问不会变成对自己的错误认识。保存了历史不等于模型每轮能看完它，压缩后的理解也不能代替原话。
 
-## Solution
+## Confirmed Design
 
-服务端把记忆留在本机。关掉再打开之后，新的会话仍能用上已经发生的听写和应答。被打断的应答不留下。模型每一轮看到的是一条摘要加上最近的听写和应答；更早的应答在和当前听写相关时被取回来。嵌入或向量索引失败时，应答照常播放。
+本规格是这次重做的唯一有效需求。记忆的持久化与遗忘见 [ADR-0003](../../docs/adr/0003-memory-survives-process-exit.md)，会话与连接的定义见 [ADR-0004](../../docs/adr/0004-one-session-survives-restart.md)，提示词权限见 [ADR-0008](../../docs/adr/0008-prompt-is-code-plus-persona-and-profile.md)，人格和档案提交见 [ADR-0009](../../docs/adr/0009-one-tool-writes-persona-and-profile.md)。
 
-## User Stories
+### 原始记忆与来源
 
-1. As a person, I want a second 听写 on the same 会话 to be answered with the earlier 听写 and 应答 in mind, so that I can continue one conversation without the server restarting.
-2. As a person, I want a new 会话 to the same server process to still have the earlier 听写 and 应答, so that dropping the connection does not make the server forget.
-3. As a person, I want a new 会话 after the server process has exited and been started again to still have the earlier 听写 and 应答, so that I can continue after a restart.
-4. As a person, I want that restarted 应答 to follow what I actually heard last time, so that the spoken 应答 is what carries forward.
-5. As a person, I want an 应答 that was 打断 to be absent after a restart, so that a reply I cut off is not treated as something the server finished saying.
-6. As a person, I want an 应答 that was 打断 to be absent in the same process, so that the next 应答 follows the new 听写 rather than the cut-off one.
-7. As a person, I want silence that is not speech to add nothing to 记忆, so that a quiet room does not become a turn.
-8. As a person, I want a 听写 to become part of 记忆 only together with the 应答 that finished playing, so that a half-finished reply is not stored.
-9. As a person, I want the server to keep only this one running conversation of 记忆, so that every 会话 on this server continues the same spoken history.
-10. As a person, I want the model to see a short summary of older 听写 and 应答 plus the latest 20 messages, so that a long conversation still fits and still carries the earlier meaning.
-11. As a person, I want that summary to keep stable facts about me and topics that are not finished, so that “I live in Shanghai” and an open question survive after many later turns.
-12. As a person, I want the summary to be written when messages fall out of those 20, and then reused, so that later turns do not invent a new summary of the same old messages.
-13. As a person, I want an 应答 that has fallen out of those 20 to come back when my new 听写 is about it, so that a specific earlier reply can still matter.
-14. As a person, I want at most 5 such earlier 应答 texts to come back on one turn, so that an old topic returns without crowding out the latest messages.
-15. As a person, I want an earlier 应答 that is already inside the latest 20 not to be fetched again, so that the same reply is not given to the model twice.
-16. As a person, I want that fetched 应答 to still come back after a restart, so that retrieval lasts as long as 记忆 does.
-17. As a person, I want that fetched 应答 to still come back if the vector index was lost but the 记忆 file was not, so that the index is a copy that can be rebuilt.
-18. As a person, I want to hear an 应答 when embedding fails, so that a search fault does not leave me in silence.
-19. As a person, I want to hear an 应答 when the vector index fails, so that a broken index does not leave me in silence.
-20. As a person, I want the words I heard to be what is stored, so that a tool payload I never heard is not part of 记忆.
-21. As a person, I want 打断 during playback to stop the audio and send `clear`, so that the durable 记忆 work does not change how I cut off a reply.
-22. As a client, I want the wire to stay 20 ms 16 kHz PCM plus `{"type":"clear"}`, so that durable 记忆 does not change what an ESP32 will send later.
-23. As a client, I want a connection after a restart to be a new 会话, so that the socket is new while 记忆 remains.
-24. As an operator, I want embedding to take a base URL, an API key, and a model name the same way 听写, the text model, and 合成 do, so that I can point it at the host I choose.
-25. As an operator, I want a missing embedding setting to stop the server visibly, so that a server that cannot build the index is not mistaken for one that remembers.
-26. As an operator, I want 记忆 to live in the server’s data directory, so that a restart of the same machine finds the same history.
-27. As an operator, I want the server to refuse to start when that directory cannot be created, so that a silent loss of 记忆 is not mistaken for an empty conversation.
-28. As a developer, I want the text model to be asked for an 应答 with the summary, the latest 20 messages, the fetched earlier 应答 texts, and the new 听写, so that what the model sees is the same view a test double can branch on.
-29. As a developer, I want the text model to be asked for a summary only when messages have just fallen out of the 20, and to be given the previous summary plus those messages, so that a double can return one stable summary.
-30. As a developer, I want embedding to be a replaceable operation that turns text into a vector or fails, so that tests never call a network embedding host.
+- 每个有效轮次保留完整听写和实际应答原文、稳定来源标识及时间。原始记忆在本机长期保留，只有明确遗忘才删除；观察、反思、档案或上下文裁剪不会删除它。
+- 有效轮次是客户端已确认播完的应答及其听写。生成结束、合成结束、服务端发送结束都不足以提交。打断、失败或断开丢弃未确认内容；静音不形成轮次。
+- 工具调用与工具结果不另存成已经说过的对话；实际说出的应答保留原文。后台定时任务结果仍使用独立存储，不伪造用户听写或播完事件。
+- 应答中必须能用到本轮最新听写及近期完整轮次。更早轮次转成观察后仍能按来源恢复原始听写和应答，不能只恢复助手说过的话。
 
-## Implementation Decisions
+### 观察、反思与档案
 
-- 记忆 is one conversation for the whole server. It is the ordered 听写 and 应答 that finished playing, plus at most one summary of what has fallen out of the recent window. Tool calls and tool results are not stored. The spoken 应答 is the record of anything a tool found.
-- The authority for 记忆 is one JSON document in the server data directory. It survives process exit. The vector index is a local SQLite file beside it and can be rebuilt by embedding the 应答 texts that are no longer inside the latest 20 messages. Losing the index does not lose 记忆.
-- A message enters 记忆 only after its 应答 has finished playing without 打断. 打断 removes that 听写 and 应答 if they were already written. Writing does not happen when the model stream ends, because 打断 can still happen during playback.
-- Before the text model produces an 应答, the server loads 记忆. When more than 20 messages are stored, the oldest are folded into the summary with one call to the text model, the new summary is written back, and those messages are embedded into the index. The same summary is reused until another message falls out. The 应答 call then receives the summary, the latest 20 messages, at most 5 earlier 应答 texts retrieved for the new 听写, and the new 听写. An 应答 already inside the 20 is not among the 5.
-- Retrieved rows use a stable identity derived from the conversation and the 应答 text, so building the index again does not store the same 应答 twice.
-- If embedding or the index fails while handling a 听写, the 应答 is still produced and played. The missing vectors stay missing until a later successful rebuild from the JSON document.
-- The session server owns 记忆. Callers supply 听写, the text model, 合成, and embedding. The text model has two requests: write an 应答 from the view above, or write a summary from the previous summary and the messages that just fell out. Embedding accepts text and returns a vector or an error.
-- Configuration of embedding matches the other three endpoints: base URL, API key, and model name. A missing value prevents the server from starting. The data directory is created at startup, and failure to create it prevents the server from starting.
-- The wire format is unchanged: 20 ms frames of 16 kHz, 16-bit, little-endian, mono PCM, and the text frame `{"type":"clear"}`.
-- This follows the accepted ADR “记忆跨过进程退出”. The pipeline split in “Flowcat 级联管道，Rig 只做流式补全” stays: Flowcat still detects 停说 and 打断; the text model is still the only Rig completion.
+- 观察记录具体事件、主题和状态变化，保留来源标识、原始时间及明确的事件时间；不是仅记录未完成话题的一段总摘要。
+- 分开记录用户断言、提问、引用、假设、故事内容和助手建议。问题不是用户事实，助手推断不是用户确认，虚构角色不是现实中的用户。归属不明确且会影响个人事实时先澄清。
+- 反思在观察达到预算时合并和压缩观察，保留来源关联和仍有效的信息；反思不是第三份无限增长的副本，也不能替代原始记录。
+- 档案是有界、可人工编辑的稳定个人事实文本。只有明确属于这个人的稳定信息进入档案；临时情绪、故事、未确认推断不直接成为档案事实。自动提炼可以从已确认的来源更新档案，不要求主应答 agent 每次主动调用写档案工具。
+- 当前听写中的明确更正立即指导当前应答。更正后的持久档案和普通记忆一样，在该次应答确认播完之后提交；旧值不能与新值同时作为当前事实。保存历史原话不等于继续认定旧值有效。
+- 人格描述 agent 的身份、态度、说话方式和界限，与描述用户的档案分开。用户可以明确通过语音要求修改人格；普通人格及档案工具写入均暂存至播完确认。人手编辑的较新文本不能被旧生成结果覆盖。
 
-## Testing Decisions
+### 后台维护与可见性
 
-- One seam: a WebSocket 会话. A test acts as the client, sends timed PCM, and observes downlink PCM and `clear`. That is the only behavior under test.
-- Durable 记忆 is shown by stopping the server and starting another against the same data directory, then opening a new 会话. The test does not read the JSON document or the vector index. Deleting the index file between those two processes is setup, used only so the next 应答 can show that a lost index was rebuilt.
-- 听写, the text model, 合成, and embedding are doubles. Tests do not call the network. The text-model double sees the summary, the recent 听写 and 应答, the fetched 应答 texts, and the new 听写, and its 应答 choice becomes the PCM the client hears. A summary request is a different double call from an 应答 request. Embedding is a deterministic double so a chosen later 听写 retrieves a chosen earlier 应答.
-- A good test checks what a client can see: which playback bytes arrive. Different 记忆 views must produce different playback, chosen by the double from literals in the test, not from a value the test recomputes the way the server does.
-- Cover at least: a second turn on the same 会话 is answered from the first; a new 会话 on the same process still is; after the process exits, a new server on the same directory still is; an 应答 cancelled by 打断 is absent both before and after that restart; silence adds nothing; once more than 20 messages exist, a later 应答 follows the stored summary rather than a second summary and rather than the evicted raw 听写; a 听写 about an evicted 应答 hears the playback that means that 应答 was fetched, including after a restart, and including when the index file was removed first; an embedding failure and an index failure still produce playback; `clear` still arrives on 打断; downlink frames stay 20 ms 16 kHz PCM.
-- Prior art is the existing session tests, which already act as the client on this seam. Those tests keep passing. Their 记忆 goes through the server’s data directory, and their text-model double receives the loaded view.
-- The host microphone and speaker are not part of this seam.
+- 已确认原文先持久化，再安排普通观察和反思维护。后台提炼通常不阻塞下一轮应答；尚未被成功激活的来源仍以原文进入上下文，不能在后台开始工作时先丢掉。
+- 只有接近输入预算、需要腾出空间时，才在前台等待必要的压缩。普通整理失败保留尚未覆盖的原文与旧的有效观察；不能报告成功覆盖、丢掉原文或静默越过预算。
+- 后台结果必须校验来源范围及遗忘版本。新观察不能被旧反思覆盖，遗忘前启动的后台写入不能恢复已经删除的信息。
+
+### 按需回忆与立即遗忘
+
+- 需要过去的具体说法时，先用文字查询找到来源，也可直接按来源标识恢复原文。返回有界数量的完整来源记录，包含时间、听写和应答。归纳与回查均遵守本次请求预算。
+- 目前使用本地确定性文字匹配，不引入 embedding、向量数据库、重排模型或 Mastra 框架。文字检索不会保证同义词语义召回；找不到时不能捏造历史。
+- 明确的遗忘要求在目标确定后立即删除，不等该次应答播完。目标含糊时先澄清，再按明确来源执行。
+- 删除范围包含相关原始来源、派生观察、反思、档案信息及检索派生物；仅隐藏搜索结果或清索引不算遗忘。当前删除粒度是一整个来源轮次：若一轮同时谈到学校和朋友，忘掉学校会删除该轮完整听写和应答，其中朋友的原话也不再可回查；替换档案仍须保留无关的朋友信息。来源被删后不能通过重新整理或重启恢复。
+- 遗忘同时作废此前开始的后台维护、待播完提交的旧轮次及暂存档案写入。执行遗忘的当前工具调用可以返回结果并继续应答，不因删除而全局取消语音生成。之后发生的新信息按新的版本处理。
+- 遗忘覆盖应用管理的当前本机记忆与派生数据。服务端正常日志不记录听写、应答或合成正文；这不保证第三方错误正文不会回显输入，也无法撤回重做之前已经写到终端或日志收集器的副本。遗忘不承诺擦除云端服务留存、用户另行制作的备份、外部系统副作用或底层介质已释放区；应用不为这次删除制作备份。
+
+### 提示词与完整请求预算
+
+- 开发者默认提示词正文放在一个可编辑文本文件中，分节容纳身份、语音渠道规则、工具使用、记忆与档案规则。用户人格是独立文件，不能替代或覆盖开发者系统规则。人格、档案、观察和回忆内容保持其数据或用户定制的权限，不因文字标签变成系统指令。
+- 默认提示词及人格的人手编辑在下一轮重新读取，不要求重启。人格变更不修改开发者默认提示词。
+- 应答请求同时核算默认提示词、人格、档案、观察或反思、近期原文、当前听写、工具定义、工具调用和返回结果、输出预留及计数误差余量。工具循环后续请求也必须满足预算；不能只控制首轮历史长度。
+- 模型实际窗口、应用输入预算、输出预留分别配置并校验。输入加输出和余量不得超过模型窗口；应用可以采用明显小于模型窗口的输入预算。条数和字符上限不能冒充精确 tokenizer 计数。
+- 输入超出可用空间时只压缩或裁剪允许缩减的内容，保留当前输入和有效工具配对。必须说明无法容纳的请求，不能静默删除当前听写、用户更正或工具结果来伪称成功。
+- 模型因输出长度上限终止时，该次语音、后台任务或观察请求按失败处理。未完成应答不形成正常播完提交，暂存变更丢弃；观察失败保留尚未覆盖原文，不能把截断结果当成完整记录。
+
+## Runtime Contract
+
+记忆权威记录为服务端数据目录的 `memory.json`，使用 `schema_version: 2`。每个 `sources` 项包含稳定 `id`、Unix 毫秒时间 `at_ms`、完整 `heard` 和 `reply`；观察通过 `source_ids` 关联原文。人格、档案分别为同目录的 `人格` 和 `档案` 文本文件，定时任务继续使用 `tasks.json`。当前设计没有单独检索索引，也不需要 embedding 配置。档案与来源一起更新时使用 `memory.json` 内的 `profile_commit` 恢复记录，避免崩溃后重新出现已遗忘内容；恢复时发现人工编辑冲突会明确失败，不能静默覆盖。
+
+开发者默认正文为 `server/prompts/default.md`，包含固定的 `## rules`、`## spoken`、`## background`、`## scheduling`、`## observation` 和 `## reflection` 分节。`URSA_SYSTEM_PROMPT_FILE` 可覆盖文件位置；相对覆盖路径在启动时按工作目录解析，默认路径根据服务端编译位置确定，不随运行工作目录变化。启动监听前校验默认文件及预算；每次语音应答、后台任务与观察/反思请求再次读取并校验正文。缺失、空正文或分节无效明确报错，该次请求不使用缓存或另一套代码默认正文回退。
+
+预算环境变量如下；名称中的 tokens 表示额度单位，不代表实现使用了精确 tokenizer：
+
+| 配置 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `URSA_APP_INPUT_TOKENS` | 32768 | 应用主动采用的较小输入额度 |
+| `URSA_MODEL_CONTEXT_TOKENS` | 65536 | 操作者配置的模型上下文安全上限 |
+| `URSA_OUTPUT_TOKENS` | 4096 | 每次请求的输出预留与输出上限 |
+
+应用输入额度必须不超过模型窗口扣除输出预留后的空间；请求估算还保留 JSON 封装和安全余量。实现以 UTF-8 字节数加封装开销作保守上界估算，中文文本可能远早于真实 token 窗口触发压缩，不能称为模型精确 token 统计。默认的 65536 是应用的保守配置，并未证明当前托管端点实际开放该容量；操作者应按端点实际限制调整。配置非法或当前必需内容无法装入额度时明确失败。
+
+`memory` 工具提供：
+
+- 回忆：`{"action":"recall","query":"过去的说法","limit":5,"page_offset":0}`，或使用 `source_ids` 读取指定来源；`limit` 范围为 1–5。来源返回 `id`、`at_ms`、`heard` 和 `reply`，另有相关 `observations`。匹配来源按 `page_offset` 翻页，响应给出 `total_matches` 和可为空的 `next_page_offset`；这与原话内容的分页不同。长原话按 Unicode 字符分页：`offset` 默认 0，`max_chars` 默认 2000、范围 1–4000，分别切片听写和应答；响应给出 `offset`、`heard_chars`、`reply_chars` 和 `truncated`。需要精确全文时按相同来源标识继续内容分页，不能把有截断标记的片段当成全文。查询上限 4000 UTF-8 字节，返回量还受输入预算约束。
+- 遗忘：`{"action":"forget","source_ids":["明确的来源标识"],"expected_profile":"当前档案原文","profile":"移除目标信息、保留无关事实后的完整档案"}`，一次最多 10000 个明确来源标识，仍受请求预算约束。非空档案必须同时提供当前完整快照 `expected_profile` 和替换正文 `profile`；只有现有档案为空时才可同时省略这两项。仅当明确删除现有非空档案中的信息、提供匹配快照和实际改变的替换正文时，允许 `source_ids: []`；现有档案为空或替换正文未改变时拒绝此空来源操作。删除前验证所有来源存在、快照匹配且替换档案未超限，冲突明确失败。成功返回 `{"forgotten":["已删除的来源标识"]}`。自然语言目标先经过回忆和必要澄清，不编造来源标识；不能把模糊查询当成删除全部的授权。混有多个来源的反思在遗忘时清除，防止保留不可追溯的目标信息；其余原始来源仍可回查，不承诺立即重新生成这份反思。
+
+需要收集全部匹配标识时，先确认查询范围，再调用 `{"action":"recall","query":"明确的相关词","include_all_ids":true}`。此模式返回 `matching_source_ids`、`total_matches`，以及空的 `sources`、`observations` 和 `next_page_offset: null`；只返回标识，不返回原文，且不静默截断集合。完整响应受应用输入额度六分之一约束，超限明确失败，需缩小已确认查询或先用来源分页收集。取齐标识之后再按确切标识执行遗忘；不能边删除边沿会变化的匹配偏移继续，也不能把首批 5 条当成全部。若需分批，每批使用当时的最新档案快照。交互应答最多 8 次模型调用，后台任务仍最多 4 次；查询、取齐标识和删除均需在完整请求预算内，无法在本轮完成时如实说明范围。文字检索不保证同义词召回，若只能确定部分来源，就不能宣称完整遗忘。
+
+## Cutover and Reset
+
+- 这是一次干净切换，不迁移旧 schema。旧格式必须给出明确重置说明，不能把损坏或不兼容数据静默当成空记忆。
+- 用户已授权在最终切换时不留备份地清除旧记忆、旧索引及旧档案；操作前停止旧服务及后台维护，避免旧进程回写。范围仅限运行时数据目录中的 `memory.json`、旧 `index.sqlite` 及其 `-wal` / `-shm` 配套文件、`档案`，以及存在时原子写入留下的 `memory.tmp`、`memory.json.tmp`、`档案.tmp`、`档案.text.tmp`。保留 `人格`、`人格.text.tmp`、`tasks.json` 和无关文件。
+- 不清空整个数据目录，不把旧记忆另存到仓库、压缩包、Git 或备用文件。此操作不可通过应用恢复；已存在的用户外部副本不在本次重置权限内。
+- 文档变更、代码落地和清除旧数据是不同动作。此次授权重置已由集成人执行，具体清除范围及保留证据见后文；不把局部检查扩展为全部验收通过。
+
+## Verification Requirements
+
+由集成人在全部实现落地后统一执行；本文档任务不运行构建、测试、lint、格式化或 smoke。
+
+- 通过客户端 WebSocket 接口验证同一连接、重连、进程重启都延续同一会话；只有有效 `played` 确认提交原文及普通文本变更。确认前、打断、失败、断开、旧确认及重复确认不提交；新输入继续推进。保持现有 PCM、`clear`、`audio_end` 和 `played` 协议。
+- 通过确定性模型与语音替身让不同记忆视图产生可区分的播放结果，验证来源时间、完整听写和应答、跨重启原文回忆、断言/问题/故事归属、更正立即影响当前应答且播完后才持久化。
+- 使用受控后台同步点验证：普通维护未完成时下一轮不等待，未覆盖原文仍可见；观察激活后不重复覆盖；近预算才等待压缩；维护失败不丢来源。
+- 遗忘验证必须跨原文、观察、反思、档案及重启，含删除前已开始的后台结果、待确认旧轮次和暂存档案；延迟到来的写入不能恢复目标。另验证执行遗忘的当前应答仍能完成，以及模糊请求先澄清。超过单页明细的来源必须能取齐标识后删除；标识集合本身超预算时明确失败并要求缩小已确认范围，不能静默截断或声称全部已删。
+- 通过实际捕获的本地 HTTP 模型请求验证开发者文件、人格及档案的角色/权限、下一轮重载、工具 schema，以及工具返回后的整次请求预算；中文长输入、过大工具结果、输出预留及不同应用/模型限额需要有边界场景。
+- 另由集成人使用已授权的真实模型配置进行语义 smoke：在观察和档案可用、较旧原文已离开近期视图后，用不同于原文的说法询问朋友信息和故事进展，验证仍能回答相关事实并续接故事；故事角色不得混入现实档案。该检查验证模型结合常驻有出处的观察、档案和文字回查的实际效果，不把确定性替身或连通成功当成语义验收通过。若同义改述失败，修正查询策略或根因后重新验证，不能缩减此验收项。
+- 启动验证覆盖缺失必填模型配置、不可创建数据目录、损坏数据与旧 schema 的明确失败；移除 embedding 设置后仍能正常使用新记忆。定时任务及现有语音生命周期回归保留。
+- 永久保留的自动化协议回归使用独立临时目录与本地替身，不依赖真实云端凭据。独立的真实模型语义 smoke 已获授权，可使用服务端现有配置安全地调用实际云端，凭据只在服务端使用，不写入文档或测试输出；只使用合成测试素材，不读取个人生产数据。区分网络、模型语义及音频链路的证据，验收记录只列实际执行过的检查、结果及其局限。
+
+## Observed Verification
+
+2026-10-28，以下结果由集成人 Main 实际执行并报告，文档 agent 未运行检查：
+
+- 最终 workspace `cargo test` 为 298 项通过、24 个测试套件；workspace `cargo build` 成功；`cargo clippy` 退出码 0，仍有既有警告及类型复杂度警告，未使用 `-D warnings`。
+- 最新聚焦 `retrieve` 5 项通过：近期原文移出后的来源回查及重启、遗忘时旧后台/暂存写入失效、更正观察去重和档案跨重启、压缩后的档案快照刷新，以及 12 KB 未提炼原文不阻塞下一轮。
+- 本地 HTTP / Rig 工具链聚焦 9 项通过：动态工具 schema 的实际请求预算、人格/档案与开发者系统规则分离、下一轮默认提示词重载、语音及后台输出长度终止不提交暂存效果，以及任务生命周期相关场景。这些协议替身结果不代表真实模型的语义质量。
+- 真实服务端 binary 使用已配置的 `deepseek-v4.1-flash`，文本请求经本地代理送至实际云端，ASR/TTS 使用本地替身，数据为独立临时目录中的合成素材。观察到故事正确续接；停止进程后把合成来源时间调整到前一天再重启，仍正确记得朋友小雨；当前更正从恐龙改为太空立即生效；明确遗忘两项偏好后再次重启，仍记得小雨且不再携带这两项偏好。最终这次 smoke 的供应商失败和警告均为 0。
+
+这不是物理语音板验收，也不是实际等待一天的测试。未据此宣称所有来源时间、提问/引用/故事归属、歧义澄清、分页/大规模删除、恢复冲突或故障场景已经验证。没有观察过 red-before-green 执行，不声称完成严格 TDD 周期。
+
+授权切换已完成：集成人向旧仓库服务端发送 SIGINT 并等待退出，不留备份地删除实际存在的 `data/memory.json`、`data/index.sqlite` 和 `data/档案`；列明的其他旧临时文件及 SQLite 配套文件不存在。`人格` 和 `tasks.json` 的切换前后 SHA-256 相同。新服务端已启动并监听 `0.0.0.0:8080`，MCP 已连接。
+
+首次启动发现继承的进程环境指向不同模型，已停止该进程；当前常驻服务明确采用仓库 dotenv 的 `deepseek-v4.1-flash`，监听 `0.0.0.0:8080`。实际 MCP 提供 88 个外部工具，序列化定义约 318925 字节；默认 32768 的保守输入额度不足以容纳。使用这些工具定义、禁用任何实际工具执行的模型请求成功返回 OK；允许模型正常选择工具的第二次请求也返回 OK、未调用工具，供应商报告 69707 个输入 token。当前启动命令设置 `URSA_APP_INPUT_TOKENS=393216`、`URSA_MODEL_CONTEXT_TOKENS=524288`，输出预留保持 4096；这些是本次服务进程的显式设置，未改写 `.env`。此探测证明该请求可用，不证明端点的最大窗口是 524288。以后重启并连接同一大工具集时需要保留这些预算设置，或减少暴露的工具。
 
 ## Out of Scope
 
-- Flashing or compiling the client for ESP32.
-- More than one conversation of 记忆 on a server.
-- Storing tool calls or tool results as their own records.
-- Making the vector index the authority, or keeping a second JSON copy of the vectors.
-- Writing 记忆 when the model stream ends.
-- Choosing the concrete embedding host and key. Configuration must accept them.
-- Judging the quality of a real embedding model. Tests use a deterministic double.
-- Changing the wire protocol, adding echo cancellation, or replacing Flowcat’s detection of 停说 and 打断.
-
-## Further Notes
-
-- Vocabulary is the repo glossary: 客户端, 服务端, 会话, 记忆, 听写, 应答, 合成, 停说, 打断. 记忆 is the 听写 and 应答 that already happened. It crosses 会话 and the server process. An 应答 ended by 打断 is not part of it.
-- The accepted ADR is “记忆跨过进程退出”. “记忆留在 Rig Agent，跨过会话” is superseded. “跨过会话” still holds.
+多用户或多会话、旧 schema 迁移、外部备份管理、介质安全擦除、任意同义词的完备检索保证、完整工具日志入档、自动技能生成、分层遗忘、Mastra/其他 agent 框架、板级音频或协议改造均不属于本次记忆重做。上述边界不免除朋友信息改述回忆和故事续接的真实模型验收要求。

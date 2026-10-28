@@ -84,8 +84,9 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 _ => Vec::new(),
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -305,8 +306,9 @@ fn finished_text(release: Arc<Notify>) -> SessionDoubles {
                 Ok(pcm)
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -432,8 +434,9 @@ fn absent_after_restart(release: Arc<Notify>) -> SessionDoubles {
                 Ok(pcm)
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -481,8 +484,9 @@ fn already_sent() -> SessionDoubles {
                 _ => Vec::new(),
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 

@@ -50,8 +50,9 @@ fn answering(transcribe: Arc<AtomicUsize>, complete: Arc<AtomicUsize>) -> Sessio
                 Ok(vec![1; 320])
             }
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -147,7 +148,7 @@ fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
     let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Vec::new();
     };
-    document["turns"]
+    document["sources"]
         .as_array()
         .map(|turns| {
             turns

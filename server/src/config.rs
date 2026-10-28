@@ -1,9 +1,9 @@
-//! Operator configuration for 听写, the text model, 合成, embedding, and the
+//! Operator configuration for 听写, the text model, 合成, and the
 //! address the 会话 listens on.
 //!
 //! Each model endpoint needs a base URL, an API key, and a model name. The base
 //! URL is the OpenAI-compatible root those calls are appended to
-//! (`/audio/transcriptions`, `/chat/completions`, `/audio/speech`, `/embeddings`).
+//! (`/audio/transcriptions`, `/chat/completions`, `/audio/speech`).
 //! No vendor hostname is built in.
 //!
 //! `URSA_BIND_ADDR` is the numeric `ip:port` to listen on. Unset or blank means
@@ -29,13 +29,15 @@ pub struct Config {
     pub transcribe: Endpoint,
     pub text: Endpoint,
     pub synthesize: Endpoint,
-    pub embed: Endpoint,
     /// Voice name sent with 合成. Unset means the request omits it.
     pub synthesize_voice: Option<String>,
     /// Ask the text model not to spend the reply on a hidden thinking trace.
     pub disable_thinking: bool,
     /// Numeric `ip:port` the 会话 socket listens on.
     pub bind_addr: String,
+    /// Absolute developer-owned prompt path, resolved once and read every model run.
+    pub system_prompt_file: std::path::PathBuf,
+    pub context_budget: server::context::ContextBudget,
 }
 
 const REQUIRED: &[(&str, &str, &str)] = &[
@@ -50,11 +52,6 @@ const REQUIRED: &[(&str, &str, &str)] = &[
         "URSA_SYNTHESIZE_API_KEY",
         "URSA_SYNTHESIZE_MODEL",
     ),
-    (
-        "URSA_EMBED_BASE_URL",
-        "URSA_EMBED_API_KEY",
-        "URSA_EMBED_MODEL",
-    ),
 ];
 
 /// Read configuration from the environment.
@@ -65,7 +62,6 @@ pub fn load() -> Result<Config, String> {
     let transcribe = endpoint(REQUIRED[0], &mut missing);
     let text = endpoint(REQUIRED[1], &mut missing);
     let synthesize = endpoint(REQUIRED[2], &mut missing);
-    let embed = endpoint(REQUIRED[3], &mut missing);
     if !missing.is_empty() {
         return Err(format!("missing configuration: {}", missing.join(", ")));
     }
@@ -85,10 +81,11 @@ pub fn load() -> Result<Config, String> {
         transcribe: transcribe.unwrap(),
         text: text.unwrap(),
         synthesize: synthesize.unwrap(),
-        embed: embed.unwrap(),
         synthesize_voice,
         disable_thinking,
         bind_addr,
+        system_prompt_file: crate::cloud::prompts::configured_path()?,
+        context_budget: server::context::ContextBudget::from_env()?,
     })
 }
 

@@ -58,8 +58,9 @@ fn doubles() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -215,8 +216,9 @@ fn writing() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -288,8 +290,9 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -378,8 +381,9 @@ fn over_limit() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -436,8 +440,9 @@ fn clearing() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -488,8 +493,9 @@ fn profile_write() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -542,8 +548,9 @@ fn last_write() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -599,8 +606,9 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -659,8 +667,9 @@ fn write_without_speech() -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -726,8 +735,9 @@ fn edit_before_write(dir: PathBuf) -> SessionDoubles {
                 vec![sample; 320]
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -746,66 +756,6 @@ async fn user_edit_before_the_tool_call_is_what_the_next_playback_hears() {
     say(&mut second).await;
     let played = playback(&mut second).await;
     assert_eq!(played, pcm_frame(0x5A5A));
-    bound.shutdown().await;
-}
-
-fn summary_sees_persona() -> SessionDoubles {
-    SessionDoubles {
-        transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
-        }),
-        complete: Arc::new(|_transcript, view| {
-            let reply = if view.summary.as_deref() == Some("saw-persona") {
-                "followed"
-            } else {
-                "plain"
-            };
-            Box::pin(futures::stream::iter(std::iter::once(
-                Ok(reply.to_string()),
-            ))) as CompletionStream
-        }),
-        synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
-                let sample = if text == "followed" { 0x6B6B } else { 0x2222 };
-                vec![sample; 320]
-            })())
-        }),
-        summarize: sync4(|_previous, _fallen, persona, _profile| {
-            Ok((|| {
-                if persona == "说话很短" {
-                    "saw-persona".to_string()
-                } else {
-                    "missed".to_string()
-                }
-            })())
-        }),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
-    }
-}
-
-#[tokio::test]
-async fn summary_sees_the_planted_persona() {
-    let dir = memory_dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("人格"), "说话很短").unwrap();
-
-    let bound = server::bind(summary_sees_persona(), &dir, "127.0.0.1:0")
-        .await
-        .unwrap();
-    let mut socket = open(bound.local_addr).await;
-    for _ in 0..11 {
-        say(&mut socket).await;
-        let _filled = playback(&mut socket).await;
-    }
-    say(&mut socket).await;
-    let played = playback(&mut socket).await;
-    assert_eq!(played, pcm_frame(0x6B6B));
     bound.shutdown().await;
 }
 

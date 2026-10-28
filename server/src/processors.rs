@@ -396,7 +396,7 @@ impl FrameProcessor for Listen {
             self.gate.end_turn(generation);
             return Ok(());
         }
-        tracing::info!(%text, "听写");
+        tracing::info!(characters = text.chars().count(), "听写完成");
         self.gate.begin_reply(generation);
         link.push_down(Frame::Custom(Arc::new(HeardText { generation, text })))
             .await;
@@ -480,7 +480,7 @@ impl FrameProcessor for Answer {
             tracing::info!("应答已过期，丢弃");
             return Ok(());
         }
-        tracing::info!(heard = %heard.text, "开始应答");
+        tracing::info!(generation, "开始应答");
         let reply = match self.stream(generation, &heard.text, link).await {
             Ok(reply) => reply,
             Err(err) => {
@@ -503,7 +503,7 @@ impl FrameProcessor for Answer {
         if reply.is_empty() {
             tracing::info!("应答为空");
         } else {
-            tracing::info!(%reply, "应答结束");
+            tracing::info!(characters = reply.chars().count(), "应答结束");
             self.turns.stage(
                 generation,
                 FinishedTurn {
@@ -549,11 +549,11 @@ impl SpeakSentences {
         if text.is_empty() {
             return true;
         }
-        tracing::info!(%text, "开始合成");
+        tracing::info!(characters = text.chars().count(), "开始合成");
         let pcm = tokio::select! {
             biased;
             _ = self.gate.stale(generation) => {
-                tracing::info!(%text, "合成被打断");
+                tracing::info!(generation, "合成被打断");
                 return true;
             }
             pcm = (self.synthesize)(text.clone(), heard.to_string(), generation) => pcm,
@@ -561,7 +561,7 @@ impl SpeakSentences {
         let pcm = match pcm {
             Ok(pcm) => pcm,
             Err(err) => {
-                tracing::error!(%err, %text, "合成失败");
+                tracing::error!(%err, "合成失败");
                 link.push_error(format!("tts: {err}"), false).await;
                 return false;
             }
@@ -572,10 +572,10 @@ impl SpeakSentences {
         if pcm.is_empty() {
             // Asked to speak a sentence and got no audio: the 应答 would be
             // incomplete, so it must not be stored as if it played.
-            tracing::error!(%text, "合成结果为空");
+            tracing::error!("合成结果为空");
             return false;
         }
-        tracing::info!(%text, samples = pcm.len(), "合成完成");
+        tracing::info!(samples = pcm.len(), "合成完成");
         link.push_down(Frame::Custom(Arc::new(PlaybackAudio { generation, pcm })))
             .await;
         true
@@ -888,26 +888,45 @@ pub(crate) fn install_writer(
     memory: Arc<MemoryStore>,
     tasks: Arc<crate::tasks::TaskStore>,
 ) -> PromptView {
+    let memory_epoch = view.memory_epoch();
     turns.begin(
         generation,
         view.persona.clone(),
         view.profile.clone(),
         tasks.snapshot(),
+        memory_epoch,
     );
     let task_turns = turns.clone();
+    let task_memory = memory.clone();
     let view = view.with_tasks(crate::TaskTools::new(move |args| {
+        if task_memory.epoch() != memory_epoch {
+            return Err("memory changed during this completion; task operation discarded".into());
+        }
         task_turns.task_call(generation, &tasks, args)
     }));
-    view.with_writer(Arc::new(move |target, body| {
-        if body.chars().count() > crate::TEXT_CHAR_LIMIT {
-            let current = turns
-                .staged_body(generation, target)
-                .unwrap_or_else(|| memory.contents(target));
-            return crate::WriteOutcome::OverLimit { current };
-        }
-        turns.stage_text(generation, target, body.to_string());
-        crate::WriteOutcome::Staged
-    }))
+    let refresh_turns = turns.clone();
+    let refresh_memory = memory.clone();
+    view.with_writer(
+        Arc::new(move |target, body| {
+            if memory.epoch() != memory_epoch {
+                return crate::WriteOutcome::Stale;
+            }
+            if body.chars().count() > crate::TEXT_CHAR_LIMIT {
+                let current = turns
+                    .staged_body(generation, target)
+                    .unwrap_or_else(|| memory.contents(target));
+                return crate::WriteOutcome::OverLimit { current };
+            }
+            turns.stage_text(generation, target, body.to_string());
+            crate::WriteOutcome::Staged
+        }),
+        Arc::new(move |previous, current| {
+            if refresh_memory.epoch() != memory_epoch {
+                return Err("memory changed during context preparation".into());
+            }
+            refresh_turns.refresh_profile_origin(generation, previous, current)
+        }),
+    )
 }
 
 /// Letters, numbers, and spoken punctuation. Markdown marks and emoji are not read aloud.

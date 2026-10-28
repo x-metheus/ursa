@@ -1,650 +1,908 @@
-//! 记忆 on disk: the 听写 and 应答 the client reported played, and one summary of
-//! what has fallen out of the latest 20 messages.
-//!
-//! The JSON document is the authority. A SQLite file beside it indexes
-//! 应答 texts after they leave that window, so a later 听写 can fetch them.
-//! If that file is missing, those texts are embedded again from the JSON.
-//!
-//! A turn is written only after the client acks its `audio_end`, and that write
-//! is a file save with no network in it. The 摘要 and index for turns that left
-//! the window are then folded by a background task, and again by the next prompt
-//! build if it has not finished: a provider that never answers holds no worker
-//! thread, and dropping that wait loses nothing because the turns are already in
-//! the document.
-
-use std::fs;
+//! Full acknowledged sources are authoritative; bounded observations are disposable context.
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::{BoxFuture, FinishedTurn, PromptView};
+use crate::context::{ContextBudget, estimate_tokens};
+use crate::{BoxFuture, FinishedTurn, PromptView, TextTarget};
 
-/// Latest 听写 and 应答 kept beside the summary. Each finished turn is two messages.
-const RECENT_MESSAGES: usize = 20;
-
-/// Cosine distance at which an earlier 应答 still counts as the same topic.
-/// Identical directions are 0; orthogonal directions are 1.
-const MATCH_DISTANCE: f32 = 0.5;
-
-/// One 听写 brings back at most this many earlier 应答 texts.
-const MAX_RETRIEVED: usize = 5;
-
-/// How long shutdown waits for a 摘要 already started.
+const SCHEMA: u32 = 2;
+const MAX_RECALLED: usize = 5;
+const MAX_OBSERVATIONS: usize = 80;
 const QUIESCE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[derive(Default)]
-struct Document {
-    summary: Option<String>,
-    turns: Vec<FinishedTurn>,
-    /// Turns that left the latest 20 and still need folding into the summary
-    /// and the index. Persisted, so a dropped fold does not lose them.
-    pending: Vec<FinishedTurn>,
-    /// Bumped whenever `pending` changes, so a fold that started on an older
-    /// snapshot cannot overwrite a newer summary.
-    pending_epoch: u64,
-    /// Turns already summarized whose index write failed. Persisted, so a
-    /// restart retries them without summarizing them twice.
-    unindexed: Vec<FinishedTurn>,
-    /// 应答 texts that have left the latest 20. The index is rebuilt from these.
-    evicted: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySource {
+    pub id: String,
+    pub at_ms: u64,
+    pub heard: String,
+    pub reply: String,
+}
+impl MemorySource {
+    fn turn(&self) -> FinishedTurn {
+        FinishedTurn {
+            heard: self.heard.clone(),
+            reply: self.reply.clone(),
+        }
+    }
+    fn tokens(&self) -> usize {
+        estimate_tokens(&self.heard)
+            .saturating_add(estimate_tokens(&self.reply))
+            .saturating_add(100)
+    }
 }
 
-struct IndexedReply {
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
     id: String,
-    reply: String,
-    vector: Vec<f32>,
+    text: String,
+    kind: String,
+    source_ids: Vec<String>,
+    at_ms: u64,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextCommit {
+    origin: String,
+    body: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    schema_version: u32,
+    next_id: u64,
+    generation: u64,
+    sources: Vec<MemorySource>,
+    observed: HashSet<String>,
+    observations: Vec<Observation>,
+    reflection: String,
+    profile_sources: HashSet<String>,
+    profile_commit: Option<TextCommit>,
+}
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA,
+            next_id: 1,
+            generation: 0,
+            sources: Vec::new(),
+            observed: HashSet::new(),
+            observations: Vec::new(),
+            reflection: String::new(),
+            profile_sources: HashSet::new(),
+            profile_commit: None,
+        }
+    }
+}
+
+/// Source recall and immediate explicit forgetting, available to completion tools.
+#[derive(Clone)]
+pub struct MemoryTools(Arc<dyn Fn(Value) -> BoxFuture<Result<Value, String>> + Send + Sync>);
+impl Default for MemoryTools {
+    fn default() -> Self {
+        Self(Arc::new(|_| {
+            Box::pin(async { Err("memory tools are unavailable".into()) })
+        }))
+    }
+}
+impl std::fmt::Debug for MemoryTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MemoryTools")
+    }
+}
+impl PartialEq for MemoryTools {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for MemoryTools {}
+impl MemoryTools {
+    pub async fn call(&self, args: Value) -> Result<Value, String> {
+        (self.0)(args).await
+    }
+}
+
+type Summarize = Arc<
+    dyn Fn(Option<String>, Vec<FinishedTurn>, String, String) -> BoxFuture<Result<String, String>>
+        + Send
+        + Sync,
+>;
 pub(crate) struct MemoryStore {
     path: PathBuf,
-    index_path: PathBuf,
     doc: Mutex<Document>,
-    /// Writes and searches share this so a fetch waits for the rows just evicted.
-    index: Mutex<()>,
-    summarize: Arc<
-        dyn Fn(
-                Option<String>,
-                Vec<FinishedTurn>,
-                String,
-                String,
-            ) -> BoxFuture<Result<String, String>>
-            + Send
-            + Sync,
-    >,
-    embed: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<f32>, String>> + Send + Sync>,
-    /// Background folds, so [`quiesce`](Self::quiesce) can wait for them.
+    summarize: Summarize,
+    budget: ContextBudget,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    epoch: AtomicU64,
+    maintenance: Mutex<()>,
     folding: StdMutex<Vec<JoinHandle<()>>>,
     text_commit: StdMutex<()>,
 }
-
 impl MemoryStore {
     pub(crate) fn open(
         dir: &Path,
-        summarize: Arc<
-            dyn Fn(
-                    Option<String>,
-                    Vec<FinishedTurn>,
-                    String,
-                    String,
-                ) -> BoxFuture<Result<String, String>>
-                + Send
-                + Sync,
-        >,
-        embed: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<f32>, String>> + Send + Sync>,
+        summarize: Summarize,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join("memory.json");
-        let doc = if path.exists() {
-            load(&path)?
-        } else {
-            Document::default()
+        let mut doc = match fs::read(&path) {
+            Ok(bytes) => {
+                let value: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+                if value.get("schema_version").and_then(Value::as_u64) != Some(u64::from(SCHEMA)) {
+                    return Err(invalid(
+                        "unsupported memory schema; perform the approved memory reset before starting (preserve 人格 and tasks.json)",
+                    ));
+                }
+                let loaded: Document = serde_json::from_value(value).map_err(invalid)?;
+                validate_document(&loaded)?;
+                loaded
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Document::default(),
+            Err(error) => return Err(error),
         };
+        recover_profile(&path, &mut doc)?;
+        let budget = ContextBudget::from_env().map_err(invalid)?;
         Ok(Self {
             path,
-            index_path: dir.join("index.sqlite"),
+            epoch: AtomicU64::new(doc.generation),
             doc: Mutex::new(doc),
-            index: Mutex::new(()),
             summarize,
-            embed,
+            budget,
+            clock,
+            maintenance: Mutex::new(()),
             folding: StdMutex::new(Vec::new()),
             text_commit: StdMutex::new(()),
         })
     }
-
-    /// The prompt for a new 听写.
-    ///
-    /// Folds whatever left the window and fetches earlier 应答 first. Both are
-    /// awaits; the document is only changed after the summary call returns, so
-    /// dropping this future loses nothing.
-    pub(crate) async fn view(&self, heard: &str) -> PromptView {
-        let (pending, unindexed, epoch, summary) = {
-            let doc = self.doc.lock().await;
-            (
-                doc.pending.clone(),
-                doc.unindexed.clone(),
-                doc.pending_epoch,
-                doc.summary.clone(),
-            )
-        };
-        if !pending.is_empty() {
-            self.maintain(pending, epoch, summary).await;
-        } else if !unindexed.is_empty() {
-            // Summarized already, but a row never reached the index: retry the
-            // write alone so retrieval can still find those 应答.
-            self.index_replies(&[]).await;
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+    fn recent_budget(&self) -> usize {
+        self.budget.app_input_tokens / 3
+    }
+    fn reflection_budget(&self) -> usize {
+        (self.budget.app_input_tokens / 12).min(4000)
+    }
+    fn text_path(&self, target: TextTarget) -> PathBuf {
+        self.path.with_file_name(target.name())
+    }
+    pub(crate) fn contents(&self, target: TextTarget) -> String {
+        match read_text(&self.text_path(target)) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!(%error,"cannot read memory text");
+                String::new()
+            }
         }
-        // Summary and recent are read together after the fold, so the prompt
-        // never shows a summary of turns that are still in `recent` (an ack may
-        // have landed during the fold).
-        let (summary, recent) = {
-            let doc = self.doc.lock().await;
-            (doc.summary.clone(), doc.turns.clone())
+    }
+
+    pub(crate) async fn view(self: &Arc<Self>, heard: &str) -> PromptView {
+        let mut error = None;
+        let mut doc = self.doc.lock().await;
+        {
+            let _guard = self.text_commit.lock().expect("memory text");
+            if let Err(message) = recover_profile(&self.path, &mut doc) {
+                error = Some(message.to_string());
+            }
+        }
+        let recent_sources = select_recent(&doc, self.recent_budget());
+        let unobserved_source_ids = recent_sources
+            .iter()
+            .filter(|s| !doc.observed.contains(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        let excluded: HashSet<_> = recent_sources.iter().map(|s| s.id.as_str()).collect();
+        let retrieved = search_sources(&doc, heard, &excluded, MAX_RECALLED)
+            .into_iter()
+            .map(|s| source_value(s, 0, 1000))
+            .map(|v| v.to_string())
+            .collect();
+        let summary = if doc.observations.is_empty() && doc.reflection.is_empty() {
+            None
+        } else {
+            Some(json!({"reflection":doc.reflection,"observations":doc.observations}).to_string())
         };
-        let retrieved = self.retrieve(heard, &recent).await;
-        let persona = self.contents(crate::TextTarget::Persona);
-        let profile = self.contents(crate::TextTarget::Profile);
+        let mut text = |target| match read_text(&self.text_path(target)) {
+            Ok(value) => value,
+            Err(message) => {
+                error = Some(message.to_string());
+                String::new()
+            }
+        };
+        let persona = text(TextTarget::Persona);
+        let profile = text(TextTarget::Profile);
+        let epoch = doc.generation;
+        drop(doc);
+        let memory = Arc::clone(self);
+        let tools = MemoryTools(Arc::new(move |args| {
+            let memory = Arc::clone(&memory);
+            Box::pin(async move { memory.call(args).await })
+        }));
+        self.spawn_maintenance();
         PromptView {
+            recent: recent_sources.iter().map(MemorySource::turn).collect(),
+            recent_sources,
+            unobserved_source_ids,
             summary,
-            recent,
             retrieved,
             persona,
             profile,
+            error,
+            memory_epoch: epoch,
+            memory: tools,
             ..Default::default()
         }
     }
 
-    pub(crate) fn contents(&self, target: crate::TextTarget) -> String {
-        read_text(&self.text_path(target))
-    }
-
-    /// Fold whatever left the window: one 摘要, then the index rows.
-    ///
-    /// Both steps are idempotent, so the background task and a prompt build can
-    /// race without duplicating a fold or a row.
-    /// Index first, then fold. The index upsert is idempotent, and `pending` is
-    /// only cleared once the summary is stored, so a 打断 that drops this work
-    /// leaves the turns durable and the next prompt build retries both steps.
-    async fn maintain(&self, pending: Vec<FinishedTurn>, epoch: u64, previous: Option<String>) {
-        let indexed = self.index_replies(&pending).await;
-        self.fold_pending(pending, epoch, previous, indexed).await;
-    }
-
-    /// Keep folding after an ack without making the socket wait for a provider.
-    ///
-    /// The snapshot is the whole `pending` list, not just this ack's evictions:
-    /// a fold that is still running when the next ack lands would otherwise
-    /// leave the older turns unfolded until the next prompt build.
-    fn spawn_maintenance(
-        self: &Arc<Self>,
-        pending: Vec<FinishedTurn>,
-        epoch: u64,
-        previous: Option<String>,
-    ) {
-        if pending.is_empty() {
+    fn spawn_maintenance(self: &Arc<Self>) {
+        let mut tasks = self.folding.lock().expect("memory maintenance");
+        tasks.retain(|task| !task.is_finished());
+        if !tasks.is_empty() {
             return;
         }
         let memory = Arc::clone(self);
-        let task = tokio::spawn(async move { memory.maintain(pending, epoch, previous).await });
-        let mut folding = self.folding.lock().expect("摘要");
-        folding.retain(|task| !task.is_finished());
-        folding.push(task);
+        tasks.push(tokio::spawn(async move {
+            loop {
+                if let Err(error) = memory.maintain().await {
+                    tracing::warn!(%error,"observation extraction deferred; raw sources retained");
+                    break;
+                }
+                let pending = {
+                    let doc = memory.doc.lock().await;
+                    doc.sources
+                        .iter()
+                        .any(|source| !doc.observed.contains(&source.id))
+                };
+                if !pending {
+                    break;
+                }
+            }
+        }));
+    }
+    async fn maintain(&self) -> Result<(), String> {
+        let _single = self.maintenance.lock().await;
+        let (sources, previous, epoch, supplied_ids) = {
+            let mut doc = self.doc.lock().await;
+            {
+                let _guard = self.text_commit.lock().expect("memory text");
+                recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
+            }
+            let mut used = 0usize;
+            let sources: Vec<_> = doc
+                .sources
+                .iter()
+                .filter(|s| !doc.observed.contains(&s.id))
+                .take_while(|s| {
+                    let fits = used == 0 || used.saturating_add(s.tokens()) <= self.recent_budget();
+                    if fits {
+                        used = used.saturating_add(s.tokens());
+                    }
+                    fits
+                })
+                .cloned()
+                .collect();
+            if sources.is_empty() {
+                return Ok(());
+            }
+            let supplied_ids: HashSet<String> = sources
+                .iter()
+                .map(|source| source.id.clone())
+                .chain(
+                    doc.observations
+                        .iter()
+                        .flat_map(|observation| observation.source_ids.iter().cloned()),
+                )
+                .collect();
+            let previous=json!({"reflection":doc.reflection,"observations":doc.observations,"sources":sources}).to_string();
+            (sources, previous, doc.generation, supplied_ids)
+        };
+        let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
+        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
+        let result = (self.summarize)(
+            Some(previous),
+            sources.iter().map(MemorySource::turn).collect(),
+            persona,
+            profile.clone(),
+        )
+        .await?;
+        let extraction = parse_extraction(&result, self.reflection_budget())?;
+        let mut doc = self.doc.lock().await;
+        let _guard = self.text_commit.lock().expect("memory text");
+        if doc.generation != epoch {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        let all_ids: HashSet<_> = next.sources.iter().map(|s| s.id.clone()).collect();
+        let observation_ids: HashSet<_> = next.observations.iter().map(|o| o.id.clone()).collect();
+        for entry in extraction.observations {
+            if entry.source_ids.is_empty()
+                || entry
+                    .source_ids
+                    .iter()
+                    .any(|id| !all_ids.contains(id) || !supplied_ids.contains(id))
+            {
+                return Err("observation has missing or unsupplied source IDs".into());
+            }
+            if !["fact", "story", "preference", "correction", "question"]
+                .contains(&entry.kind.as_str())
+            {
+                return Err("unknown observation kind".into());
+            }
+            if entry
+                .supersedes
+                .iter()
+                .any(|id| !observation_ids.contains(id))
+            {
+                return Err("correction supersedes unknown observation IDs".into());
+            }
+            next.observations
+                .retain(|old| !entry.supersedes.contains(&old.id));
+            let at_ms = entry
+                .source_ids
+                .iter()
+                .filter_map(|id| next.sources.iter().find(|s| &s.id == id).map(|s| s.at_ms))
+                .max()
+                .unwrap_or(0);
+            if entry
+                .at_ms
+                .is_some_and(|claimed| claimed != 0 && claimed != at_ms)
+            {
+                return Err(
+                    "observation timestamp must match its latest acknowledged source".into(),
+                );
+            }
+            let entry_sources: HashSet<_> = entry.source_ids.iter().collect();
+            if next.observations.iter().any(|old| {
+                old.text == entry.text
+                    && old.kind == entry.kind
+                    && old.source_ids.iter().collect::<HashSet<_>>() == entry_sources
+            }) {
+                continue;
+            }
+            let id = format!("observation-{}", next.next_id);
+            next.next_id += 1;
+            next.observations.push(Observation {
+                id,
+                text: entry.text,
+                kind: entry.kind,
+                source_ids: entry.source_ids,
+                at_ms,
+            });
+        }
+        while next.observations.len() > MAX_OBSERVATIONS
+            || estimate_tokens(
+                &serde_json::to_string(&next.observations).map_err(|e| e.to_string())?,
+            ) > self.reflection_budget() * 2
+        {
+            if next.observations.is_empty() {
+                break;
+            }
+            next.observations.remove(0);
+        }
+        next.reflection = extraction.reflection;
+        next.observed.extend(sources.iter().map(|s| s.id.clone()));
+        if let Some(body) = extraction.profile {
+            if body.chars().count() > crate::TEXT_CHAR_LIMIT {
+                return Err("extracted profile exceeds text limit".into());
+            }
+            let current =
+                read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
+            if current == profile {
+                next.profile_commit = Some(TextCommit {
+                    origin: profile,
+                    body,
+                });
+                next.profile_sources
+                    .extend(sources.iter().map(|s| s.id.clone()));
+            }
+        }
+        save(&self.path, &next).map_err(|e| e.to_string())?;
+        *doc = next;
+        recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())
     }
 
-    /// Stop the background folds. A fold that is already inside a provider call
-    /// cannot be interrupted remotely, so its write is dropped by the epoch
-    /// guard instead.
+    pub(crate) async fn commit_playback_at(
+        self: &Arc<Self>,
+        epoch: u64,
+        turn: Option<FinishedTurn>,
+        mut texts: crate::StagedTexts,
+    ) -> std::io::Result<()> {
+        let result = {
+            let mut doc = self.doc.lock().await;
+            let _guard = self.text_commit.lock().expect("memory text");
+            if self.epoch() != epoch {
+                return Ok(());
+            }
+            recover_profile(&self.path, &mut doc)?;
+            let mut errors = Vec::new();
+            let mut accepted = [None, None];
+            for target in [TextTarget::Persona, TextTarget::Profile] {
+                if let Some(staged) = texts.take(target) {
+                    match read_text(&self.text_path(target)) {
+                        Ok(current) if current == staged.origin => {
+                            accepted[target.index()] = Some(staged)
+                        }
+                        Ok(_) => errors.push(format!(
+                            "{} changed since completion began; retained current version",
+                            target.name()
+                        )),
+                        Err(error) => errors.push(format!("{}: {error}", target.name())),
+                    }
+                }
+            }
+            let previous_id = doc.next_id;
+            let appended = turn.is_some();
+            if let Some(turn) = turn {
+                let id = format!("source-{}", doc.next_id);
+                doc.next_id += 1;
+                doc.sources.push(MemorySource {
+                    id,
+                    at_ms: (self.clock)(),
+                    heard: turn.heard,
+                    reply: turn.reply,
+                });
+            }
+            if let Some(profile) = accepted[TextTarget::Profile.index()].take() {
+                doc.profile_commit = Some(TextCommit {
+                    origin: profile.origin,
+                    body: profile.body,
+                });
+            }
+            if let Err(error) = save(&self.path, &doc) {
+                if appended {
+                    doc.sources.pop();
+                }
+                doc.next_id = previous_id;
+                doc.profile_commit = None;
+                return Err(error);
+            }
+            if let Err(error) = recover_profile(&self.path, &mut doc) {
+                errors.push(error.to_string());
+            }
+            if let Some(persona) = accepted[TextTarget::Persona.index()].take()
+                && let Err(error) = atomic_write(
+                    &self.text_path(TextTarget::Persona),
+                    persona.body.as_bytes(),
+                )
+            {
+                errors.push(error.to_string());
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(errors.join("; ")))
+            }
+        };
+        self.spawn_maintenance();
+        result
+    }
+    pub(crate) fn commit_texts_at(
+        &self,
+        epoch: u64,
+        mut texts: crate::StagedTexts,
+    ) -> std::io::Result<()> {
+        let _guard = self.text_commit.lock().expect("memory text");
+        if self.epoch() != epoch {
+            return Ok(());
+        }
+        for target in [TextTarget::Persona, TextTarget::Profile] {
+            if let Some(staged) = texts.take(target) {
+                let path = self.text_path(target);
+                if read_text(&path)? != staged.origin {
+                    return Err(std::io::Error::other(
+                        "text changed since completion began; retained current version",
+                    ));
+                }
+                atomic_write(&path, staged.body.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+    async fn call(&self, args: Value) -> Result<Value, String> {
+        match args.get("action").and_then(Value::as_str) {
+            Some("recall") => self.recall(&args).await,
+            Some("forget") => self.forget(&args).await,
+            Some("compact") => self.compact(&args).await,
+            _ => Err("unknown memory action; use recall or forget".into()),
+        }
+    }
+    async fn compact(&self, args: &Value) -> Result<Value, String> {
+        let budget = number(
+            args,
+            "budget",
+            self.recent_budget(),
+            0,
+            self.budget.app_input_tokens,
+        )?;
+        loop {
+            let pending = {
+                let doc = self.doc.lock().await;
+                doc.sources.iter().any(|s| !doc.observed.contains(&s.id))
+            };
+            if !pending {
+                break;
+            }
+            self.maintain().await?;
+        }
+        let doc = self.doc.lock().await;
+        let recent_sources = select_recent(&doc, budget);
+        let summary = if doc.observations.is_empty() && doc.reflection.is_empty() {
+            None
+        } else {
+            Some(json!({"reflection":doc.reflection,"observations":doc.observations}).to_string())
+        };
+        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
+        Ok(
+            json!({"summary":summary,"recent_sources":recent_sources,"unobserved_source_ids":[],"memory_epoch":doc.generation,"profile":profile}),
+        )
+    }
+    async fn recall(&self, args: &Value) -> Result<Value, String> {
+        let limit = number(args, "limit", MAX_RECALLED, 1, MAX_RECALLED)?;
+        let offset = number(args, "offset", 0, 0, usize::MAX)?;
+        let page_offset = number(args, "page_offset", 0, 0, usize::MAX)?;
+        let chars = number(args, "max_chars", 2000, 1, 4000)?;
+        let ids = ids_arg(args, false)?;
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        if query.len() > 4000 {
+            return Err("recall query exceeds 4000 bytes".into());
+        }
+        if ids.is_empty() && query.trim().is_empty() {
+            return Err("recall requires query or source_ids".into());
+        }
+        let doc = self.doc.lock().await;
+        let sources = if ids.is_empty() {
+            search_sources(&doc, query, &HashSet::new(), usize::MAX)
+        } else {
+            for id in &ids {
+                if !doc.sources.iter().any(|s| &s.id == id) {
+                    return Err(format!("unknown source ID {id}"));
+                }
+            }
+            doc.sources.iter().filter(|s| ids.contains(&s.id)).collect()
+        };
+        let total_matches = sources.len();
+        let mut values = Vec::new();
+        let byte_budget = self.budget.app_input_tokens / 6;
+        if let Some(flag) = args.get("include_all_ids") {
+            let include = flag.as_bool().ok_or("include_all_ids must be boolean")?;
+            if include {
+                let matching_source_ids: Vec<_> = sources.iter().map(|s| s.id.as_str()).collect();
+                let result = json!({"matching_source_ids":matching_source_ids,"total_matches":total_matches,"next_page_offset":null,"sources":[],"observations":[]});
+                if estimate_tokens(&result.to_string()) > byte_budget {
+                    return Err("complete matching IDs exceed recall budget; narrow query and collect all pages before claiming complete deletion".into());
+                }
+                return Ok(result);
+            }
+        }
+        'page: for source in sources.into_iter().skip(page_offset).take(limit) {
+            let mut size = chars;
+            loop {
+                let value = source_value(source, offset, size);
+                let mut candidate = values.clone();
+                candidate.push(value.clone());
+                if estimate_tokens(&json!({"sources":candidate,"observations":[],"total_matches":total_matches,"next_page_offset":page_offset+candidate.len()}).to_string())<=byte_budget {values.push(value);break;}
+                if !values.is_empty() {
+                    break 'page;
+                }
+                if size <= 1 {
+                    return Err("memory result metadata does not fit recall budget".into());
+                }
+                size /= 2;
+            }
+        }
+        let next = page_offset.saturating_add(values.len());
+        let next_page_offset = (next < total_matches).then_some(next);
+        let selected: HashSet<_> = values.iter().filter_map(|v| v["id"].as_str()).collect();
+        let mut observations = Vec::new();
+        for observation in doc
+            .observations
+            .iter()
+            .filter(|o| o.source_ids.iter().any(|id| selected.contains(id.as_str())))
+            .take(10)
+        {
+            let mut candidate = observations.clone();
+            candidate.push(observation);
+            if estimate_tokens(&json!({"sources":values,"observations":candidate,"total_matches":total_matches,"next_page_offset":next_page_offset}).to_string())>byte_budget {break;}
+            observations.push(observation);
+        }
+        Ok(
+            json!({"sources":values,"observations":observations,"total_matches":total_matches,"next_page_offset":next_page_offset}),
+        )
+    }
+    async fn forget(&self, args: &Value) -> Result<Value, String> {
+        let ids = ids_arg(args, true)?;
+        let mut doc = self.doc.lock().await;
+        let _guard = self.text_commit.lock().expect("memory text");
+        recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
+        for id in &ids {
+            if !doc.sources.iter().any(|s| &s.id == id) {
+                return Err(format!(
+                    "unknown source ID {id}; recall exact sources before forgetting"
+                ));
+            }
+        }
+        let current = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
+        let replacement=match(args.get("expected_profile").and_then(Value::as_str),args.get("profile").and_then(Value::as_str)) {
+            (Some(expected),Some(body)) if expected==current=>Some(body.to_owned()),
+            (None,None) if current.is_empty()=>None,
+            _=>return Err("forget requires profile and expected_profile matching the current 档案; preserve unrelated facts in replacement".into()),
+        };
+        if replacement
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > crate::TEXT_CHAR_LIMIT)
+        {
+            return Err("replacement profile exceeds text limit".into());
+        }
+        if ids.is_empty()
+            && (current.is_empty() || replacement.as_ref().is_none_or(|body| body == &current))
+        {
+            return Err("forget requires source IDs or removal from an existing profile".into());
+        }
+        let mut next = doc.clone();
+        next.sources.retain(|s| !ids.contains(&s.id));
+        next.observations
+            .retain(|o| !o.source_ids.iter().any(|id| ids.contains(id)));
+        next.observed.retain(|id| !ids.contains(id));
+        next.profile_sources.retain(|id| !ids.contains(id));
+        // Reflection mixes sources; discard it instead of retaining an untraceable deleted fact.
+        next.reflection.clear();
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or("memory generation exhausted")?;
+        next.profile_commit = replacement.map(|body| TextCommit {
+            origin: current,
+            body,
+        });
+        save(&self.path, &next).map_err(|e| e.to_string())?;
+        self.epoch.store(next.generation, Ordering::Release);
+        *doc = next;
+        self.abort_maintenance();
+        recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
+        Ok(json!({"forgotten":ids}))
+    }
     pub(crate) fn abort_maintenance(&self) {
-        for task in self.folding.lock().expect("摘要").drain(..) {
+        for task in self.folding.lock().expect("memory maintenance").drain(..) {
             task.abort();
         }
     }
-
-    /// Let the background folds finish when the server stops.
-    ///
-    /// Bounded: a provider that never answers must not hold shutdown, and the
-    /// turns are already durable in `pending`, so the next start folds them
-    /// again. Tasks still running when the bound passes are aborted.
-    ///
-    /// shortcut: a 摘要 that needs longer than [`QUIESCE_BOUND`] is finished by
-    /// the next start instead, which is slower but never loses the turns.
     pub(crate) async fn quiesce(&self) {
-        let mut tasks: Vec<JoinHandle<()>> = self.folding.lock().expect("摘要").drain(..).collect();
-        let deadline = tokio::time::Instant::now() + QUIESCE_BOUND;
-        for index in 0..tasks.len() {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            // Await through `&mut` so the handle stays owned and can still be
-            // aborted when the bound passes.
-            if tokio::time::timeout(left, &mut tasks[index]).await.is_err() {
-                tracing::warn!("摘要还没写完，下次启动再折叠");
-                for task in tasks.drain(index..) {
-                    task.abort();
-                }
-                return;
-            }
-        }
-    }
-
-    /// Ask for one summary of `pending`, then store it.
-    ///
-    /// Nothing is mutated before the provider answers. A failure keeps the
-    /// previous summary and every pending turn, so the next prompt build retries
-    /// them; only the snapshot that is still current may clear `pending` and
-    /// write a summary, so an older, slower fold cannot overwrite a newer one.
-    async fn fold_pending(
-        &self,
-        pending: Vec<FinishedTurn>,
-        epoch: u64,
-        previous: Option<String>,
-        indexed: bool,
-    ) {
-        let persona = self.contents(crate::TextTarget::Persona);
-        let profile = self.contents(crate::TextTarget::Profile);
-        let folded = (self.summarize)(previous, pending.clone(), persona, profile).await;
-        let mut doc = self.doc.lock().await;
-        if doc.pending_epoch != epoch {
-            return;
-        }
-        match folded {
-            Ok(summary) => {
-                doc.summary = Some(summary);
-                doc.pending.clear();
-                doc.pending_epoch += 1;
-                if !indexed {
-                    // Summarized but not indexed: keep them for a retry that
-                    // only writes rows, so the summary is not folded twice.
-                    doc.unindexed.extend(pending);
-                }
-                if let Err(err) = save(&self.path, &doc) {
-                    tracing::error!(%err, "记忆没有写下");
-                }
-            }
-            Err(err) => tracing::error!(%err, "摘要失败，保留已有摘要和待折叠的轮次"),
-        }
-    }
-
-    /// Write staged 人格 and 档案 when the client reported that 应答 played.
-    /// A file the user changed since the turn started is left as they left it.
-    pub(crate) fn commit_texts(&self, mut texts: crate::StagedTexts) -> std::io::Result<()> {
-        let _guard = self.text_commit.lock().expect("文本");
-        let mut errors = Vec::new();
-        for target in [crate::TextTarget::Persona, crate::TextTarget::Profile] {
-            if let Err(error) = self.commit_one(target, texts.take(target)) {
-                errors.push(format!("{}: {error}", target.name()));
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(errors.join("; ")))
-        }
-    }
-
-    fn commit_one(
-        &self,
-        target: crate::TextTarget,
-        staged: Option<crate::StagedText>,
-    ) -> std::io::Result<()> {
-        let Some(staged) = staged else {
-            return Ok(());
-        };
-        let path = self.text_path(target);
-        let current = match fs::read_to_string(&path) {
-            Ok(current) => current,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error),
-        };
-        if current != staged.origin {
-            tracing::info!("落盘前文件已改，保留人的版本");
-            return Err(std::io::Error::other(
-                "text changed since completion began; retained the current version",
-            ));
-        }
-        let tmp = path.with_extension("text.tmp");
-        fs::write(&tmp, staged.body)?;
-        fs::rename(tmp, path)
-    }
-
-    fn text_path(&self, target: crate::TextTarget) -> PathBuf {
-        self.path.with_file_name(target.name())
-    }
-
-    /// Store one 应答 the client says it played.
-    ///
-    /// A file save only, so an ack is durable before the socket reads anything
-    /// else. The 摘要 and index for turns that just left the window continue in
-    /// the background. `false` means the document was not written.
-    pub(crate) async fn append(self: &Arc<Self>, turn: FinishedTurn) -> bool {
-        let (written, pending, epoch, previous) = {
-            let mut doc = self.doc.lock().await;
-            doc.turns.push(turn);
-            let fallen = drain_fallen(&mut doc);
-            if !fallen.is_empty() {
-                doc.pending.extend(fallen);
-                doc.pending_epoch += 1;
-            }
-            let written = match save(&self.path, &doc) {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::error!(%err, "记忆没有写下");
-                    false
-                }
-            };
-            (
-                written,
-                doc.pending.clone(),
-                doc.pending_epoch,
-                doc.summary.clone(),
-            )
-        };
-        if written {
-            self.spawn_maintenance(pending, epoch, previous);
-        }
-        written
-    }
-
-    /// Write index rows for `fallen` and any turn left over from a failed
-    /// attempt. Returns whether every row is now in the index.
-    async fn index_replies(&self, fallen: &[FinishedTurn]) -> bool {
-        let mut rows: Vec<FinishedTurn> = fallen.to_vec();
-        rows.extend(self.doc.lock().await.unindexed.clone());
-        if rows.is_empty() {
-            return true;
-        }
-        let complete = match self.upsert(&rows).await {
-            Ok(complete) => complete,
-            Err(err) => {
-                tracing::error!(%err, "索引没有写下");
-                return false;
-            }
-        };
-        if !complete {
-            return false;
-        }
-        let mut doc = self.doc.lock().await;
-        if !doc.unindexed.is_empty() {
-            doc.unindexed.clear();
-            if let Err(err) = save(&self.path, &doc) {
-                tracing::error!(%err, "记忆没有写下");
-            }
-        }
-        true
-    }
-
-    async fn retrieve(&self, heard: &str, recent: &[FinishedTurn]) -> Vec<String> {
-        if !self.index_path.exists() {
-            let evicted = self.evicted_turns().await;
-            if evicted.is_empty() {
-                return Vec::new();
-            }
-            if let Err(err) = self.upsert(&evicted).await {
-                tracing::error!(%err, "索引没有重建");
-                return Vec::new();
-            }
-        }
-        let vector = match (self.embed)(heard.to_string()).await {
-            Ok(vector) if !vector.is_empty() => vector,
-            Ok(_) => return Vec::new(),
-            Err(err) => {
-                tracing::error!(%err, "嵌入失败");
-                return Vec::new();
-            }
-        };
-        let _gate = self.index.lock().await;
-        let replies = match self
-            .search(&vector, MAX_RETRIEVED.saturating_add(recent.len()))
-            .await
-        {
-            Ok(replies) => replies,
-            Err(err) => {
-                tracing::error!(%err, "索引没有取回");
-                return Vec::new();
-            }
-        };
-        let still_recent: std::collections::HashSet<&str> =
-            recent.iter().map(|turn| turn.reply.as_str()).collect();
-        replies
-            .into_iter()
-            .filter(|reply| !still_recent.contains(reply.as_str()))
-            .take(MAX_RETRIEVED)
-            .collect()
-    }
-
-    async fn evicted_turns(&self) -> Vec<FinishedTurn> {
-        self.doc
+        let tasks: Vec<_> = self
+            .folding
             .lock()
-            .await
-            .evicted
-            .iter()
-            .map(|reply| FinishedTurn {
-                heard: String::new(),
-                reply: reply.clone(),
-            })
-            .collect()
-    }
-
-    /// Write rows for `fallen`. `false` means at least one 应答 could not be
-    /// embedded, so it still needs a retry; the rows that did work are kept.
-    async fn upsert(&self, fallen: &[FinishedTurn]) -> Result<bool, String> {
-        let mut rows = Vec::new();
-        let mut complete = true;
-        for turn in fallen {
-            match (self.embed)(turn.reply.clone()).await {
-                Ok(vector) if !vector.is_empty() => rows.push(IndexedReply {
-                    id: reply_id(&turn.reply),
-                    reply: turn.reply.clone(),
-                    vector,
-                }),
-                Ok(_) => complete = false,
-                Err(err) => {
-                    tracing::error!(%err, reply = %turn.reply, "嵌入失败");
-                    complete = false;
-                }
-            }
-        }
-        if rows.is_empty() {
-            return Ok(complete);
-        }
-        // Only the write needs the index gate: a provider that hangs while
-        // embedding must not hold it, or retrieval would wait forever.
-        let _gate = self.index.lock().await;
-        let dim = rows[0].vector.len();
-        rows.retain(|row| row.vector.len() == dim);
-        let mut seen = std::collections::HashSet::new();
-        rows.retain(|row| seen.insert(row.id.clone()));
-        let db = self.connect()?;
-        let tx = db.unchecked_transaction().map_err(|err| err.to_string())?;
-        for row in &rows {
-            tx.execute(
-                "INSERT INTO replies (id, reply, vector) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET reply = excluded.reply, vector = excluded.vector",
-                rusqlite::params![row.id, row.reply, vector_bytes(&row.vector)],
+            .expect("memory maintenance")
+            .drain(..)
+            .collect();
+        let deadline = tokio::time::Instant::now() + QUIESCE_BOUND;
+        for mut task in tasks {
+            if tokio::time::timeout(
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                &mut task,
             )
-            .map_err(|err| err.to_string())?;
-        }
-        tx.commit().map_err(|err| err.to_string())?;
-        Ok(complete)
-    }
-
-    async fn search(&self, vector: &[f32], limit: usize) -> Result<Vec<String>, String> {
-        let db = self.connect()?;
-        let mut statement = db
-            .prepare("SELECT reply, vector FROM replies")
-            .map_err(|err| err.to_string())?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(|err| err.to_string())?;
-        let mut found = Vec::new();
-        for row in rows {
-            let (reply, bytes) = row.map_err(|err| err.to_string())?;
-            let stored = vector_from_bytes(&bytes);
-            let distance = cosine_distance(vector, &stored);
-            if distance < MATCH_DISTANCE {
-                found.push((distance, reply));
+            .await
+            .is_err()
+            {
+                task.abort();
             }
         }
-        found.sort_by(|left, right| left.0.total_cmp(&right.0));
-        Ok(found
-            .into_iter()
-            .take(limit)
-            .map(|(_, reply)| reply)
-            .collect())
-    }
-
-    fn connect(&self) -> Result<rusqlite::Connection, String> {
-        let db = rusqlite::Connection::open(&self.index_path).map_err(|err| err.to_string())?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS replies (
-                id TEXT PRIMARY KEY,
-                reply TEXT NOT NULL,
-                vector BLOB NOT NULL
-            )",
-        )
-        .map_err(|err| err.to_string())?;
-        Ok(db)
     }
 }
 
-/// One conversation on this server. The same 应答 text is one row.
-fn reply_id(reply: &str) -> String {
-    format!("conversation\u{1e}{reply}")
+#[derive(Deserialize)]
+struct Extraction {
+    observations: Vec<ExtractedObservation>,
+    profile: Option<String>,
+    reflection: String,
 }
-
-/// Move turns past the latest 20 out of the window, into the summary and index.
-fn drain_fallen(doc: &mut Document) -> Vec<FinishedTurn> {
-    let extra = doc
-        .turns
-        .len()
-        .saturating_mul(2)
-        .saturating_sub(RECENT_MESSAGES);
-    if extra == 0 {
-        return Vec::new();
+#[derive(Deserialize)]
+struct ExtractedObservation {
+    text: String,
+    kind: String,
+    source_ids: Vec<String>,
+    #[serde(default)]
+    supersedes: Vec<String>,
+    #[serde(default)]
+    at_ms: Option<u64>,
+}
+fn parse_extraction(text: &str, budget: usize) -> Result<Extraction, String> {
+    let value: Extraction =
+        serde_json::from_str(text).map_err(|e| format!("invalid observation extraction: {e}"))?;
+    if value.observations.len() > MAX_OBSERVATIONS {
+        return Err("too many extracted observations".into());
     }
-    let evict = extra.div_ceil(2).min(doc.turns.len());
-    let fallen: Vec<_> = doc.turns.drain(..evict).collect();
-    doc.evicted
-        .extend(fallen.iter().map(|turn| turn.reply.clone()));
-    fallen
-}
-
-fn vector_bytes(vector: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(vector.len() * 4);
-    for value in vector {
-        bytes.extend_from_slice(&value.to_le_bytes());
+    if value.observations.iter().any(|o| o.text.len() > 4000) {
+        return Err("observation exceeds 4000 bytes".into());
     }
-    bytes
+    if estimate_tokens(&value.reflection) > budget {
+        return Err("reflection exceeds its context budget; raw sources retained".into());
+    }
+    Ok(value)
 }
-
-fn vector_from_bytes(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+fn ids_arg(args: &Value, required: bool) -> Result<Vec<String>, String> {
+    let Some(value) = args.get("source_ids") else {
+        return if required {
+            Err("forget requires explicit source_ids".into())
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let array = value.as_array().ok_or("source_ids must be an array")?;
+    if array.len() > 10000 {
+        return Err("source_ids may contain at most 10000 explicit IDs".into());
+    }
+    let mut ids = Vec::new();
+    for item in array {
+        let id = item.as_str().ok_or("source ID must be a string")?;
+        if id.len() > 100 {
+            return Err("invalid source ID".into());
+        }
+        if !ids.iter().any(|s| s == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+fn number(
+    args: &Value,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, String> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v >= min && *v <= max)
+            .ok_or_else(|| format!("{key} out of range")),
+    }
+}
+fn source_value(source: &MemorySource, offset: usize, limit: usize) -> Value {
+    let heard: String = source.heard.chars().skip(offset).take(limit).collect();
+    let reply: String = source.reply.chars().skip(offset).take(limit).collect();
+    let heard_chars = source.heard.chars().count();
+    let reply_chars = source.reply.chars().count();
+    json!({"id":source.id,"at_ms":source.at_ms,"heard":heard,"reply":reply,"offset":offset,"heard_chars":heard_chars,"reply_chars":reply_chars,"truncated":heard_chars>offset.saturating_add(limit)||reply_chars>offset.saturating_add(limit)})
+}
+fn search_sources<'a>(
+    doc: &'a Document,
+    query: &str,
+    excluded: &HashSet<&str>,
+    limit: usize,
+) -> Vec<&'a MemorySource> {
+    let query = query.to_lowercase();
+    let words: Vec<_> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cjk: Vec<_> = query.chars().filter(|c| *c > '\u{2e80}').collect();
+    let mut scored: Vec<_> = doc
+        .sources
+        .iter()
+        .filter(|s| !excluded.contains(s.id.as_str()))
+        .filter_map(|s| {
+            let text = format!("{}\n{}", s.heard, s.reply).to_lowercase();
+            let score = words.iter().filter(|w| text.contains(**w)).count() * 10
+                + cjk
+                    .windows(2)
+                    .filter(|w| text.contains(&w.iter().collect::<String>()))
+                    .count()
+                    * 4
+                + usize::from(text.contains(&query)) * 100;
+            (score > 0).then_some((score, s))
+        })
+        .collect();
+    scored.sort_by(|(a, x), (b, y)| {
+        b.cmp(a)
+            .then_with(|| y.at_ms.cmp(&x.at_ms))
+            .then_with(|| y.id.cmp(&x.id))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, source)| source)
         .collect()
 }
-
-/// Identical directions are 0. Orthogonal directions are 1.
-fn cosine_distance(left: &[f32], right: &[f32]) -> f32 {
-    if left.len() != right.len() || left.is_empty() {
-        return f32::MAX;
+fn select_recent(doc: &Document, budget: usize) -> Vec<MemorySource> {
+    let mut sources = Vec::new();
+    let mut used = 0usize;
+    let mut full = false;
+    for source in doc.sources.iter().rev() {
+        let pending = !doc.observed.contains(&source.id);
+        if !pending && (full || used.saturating_add(source.tokens()) > budget) {
+            full = true;
+            continue;
+        }
+        used = used.saturating_add(source.tokens());
+        sources.push(source.clone());
     }
-    let mut dot = 0.0;
-    let mut left_norm = 0.0;
-    let mut right_norm = 0.0;
-    for (a, b) in left.iter().zip(right) {
-        dot += a * b;
-        left_norm += a * a;
-        right_norm += b * b;
-    }
-    if left_norm == 0.0 || right_norm == 0.0 {
-        return f32::MAX;
-    }
-    1.0 - dot / (left_norm.sqrt() * right_norm.sqrt())
+    sources.reverse();
+    sources
 }
-
-fn read_text(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_default()
-}
-
-fn load(path: &Path) -> std::io::Result<Document> {
-    let text = fs::read_to_string(path)?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let summary = value
-        .get("summary")
-        .and_then(|item| item.as_str())
-        .map(str::to_owned);
-    let turns = turns_from(value.get("turns"));
-    // A document written before the fold moved out of `append` has no `pending`.
-    let pending = turns_from(value.get("pending"));
-    let unindexed = turns_from(value.get("unindexed"));
-    let evicted = value
-        .get("evicted")
-        .and_then(|item| item.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
+fn validate_document(doc: &Document) -> std::io::Result<()> {
+    let ids: HashSet<_> = doc.sources.iter().map(|s| s.id.as_str()).collect();
+    let valid_counter = |id: &str, prefix: &str| {
+        id.strip_prefix(prefix)
+            .and_then(|suffix| suffix.parse::<u64>().ok())
+            .is_some_and(|number| number > 0 && number < doc.next_id)
+    };
+    let observation_ids: HashSet<_> = doc.observations.iter().map(|o| o.id.as_str()).collect();
+    if ids.len() != doc.sources.len()
+        || observation_ids.len() != doc.observations.len()
+        || doc.next_id == 0
+        || doc.sources.iter().any(|s| !valid_counter(&s.id, "source-"))
+        || doc
+            .observations
+            .iter()
+            .any(|o| !valid_counter(&o.id, "observation-"))
+        || doc.observed.iter().any(|id| !ids.contains(id.as_str()))
+        || doc
+            .profile_sources
+            .iter()
+            .any(|id| !ids.contains(id.as_str()))
+        || doc.observations.iter().any(|o| {
+            o.source_ids.is_empty() || o.source_ids.iter().any(|id| !ids.contains(id.as_str()))
         })
-        .unwrap_or_default();
-    Ok(Document {
-        summary,
-        turns,
-        pending,
-        // Loaded pending work starts at epoch 0; any fold that captured it uses
-        // this value, so an older snapshot cannot claim it.
-        pending_epoch: 0,
-        unindexed,
-        evicted,
-    })
+    {
+        return Err(invalid(
+            "invalid memory source references/counter; restore a valid memory.json or perform the approved reset",
+        ));
+    }
+    Ok(())
 }
-
-fn turns_from(value: Option<&serde_json::Value>) -> Vec<FinishedTurn> {
-    value
-        .and_then(|item| item.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let heard = item.get("heard")?.as_str()?.to_owned();
-                    let reply = item.get("reply")?.as_str()?.to_owned();
-                    Some(FinishedTurn { heard, reply })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+fn recover_profile(path: &Path, doc: &mut Document) -> std::io::Result<()> {
+    let Some(commit) = doc.profile_commit.clone() else {
+        return Ok(());
+    };
+    let profile = path.with_file_name(TextTarget::Profile.name());
+    let current = read_text(&profile)?;
+    if current != commit.body {
+        if current != commit.origin {
+            return Err(std::io::Error::other(
+                "pending memory profile update conflicts with a file edit; reconcile 档案 with memory.json profile_commit before restarting",
+            ));
+        }
+        atomic_write(&profile, commit.body.as_bytes())?;
+    }
+    let mut next = doc.clone();
+    next.profile_commit = None;
+    save(path, &next)?;
+    *doc = next;
+    Ok(())
 }
-
+fn read_text(path: &Path) -> std::io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+fn invalid(error: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+}
 fn save(path: &Path, doc: &Document) -> std::io::Result<()> {
-    let turns: Vec<_> = doc
-        .turns
-        .iter()
-        .map(|turn| json!({"heard": turn.heard, "reply": turn.reply}))
-        .collect();
-    let pending: Vec<_> = doc
-        .pending
-        .iter()
-        .map(|turn| json!({"heard": turn.heard, "reply": turn.reply}))
-        .collect();
-    let unindexed: Vec<_> = doc
-        .unindexed
-        .iter()
-        .map(|turn| json!({"heard": turn.heard, "reply": turn.reply}))
-        .collect();
-    let body = json!({
-        "summary": doc.summary,
-        "turns": turns,
-        "pending": pending,
-        "unindexed": unindexed,
-        "evicted": doc.evicted,
-    });
-    let bytes = serde_json::to_vec_pretty(&body)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    atomic_write(path, &serde_json::to_vec_pretty(doc).map_err(invalid)?)
+}
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }

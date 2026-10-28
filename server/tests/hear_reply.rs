@@ -28,8 +28,9 @@ fn answering() -> SessionDoubles {
                 }
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -67,8 +68,9 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
                 }
             })())
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok((|| String::new())())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 

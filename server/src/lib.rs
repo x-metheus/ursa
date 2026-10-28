@@ -13,11 +13,13 @@
 //! up to that 应答's `audio_end` marker. There is no timer.
 
 pub mod audio;
+pub mod context;
 mod memory;
 mod processors;
 mod schedule;
 pub mod tasks;
 mod turn;
+pub use memory::{MemorySource, MemoryTools};
 pub use tasks::TaskTools;
 pub mod volcengine;
 
@@ -118,17 +120,25 @@ impl TextTarget {
 pub enum WriteOutcome {
     /// Held until the client reports that 应答 played out.
     Staged,
+    /// The completion predates an explicit forget and may no longer stage writes.
+    Stale,
     /// Longer than the limit. `current` is the text still in effect.
     OverLimit { current: String },
 }
 
 /// Handle the 应答 tool uses to replace 人格 or 档案.
 #[derive(Clone)]
-pub struct TextWriter(Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>);
+pub struct TextWriter {
+    write: Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>,
+    refresh_profile: Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
+}
 
 impl Default for TextWriter {
     fn default() -> Self {
-        Self(Arc::new(|_target, _body| WriteOutcome::Staged))
+        Self {
+            write: Arc::new(|_target, _body| WriteOutcome::Staged),
+            refresh_profile: Arc::new(|_, _| Ok(())),
+        }
     }
 }
 
@@ -148,7 +158,12 @@ impl Eq for TextWriter {}
 
 impl TextWriter {
     pub fn write(&self, target: TextTarget, body: &str) -> WriteOutcome {
-        (self.0)(target, body)
+        (self.write)(target, body)
+    }
+
+    /// Adopt a profile snapshot produced by foreground memory compaction.
+    pub fn refresh_profile(&self, previous: &str, current: &str) -> Result<(), String> {
+        (self.refresh_profile)(previous, current)
     }
 }
 
@@ -158,6 +173,12 @@ pub struct PromptView {
     pub summary: Option<String>,
     pub recent: Vec<FinishedTurn>,
     pub retrieved: Vec<String>,
+    pub recent_sources: Vec<MemorySource>,
+    pub unobserved_source_ids: Vec<String>,
+    /// A durable read or required compaction failed; do not claim memory is empty.
+    pub error: Option<String>,
+    memory_epoch: u64,
+    memory: MemoryTools,
     /// 人格 text, or empty when that file is missing.
     pub persona: String,
     /// 档案 text, or empty when that file is missing.
@@ -168,7 +189,7 @@ pub struct PromptView {
     writer: TextWriter,
 }
 
-/// In-process doubles for 听写, completion, 合成, 摘要, and embedding. They do not
+/// In-process doubles for 听写, completion, 合成, and observation extraction. They do not
 /// open sockets. 记忆 is the server's, loaded from the directory passed to [`bind`].
 ///
 /// Every call is a future: the pipeline awaits it inside a 打断-aware `select!`,
@@ -186,10 +207,9 @@ pub struct SessionDoubles {
     /// turn number, sent as `section_id` so the sentences of one 应答 stay together.
     pub synthesize:
         Arc<dyn Fn(String, String, u64) -> BoxFuture<Result<Vec<i16>, String>> + Send + Sync>,
-    /// Previous summary, the 听写 and 应答 that just fell out of the latest
-    /// 20 messages, and the current 人格 and 档案 → the one summary to store.
-    /// Not called when nothing fell out. This call cannot write those texts.
-    /// A cloud failure leaves the previous summary in place.
+    /// Previous structured observations/source envelope, newly acknowledged
+    /// turns, current 人格 and 档案 -> structured observation/profile extraction.
+    /// Background failure retains raw sources for a later retry.
     pub summarize: Arc<
         dyn Fn(
                 Option<String>,
@@ -200,9 +220,6 @@ pub struct SessionDoubles {
             + Send
             + Sync,
     >,
-    /// 应答 or 听写 text → a vector, or an error. Tests supply this; it does not
-    /// call the network.
-    pub embed: Arc<dyn Fn(String) -> BoxFuture<Result<Vec<f32>, String>> + Send + Sync>,
 }
 
 /// A future that is already finished, so a test double stays one line.
@@ -266,6 +283,14 @@ impl PromptView {
         self.tasks.clone()
     }
 
+    pub fn memory(&self) -> MemoryTools {
+        self.memory.clone()
+    }
+
+    pub fn memory_epoch(&self) -> u64 {
+        self.memory_epoch
+    }
+
     pub(crate) fn with_tasks(mut self, tasks: TaskTools) -> Self {
         self.tasks = tasks;
         self
@@ -274,8 +299,12 @@ impl PromptView {
     pub(crate) fn with_writer(
         mut self,
         writer: Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>,
+        refresh_profile: Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
     ) -> Self {
-        self.writer = TextWriter(writer);
+        self.writer = TextWriter {
+            write: writer,
+            refresh_profile,
+        };
         self
     }
 }
@@ -295,6 +324,7 @@ struct TurnInner {
     tasks: tasks::StagedTasks,
     /// File contents when this 应答 started, so a later edit is kept.
     origins: [String; 2],
+    memory_epoch: u64,
 }
 
 enum TurnState {
@@ -328,6 +358,7 @@ pub(crate) struct PendingPlayback {
     pub(crate) turn: Option<FinishedTurn>,
     pub(crate) texts: StagedTexts,
     pub(crate) tasks: tasks::StagedTasks,
+    pub(crate) memory_epoch: u64,
 }
 
 impl TurnSlot {
@@ -339,6 +370,7 @@ impl TurnSlot {
                 texts: StagedTexts::default(),
                 tasks: tasks::StagedTasks::default(),
                 origins: [String::new(), String::new()],
+                memory_epoch: 0,
             }),
         }
     }
@@ -351,6 +383,7 @@ impl TurnSlot {
         persona: String,
         profile: String,
         tasks: tasks::StagedTasks,
+        memory_epoch: u64,
     ) {
         let mut inner = self.inner.lock().expect("文本");
         inner.owner = Some(generation);
@@ -358,6 +391,7 @@ impl TurnSlot {
         inner.texts = StagedTexts::default();
         inner.tasks = tasks;
         inner.origins = [persona, profile];
+        inner.memory_epoch = memory_epoch;
     }
 
     pub(crate) fn stage(&self, generation: u64, turn: FinishedTurn) {
@@ -379,6 +413,24 @@ impl TurnSlot {
             Some(existing) => existing.body = body,
             empty => *empty = Some(StagedText { body, origin }),
         }
+    }
+
+    pub(crate) fn refresh_profile_origin(
+        &self,
+        generation: u64,
+        previous: &str,
+        current: &str,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().expect("文本");
+        if inner.owner != Some(generation) {
+            return Err("completion is no longer active; profile refresh discarded".into());
+        }
+        let index = TextTarget::Profile.index();
+        if inner.origins[index] != previous || inner.texts.slots[index].is_some() {
+            return Err("profile snapshot changed or already has a staged write".into());
+        }
+        inner.origins[index] = current.to_owned();
+        Ok(())
     }
 
     pub(crate) fn task_call(
@@ -423,7 +475,12 @@ impl TurnSlot {
         if turn.is_none() && !wrote {
             None
         } else {
-            Some(PendingPlayback { turn, texts, tasks })
+            Some(PendingPlayback {
+                turn,
+                texts,
+                tasks,
+                memory_epoch: inner.memory_epoch,
+            })
         }
     }
 
@@ -503,7 +560,7 @@ pub async fn bind_with_clock(
     let memory = Arc::new(memory::MemoryStore::open(
         memory_dir.as_ref(),
         Arc::clone(&doubles.summarize),
-        Arc::clone(&doubles.embed),
+        Arc::clone(&clock),
     )?);
     let tasks = Arc::new(tasks::TaskStore::open(memory_dir.as_ref(), clock)?);
     let bound_memory = Arc::clone(&memory);
@@ -755,15 +812,15 @@ async fn session(
                                 gate.end_turn(waiting.generation);
                                 tracing::info!(?peer, id, "播放完成");
                                 let pending = waiting.pending;
-                                if let Some(turn) = pending.turn
-                                    && !memory.append(turn).await
-                                {
-                                    tracing::error!("记忆没有写下");
-                                }
-                                if let Err(error) = memory.commit_texts(pending.texts) {
-                                    tracing::error!(%error, "文本没有写下，其他变更可能已生效");
-                                }
-                                if let Err(error) = tasks.commit(pending.tasks) {
+                                let committed = match memory.commit_playback_at(pending.memory_epoch, pending.turn, pending.texts).await {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        tracing::error!(%error, "播放记录或文本提交失败");
+                                        false
+                                    }
+                                };
+                                if committed && pending.memory_epoch == memory.epoch()
+                                    && let Err(error) = tasks.commit(pending.tasks) {
                                     tracing::error!(%error, "定时任务变更未提交");
                                 }
                                 if bot_playback {

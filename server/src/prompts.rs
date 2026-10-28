@@ -1,0 +1,113 @@
+//! One developer-owned Markdown template, reloaded at each model run.
+
+use std::path::{Path, PathBuf};
+
+pub fn default_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts/default.md")
+}
+
+pub fn configured_path() -> Result<PathBuf, String> {
+    let path = match std::env::var("URSA_SYSTEM_PROMPT_FILE") {
+        Ok(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
+        Ok(_) => return Err("URSA_SYSTEM_PROMPT_FILE must not be blank".into()),
+        Err(std::env::VarError::NotPresent) => default_path(),
+        Err(error) => return Err(format!("URSA_SYSTEM_PROMPT_FILE: {error}")),
+    };
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .map_err(|error| format!("resolve URSA_SYSTEM_PROMPT_FILE: {error}"))
+    }
+}
+
+pub struct Defaults {
+    sections: std::collections::BTreeMap<String, String>,
+}
+
+impl Defaults {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("developer prompt {}: {error}", path.display()))?;
+        let mut sections = std::collections::BTreeMap::new();
+        let mut current: Option<String> = None;
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("## ") {
+                let name = name.trim();
+                if ![
+                    "rules",
+                    "spoken",
+                    "background",
+                    "scheduling",
+                    "observation",
+                    "reflection",
+                ]
+                .contains(&name)
+                    || sections.contains_key(name)
+                {
+                    return Err(format!(
+                        "developer prompt {}: unknown or duplicate section {name:?}",
+                        path.display()
+                    ));
+                }
+                sections.insert(name.to_string(), String::new());
+                current = Some(name.to_string());
+            } else if let Some(name) = &current {
+                let section = sections.get_mut(name).expect("section inserted above");
+                section.push_str(line);
+                section.push('\n');
+            }
+        }
+        for name in [
+            "rules",
+            "spoken",
+            "background",
+            "scheduling",
+            "observation",
+            "reflection",
+        ] {
+            if sections.get(name).is_none_or(|body| body.trim().is_empty()) {
+                return Err(format!(
+                    "developer prompt {}: missing or blank ## {name} section",
+                    path.display()
+                ));
+            }
+        }
+        for body in sections.values() {
+            let without_time = body.replace("{{local_time}}", "");
+            if without_time.contains("{{") || without_time.contains("}}") {
+                return Err(format!(
+                    "developer prompt {}: unsupported placeholder (only {{{{local_time}}}} is accepted)",
+                    path.display()
+                ));
+            }
+        }
+        Ok(Self { sections })
+    }
+
+    pub fn completion(&self, background: bool) -> String {
+        let local_time = chrono::Local::now()
+            .format("%Y-%m-%d %A %H:%M:%S %:z")
+            .to_string();
+        format!(
+            "{}\n\n{}\n\n{}",
+            self.sections["rules"],
+            self.sections[if background { "background" } else { "spoken" }],
+            self.sections["scheduling"].replace("{{local_time}}", &local_time)
+        )
+    }
+
+    pub fn observation(&self) -> String {
+        format!(
+            "{}\n\n{}",
+            self.sections["observation"], self.sections["reflection"]
+        )
+        .replace(
+            "{{local_time}}",
+            &chrono::Local::now()
+                .format("%Y-%m-%d %A %H:%M:%S %:z")
+                .to_string(),
+        )
+    }
+}

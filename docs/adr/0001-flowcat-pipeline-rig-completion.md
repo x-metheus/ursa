@@ -6,7 +6,7 @@ status: superseded by ADR-0019
 
 本记录保留最初方案。连接器、取消和播完的现行职责见 [ADR-0019](0019-voice-turn-cancellation-and-playback-ack.md)；回声处理由 ADR-0013 取代，不能从本记录推断当前代码使用了 Flowcat 的云端连接器。
 
-客户端与服务端要在插板之前跑通一轮可打断的语音。服务端嵌入 Flowcat 的级联管道，用它的 VAD 分句、用它的 OpenAI 兼容连接器做听写和合成；Rig 只作为 `LlmService`，对这一次新的听写做流式补全。这样帧、打断和音频厂商都留在 Flowcat，Rig 不承担听写或合成。记忆不在这条管道里，见 0002；它跨过进程退出，见 0003。
+客户端与服务端要在插板之前跑通一轮可打断的语音。服务端嵌入 Flowcat 的级联管道，用它的 VAD 分句、用它的 OpenAI 兼容连接器做听写和合成；Rig 只作为 `LlmService`，对这一次新的听写做流式补全。这样帧、打断和音频厂商都留在 Flowcat，Rig 不承担听写或合成。现行记忆职责和跨进程持久化见 [ADR-0003](0003-memory-survives-process-exit.md)。
 
 ## Considered Options
 

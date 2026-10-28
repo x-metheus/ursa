@@ -568,7 +568,10 @@ pub(crate) async fn run(
                             while let Some(chunk) = chunks.next().await { output.push_str(&chunk?); }
                             let pending = turns.take(0);
                             if let Some(pending) = pending {
-                                memory.commit_texts(pending.texts).map_err(|e| format!("text commit failed: {e}; changes may be partially committed"))?;
+                                if pending.memory_epoch != memory.epoch() {
+                                    return Err("memory changed during background completion; staged changes discarded".into());
+                                }
+                                memory.commit_texts_at(pending.memory_epoch, pending.texts).map_err(|e| format!("text commit failed: {e}; changes may be partially committed"))?;
                                 store.commit(pending.tasks)?;
                             }
                             Ok(output)

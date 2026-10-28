@@ -97,7 +97,7 @@ fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
         return Vec::new();
     };
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let Some(turns) = value.get("turns").and_then(|t| t.as_array()) else {
+    let Some(turns) = value.get("sources").and_then(|t| t.as_array()) else {
         return Vec::new();
     };
     turns
@@ -170,8 +170,9 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 _ => Vec::new(),
             })
         }),
-        summarize: sync4(|_, _, _, _| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_, _, _, _| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -275,8 +276,9 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
             Box::pin(stream) as CompletionStream
         }),
         synthesize: sync3(|_: String, _: String, _: u64| Ok(vec![3000; SAMPLES_PER_FRAME])),
-        summarize: sync4(|_, _, _, _| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_, _, _, _| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     };
 
     let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();

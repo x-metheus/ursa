@@ -139,7 +139,7 @@ fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
     let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Vec::new();
     };
-    document["turns"]
+    document["sources"]
         .as_array()
         .map(|turns| {
             turns
@@ -191,8 +191,9 @@ fn hung_transcription(release: Arc<Notify>) -> SessionDoubles {
                 vec![0x1E61; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -237,8 +238,9 @@ fn hung_first_chunk(release: Arc<Notify>) -> SessionDoubles {
                 vec![0x1E61; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -287,8 +289,9 @@ fn hung_later_chunk(release: Arc<Notify>) -> SessionDoubles {
                 _ => vec![0x1E61; 320],
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -325,8 +328,9 @@ fn hung_synthesis(release: Arc<Notify>) -> SessionDoubles {
                 Ok(vec![0x3C3C; 320])
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -360,8 +364,9 @@ fn failing_synthesis() -> SessionDoubles {
                 Ok(vec![0x3C3C; 320])
             }
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -383,8 +388,9 @@ fn failing_midway() -> SessionDoubles {
             Box::pin(stream) as CompletionStream
         }),
         synthesize: sync3(|_text: String, _: String, _: u64| Ok(vec![0x1E61; 320])),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -739,8 +745,9 @@ fn trailing_fragment(heard: Arc<std::sync::Mutex<Vec<String>>>) -> SessionDouble
             heard.lock().unwrap().push(text.clone());
             Box::pin(std::future::ready(Ok(vec![0x3C3Ci16; 320]))) as BoxFuture<_>
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -777,8 +784,9 @@ fn partial_tail() -> SessionDoubles {
                 vec![0x0222; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| Ok(String::new())),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
+        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        }),
     }
 }
 
@@ -872,7 +880,7 @@ fn failing_summary_once() -> SessionDoubles {
             })
         }),
         complete: Arc::new(|_transcript, view| {
-            // The summary of the turns that left the window is what this sees.
+            // A failed extraction keeps raw history available until retry succeeds.
             let reply = if view.summary.is_some() {
                 "Folded."
             } else {
@@ -895,11 +903,13 @@ fn failing_summary_once() -> SessionDoubles {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err("summary refused (503)".to_string())
                 } else {
-                    Ok("folded".to_string())
+                    Ok(
+                        serde_json::json!({"observations":[],"profile":null,"reflection":"folded"})
+                            .to_string(),
+                    )
                 }
             }) as BoxFuture<Result<String, String>>
         }),
-        embed: sync1(|_| Ok(vec![1.0, 0.0])),
     }
 }
 
@@ -911,7 +921,7 @@ async fn a_failed_summary_keeps_its_turns_for_the_next_turn() {
         .unwrap();
     let mut socket = open(bound.local_addr).await;
 
-    // Twelve turns push the first two 应答 out of the latest 20 messages.
+    // A failed first extraction must not prevent later acknowledged turns retrying.
     for _ in 0..11 {
         say(&mut socket, SPEECH).await;
         let _pcm = next_binary(&mut socket).await;
@@ -920,8 +930,7 @@ async fn a_failed_summary_keeps_its_turns_for_the_next_turn() {
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // The first fold failed, so these turns are still pending. The next turn
-    // retries them and sees the summary.
+    // Successful later extraction is visible to the next voice completion.
     say(&mut socket, NEXT_SPEECH).await;
     let played = timeout(Duration::from_secs(3), next_binary(&mut socket))
         .await

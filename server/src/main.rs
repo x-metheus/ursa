@@ -49,7 +49,6 @@ fn load_dotenv() {
     }
 }
 
-
 async fn run(config: config::Config) -> Result<(), String> {
     tracing::info!(url = %config.transcribe.base_url, model = %config.transcribe.model, "听写");
     tracing::info!(url = %config.text.base_url, model = %config.text.model, "文本模型");
@@ -59,7 +58,6 @@ async fn run(config: config::Config) -> Result<(), String> {
         voice = %config.synthesize_voice.as_deref().unwrap_or("未设置"),
         "合成"
     );
-    tracing::info!(url = %config.embed.base_url, model = %config.embed.model, "embedding");
     let doubles = cloud::doubles(&config).await?;
     let memory_dir = std::path::PathBuf::from("data");
     std::fs::create_dir_all(&memory_dir).map_err(|err| format!("记忆目录: {err}"))?;
