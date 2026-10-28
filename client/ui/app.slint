@@ -210,11 +210,11 @@ component BatteryIndicator inherits HorizontalLayout {
         cross-axis-self-alignment: center;
 
         Rectangle {
-            x: 2px;
-            y: 2px;
-            width: root.percent / 100 * 14px;
-            height: 6px;
-            border-radius: 1.5px;
+            x: parent.border-width;
+            y: parent.border-width;
+            width: root.percent / 100 * (parent.width - 2 * self.x);
+            height: parent.height - 2 * self.y;
+            border-radius: parent.border-radius - parent.border-width;
             background: root.charging ? #10b981 : Palette.foreground.transparentize(0.3);
         }
     }
