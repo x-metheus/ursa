@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch.h"
+#include "esp_rom_sys.h"
 #include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -28,6 +29,53 @@ static esp_codec_dev_handle_t ursa_mic;
 #define URSA_TOUCH_TIMEOUT_MS (20)
 static i2c_master_dev_handle_t ursa_touch_dev;
 static bool ursa_touch_was_ok = true;
+
+/* BQ27220 与触摸、音频共用新 I2C 驱动；现成 bq27220 组件使用旧 i2c_bus。 */
+esp_err_t ursa_battery_read(uint16_t *percent, int16_t *current_ma, uint16_t *voltage_mv)
+{
+    static i2c_master_dev_handle_t battery;
+    if (battery == NULL) {
+        i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
+        if (bus == NULL) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        i2c_device_config_t cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = 0x55,
+            .scl_speed_hz = 100000,
+            .scl_wait_us = 20000,
+        };
+        esp_err_t err = i2c_master_bus_add_device(bus, &cfg, &battery);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    uint8_t reg = 0x08; /* Voltage, BatteryStatus, Current，均为低字节在前。 */
+    uint8_t data[6];
+    esp_err_t err = i2c_master_transmit_receive(battery, &reg, 1, data, sizeof(data), 20);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if ((data[2] & (1 << 3)) == 0) { /* BATTPRES */
+        return ESP_ERR_NOT_FOUND;
+    }
+    esp_rom_delay_us(100); /* TI 要求两次访问之间至少空闲 66 us。 */
+    reg = 0x2C; /* StateOfCharge */
+    uint8_t soc[2];
+    err = i2c_master_transmit_receive(battery, &reg, 1, soc, sizeof(soc), 20);
+    if (err != ESP_OK) {
+        return err;
+    }
+    uint16_t value = (uint16_t) soc[0] | ((uint16_t) soc[1] << 8);
+    if (value > 100) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    *percent = value;
+    *current_ma = (int16_t) ((uint16_t) data[4] | ((uint16_t) data[5] << 8));
+    *voltage_mv = (uint16_t) data[0] | ((uint16_t) data[1] << 8);
+    return ESP_OK;
+}
 
 esp_lcd_panel_handle_t ursa_display_new(void)
 {

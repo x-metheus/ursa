@@ -195,7 +195,7 @@ component ChatPage inherits Rectangle {
 component BatteryIndicator inherits HorizontalLayout {
     in property <string> status;
     in property <bool> charging: false;
-    // 没有电量来源时只留电池轮廓，不编一个百分比出来。
+    // 未读到电量时显示未知，不能把读取失败画成 0%。
     spacing: 5px;
     alignment: center;
 
@@ -220,7 +220,7 @@ component BatteryIndicator inherits HorizontalLayout {
     }
 
     Text {
-        text: root.charging ? "充电中" : root.status;
+        text: root.charging ? "充电中" : root.status == "" ? "未知" : root.status;
         font-size: 0.8rem;
         color: Palette.foreground.transparentize(0.4);
         vertical-alignment: center;

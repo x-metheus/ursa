@@ -1,3 +1,4 @@
+mod battery;
 mod loopback;
 mod platform;
 mod provision;
@@ -18,6 +19,7 @@ fn main() {
     let ui = AppWindow::new().expect("界面");
     let weak = ui.as_weak();
     set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
+    battery::refresh(&ui);
     set_setting_detail(&ui, "屏幕亮度", &screen::detail(screen::brightness()));
     ui.set_screen_brightness(screen::brightness());
     let weak_intercom = weak.clone();
@@ -66,6 +68,18 @@ fn main() {
 
     provision::start();
     talk::start();
+
+    let battery_timer = slint::Timer::default();
+    let battery_ui = weak.clone();
+    battery_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(5),
+        move || {
+            if let Some(ui) = battery_ui.upgrade() {
+                battery::refresh(&ui);
+            }
+        },
+    );
 
     let timer = slint::Timer::default();
     timer.start(
