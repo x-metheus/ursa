@@ -56,6 +56,18 @@ impl TurnGate {
         *self.generation.borrow()
     }
 
+    /// Hold the generation read lock only across the atomic file rename.
+    /// Cancellation's generation change and a successful commit have one order.
+    pub(crate) fn commit_if_live<T>(&self, generation: u64, commit: impl FnOnce() -> T) -> Option<T> {
+        let live = self.generation.borrow();
+        if *live != generation {
+            return None;
+        }
+        let result = commit();
+        drop(live);
+        Some(result)
+    }
+
     pub(crate) fn present(&self, generation: u64, state: protocol::BusinessState, active: bool) {
         if generation == self.generation() {
             self.presentation.send_replace((generation, state, active));

@@ -526,7 +526,21 @@ impl MemoryStore {
             state: SourceState::InProgress,
             segments: Vec::new(),
         });
-        save(&self.path, &next)?;
+        let bytes = serde_json::to_vec_pretty(&next).map_err(invalid)?;
+        let tmp = self.path.with_extension("tmp");
+        let mut file = File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        match gate.commit_if_live(generation, || fs::rename(&tmp, &self.path)) {
+            Some(result) => result?,
+            None => {
+                fs::remove_file(tmp)?;
+                return Ok(None);
+            }
+        }
+        if let Some(parent) = self.path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
         *doc = next;
         drop(doc);
         Ok(Some(id))

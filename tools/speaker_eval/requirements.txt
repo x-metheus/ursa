@@ -1,0 +1,9 @@
+# Install these CPU wheels first from https://download.pytorch.org/whl/cpu.
+torch==2.5.1+cpu
+torchaudio==2.5.1+cpu
+funasr==1.2.6
+speechbrain==1.0.3
+huggingface-hub==0.29.3
+numpy==1.26.4
+librosa==0.10.2.post1
+soundfile==0.13.1

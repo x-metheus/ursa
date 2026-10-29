@@ -24,6 +24,14 @@ impl Endpoint {
     }
 }
 
+/// Independent, optional 听写纠错 dependencies, resolved once at startup.
+#[derive(Clone)]
+pub struct Correction {
+    pub endpoint: Endpoint,
+    pub timeout: std::time::Duration,
+    pub terms: Vec<String>,
+}
+
 /// Everything the server binary needs before it can open a 会话.
 pub struct Config {
     pub transcribe: Endpoint,
@@ -38,6 +46,7 @@ pub struct Config {
     /// Absolute developer-owned prompt path, resolved once and read every model run.
     pub system_prompt_file: std::path::PathBuf,
     pub context_budget: server::context::ContextBudget,
+    pub correction: Option<Correction>,
 }
 
 const REQUIRED: &[(&str, &str, &str)] = &[
@@ -86,6 +95,7 @@ pub fn load() -> Result<Config, String> {
         bind_addr,
         system_prompt_file: crate::cloud::prompts::configured_path()?,
         context_budget: server::context::ContextBudget::from_env()?,
+        correction: load_correction(|name| env::var(name).ok())?,
     })
 }
 
@@ -130,6 +140,32 @@ fn required(name: &'static str, missing: &mut Vec<&'static str>) -> Option<Strin
     }
 }
 
+fn load_correction(get: impl Fn(&str) -> Option<String>) -> Result<Option<Correction>, String> {
+    if !matches!(get("URSA_CORRECTION_ENABLED").as_deref().map(str::trim), Some("1" | "true" | "yes")) {
+        return Ok(None);
+    }
+    let required = |name: &str| get(name).filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned())
+        .ok_or_else(|| format!("missing configuration: {name}"));
+    let endpoint = Endpoint {
+        base_url: required("URSA_CORRECTION_BASE_URL")?.trim_end_matches('/').to_owned(),
+        api_key: required("URSA_CORRECTION_API_KEY")?,
+        model: required("URSA_CORRECTION_MODEL")?,
+    };
+    let timeout = match get("URSA_CORRECTION_TIMEOUT_MS") {
+        None => 500,
+        Some(value) => value.trim().parse::<u64>().ok().filter(|value| *value > 0)
+            .ok_or_else(|| "URSA_CORRECTION_TIMEOUT_MS must be a positive integer in milliseconds".to_string())?,
+    };
+    let terms = match get("URSA_CORRECTION_TERMS_FILE") {
+        None => Vec::new(),
+        Some(path) => std::fs::read_to_string(path.trim())
+            .map_err(|error| format!("URSA_CORRECTION_TERMS_FILE: {error}"))?
+            .lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect(),
+    };
+    Ok(Some(Correction { endpoint, timeout: std::time::Duration::from_millis(timeout), terms }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_BIND_ADDR, parse_bind_addr};
@@ -157,5 +193,52 @@ mod tests {
         assert!(err.contains("URSA_BIND_ADDR"), "{err}");
         assert!(err.contains("8080"), "{err}");
         assert!(parse_bind_addr(Some("localhost:8080")).is_err());
+    }
+
+    #[test]
+    fn correction_configuration_is_independent_and_disabled_dependencies_are_untouched() {
+        let disabled = super::load_correction(|name| match name {
+            "URSA_CORRECTION_TIMEOUT_MS" => Some("invalid".into()),
+            "URSA_CORRECTION_TERMS_FILE" => Some("/does/not/exist".into()),
+            _ => None,
+        }).unwrap();
+        assert!(disabled.is_none());
+        let configured = |name: &str| match name {
+            "URSA_CORRECTION_ENABLED" => Some("yes".into()),
+            "URSA_CORRECTION_BASE_URL" => Some("http://127.0.0.1:9999/v1/".into()),
+            "URSA_CORRECTION_API_KEY" => Some("correction-key".into()),
+            "URSA_CORRECTION_MODEL" => Some("light-text-model".into()),
+            _ => None,
+        };
+        let correction = super::load_correction(configured).unwrap().unwrap();
+        assert_eq!(correction.timeout, std::time::Duration::from_millis(500));
+        assert_eq!(correction.endpoint.base_url, "http://127.0.0.1:9999/v1");
+        assert!(correction.terms.is_empty());
+        for value in ["0", "-1", "1.5", "invalid", "18446744073709551616"] {
+            let error = super::load_correction(|name| if name == "URSA_CORRECTION_TIMEOUT_MS" {
+                Some(value.into())
+            } else { configured(name) }).err().unwrap();
+            assert!(error.contains("URSA_CORRECTION_TIMEOUT_MS"), "{error}");
+        }
+        for absent in ["URSA_CORRECTION_BASE_URL", "URSA_CORRECTION_API_KEY", "URSA_CORRECTION_MODEL"] {
+            let error = super::load_correction(|name| if name == absent { None } else { configured(name) }).err().unwrap();
+            assert!(error.contains(absent), "{error}");
+        }
+        let correction = super::load_correction(|name| if name == "URSA_CORRECTION_TIMEOUT_MS" {
+            Some("1250".into())
+        } else { configured(name) }).unwrap().unwrap();
+        assert_eq!(correction.timeout, std::time::Duration::from_millis(1250));
+        let path = std::env::temp_dir().join(format!("ursa-correction-terms-{}", std::process::id()));
+        let with_file = |name: &str| if name == "URSA_CORRECTION_TERMS_FILE" {
+            Some(path.to_str().unwrap().to_string())
+        } else { configured(name) };
+        assert!(super::load_correction(with_file).err().unwrap().contains("URSA_CORRECTION_TERMS_FILE"));
+        std::fs::write(&path, "  小爱音箱  \n\n 小米灯\n").unwrap();
+        assert_eq!(super::load_correction(with_file).unwrap().unwrap().terms, ["小爱音箱", "小米灯"]);
+        std::fs::write(&path, "").unwrap();
+        assert!(super::load_correction(with_file).unwrap().unwrap().terms.is_empty());
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(super::load_correction(with_file).err().unwrap().contains("URSA_CORRECTION_TERMS_FILE"));
+        std::fs::remove_file(path).unwrap();
     }
 }

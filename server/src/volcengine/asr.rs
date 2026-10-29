@@ -3,6 +3,8 @@
 //! Connects via WebSocket stream (`/bigmodel_async`) or HTTP.
 //! Only typed transport failures and HTTP 408/429/5xx are marked retryable;
 //! incomplete WebSocket results are discarded before retrying the pure request.
+//! Supplier text is preserved apart from surrounding whitespace; remote hotwords
+//! remain part of the WebSocket request, independent of transcript correction.
 
 use futures::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -278,9 +280,7 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
         return Err(crate::retry::transient("火山 ASR 在完整结果前关闭连接"));
     }
 
-    // Normalize frequent homophone misrecognitions for device name
-    let normalized = normalize_device_aliases(final_text);
-    Ok(normalized)
+    Ok(final_text)
 }
 
 /// Request Volcengine ASR transcription via HTTP/WAV (or bridge proxy mode).
@@ -352,19 +352,7 @@ pub async fn transcribe_volc_http(
         .map(str::to_string)
         .ok_or_else(|| format!("火山听写响应没有文本: {body}"))?;
 
-    Ok(normalize_device_aliases(text))
-}
-
-/// Post-processing normalization for common device name homophone misrecognitions.
-pub fn normalize_device_aliases(text: String) -> String {
-    text.replace("emo", "伊莫")
-        .replace("EMO", "伊莫")
-        .replace("Emo", "伊莫")
-        .replace("一抹", "伊莫")
-        .replace("一模", "伊莫")
-        .replace("一木", "伊莫")
-        .replace("依墨", "伊莫")
-        .replace("一墨", "伊莫")
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -372,6 +360,10 @@ mod tests {
     use super::*;
 
     async fn status_endpoint(status: u16) -> String {
+        http_reply(status, "fail".into()).await
+    }
+
+    async fn http_reply(status: u16, body: String) -> String {
         use std::io::{Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -406,7 +398,8 @@ mod tests {
             }
             write!(
                 socket,
-                "HTTP/1.1 {status} Test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
             )
             .unwrap();
         });
@@ -421,6 +414,69 @@ mod tests {
             boosting_table_id: None,
             app_id: None,
             access_token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn transcription_preserves_supplier_text_over_http_and_websocket() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let text = "一抹微笑，一模一样，一木、依墨、一墨；emo EMO Emo 伊莫。";
+        for body in [
+            serde_json::json!({"text": text}),
+            serde_json::json!({"result": {"text": text}}),
+            serde_json::json!({"data": {"text": text}}),
+        ] {
+            let url = http_reply(200, body.to_string()).await;
+            assert_eq!(
+                transcribe_volc(&http, &endpoint(url), &[1, -2])
+                    .await
+                    .unwrap(),
+                text
+            );
+        }
+        for table_id in [None, Some("test-remote-table")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let config = websocket.next().await.unwrap().unwrap().into_data();
+                let config: Value = serde_json::from_slice(&config[8..]).unwrap();
+                assert_eq!(
+                    config
+                        .pointer("/request/corpus/boosting_table_id")
+                        .and_then(Value::as_str),
+                    table_id
+                );
+                let audio = websocket.next().await.unwrap().unwrap().into_data();
+                assert_eq!(audio[1], 0x22);
+                assert_eq!(&audio[8..], &[1, 0, 254, 255]);
+                let payload = serde_json::json!({"result": {"text": text}}).to_string();
+                let mut frame = vec![0x11, 0x92, 0x10, 0];
+                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                frame.extend_from_slice(payload.as_bytes());
+                websocket.send(Message::Binary(frame.into())).await.unwrap();
+            });
+            let mut endpoint = endpoint(url);
+            endpoint.boosting_table_id = table_id.map(str::to_string);
+            assert_eq!(
+                transcribe_volc(&http, &endpoint, &[1, -2]).await.unwrap(),
+                text
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn transcription_rejects_invalid_http_payloads() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (body, message) in [("not json", "响应非 JSON"), ("{}", "响应没有文本")] {
+            let url = http_reply(200, body.into()).await;
+            let error = transcribe_volc(&http, &endpoint(url), &[1, -2])
+                .await
+                .unwrap_err();
+            assert!(error.contains(message), "{error}");
+            assert!(!crate::retry::is_transient(&error), "{error}");
         }
     }
 
@@ -539,7 +595,7 @@ mod tests {
         let url = websocket_reply(frame, false).await;
         assert_eq!(
             transcribe_volc(&http, &endpoint(url), &[]).await.unwrap(),
-            "伊莫"
+            "EMO"
         );
 
         let mut frame = vec![0x11, 0x90, 0x10, 0, 0xff, 0xff, 0xff, 0xff];

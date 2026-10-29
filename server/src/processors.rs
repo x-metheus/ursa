@@ -79,6 +79,7 @@ async fn announce_failure(
 pub(crate) struct Heard {
     pub(crate) generation: u64,
     pub(crate) pcm: Arc<[i16]>,
+    pub(crate) mode: &'static str,
 }
 
 /// The 听写 of one utterance, in the same turn.
@@ -262,7 +263,7 @@ impl UtteranceGate {
 
     /// 停说. Hand the collected PCM on, tagged with the turn it was spoken in.
     /// Silence is not an utterance, so it ends the turn instead.
-    async fn release(&mut self, link: &Link) {
+    async fn release(&mut self, link: &Link, mode: &'static str) {
         let pcm = std::mem::take(&mut self.pcm);
         if !pcm.iter().any(|sample| *sample != 0) {
             self.gate.end_turn(self.generation);
@@ -275,6 +276,7 @@ impl UtteranceGate {
         link.push_down(Frame::Custom(Arc::new(Heard {
             generation,
             pcm: pcm.into(),
+            mode,
         })))
         .await;
     }
@@ -289,7 +291,7 @@ impl UtteranceGate {
             self.gate.end_turn(self.generation);
             return;
         }
-        self.release(link).await;
+        self.release(link, "button").await;
     }
 
     /// Speech onset starts an utterance's turn, or is 打断 if a 应答 is already
@@ -376,7 +378,7 @@ impl FrameProcessor for UtteranceGate {
                 } else {
                     self.speaking = false;
                     self.turn_open = false;
-                    self.release(link).await;
+                    self.release(link, "realtime").await;
                     true
                 }
             }
@@ -416,6 +418,7 @@ struct Listen {
     turns: Arc<TurnSlot>,
     synthesize: Synthesize,
     tx: mpsc::UnboundedSender<DownlinkMessage>,
+    options: crate::SessionOptions,
 }
 
 #[async_trait]
@@ -437,6 +440,11 @@ impl FrameProcessor for Listen {
             return Ok(());
         }
         let pcm = Arc::clone(&heard.pcm);
+        if let Some(samples) = &self.options.voice_samples
+            && let Err(error) = samples.record(&pcm, heard.mode)
+        {
+            tracing::error!(%error, "声纹样本保存失败");
+        }
         tracing::info!(samples = pcm.len(), "开始听写");
         self.gate
             .present(generation, protocol::BusinessState::Thinking, true);
@@ -497,6 +505,21 @@ impl FrameProcessor for Listen {
         }
         tracing::info!(characters = text.chars().count(), "听写完成");
         self.gate.begin_reply(generation);
+        let text = if let Some(correct) = &self.options.correct {
+            tokio::select! {
+                biased;
+                _ = self.gate.stale(generation) => {
+                    tracing::info!(generation, "听写纠错已取消");
+                    return Ok(());
+                },
+                text = correct(text) => text,
+            }
+        } else {
+            text
+        };
+        if generation != self.gate.generation() {
+            return Ok(());
+        }
         if let Some(id) = self.turns.take_source_older_than(generation) {
             if let Err(error) = self
                 .memory
@@ -637,6 +660,7 @@ impl FrameProcessor for Answer {
             return Ok(());
         }
         tracing::info!(generation, "开始应答");
+        link.push_down(Frame::Custom(Arc::clone(custom))).await;
         let reply = match self.stream(generation, &heard.text, link).await {
             Ok(reply) => reply,
             Err(err) => {
@@ -791,6 +815,14 @@ impl FrameProcessor for SpeakSentences {
         let Frame::Custom(custom) = &env.frame else {
             return Ok(());
         };
+        if let Some(heard) = custom.as_any().downcast_ref::<HeardText>() {
+            if heard.generation == self.gate.generation() {
+                self.aggregate.reset();
+                self.turn = Some((heard.generation, false));
+                self.heard.clone_from(&heard.text);
+            }
+            return Ok(());
+        }
         if let Some(text) = custom.as_any().downcast_ref::<AnswerText>() {
             let generation = text.generation;
             if generation != self.gate.generation() {
@@ -1082,6 +1114,7 @@ pub(crate) fn listen(
     turns: Arc<TurnSlot>,
     synthesize: Synthesize,
     tx: mpsc::UnboundedSender<DownlinkMessage>,
+    options: crate::SessionOptions,
 ) -> Box<dyn FrameProcessor> {
     Box::new(Listen {
         transcribe,
@@ -1090,6 +1123,7 @@ pub(crate) fn listen(
         turns,
         synthesize,
         tx,
+        options,
     })
 }
 

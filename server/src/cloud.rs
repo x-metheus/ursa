@@ -1505,6 +1505,15 @@ mod tests {
                     .unwrap();
             }
 
+            fn corrected(self, text: &str) {
+                self.correction_message(json!({"role":"assistant", "content":json!({"text":text}).to_string()}), "stop");
+            }
+
+            fn correction_message(self, message: Value, finish: &str) {
+                let body = json!({"choices":[{"message":message,"finish_reason":finish}]}).to_string();
+                self.respond.send(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).unwrap();
+            }
+
             fn action_tool(self, text: &str, id: &str, name: &str, args: Value) {
                 self.respond
                     .send(sse(
@@ -1589,7 +1598,8 @@ mod tests {
                                     let (path, body) = read_request(&socket).await;
                                     let (content_type, response) = if path.ends_with("/chat/completions") {
                                         let body: Value = serde_json::from_slice(&body).unwrap();
-                                        let observation = body.get("tools").and_then(Value::as_array).is_none_or(Vec::is_empty);
+                                        let correction = body["model"] == "correction-model";
+                                        let observation = !correction && body.get("tools").and_then(Value::as_array).is_none_or(Vec::is_empty);
                                         if observation {
                                             let input = body["messages"].as_array().unwrap().iter().rev()
                                                 .find(|message| message["role"] == "user").unwrap()["content"].as_str().unwrap();
@@ -1652,6 +1662,7 @@ mod tests {
                     bind_addr: "127.0.0.1:0".into(),
                     system_prompt_file: super::super::prompts::default_path(),
                     context_budget: Default::default(),
+                    correction: None,
                 }
             }
 
@@ -1661,6 +1672,335 @@ mod tests {
                     .expect("model request timed out")
                     .expect("fixture stopped")
             }
+        }
+
+        #[tokio::test]
+        async fn correction_final_text_reaches_reply_synthesis_and_restart_recall_once() {
+            let original = "请打开小矮音箱";
+            let final_text = "请打开小爱音箱";
+            let mut fixture = Fixture::new(&[original, "回忆刚才的请求"]).await;
+            let mut corrector = Fixture::new(&[]).await;
+            let dir = DataDir::new();
+            let config = fixture.config();
+            let options = correction_options(&corrector, 5000, vec!["小爱音箱".into()]);
+            let contexts = Arc::new(Mutex::new(Vec::new()));
+            let observed = contexts.clone();
+            let mut doubles = super::super::doubles(&config).await.unwrap();
+            let synthesize = doubles.synthesize.clone();
+            doubles.synthesize = Arc::new(move |text, heard, generation| {
+                observed.lock().unwrap().push(heard.clone());
+                synthesize(text, heard, generation)
+            });
+            let bound = server::bind_with_options(doubles, &dir.0, "127.0.0.1:0", options.clone()).await.unwrap();
+            let mut socket = open(bound.local_addr).await;
+            say(&mut socket).await;
+            let correction = corrector.next().await;
+            assert!(correction.body.get("tools").is_none());
+            assert_eq!(correction.body["model"], "correction-model");
+            let messages = correction.body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2);
+            let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(input, json!({"transcript": original, "terms":["小爱音箱"]}));
+            correction.corrected(final_text);
+            let answer = fixture.next().await;
+            assert!(answer.body.to_string().contains(final_text));
+            assert!(!answer.body.to_string().contains(original));
+            answer.text("好的。");
+            let id = audio_end(&mut socket).await;
+            played(&mut socket, id).await;
+            assert_eq!(contexts.lock().unwrap().as_slice(), &[final_text]);
+            drop(socket);
+            bound.shutdown().await;
+            let bound = server::bind_with_options(super::super::doubles(&config).await.unwrap(), &dir.0, "127.0.0.1:0", options).await.unwrap();
+            let mut socket = open(bound.local_addr).await;
+            say(&mut socket).await;
+            corrector.next().await.corrected("回忆刚才的请求");
+            fixture.next().await.tool("memory", json!({"action":"recall","query":"小爱音箱"}));
+            let recalled = fixture.next().await;
+            let result = recalled.tool_result().to_string();
+            assert!(result.contains(final_text), "{result}");
+            assert!(!result.contains(original), "{result}");
+            assert_eq!(result.matches(final_text).count(), 1, "only one source: {result}");
+            recalled.text("你让我打开小爱音箱。");
+            let _ = audio_end(&mut socket).await;
+            bound.shutdown().await;
+        }
+
+        fn correction_options(fixture: &Fixture, timeout_ms: u64, terms: Vec<String>) -> server::SessionOptions {
+            let mut endpoint = super::endpoint(fixture.addr);
+            endpoint.model = "correction-model".into();
+            server::SessionOptions {
+                correct: Some(crate::correction::build(reqwest::Client::new(), crate::config::Correction {
+                    endpoint,
+                    timeout: Duration::from_millis(timeout_ms),
+                    terms,
+                })),
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn correction_rejects_numeric_negation_and_non_transcript_outputs() {
+            let cases = [
+                ("设为26度", json!({"text":"设为28度"})),
+                ("设为２６度", json!({"text":"设为26度"})),
+                ("设为-26.5度", json!({"text":"设为26.5度"})),
+                ("设为２６．５度", json!({"text":"设为２６和５度"})),
+                ("12:30到13:30", json!({"text":"12:30到14:30"})),
+                ("十二点开灯", json!({"text":"12点开灯"})),
+                ("不要开灯", json!({"text":"打开灯"})),
+                ("没电未开无声别动勿碰莫急", json!({"text":"未电没开无声别动勿碰莫急"})),
+                ("保持原句", json!({"text":""})),
+                ("保持原句", json!({"text":"保持原句", "explanation":"修正说明"})),
+            ];
+            for (original, output) in cases {
+                let mut fixture = Fixture::new(&[original]).await;
+                let mut corrector = Fixture::new(&[]).await;
+                let dir = DataDir::new();
+                let bound = server::bind_with_options(super::super::doubles(&fixture.config()).await.unwrap(), &dir.0, "127.0.0.1:0", correction_options(&corrector, 5000, Vec::new())).await.unwrap();
+                let mut socket = open(bound.local_addr).await;
+                say(&mut socket).await;
+                corrector.next().await.correction_message(json!({"role":"assistant","content":output.to_string()}), "stop");
+                let answer = fixture.next().await;
+                assert!(answer.body.to_string().contains(original), "{}", answer.body);
+                answer.text("保留了。");
+                let _ = audio_end(&mut socket).await;
+                assert!(corrector.requests.try_recv().is_err(), "correction must not retry");
+                bound.shutdown().await;
+            }
+            for message in [
+                json!({"role":"tool","content":"{\"text\":\"改写结果\"}"}),
+                json!({"role":"assistant","content":"这句话应该改为：改写结果。"}),
+                json!({"role":"assistant","content":"{\"text\":\"改写结果\"}","tool_calls":[{"id":"bad","type":"function","function":{"name":"write_text","arguments":"{}"}}]}),
+                json!({"role":"assistant","content":"{\"text\":\"改写结果\"}","reasoning_content":"推理过程"}),
+                json!({"role":"assistant","content":"{\"text\":\"<think>推理</think>改写结果\"}"}),
+            ] {
+                let mut fixture = Fixture::new(&["保持原句"]).await;
+                let mut corrector = Fixture::new(&[]).await;
+                let dir = DataDir::new();
+                let bound = server::bind_with_options(super::super::doubles(&fixture.config()).await.unwrap(), &dir.0, "127.0.0.1:0", correction_options(&corrector, 5000, Vec::new())).await.unwrap();
+                let mut socket = open(bound.local_addr).await;
+                say(&mut socket).await;
+                corrector.next().await.correction_message(message, "stop");
+                let answer = fixture.next().await;
+                assert!(answer.body.to_string().contains("保持原句"));
+                assert!(!answer.body.to_string().contains("改写结果"));
+                answer.text("保留了。");
+                let _ = audio_end(&mut socket).await;
+                bound.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn correction_http_failure_and_empty_transcription_leave_the_session_usable() {
+            let mut fixture = Fixture::new(&["", "保持原句", "下一句"]).await;
+            let mut corrector = Fixture::new(&[]).await;
+            let dir = DataDir::new();
+            let bound = server::bind_with_options(super::super::doubles(&fixture.config()).await.unwrap(), &dir.0, "127.0.0.1:0", correction_options(&corrector, 5000, Vec::new())).await.unwrap();
+            let mut socket = open(bound.local_addr).await;
+            say(&mut socket).await;
+            wait_idle(&mut socket).await;
+            assert!(corrector.requests.try_recv().is_err(), "empty transcription cannot be corrected");
+            assert!(fixture.requests.try_recv().is_err());
+            say(&mut socket).await;
+            corrector.next().await.unavailable();
+            let answer = fixture.next().await;
+            assert!(answer.body.to_string().contains("保持原句"));
+            answer.text("继续。");
+            let id = audio_end(&mut socket).await;
+            played(&mut socket, id).await;
+            wait_idle(&mut socket).await;
+            assert!(corrector.requests.try_recv().is_err(), "failed correction cannot retry");
+            say(&mut socket).await;
+            corrector.next().await.corrected("下一句");
+            let answer = fixture.next().await;
+            assert!(answer.body.to_string().contains("下一句"));
+            answer.text("能继续。");
+            let _ = audio_end(&mut socket).await;
+            bound.shutdown().await;
+        }
+
+        async fn wait_idle(socket: &mut Socket) {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Message::Text(text) = socket.next().await.unwrap().unwrap()
+                        && let Some((_, protocol::BusinessState::Listening, false)) = protocol::parse_state(&text) {
+                        return;
+                    }
+                }
+            }).await.expect("Listening timed out");
+        }
+
+        #[tokio::test]
+        async fn correction_timeout_falls_back_and_late_results_never_enter_memory() {
+            for budget in [50, 500] {
+                let mut fixture = Fixture::new(&["等待原句", "回忆等待"]).await;
+                let mut corrector = Fixture::new(&[]).await;
+                let dir = DataDir::new();
+                let bound = server::bind_with_options(super::super::doubles(&fixture.config()).await.unwrap(), &dir.0, "127.0.0.1:0", correction_options(&corrector, budget, Vec::new())).await.unwrap();
+                let mut socket = open(bound.local_addr).await;
+                say(&mut socket).await;
+                let late = corrector.next().await;
+                let started = tokio::time::Instant::now();
+                let answer = fixture.next().await;
+                assert!(started.elapsed() < Duration::from_millis(budget + 1000));
+                assert!(answer.body.to_string().contains("等待原句"));
+                late.corrected("迟到错句");
+                answer.text("继续。");
+                let id = audio_end(&mut socket).await;
+                played(&mut socket, id).await;
+                wait_idle(&mut socket).await;
+                say(&mut socket).await;
+                corrector.next().await.corrected("回忆等待");
+                let answer = fixture.next().await;
+                assert!(!answer.body.to_string().contains("迟到错句"));
+                assert!(answer.body.to_string().contains("等待原句"));
+                answer.text("原句仍在。");
+                let _ = audio_end(&mut socket).await;
+                bound.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn correction_interruption_and_disconnect_discard_uncommitted_input_after_restart() {
+            for disconnect in [false, true] {
+                let mut fixture = Fixture::new(&["取消旧句", "保留新句", "回忆旧句"]).await;
+                let mut corrector = Fixture::new(&[]).await;
+                let dir = DataDir::new();
+                let config = fixture.config();
+                let options = correction_options(&corrector, 5000, Vec::new());
+                let bound = server::bind_with_options(super::super::doubles(&config).await.unwrap(), &dir.0, "127.0.0.1:0", options.clone()).await.unwrap();
+                let mut socket = open(bound.local_addr).await;
+                say(&mut socket).await;
+                let late = corrector.next().await;
+                if disconnect {
+                    socket.close(None).await.unwrap();
+                    bound.shutdown().await;
+                    // The response is ready only after the connection has cancelled its wait.
+                    late.corrected("迟到旧句");
+                } else {
+                    socket.send(Message::Text(protocol::INTERRUPT_TEXT.into())).await.unwrap();
+                    timeout(Duration::from_secs(5), async {
+                        loop {
+                            if let Message::Text(text) = socket.next().await.unwrap().unwrap()
+                                && text.trim() == protocol::clear_text() { break; }
+                        }
+                    }).await.unwrap();
+                    late.corrected("迟到旧句");
+                    for _ in 0..20 {
+                        socket.send(Message::Binary((0..320).flat_map(|_| 8000i16.to_le_bytes()).collect::<Vec<_>>().into())).await.unwrap();
+                    }
+                    socket.send(Message::Text(protocol::FINISH_TEXT.into())).await.unwrap();
+                    corrector.next().await.corrected("保留新句");
+                    let answer = fixture.next().await;
+                    let body = answer.body.to_string();
+                    assert!(body.contains("保留新句"));
+                    assert!(!body.contains("取消旧句") && !body.contains("迟到旧句"), "{body}");
+                    answer.text("新句。");
+                    let id = audio_end(&mut socket).await;
+                    played(&mut socket, id).await;
+                    wait_idle(&mut socket).await;
+                    drop(socket);
+                    bound.shutdown().await;
+                }
+                let bound = server::bind_with_options(super::super::doubles(&config).await.unwrap(), &dir.0, "127.0.0.1:0", options).await.unwrap();
+                let mut socket = open(bound.local_addr).await;
+                say(&mut socket).await;
+                let correction = corrector.next().await;
+                let current = if disconnect { "保留新句" } else { "回忆旧句" };
+                correction.corrected(current);
+                let answer = fixture.next().await;
+                let body = answer.body.to_string();
+                assert!(!body.contains("取消旧句") && !body.contains("迟到旧句"), "{body}");
+                answer.tool("memory", json!({"action":"recall","query":"旧句"}));
+                let recalled = fixture.next().await;
+                let result = recalled.tool_result().to_string();
+                assert!(!result.contains("取消旧句") && !result.contains("迟到旧句"), "{result}");
+                recalled.text("旧句未保存。");
+                let _ = audio_end(&mut socket).await;
+                bound.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn correction_committed_final_input_survives_interruption_before_answer() {
+            let mut fixture = Fixture::new(&["原始专明", "回忆专名"]).await;
+            let mut corrector = Fixture::new(&[]).await;
+            let dir = DataDir::new();
+            let config = fixture.config();
+            let options = correction_options(&corrector, 5000, Vec::new());
+            let bound = server::bind_with_options(super::super::doubles(&config).await.unwrap(), &dir.0, "127.0.0.1:0", options.clone()).await.unwrap();
+            let mut socket = open(bound.local_addr).await;
+            say(&mut socket).await;
+            corrector.next().await.corrected("最终专名");
+            let held_answer = fixture.next().await;
+            socket.close(None).await.unwrap();
+            bound.shutdown().await;
+            held_answer.text("迟到应答。");
+            let bound = server::bind_with_options(super::super::doubles(&config).await.unwrap(), &dir.0, "127.0.0.1:0", options).await.unwrap();
+            let mut socket = open(bound.local_addr).await;
+            say(&mut socket).await;
+            corrector.next().await.corrected("回忆专名");
+            fixture.next().await.tool("memory", json!({"action":"recall","query":"最终专名"}));
+            let recalled = fixture.next().await;
+            let result = recalled.tool_result().to_string();
+            assert!(result.contains("最终专名"), "{result}");
+            assert!(!result.contains("原始专明") && !result.contains("迟到应答"), "{result}");
+            recalled.text("保留了最终专名。");
+            let _ = audio_end(&mut socket).await;
+            bound.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn voice_samples_capture_button_and_realtime_before_correction_and_stop_with_server() {
+            let mut fixture = Fixture::new(&["按键原句", "实时原句", "关闭采样"]).await;
+            let mut corrector = Fixture::new(&[]).await;
+            let dir = DataDir::new();
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let sample_dir = dir.0.join("samples");
+            let samples = Arc::new(server::voice_samples::VoiceSamples::create(&sample_dir, json!({"speaker":"synthetic","split":"holdout","day":"test","scenario":"synthetic"})).unwrap());
+            let mut options = correction_options(&corrector, 5000, Vec::new());
+            options.voice_samples = Some(samples);
+            let config = fixture.config();
+            let bound = server::bind_with_options(super::super::doubles(&config).await.unwrap(), &dir.0, "127.0.0.1:0", options).await.unwrap();
+            for button in [true, false] {
+                let mut socket = open(bound.local_addr).await;
+                if button {
+                    socket.send(Message::Text(protocol::INTERRUPT_TEXT.into())).await.unwrap();
+                    let bytes: Vec<u8> = (0..320).flat_map(|_| 8000i16.to_le_bytes()).collect();
+                    for _ in 0..20 { socket.send(Message::Binary(bytes.clone().into())).await.unwrap(); }
+                    socket.send(Message::Text(protocol::FINISH_TEXT.into())).await.unwrap();
+                } else {
+                    say(&mut socket).await;
+                }
+                let correction = corrector.next().await;
+                let records = std::fs::read_to_string(sample_dir.join("manifest.jsonl")).unwrap();
+                let rows: Vec<Value> = records.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+                let row = rows.last().unwrap();
+                assert_eq!(row["mode"], if button { "button" } else { "realtime" });
+                let bytes = std::fs::read(sample_dir.join(row["audio"].as_str().unwrap())).unwrap();
+                let (rate, pcm) = super::super::decode_wav(&bytes).unwrap();
+                assert_eq!(rate, 16000);
+                assert_eq!(pcm.len() as u64, row["samples"].as_u64().unwrap());
+                assert!(pcm.contains(&8000));
+                if button { assert_eq!(pcm, vec![8000; 20 * 320]); }
+                correction.corrected(if button { "按键原句" } else { "实时原句" });
+                fixture.next().await.text("收到。");
+                let id = audio_end(&mut socket).await;
+                played(&mut socket, id).await;
+                wait_idle(&mut socket).await;
+                socket.close(None).await.unwrap();
+            }
+            bound.shutdown().await;
+            let before = std::fs::read(sample_dir.join("manifest.jsonl")).unwrap();
+            let bound = server::bind(super::super::doubles(&config).await.unwrap(), &dir.0, "127.0.0.1:0").await.unwrap();
+            let mut socket = open(bound.local_addr).await;
+            say(&mut socket).await;
+            fixture.next().await.text("默认关闭。");
+            let _ = audio_end(&mut socket).await;
+            assert_eq!(std::fs::read(sample_dir.join("manifest.jsonl")).unwrap(), before);
+            assert!(corrector.requests.try_recv().is_err(), "default session options disable correction");
+            bound.shutdown().await;
         }
 
         #[tokio::test]

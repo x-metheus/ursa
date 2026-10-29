@@ -24,6 +24,7 @@ mod turn;
 pub use memory::{MemorySegment, MemorySource, MemoryTools, SourceState};
 pub use tasks::TaskTools;
 pub mod volcengine;
+pub mod voice_samples;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -68,6 +69,16 @@ pub const ONSET_SPEECH: std::time::Duration = std::time::Duration::from_millis(2
 /// Dropping it drops the local request. Over these HTTP APIs that cancels our
 /// wait and our output, not the provider's own work or billing.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Final 听写 selection; dropping the future cancels the local correction wait.
+pub type CorrectTranscript = Arc<dyn Fn(String) -> BoxFuture<String> + Send + Sync>;
+
+/// Startup-only optional processing. Existing session callers stay disabled.
+#[derive(Clone, Default)]
+pub struct SessionOptions {
+    pub correct: Option<CorrectTranscript>,
+    pub voice_samples: Option<Arc<voice_samples::VoiceSamples>>,
+}
 
 /// Ordered model text and execution facts; only text is spoken or remembered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -623,12 +634,32 @@ pub async fn bind_with_clock(
     bind_addr: &str,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> std::io::Result<BoundSession> {
+    bind_configured(doubles, memory_dir.as_ref(), bind_addr, clock, SessionOptions::default()).await
+}
+
+/// Bind with the production correction and explicitly enabled sample window.
+pub async fn bind_with_options(
+    doubles: SessionDoubles,
+    memory_dir: impl AsRef<Path>,
+    bind_addr: &str,
+    options: SessionOptions,
+) -> std::io::Result<BoundSession> {
+    bind_configured(doubles, memory_dir.as_ref(), bind_addr, Arc::new(tasks::system_now), options).await
+}
+
+async fn bind_configured(
+    doubles: SessionDoubles,
+    memory_dir: &Path,
+    bind_addr: &str,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    options: SessionOptions,
+) -> std::io::Result<BoundSession> {
     let memory = Arc::new(memory::MemoryStore::open(
-        memory_dir.as_ref(),
+        memory_dir,
         Arc::clone(&doubles.summarize),
         Arc::clone(&clock),
     )?);
-    let tasks = Arc::new(tasks::TaskStore::open(memory_dir.as_ref(), clock)?);
+    let tasks = Arc::new(tasks::TaskStore::open(memory_dir, clock)?);
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -652,8 +683,9 @@ pub async fn bind_with_clock(
                     let memory = Arc::clone(&memory);
                     let tasks = tasks.clone();
                     let cancel = cancel_loop.clone();
+                    let options = options.clone();
                     sessions.spawn(async move {
-                        session(socket, doubles, memory, tasks, cancel).await;
+                        session(socket, doubles, memory, tasks, cancel, options).await;
                     });
                 }
             }
@@ -687,6 +719,7 @@ fn build_pipeline(
     gate: Arc<TurnGate>,
     turns: Arc<TurnSlot>,
     tasks: Arc<tasks::TaskStore>,
+    options: SessionOptions,
 ) -> Pipeline {
     let mut vad_params = VadParams::default();
     vad_params.start_secs = ONSET_SPEECH.as_secs_f32();
@@ -708,6 +741,7 @@ fn build_pipeline(
             Arc::clone(&turns),
             Arc::clone(&doubles.synthesize),
             downlink.clone(),
+            options,
         ),
         processors::answer(
             Arc::clone(&doubles.complete),
@@ -794,6 +828,7 @@ async fn session(
     memory: Arc<memory::MemoryStore>,
     tasks: Arc<tasks::TaskStore>,
     cancel: CancellationToken,
+    options: SessionOptions,
 ) {
     let peer = socket.peer_addr().ok();
     let ws = tokio::select! {
@@ -815,6 +850,7 @@ async fn session(
         Arc::clone(&gate),
         Arc::clone(&turns),
         tasks.clone(),
+        options,
     );
     let task = PipelineTask::new(pipeline, pipeline_params(), vec![]);
     let queue = task.queue_sender();

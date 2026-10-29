@@ -3,6 +3,7 @@
 
 mod cloud;
 mod config;
+mod correction;
 
 #[tokio::main]
 async fn main() {
@@ -59,9 +60,14 @@ async fn run(config: config::Config) -> Result<(), String> {
         "合成"
     );
     let doubles = cloud::doubles(&config).await?;
+    let samples = server::voice_samples::VoiceSamples::from_env()?.map(std::sync::Arc::new);
+    let options = server::SessionOptions {
+        correct: config.correction.clone().map(|config| correction::build(reqwest::Client::new(), config)),
+        voice_samples: samples,
+    };
     let memory_dir = std::path::PathBuf::from("data");
     std::fs::create_dir_all(&memory_dir).map_err(|err| format!("记忆目录: {err}"))?;
-    let bound = server::bind(doubles, &memory_dir, &config.bind_addr)
+    let bound = server::bind_with_options(doubles, &memory_dir, &config.bind_addr, options)
         .await
         .map_err(|err| format!("session socket failed: {err}"))?;
     tracing::info!(addr = %bound.local_addr, "listening");
