@@ -1,6 +1,7 @@
-//! Deterministic, allocation-free motion clips and spherical eye projection.
-
+//! Deterministic, allocation-free clip playback and spherical eye projection.
 use crate::BusinessState;
+
+mod clips;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyPose {
@@ -8,10 +9,8 @@ pub struct BodyPose {
     pub y: f32,
     pub scale_x: f32,
     pub scale_y: f32,
-    /// Default-skin contour deformation, bounded to [-1, 1].
     pub morph: f32,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EyePose {
     pub x: f32,
@@ -19,8 +18,8 @@ pub struct EyePose {
     pub width: f32,
     pub height: f32,
     pub rotation: f32,
+    pub opacity: f32,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceFrame {
     pub body: BodyPose,
@@ -28,668 +27,768 @@ pub struct FaceFrame {
     pub right_eye: EyePose,
 }
 
-/// Time is seconds on one monotonic clock. Sampling never advances that clock.
-/// State changes blend for 100 ms while the new state's clip starts immediately.
-pub struct FaceAnimation {
-    state: BusinessState,
-    entered: f64,
-    from: Option<FaceFrame>,
+const H: f32 = 1. / 120.;
+const BLINK_DURATION: f64 = 0.24;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Expression {
+    Sleepy,
+    Searching,
+    Attentive,
+    Calm,
+    Focus,
+    Ponder,
+    Busy,
+    Concentrate,
+    Talk,
+    Bright,
+    Dazed,
+    Worried,
 }
-
-impl FaceAnimation {
-    pub fn new(state: BusinessState) -> Self {
-        Self {
-            state,
-            entered: 0.0,
-            from: None,
-        }
-    }
-
-    /// Interrupt immediately, preserving the displayed pose rather than queuing clips.
-    pub fn set_state(&mut self, state: BusinessState, time: f64) {
-        if state != self.state {
-            self.from = Some(self.sample(time));
-            self.state = state;
-            self.entered = clock(time);
-        }
-    }
-
-    pub fn sample(&self, time: f64) -> FaceFrame {
-        // Finish before short tool calls and the first speaking/working entrance peaks.
-        const TRANSITION_SECONDS: f64 = 0.10;
-        let elapsed = (clock(time) - self.entered).max(0.0);
-        let target = pose(self.state, elapsed);
-        match self.from {
-            Some(from) if elapsed == 0.0 => from,
-            Some(from) if elapsed < TRANSITION_SECONDS => {
-                blend(from, target, ease((elapsed / TRANSITION_SECONDS) as f32))
-            }
-            _ => target,
+impl Expression {
+    fn shape(self) -> [f32; 4] {
+        match self {
+            Self::Sleepy => [28., 5., 5., 0.],
+            Self::Searching => [28., 26., 26., 0.],
+            Self::Attentive => [30., 50., 50., 0.],
+            Self::Calm => [28., 44., 44., 0.],
+            Self::Focus => [28., 30., 30., 0.],
+            Self::Ponder => [28., 26., 40., 0.],
+            Self::Busy => [28., 36., 36., 0.],
+            Self::Concentrate => [30., 24., 24., 0.],
+            Self::Talk => [28., 40., 40., 0.],
+            Self::Bright => [30., 34., 34., 0.],
+            Self::Dazed => [26., 10., 10., 28.],
+            Self::Worried => [26., 18., 18., 16.],
         }
     }
 }
-
-fn clock(time: f64) -> f64 {
-    if time.is_finite() { time.max(0.0) } else { 0.0 }
+fn default_expression(state: BusinessState) -> Expression {
+    match state {
+        BusinessState::Offline => Expression::Sleepy,
+        BusinessState::Connecting => Expression::Searching,
+        BusinessState::Listening => Expression::Attentive,
+        BusinessState::Thinking => Expression::Focus,
+        BusinessState::Working => Expression::Busy,
+        BusinessState::Speaking => Expression::Talk,
+        BusinessState::Error => Expression::Dazed,
+    }
 }
-
-fn ease(amount: f32) -> f32 {
-    amount * amount * (3.0 - 2.0 * amount)
+fn gain(state: BusinessState) -> f32 {
+    match state {
+        BusinessState::Offline => 0.,
+        BusinessState::Error => 0.3,
+        _ => 1.,
+    }
+}
+fn state_index(state: BusinessState) -> usize {
+    match state {
+        BusinessState::Offline => 0,
+        BusinessState::Connecting => 1,
+        BusinessState::Listening => 2,
+        BusinessState::Thinking => 3,
+        BusinessState::Working => 4,
+        BusinessState::Speaking => 5,
+        BusinessState::Error => 6,
+    }
 }
 
 #[derive(Clone, Copy)]
-struct Motion {
-    body: BodyPose,
-    yaw: f32,
-    pitch: f32,
-    width: f32,
-    height: f32,
-    tilt: f32,
-}
-
-const REST: BodyPose = BodyPose {
-    x: 0.0,
-    y: 0.0,
-    scale_x: 1.0,
-    scale_y: 1.0,
-    morph: 0.0,
-};
-const AWAKE: Motion = Motion {
-    body: REST,
-    yaw: 0.0,
-    pitch: 0.0,
-    width: 28.0,
-    height: 48.0,
-    tilt: 0.0,
-};
-const OFFLINE: Motion = Motion {
-    height: 5.0,
-    ..AWAKE
-};
-const CONNECTING: Motion = Motion {
-    height: 25.0,
-    ..AWAKE
-};
-const THINKING: Motion = Motion {
-    height: 23.0,
-    pitch: 0.145,
-    ..AWAKE
-};
-const WORKING: Motion = Motion {
-    height: 35.0,
-    pitch: 0.045,
-    ..AWAKE
-};
-const SPEAKING: Motion = Motion {
-    height: 38.0,
-    ..AWAKE
-};
-const ERROR: Motion = Motion {
-    height: 9.0,
-    tilt: 28.0,
-    pitch: 0.025,
-    ..AWAKE
-};
-
-struct Key {
+struct Key<const N: usize> {
     at: f64,
-    pose: Motion,
+    value: [f32; N],
 }
-
-const fn key(at: f64, pose: Motion) -> Key {
-    Key { at, pose }
+#[derive(Clone, Copy)]
+enum EventKind {
+    Blink,
+    SlowBlink,
+    Expr(Expression),
 }
-
+#[derive(Clone, Copy)]
+struct Event {
+    at: f64,
+    kind: EventKind,
+}
 struct Clip {
-    keys: &'static [Key],
-    /// Entry plays once; the remaining keys loop, or the final pose holds.
-    loop_from: Option<f64>,
+    name: &'static str,
+    duration: f64,
+    head: &'static [Key<3>],
+    body: &'static [Key<5>],
+    lids: &'static [Key<1>],
+    events: &'static [Event],
 }
-
+#[derive(Clone, Copy)]
+struct TrackPose {
+    head: [f32; 3],
+    body: BodyPose,
+    lids: f32,
+}
 impl Clip {
-    fn sample(&self, elapsed: f64) -> Motion {
-        let end = self.keys[self.keys.len() - 1].at;
-        let time = match self.loop_from {
-            Some(start) if elapsed >= end => start + (elapsed - start) % (end - start),
-            _ => elapsed.min(end),
-        };
-        for pair in self.keys.windows(2) {
-            if time <= pair[1].at {
-                let amount = ease(((time - pair[0].at) / (pair[1].at - pair[0].at)) as f32);
-                return mix_motion(pair[0].pose, pair[1].pose, amount);
+    fn sample(&self, time: f64) -> TrackPose {
+        let body = sample_track(self.body, time, [0., 0., 1., 1., 0.]);
+        TrackPose {
+            head: sample_track(self.head, time, [0.; 3]),
+            body: BodyPose {
+                x: body[0],
+                y: body[1],
+                scale_x: body[2],
+                scale_y: body[3],
+                morph: body[4],
+            },
+            lids: sample_track(self.lids, time, [0.])[0],
+        }
+    }
+}
+fn sample_track<const N: usize>(keys: &[Key<N>], time: f64, default: [f32; N]) -> [f32; N] {
+    let mut previous = Key {
+        at: 0.,
+        value: default,
+    };
+    let mut result = default;
+    let mut found = false;
+    for key in keys {
+        if !found {
+            if time < key.at {
+                let amount = ease(((time - previous.at) / (key.at - previous.at)) as f32);
+                result = mix_array(previous.value, key.value, amount);
+                found = true;
+            } else {
+                result = key.value;
+                previous = *key;
             }
         }
-        self.keys[self.keys.len() - 1].pose
+    }
+    result
+}
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+fn mix_array<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
+    core::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+fn mix_pose(a: TrackPose, b: TrackPose, t: f32) -> TrackPose {
+    let mix = |x, y| x + (y - x) * t;
+    TrackPose {
+        head: mix_array(a.head, b.head, t),
+        body: BodyPose {
+            x: mix(a.body.x, b.body.x),
+            y: mix(a.body.y, b.body.y),
+            scale_x: mix(a.body.scale_x, b.body.scale_x),
+            scale_y: mix(a.body.scale_y, b.body.scale_y),
+            morph: mix(a.body.morph, b.body.morph),
+        },
+        lids: mix(a.lids, b.lids),
     }
 }
-
-fn clip(state: BusinessState) -> Clip {
-    match state {
-        BusinessState::Offline => Clip {
-            loop_from: Some(0.6),
-            keys: const {
-                &[
-                    key(0.0, OFFLINE),
-                    key(0.6, OFFLINE),
-                    key(
-                        2.8,
-                        Motion {
-                            body: BodyPose {
-                                y: -1.5,
-                                scale_x: 1.008,
-                                scale_y: 1.018,
-                                morph: 0.10,
-                                ..REST
-                            },
-                            ..OFFLINE
-                        },
-                    ),
-                    key(5.4, OFFLINE),
-                ]
-            },
-        },
-        BusinessState::Connecting => Clip {
-            loop_from: Some(0.6),
-            keys: const {
-                &[
-                    key(0.0, CONNECTING),
-                    key(
-                        0.3,
-                        Motion {
-                            body: BodyPose {
-                                y: -2.0,
-                                morph: 0.18,
-                                ..REST
-                            },
-                            height: 30.0,
-                            ..CONNECTING
-                        },
-                    ),
-                    key(0.6, CONNECTING),
-                    key(
-                        1.15,
-                        Motion {
-                            yaw: -0.20,
-                            pitch: 0.025,
-                            ..CONNECTING
-                        },
-                    ),
-                    key(
-                        1.65,
-                        Motion {
-                            yaw: -0.20,
-                            pitch: 0.025,
-                            ..CONNECTING
-                        },
-                    ),
-                    key(
-                        2.35,
-                        Motion {
-                            yaw: 0.22,
-                            pitch: -0.035,
-                            body: BodyPose { x: 1.5, ..REST },
-                            ..CONNECTING
-                        },
-                    ),
-                    key(
-                        2.95,
-                        Motion {
-                            yaw: 0.22,
-                            pitch: -0.035,
-                            body: BodyPose { x: 1.5, ..REST },
-                            ..CONNECTING
-                        },
-                    ),
-                    key(3.6, CONNECTING),
-                    key(4.0, CONNECTING),
-                ]
-            },
-        },
-        BusinessState::Listening => Clip {
-            loop_from: Some(0.6),
-            keys: const {
-                &[
-                    key(0.0, AWAKE),
-                    key(
-                        0.25,
-                        Motion {
-                            height: 50.0,
-                            body: BodyPose {
-                                y: -1.5,
-                                scale_y: 1.025,
-                                morph: 0.22,
-                                ..REST
-                            },
-                            ..AWAKE
-                        },
-                    ),
-                    key(0.6, AWAKE),
-                    key(
-                        2.4,
-                        Motion {
-                            yaw: 0.018,
-                            pitch: 0.008,
-                            ..AWAKE
-                        },
-                    ),
-                    key(
-                        4.5,
-                        Motion {
-                            yaw: -0.014,
-                            ..AWAKE
-                        },
-                    ),
-                    key(6.0, AWAKE),
-                    key(
-                        6.5,
-                        Motion {
-                            yaw: 0.145,
-                            pitch: 0.025,
-                            ..AWAKE
-                        },
-                    ),
-                    key(
-                        6.85,
-                        Motion {
-                            yaw: 0.145,
-                            pitch: 0.025,
-                            ..AWAKE
-                        },
-                    ),
-                    key(7.3, AWAKE),
-                    key(9.2, AWAKE),
-                ]
-            },
-        },
-        BusinessState::Thinking => Clip {
-            loop_from: Some(0.7),
-            keys: const {
-                &[
-                    key(0.0, THINKING),
-                    key(
-                        0.35,
-                        Motion {
-                            body: BodyPose {
-                                y: -1.0,
-                                scale_x: 1.012,
-                                scale_y: 0.99,
-                                morph: -0.18,
-                                ..REST
-                            },
-                            ..THINKING
-                        },
-                    ),
-                    key(0.7, THINKING),
-                    key(
-                        1.6,
-                        Motion {
-                            yaw: -0.095,
-                            ..THINKING
-                        },
-                    ),
-                    key(
-                        3.5,
-                        Motion {
-                            yaw: -0.095,
-                            ..THINKING
-                        },
-                    ),
-                    key(
-                        4.6,
-                        Motion {
-                            yaw: 0.11,
-                            ..THINKING
-                        },
-                    ),
-                    key(
-                        6.4,
-                        Motion {
-                            yaw: 0.11,
-                            ..THINKING
-                        },
-                    ),
-                    key(7.7, THINKING),
-                ]
-            },
-        },
-        BusinessState::Working => Clip {
-            loop_from: Some(0.6),
-            keys: const {
-                &[
-                    key(0.0, WORKING),
-                    key(
-                        0.25,
-                        Motion {
-                            body: BodyPose {
-                                y: -3.0,
-                                scale_x: 0.975,
-                                scale_y: 1.035,
-                                morph: 0.30,
-                                ..REST
-                            },
-                            ..WORKING
-                        },
-                    ),
-                    key(0.6, WORKING),
-                    key(
-                        0.95,
-                        Motion {
-                            yaw: -0.20,
-                            body: BodyPose {
-                                x: -2.2,
-                                y: -1.0,
-                                morph: -0.24,
-                                ..REST
-                            },
-                            ..WORKING
-                        },
-                    ),
-                    key(
-                        1.2,
-                        Motion {
-                            yaw: -0.20,
-                            body: BodyPose {
-                                x: -2.2,
-                                y: -1.0,
-                                morph: -0.24,
-                                ..REST
-                            },
-                            ..WORKING
-                        },
-                    ),
-                    key(
-                        1.75,
-                        Motion {
-                            yaw: 0.22,
-                            pitch: -0.025,
-                            body: BodyPose {
-                                x: 2.2,
-                                y: -2.0,
-                                scale_x: 1.025,
-                                scale_y: 0.98,
-                                morph: 0.32,
-                            },
-                            ..WORKING
-                        },
-                    ),
-                    key(
-                        2.05,
-                        Motion {
-                            yaw: 0.22,
-                            pitch: -0.025,
-                            body: BodyPose {
-                                x: 2.2,
-                                y: -2.0,
-                                scale_x: 1.025,
-                                scale_y: 0.98,
-                                morph: 0.32,
-                            },
-                            ..WORKING
-                        },
-                    ),
-                    key(
-                        2.4,
-                        Motion {
-                            pitch: 0.09,
-                            body: BodyPose {
-                                y: 1.5,
-                                morph: -0.16,
-                                ..REST
-                            },
-                            ..WORKING
-                        },
-                    ),
-                    key(
-                        2.65,
-                        Motion {
-                            pitch: 0.09,
-                            body: BodyPose {
-                                y: 1.5,
-                                morph: -0.16,
-                                ..REST
-                            },
-                            ..WORKING
-                        },
-                    ),
-                    key(3.0, WORKING),
-                ]
-            },
-        },
-        BusinessState::Speaking => Clip {
-            loop_from: Some(0.4),
-            keys: const {
-                &[
-                    key(0.0, SPEAKING),
-                    key(
-                        0.18,
-                        Motion {
-                            height: 44.0,
-                            body: BodyPose {
-                                y: -1.2,
-                                scale_x: 0.985,
-                                scale_y: 1.025,
-                                morph: 0.22,
-                                ..REST
-                            },
-                            ..SPEAKING
-                        },
-                    ),
-                    key(0.4, SPEAKING),
-                    key(
-                        0.62,
-                        Motion {
-                            width: 29.0,
-                            height: 43.0,
-                            pitch: 0.018,
-                            body: BodyPose {
-                                y: 1.0,
-                                scale_x: 1.018,
-                                scale_y: 0.985,
-                                morph: -0.20,
-                                ..REST
-                            },
-                            ..SPEAKING
-                        },
-                    ),
-                    key(
-                        0.88,
-                        Motion {
-                            height: 34.0,
-                            ..SPEAKING
-                        },
-                    ),
-                    key(
-                        1.08,
-                        Motion {
-                            width: 29.5,
-                            height: 45.0,
-                            pitch: 0.035,
-                            body: BodyPose {
-                                y: 2.0,
-                                scale_x: 1.025,
-                                scale_y: 0.975,
-                                morph: -0.30,
-                                ..REST
-                            },
-                            ..SPEAKING
-                        },
-                    ),
-                    key(
-                        1.36,
-                        Motion {
-                            height: 36.0,
-                            ..SPEAKING
-                        },
-                    ),
-                    key(
-                        1.6,
-                        Motion {
-                            height: 42.0,
-                            body: BodyPose {
-                                y: -1.0,
-                                scale_y: 1.02,
-                                morph: 0.16,
-                                ..REST
-                            },
-                            ..SPEAKING
-                        },
-                    ),
-                    key(1.85, SPEAKING),
-                    key(2.1, SPEAKING),
-                ]
-            },
-        },
-        BusinessState::Error => Clip {
-            loop_from: None,
-            keys: const {
-                &[
-                    key(0.0, ERROR),
-                    key(
-                        0.12,
-                        Motion {
-                            body: BodyPose {
-                                x: -4.0,
-                                y: -1.0,
-                                morph: -0.25,
-                                ..REST
-                            },
-                            ..ERROR
-                        },
-                    ),
-                    key(
-                        0.25,
-                        Motion {
-                            body: BodyPose {
-                                x: 4.0,
-                                morph: -0.25,
-                                ..REST
-                            },
-                            ..ERROR
-                        },
-                    ),
-                    key(
-                        0.4,
-                        Motion {
-                            body: BodyPose {
-                                x: -2.5,
-                                y: 1.0,
-                                morph: -0.15,
-                                ..REST
-                            },
-                            ..ERROR
-                        },
-                    ),
-                    key(
-                        0.7,
-                        Motion {
-                            body: BodyPose {
-                                y: 4.0,
-                                scale_x: 1.035,
-                                scale_y: 0.94,
-                                morph: -0.45,
-                                ..REST
-                            },
-                            ..ERROR
-                        },
-                    ),
-                ]
-            },
-        },
-    }
+fn needs_bridge(a: TrackPose, b: TrackPose) -> bool {
+    a.head.iter().zip(b.head).any(|(a, b)| (a - b).abs() >= 3.)
+        || (a.body.x - b.body.x).abs() >= 1.
+        || (a.body.y - b.body.y).abs() >= 1.
+        || (a.body.scale_x - b.body.scale_x).abs() >= 0.01
+        || (a.body.scale_y - b.body.scale_y).abs() >= 0.01
+        || (a.body.morph - b.body.morph).abs() >= 0.03
+        || (a.lids - b.lids).abs() >= 0.05
 }
 
-fn mix_body(from: BodyPose, to: BodyPose, amount: f32) -> BodyPose {
-    let mix = |a, b| a + (b - a) * amount;
-    BodyPose {
-        x: mix(from.x, to.x),
-        y: mix(from.y, to.y),
-        scale_x: mix(from.scale_x, to.scale_x),
-        scale_y: mix(from.scale_y, to.scale_y),
-        morph: mix(from.morph, to.morph),
-    }
+// Uniform x samples of cubic-bezier(0.4, 0, 0.2, 1), solved offline.
+#[allow(clippy::excessive_precision)]
+const BRIDGE_LUT: [f32; 64] = [
+    0.000000000,
+    0.000541630,
+    0.002237921,
+    0.005206991,
+    0.009583436,
+    0.015520722,
+    0.023193662,
+    0.032800724,
+    0.044565652,
+    0.058737493,
+    0.075587433,
+    0.095399932,
+    0.118454394,
+    0.144992683,
+    0.175168298,
+    0.208977521,
+    0.246183990,
+    0.286264539,
+    0.328414503,
+    0.371636024,
+    0.414889937,
+    0.457251740,
+    0.498013256,
+    0.536710376,
+    0.573095227,
+    0.607083718,
+    0.638701990,
+    0.668042887,
+    0.695234840,
+    0.720421420,
+    0.743748802,
+    0.765358549,
+    0.785383839,
+    0.803947776,
+    0.821162942,
+    0.837131647,
+    0.851946536,
+    0.865691367,
+    0.878441838,
+    0.890266392,
+    0.901226984,
+    0.911379779,
+    0.920775783,
+    0.929461405,
+    0.937478958,
+    0.944867098,
+    0.951661218,
+    0.957893786,
+    0.963594651,
+    0.968791311,
+    0.973509141,
+    0.977771610,
+    0.981600457,
+    0.985015861,
+    0.988036582,
+    0.990680087,
+    0.992962673,
+    0.994899563,
+    0.996505000,
+    0.997792328,
+    0.998774071,
+    0.999461992,
+    0.999867160,
+    1.000000000,
+];
+fn bridge_ease(t: f32) -> f32 {
+    let x = t.clamp(0., 1.) * 63.;
+    let i = (x as usize).min(62);
+    BRIDGE_LUT[i] + (BRIDGE_LUT[i + 1] - BRIDGE_LUT[i]) * (x - i as f32)
+}
+#[derive(Clone, Copy)]
+struct Bridge {
+    from: TrackPose,
+    to: TrackPose,
+    elapsed: f64,
+    duration: f64,
+    reduced: bool,
 }
 
-fn mix_motion(from: Motion, to: Motion, amount: f32) -> Motion {
-    let mix = |a, b| a + (b - a) * amount;
-    Motion {
-        body: mix_body(from.body, to.body, amount),
-        yaw: mix(from.yaw, to.yaw),
-        pitch: mix(from.pitch, to.pitch),
-        width: mix(from.width, to.width),
-        height: mix(from.height, to.height),
-        tilt: mix(from.tilt, to.tilt),
+#[derive(Clone, Copy)]
+struct Spring {
+    value: f32,
+    velocity: f32,
+    target: f32,
+}
+impl Spring {
+    fn new(value: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.,
+            target: value,
+        }
+    }
+    fn step(&mut self, omega: f32) {
+        self.velocity +=
+            (-2. * omega * self.velocity - omega * omega * (self.value - self.target)) * H;
+        self.value += self.velocity * H;
+        if !self.value.is_finite() || !self.velocity.is_finite() {
+            self.value = self.target;
+            self.velocity = 0.;
+        }
     }
 }
-
-fn pose(state: BusinessState, elapsed: f64) -> FaceFrame {
-    let motion = clip(state).sample(elapsed);
-    let closure = if matches!(
-        state,
-        BusinessState::Listening | BusinessState::Thinking | BusinessState::Working
-    ) {
-        blink(elapsed)
-    } else {
-        0.0
+fn splitmix32(state: &mut u32) -> f32 {
+    *state = state.wrapping_add(0x9E37_79B9);
+    let mut z = *state;
+    z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6B);
+    z = (z ^ (z >> 13)).wrapping_mul(0xC2B2_AE35);
+    // Rounding the largest u32 values to f32 can otherwise produce 1.0.
+    ((z ^ (z >> 16)) as f32 / 4_294_967_296.).min(f32::from_bits(0x3f7f_ffff))
+}
+#[derive(Clone, Copy)]
+struct Bag {
+    order: [usize; 3],
+    index: usize,
+    last: usize,
+}
+impl Bag {
+    const EMPTY: Self = Self {
+        order: [0, 1, 2],
+        index: 3,
+        last: 3,
     };
-    let (sy, cy) = motion.yaw.sin_cos();
-    let (sp, cp) = motion.pitch.sin_cos();
-    let eye = |side: f32| {
-        // Rotate the sphere anchor and its horizontal/vertical tangent vectors in 3D.
+    fn next(&mut self, rng: &mut u32) -> usize {
+        if self.index == 3 {
+            self.order = [0, 1, 2];
+            for i in (1..3).rev() {
+                let j = ((splitmix32(rng) * (i + 1) as f32) as usize).min(i);
+                self.order.swap(i, j);
+            }
+            if self.order[0] == self.last {
+                self.order.swap(0, 1);
+            }
+            self.index = 0;
+        }
+        let result = self.order[self.index];
+        self.index += 1;
+        self.last = result;
+        result
+    }
+}
+#[derive(Clone, Copy)]
+struct Blink {
+    start: f64,
+    duration: f64,
+    peak_applied: bool,
+}
+impl Blink {
+    fn scale(self, clock: f64) -> f32 {
+        let tau = ((clock - self.start) / self.duration).clamp(0., 1.) as f32;
+        if tau < 0.45 {
+            1. - 0.94 * ease(tau / 0.45)
+        } else {
+            let u = (tau - 0.45) / 0.55;
+            let open = if u < 0.7 {
+                1.06 * (1. - (1. - u / 0.7).powi(2))
+            } else {
+                1.06 - 0.06 * ease((u - 0.7) / 0.3)
+            };
+            0.06 + 0.94 * open
+        }
+    }
+}
+fn slot_blinks(seed: u32, slot: u32) -> [Option<f64>; 2] {
+    let mixed = seed ^ slot.wrapping_mul(0x27D4_EB2F);
+    let mut first = mixed;
+    let mut second = mixed ^ 0x68E3_1DA4;
+    let start = f64::from(slot) * 3.2 + 0.4 + f64::from(splitmix32(&mut first));
+    [
+        Some(start),
+        if splitmix32(&mut second) < 0.15 {
+            Some(start + 0.32)
+        } else {
+            None
+        },
+    ]
+}
+
+/// Stateful playback. State changes take effect on the next `advance` call.
+pub struct FaceAnimation {
+    state: BusinessState,
+    pending_state: Option<BusinessState>,
+    seed: u32,
+    rng: u32,
+    bag: [Bag; 7],
+    clock: f64,
+    schedule_clock: f64,
+    clip: &'static Clip,
+    clip_time: f64,
+    event_index: usize,
+    displayed: TrackPose,
+    bridge: Option<Bridge>,
+    shape: [Spring; 4],
+    expression: Expression,
+    pending_expression: Option<Expression>,
+    gaze_gain: Spring,
+    active_blink: Option<Blink>,
+    last_blink_start: f64,
+    reduced: bool,
+    #[cfg(test)]
+    scheduled_starts: Vec<f64>,
+    #[cfg(test)]
+    all_starts: Vec<(f64, f64)>,
+    #[cfg(test)]
+    iterations: usize,
+}
+impl FaceAnimation {
+    pub fn new(state: BusinessState, seed: u32) -> Self {
+        Self::at_clock(state, seed, 0.)
+    }
+    fn at_clock(state: BusinessState, seed: u32, clock: f64) -> Self {
+        let expression = default_expression(state);
+        let mut rng = seed;
+        let mut bag = [Bag::EMPTY; 7];
+        let clip = if state == BusinessState::Error {
+            &clips::ERROR_ENTRY
+        } else {
+            &clips::clips(state)[bag[state_index(state)].next(&mut rng)]
+        };
+        let clip_time = f64::from(splitmix32(&mut rng)) * clip.duration;
+        let mut animation = Self {
+            state,
+            pending_state: None,
+            seed,
+            rng,
+            bag,
+            clock,
+            schedule_clock: clock,
+            clip,
+            clip_time,
+            event_index: 0,
+            displayed: clip.sample(clip_time),
+            bridge: None,
+            shape: expression.shape().map(Spring::new),
+            expression,
+            pending_expression: None,
+            gaze_gain: Spring::new(gain(state)),
+            active_blink: None,
+            last_blink_start: f64::NEG_INFINITY,
+            reduced: false,
+            #[cfg(test)]
+            scheduled_starts: Vec::new(),
+            #[cfg(test)]
+            all_starts: Vec::new(),
+            #[cfg(test)]
+            iterations: 0,
+        };
+        // Events before a random starting phase establish expression, without replaying old blinks.
+        while animation.event_index < clip.events.len()
+            && clip.events[animation.event_index].at <= clip_time
+        {
+            if let EventKind::Expr(expression) = clip.events[animation.event_index].kind {
+                animation.request_expression(expression, clock);
+            }
+            animation.event_index += 1;
+        }
+        animation
+    }
+    #[cfg(test)]
+    pub fn with_clock(state: BusinessState, seed: u32, clock: f64) -> Self {
+        Self::at_clock(
+            state,
+            seed,
+            if clock.is_finite() { clock.max(0.) } else { 0. },
+        )
+    }
+    pub fn set_state(&mut self, state: BusinessState) {
+        if state != self.state {
+            self.pending_state = Some(state);
+        }
+    }
+    pub fn blink(&mut self) {
+        self.try_blink(self.clock, BLINK_DURATION, false);
+    }
+    /// Permanently use the lower-cost, 300 ms ease-out bridge for this instance.
+    pub fn set_reduced_quality(&mut self) {
+        if self.reduced {
+            return;
+        }
+        self.reduced = true;
+        if let Some(bridge) = self.bridge {
+            self.make_bridge(bridge.to, self.state == BusinessState::Error);
+        }
+    }
+    pub fn advance(&mut self, dt: f32) {
+        #[cfg(test)]
+        {
+            self.iterations = 0;
+        }
+        let dt = if dt.is_nan() { 0. } else { dt.clamp(0., 0.1) };
+        if let Some(state) = self.pending_state.take() {
+            self.state = state;
+            self.gaze_gain.target = gain(state);
+            self.request_expression(default_expression(state), self.clock);
+            self.load_clip(state == BusinessState::Error, self.clock);
+        }
+        // Even a zero advance runs one fixed spring substep, as specified by max(1, ceil(dt/h)).
+        let steps = (dt / H).ceil().max(1.) as usize;
+        let delta = f64::from(dt) / steps as f64;
+        for _ in 0..steps {
+            let old_clock = self.clock;
+            let next_clock = old_clock + delta;
+            self.update_blink(old_clock);
+            self.advance_tracks(delta, old_clock);
+            self.dispatch_schedule(next_clock);
+            self.update_blink(next_clock);
+            self.clock = next_clock;
+            self.gaze_gain.step(10.);
+            for spring in &mut self.shape {
+                spring.step(11.);
+            }
+            #[cfg(test)]
+            {
+                self.iterations += 5;
+            }
+        }
+    }
+    pub fn frame(&self) -> FaceFrame {
+        let t = self.clock;
+        let tau = core::f64::consts::TAU;
+        let dyaw = 0.045 * (tau * t / 9.7).sin() + 0.015 * (tau * t / 4.1 + 1.3).sin();
+        let dpitch = 0.035 * (tau * t / 8.3 + 0.7).sin() + 0.010 * (tau * t / 3.3 + 2.1).sin();
+        let yaw = self.displayed.head[0].to_radians() + dyaw as f32 * self.gaze_gain.value;
+        let pitch = self.displayed.head[1].to_radians() + dpitch as f32 * self.gaze_gain.value;
+        let roll = self.displayed.head[2];
+        let blink = self.active_blink.map_or(1., |blink| blink.scale(t));
+        let k = blink * (1. - 0.58 * self.displayed.lids);
+        project(
+            self.displayed.body,
+            yaw,
+            pitch,
+            roll,
+            self.shape.map(|s| s.value),
+            k,
+        )
+    }
+    fn make_bridge(&mut self, target: TrackPose, entering_error: bool) {
+        self.bridge = if needs_bridge(self.displayed, target) {
+            Some(Bridge {
+                from: self.displayed,
+                to: target,
+                elapsed: 0.,
+                duration: if entering_error {
+                    0.12
+                } else if self.reduced {
+                    0.30
+                } else {
+                    0.35
+                },
+                reduced: self.reduced,
+            })
+        } else {
+            self.displayed = target;
+            None
+        };
+    }
+    fn load_clip(&mut self, entry: bool, at: f64) {
+        self.clip = if entry {
+            &clips::ERROR_ENTRY
+        } else {
+            &clips::clips(self.state)[self.bag[state_index(self.state)].next(&mut self.rng)]
+        };
+        self.clip_time = 0.;
+        self.event_index = 0;
+        let target = self.sample_clip(0.);
+        self.make_bridge(target, entry);
+        if self.bridge.is_none() {
+            self.dispatch_events(0., at);
+        }
+    }
+    fn advance_tracks(&mut self, mut dt: f64, clock: f64) {
+        let mut start_clock = clock;
+        if let Some(mut bridge) = self.bridge {
+            let elapsed = dt.min((bridge.duration - bridge.elapsed).max(0.));
+            bridge.elapsed += elapsed;
+            let t = (bridge.elapsed / bridge.duration) as f32;
+            let amount = if bridge.reduced {
+                1. - (1. - t).powi(3)
+            } else {
+                bridge_ease(t)
+            };
+            self.displayed = mix_pose(bridge.from, bridge.to, amount);
+            dt -= elapsed;
+            start_clock += elapsed;
+            if bridge.elapsed < bridge.duration {
+                self.bridge = Some(bridge);
+                return;
+            }
+            self.displayed = bridge.to;
+            self.bridge = None;
+            self.dispatch_events(0., start_clock);
+        }
+        let old = self.clip_time;
+        let until_end = self.clip.duration - old;
+        let advance = dt.min(until_end);
+        self.clip_time = (old + advance).min(self.clip.duration);
+        self.dispatch_events(self.clip_time, start_clock - old);
+        self.displayed = self.sample_clip(self.clip_time);
+        if dt >= until_end {
+            // maxAdvance is 0.1s; the shortest clip is 1.2s, so at most one change is possible.
+            self.load_clip(false, start_clock + until_end);
+            let remaining = dt - until_end;
+            if remaining > 0. {
+                self.advance_tracks(remaining, start_clock + until_end);
+            }
+        }
+    }
+    fn sample_clip(&mut self, time: f64) -> TrackPose {
+        #[cfg(test)]
+        {
+            self.iterations += self.clip.head.len() + self.clip.body.len() + self.clip.lids.len();
+        }
+        self.clip.sample(time)
+    }
+    fn dispatch_events(&mut self, through: f64, origin: f64) {
+        while self.event_index < self.clip.events.len() {
+            let event = self.clip.events[self.event_index];
+            if event.at > through {
+                break;
+            }
+            self.event_index += 1;
+            let at = origin + event.at;
+            self.dispatch_schedule(at);
+            self.update_blink(at);
+            match event.kind {
+                EventKind::Blink => {
+                    self.try_blink(at, BLINK_DURATION, false);
+                }
+                EventKind::SlowBlink => {
+                    self.try_blink(at, 0.48, false);
+                }
+                EventKind::Expr(expression) => self.request_expression(expression, at),
+            }
+        }
+    }
+    fn request_expression(&mut self, expression: Expression, at: f64) {
+        self.update_blink(at);
+        if expression == self.expression {
+            self.pending_expression = None;
+            return;
+        }
+        self.pending_expression = Some(expression);
+        if self.active_blink.is_none() {
+            self.try_blink(at, BLINK_DURATION, true);
+        }
+    }
+    fn update_blink(&mut self, at: f64) {
+        if let Some(mut blink) = self.active_blink {
+            if !blink.peak_applied && at >= blink.start + 0.45 * blink.duration {
+                blink.peak_applied = true;
+                if let Some(expression) = self.pending_expression.take() {
+                    self.expression = expression;
+                    for (spring, target) in self.shape.iter_mut().zip(expression.shape()) {
+                        spring.target = target;
+                    }
+                }
+                self.active_blink = Some(blink);
+            }
+            if at >= blink.start + blink.duration {
+                self.active_blink = None;
+                if self.pending_expression.is_some() {
+                    self.try_blink(blink.start + blink.duration, BLINK_DURATION, true);
+                }
+            }
+        } else if self.pending_expression.is_some() {
+            self.try_blink(at, BLINK_DURATION, true);
+        }
+    }
+    fn try_blink(&mut self, at: f64, duration: f64, expression: bool) -> bool {
+        if self.active_blink.is_some() || (!expression && at - self.last_blink_start < 0.5) {
+            return false;
+        }
+        // Fixed scheduled slots have priority: defer expression blinks and skip commands that would overlap them.
+        if gain(self.state) == 1. {
+            let slot = (at / 3.2).floor() as u32;
+            for n in [slot, slot.wrapping_add(1)] {
+                #[cfg(test)]
+                {
+                    self.iterations += 2;
+                }
+                for start in slot_blinks(self.seed, n).into_iter().flatten() {
+                    if start < at + duration && start + BLINK_DURATION > at {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.start_blink(at, duration, false);
+        true
+    }
+    fn start_blink(&mut self, at: f64, duration: f64, scheduled: bool) {
+        self.active_blink = Some(Blink {
+            start: at,
+            duration,
+            peak_applied: false,
+        });
+        self.last_blink_start = at;
+        #[cfg(test)]
+        {
+            self.all_starts.push((at, duration));
+            if scheduled {
+                self.scheduled_starts.push(at);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = scheduled;
+    }
+    fn dispatch_schedule(&mut self, through: f64) {
+        let old = self.schedule_clock;
+        if through < old {
+            return;
+        }
+        self.schedule_clock = through;
+        let slot = (through / 3.2).floor() as u32;
+        // Two slots cover a crossed boundary, with a fixed four-start upper bound.
+        for n in [slot.checked_sub(1), Some(slot)] {
+            let Some(n) = n else {
+                continue;
+            };
+            #[cfg(test)]
+            {
+                self.iterations += 2;
+            }
+            for start in slot_blinks(self.seed, n).into_iter().flatten() {
+                if start > old && start <= through && gain(self.state) == 1. {
+                    self.update_blink(start);
+                    if self.active_blink.is_none() {
+                        self.start_blink(start, BLINK_DURATION, true);
+                    }
+                }
+            }
+        }
+    }
+    /// Actual scheduled blink starts only; clip/command/expression blinks are excluded.
+    #[cfg(test)]
+    pub fn blink_starts(&self) -> &[f64] {
+        &self.scheduled_starts
+    }
+    #[cfg(test)]
+    pub fn all_blink_starts(&self) -> &[(f64, f64)] {
+        &self.all_starts
+    }
+    #[cfg(test)]
+    pub fn iteration_count(&self) -> usize {
+        self.iterations
+    }
+}
+
+fn project(body: BodyPose, yaw: f32, pitch: f32, roll: f32, shape: [f32; 4], k: f32) -> FaceFrame {
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let (sr, cr) = roll.to_radians().sin_cos();
+    let eye = |side: f32, height: f32| {
+        // Preserve the sphere anchors and tangent-plane projection of the original bear.
         let nx = side * 0.4;
         let nz = 0.916_515_1;
         let x = cy * nx + sy * nz;
         let z = -sy * nx + cy * nz;
         let ux = (cy * nz - sy * nx) / nz;
         let uy = sp * (sy * nz + cy * nx) / nz;
-        let width = motion.width;
-        let height = motion.height + (3.0 - motion.height) * closure;
+        let width = shape[0];
         let a = width * width * ux * ux;
-        let b = width * width * ux * uy;
-        let d = width * width * uy * uy + height * height * cp * cp;
-        // Eigenvectors of the projected tangent ellipse give its axes and angle.
-        let difference = ((a - d) * (a - d) + 4.0 * b * b).sqrt();
-        let major = ((a + d + difference) * 0.5).sqrt();
-        let minor = ((a + d - difference) * 0.5).max(4.0).sqrt();
-        let angle = 0.5 * (2.0 * b).atan2(a - d).to_degrees();
-        let (width, height, rotation) = if width >= height {
+        let b = width * width * ux * uy * k;
+        let d = k * k * (width * width * uy * uy + height * height * cp * cp);
+        let difference = ((a - d) * (a - d) + 4. * b * b).sqrt();
+        let major = ((a + d + difference) * 0.5).max(4.).sqrt();
+        let minor = ((a + d - difference) * 0.5).max(4.).sqrt();
+        let angle = 0.5 * (2. * b).atan2(a - d).to_degrees();
+        // Preserve width/height semantics near a front-facing eye while the vertical squash crosses unity.
+        let (width, height, rotation) = if a >= d {
             (major, minor, angle)
         } else {
             (
                 minor,
                 major,
-                if angle < 0.0 {
-                    angle + 90.0
-                } else {
-                    angle - 90.0
-                },
+                if angle < 0. { angle + 90. } else { angle - 90. },
             )
         };
+        let px = 100. * x;
+        let py = -100. * sp * z;
         fit_eye(EyePose {
-            x: 100.0 * x,
-            y: -100.0 * sp * z,
+            x: cr * px - sr * py,
+            y: sr * px + cr * py,
             width,
             height,
-            rotation: rotation - side * motion.tilt,
+            rotation: rotation - side * shape[3] + roll,
+            opacity: ((z - 0.10) / 0.25).clamp(0., 1.),
         })
     };
     FaceFrame {
-        body: motion.body,
-        left_eye: eye(-1.0),
-        right_eye: eye(1.0),
+        body,
+        left_eye: eye(-1., shape[1]),
+        right_eye: eye(1., shape[2]),
     }
 }
-
-fn blink(elapsed: f64) -> f32 {
-    // Unevenly spaced single and double blinks form one replayable 17-second clip.
-    let time = elapsed % 17.0;
-    let mut closure: f32 = 0.0;
-    for (center, half_width) in [(3.6, 0.12), (7.85, 0.10), (8.12, 0.10), (13.4, 0.13)] {
-        let amount = (1.0 - ((time - center) / half_width).abs()).max(0.0) as f32;
-        closure = closure.max(ease(amount));
-    }
-    closure
-}
-
 fn fit_eye(mut eye: EyePose) -> EyePose {
     let (sin, cos) = eye.rotation.to_radians().sin_cos();
     let radius = eye.width.min(eye.height) * 0.5;
@@ -699,304 +798,12 @@ fn fit_eye(mut eye: EyePose) -> EyePose {
     } else {
         (-sin, cos)
     };
-    // This rectangle lies inside every default-bear contour, including morph extrema.
     let rx = radius + run * dx.abs();
     let ry = radius + run * dy.abs();
-    eye.x = eye.x.clamp(-78.0 + rx, 78.0 - rx);
-    eye.y = eye.y.clamp(-33.0 + ry, 30.0 - ry);
+    eye.x = eye.x.clamp(-78. + rx, 78. - rx);
+    eye.y = eye.y.clamp(-33. + ry, 30. - ry);
     eye
 }
 
-fn blend(from: FaceFrame, to: FaceFrame, amount: f32) -> FaceFrame {
-    let mix = |a, b| a + (b - a) * amount;
-    let eye = |a: EyePose, b: EyePose| {
-        fit_eye(EyePose {
-            x: mix(a.x, b.x),
-            y: mix(a.y, b.y),
-            width: mix(a.width, b.width),
-            height: mix(a.height, b.height),
-            rotation: mix(a.rotation, b.rotation),
-        })
-    };
-    FaceFrame {
-        body: mix_body(from.body, to.body, amount),
-        left_eye: eye(from.left_eye, to.left_eye),
-        right_eye: eye(from.right_eye, to.right_eye),
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::FaceAnimation;
-    use crate::BusinessState;
-
-    #[test]
-    fn face_clip_regression_thinking_changes_its_upward_gaze() {
-        let animation = FaceAnimation::new(BusinessState::Thinking);
-        let mut leftmost = f32::INFINITY;
-        let mut rightmost = f32::NEG_INFINITY;
-        for step in 20..160 {
-            let frame = animation.sample(f64::from(step) * 0.05);
-            let gaze = (frame.left_eye.x + frame.right_eye.x) / 2.0;
-            leftmost = leftmost.min(gaze);
-            rightmost = rightmost.max(gaze);
-            assert!(frame.left_eye.y < -3.0 && frame.right_eye.y < -3.0);
-        }
-        assert!(rightmost - leftmost > 8.0, "thinking must change direction");
-    }
-
-    #[test]
-    fn face_clip_regression_turn_foreshortens_the_far_eye() {
-        let animation = FaceAnimation::new(BusinessState::Connecting);
-        let turned = (0..100)
-            .map(|step| animation.sample(f64::from(step) * 0.05))
-            .find(|frame| (frame.left_eye.x + frame.right_eye.x).abs() > 12.0)
-            .expect("connecting searches to either side");
-        assert!(
-            (turned.left_eye.width - turned.right_eye.width).abs() > 1.0,
-            "a spherical turn must foreshorten the two eyes differently"
-        );
-    }
-
-    #[test]
-    fn face_clip_regression_speaking_eyes_pulse_together() {
-        let animation = FaceAnimation::new(BusinessState::Speaking);
-        let mut shared_pulses = 0;
-        for step in 20..120 {
-            let first = animation.sample(f64::from(step) * 0.03);
-            let next = animation.sample(f64::from(step + 1) * 0.03);
-            let left = next.left_eye.height - first.left_eye.height;
-            let right = next.right_eye.height - first.right_eye.height;
-            shared_pulses += usize::from(left * right > 0.02);
-        }
-        assert!(shared_pulses > 40, "speech must have a shared pulse");
-    }
-
-    const STATES: [BusinessState; 7] = [
-        BusinessState::Offline,
-        BusinessState::Connecting,
-        BusinessState::Listening,
-        BusinessState::Thinking,
-        BusinessState::Working,
-        BusinessState::Speaking,
-        BusinessState::Error,
-    ];
-
-    fn distance(a: super::FaceFrame, b: super::FaceFrame) -> f32 {
-        let mut maximum: f32 = 0.0;
-        for (a, b) in [
-            (a.body.x, b.body.x),
-            (a.body.y, b.body.y),
-            (a.body.scale_x, b.body.scale_x),
-            (a.body.scale_y, b.body.scale_y),
-            (a.body.morph, b.body.morph),
-        ] {
-            maximum = maximum.max((a - b).abs());
-        }
-        for (a, b) in [(a.left_eye, b.left_eye), (a.right_eye, b.right_eye)] {
-            maximum = maximum.max((a.x - b.x).abs()).max((a.y - b.y).abs());
-            // Compare visible contours; swapping capsule axes also rotates them by 90 degrees.
-            let support = |eye: super::EyePose, direction: f32| {
-                let axis = eye.rotation + if eye.height > eye.width { 90.0 } else { 0.0 };
-                eye.width.min(eye.height) * 0.5
-                    + (eye.width - eye.height).abs()
-                        * 0.5
-                        * (axis.to_radians() - direction).cos().abs()
-            };
-            for direction in [0.0, 0.4, 0.8, 1.2, 1.6, 2.0, 2.4, 2.8] {
-                maximum = maximum.max((support(a, direction) - support(b, direction)).abs());
-            }
-        }
-        maximum
-    }
-
-    #[test]
-    fn clips_are_replayable_finite_and_keep_capsules_inside_the_bear() {
-        for state in STATES {
-            let animation = FaceAnimation::new(state);
-            for step in 0..3400 {
-                let time = f64::from(step) * 0.01;
-                let frame = animation.sample(time);
-                assert_eq!(frame, animation.sample(time));
-                assert!(frame.body.x.is_finite() && frame.body.y.is_finite());
-                assert!((0.9..=1.1).contains(&frame.body.scale_x));
-                assert!((0.9..=1.1).contains(&frame.body.scale_y));
-                assert!((-1.0..=1.0).contains(&frame.body.morph));
-                for eye in [frame.left_eye, frame.right_eye] {
-                    assert!(
-                        [eye.x, eye.y, eye.width, eye.height, eye.rotation]
-                            .into_iter()
-                            .all(f32::is_finite)
-                    );
-                    assert!((2.0..=55.0).contains(&eye.width));
-                    assert!((2.0..=55.0).contains(&eye.height));
-                    let radius = eye.width.min(eye.height) * 0.5;
-                    let run = (eye.width - eye.height).abs() * 0.5;
-                    let direction = (eye.rotation
-                        + if eye.height > eye.width { 90.0 } else { 0.0 })
-                    .to_radians();
-                    let rx = radius + run * direction.cos().abs();
-                    let ry = radius + run * direction.sin().abs();
-                    assert!(
-                        eye.x - rx >= -78.001 && eye.x + rx <= 78.001,
-                        "{state:?} at {time}"
-                    );
-                    assert!(
-                        eye.y - ry >= -33.001 && eye.y + ry <= 30.001,
-                        "{state:?} at {time}"
-                    );
-                }
-            }
-            for time in [f64::MAX, -1.0, f64::NAN, f64::INFINITY] {
-                let frame = animation.sample(time);
-                assert!(frame.left_eye.x.is_finite() && frame.right_eye.height.is_finite());
-            }
-        }
-    }
-
-    #[test]
-    fn clips_have_continuous_loop_and_blink_seams() {
-        for state in STATES {
-            let animation = FaceAnimation::new(state);
-            for step in 1..3400 {
-                let time = f64::from(step) * 0.01;
-                assert!(
-                    distance(
-                        animation.sample(time - 0.00001),
-                        animation.sample(time + 0.00001)
-                    ) < 0.05,
-                    "{state:?} at {time}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn interrupted_transitions_start_at_the_actual_frame_and_discard_old_clips() {
-        let mut interrupted = FaceAnimation::new(BusinessState::Offline);
-        interrupted.set_state(BusinessState::Listening, 1.0);
-        let shown = interrupted.sample(1.09);
-        interrupted.set_state(BusinessState::Working, 1.09);
-        assert_eq!(interrupted.sample(1.09), shown);
-        let shown = interrupted.sample(1.15);
-        interrupted.set_state(BusinessState::Thinking, 1.15);
-        assert_eq!(interrupted.sample(1.15), shown);
-        let target = FaceAnimation::new(BusinessState::Thinking);
-        assert!(distance(interrupted.sample(2.15), target.sample(1.0)) < 0.001);
-        let shown = interrupted.sample(4.0);
-        interrupted.set_state(BusinessState::Thinking, 4.0);
-        assert_eq!(
-            shown,
-            interrupted.sample(4.0),
-            "same state must not restart its clip"
-        );
-    }
-
-    #[test]
-    fn real_chat_short_working_state_is_visible_before_it_is_interrupted() {
-        let mut animation = FaceAnimation::new(BusinessState::Thinking);
-        let entered = 3.150;
-        let thinking = animation.sample(entered);
-        animation.set_state(BusinessState::Working, entered);
-        assert_eq!(animation.sample(entered), thinking);
-
-        // A 259 ms tool call must show open, lowered eyes in its first 120 ms.
-        for elapsed in [0.10, 0.12, 0.20] {
-            let frame = animation.sample(entered + elapsed);
-            for (eye, before) in [
-                (frame.left_eye, thinking.left_eye),
-                (frame.right_eye, thinking.right_eye),
-            ] {
-                assert!(eye.height > 32.0, "working must visibly open its eyes");
-                assert!(eye.y > before.y + 4.0, "working must lower thinking's gaze");
-            }
-        }
-
-        let finished = entered + 0.259;
-        let working = animation.sample(finished);
-        animation.set_state(BusinessState::Thinking, finished);
-        assert_eq!(animation.sample(finished), working);
-        let resumed = animation.sample(finished + 0.12);
-        assert!(resumed.left_eye.height < 26.0 && resumed.right_eye.height < 26.0);
-        assert!(resumed.left_eye.y < working.left_eye.y - 4.0);
-    }
-
-    #[test]
-    fn speaking_entry_pulse_is_visible_after_a_state_switch() {
-        let mut animation = FaceAnimation::new(BusinessState::Thinking);
-        let entered = 3.150;
-        animation.set_state(BusinessState::Speaking, entered);
-        assert!(
-            (12..=25).any(|step| {
-                let frame = animation.sample(entered + f64::from(step) * 0.01);
-                frame.left_eye.height > 42.0
-                    && frame.right_eye.height > 42.0
-                    && frame.body.morph > 0.18
-            }),
-            "speaking must show its opening eye pulse and contour lift"
-        );
-    }
-
-    #[test]
-    fn thinking_is_restrained_while_working_scans_and_pauses() {
-        let thinking = FaceAnimation::new(BusinessState::Thinking);
-        let working = FaceAnimation::new(BusinessState::Working);
-        let think_gaze = |time| {
-            let f = thinking.sample(time);
-            (f.left_eye.x + f.right_eye.x) * 0.5
-        };
-        let work_gaze = |time| {
-            let f = working.sample(time);
-            (f.left_eye.x + f.right_eye.x) * 0.5
-        };
-        assert!(
-            (think_gaze(1.8) - think_gaze(2.8)).abs() < 0.001,
-            "thinking holds its upward gaze"
-        );
-        assert!(
-            (work_gaze(1.0) - work_gaze(1.1)).abs() < 0.001,
-            "working pauses after a scan"
-        );
-        assert!((work_gaze(1.0) - work_gaze(1.8)).abs() > 30.0);
-        assert!(working.sample(1.0).left_eye.height > thinking.sample(1.0).left_eye.height + 8.0);
-        for state in [BusinessState::Listening, BusinessState::Thinking] {
-            let animation = FaceAnimation::new(state);
-            assert_eq!(
-                animation.sample(1.0).body,
-                animation.sample(6.0).body,
-                "settled body holds while gaze moves"
-            );
-        }
-    }
-
-    #[test]
-    fn blink_clip_contains_uneven_single_and_double_blinks() {
-        for state in [
-            BusinessState::Listening,
-            BusinessState::Thinking,
-            BusinessState::Working,
-        ] {
-            let animation = FaceAnimation::new(state);
-            for time in [3.6, 7.85, 8.12, 13.4] {
-                assert!(animation.sample(time).left_eye.height < 6.0);
-            }
-            for time in [3.3, 7.98, 9.0, 13.8] {
-                assert!(animation.sample(time).left_eye.height > 18.0);
-            }
-        }
-    }
-
-    #[test]
-    fn entry_morphs_and_error_shake_finish_with_a_hold() {
-        let listening = FaceAnimation::new(BusinessState::Listening);
-        let entry = listening.sample(0.25).body;
-        assert!(entry.morph > 0.15 && entry.scale_y > entry.scale_x);
-        let error = FaceAnimation::new(BusinessState::Error);
-        assert!(error.sample(0.12).body.x < -3.0);
-        assert!(error.sample(0.25).body.x > 3.0);
-        assert!(error.sample(0.7).body.y > 3.0);
-        assert_eq!(error.sample(1.0), error.sample(30.0));
-        let offline = FaceAnimation::new(BusinessState::Offline);
-        assert!(distance(offline.sample(0.6), offline.sample(2.8)) > 1.0);
-    }
-}
+mod tests;

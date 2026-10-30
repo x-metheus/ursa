@@ -91,6 +91,15 @@ fn snapshot(ui: &AppWindow) -> Frame {
     }
 }
 
+fn render_to(ui: &AppWindow, driver: &mut face_ui::FaceDriver, seconds: &mut f64, target: f64) {
+    while *seconds + 1.0 / 60.0 < target - 1e-9 {
+        *seconds += 1.0 / 60.0;
+        driver.render(ui, *seconds);
+    }
+    *seconds = target;
+    driver.render(ui, target);
+}
+
 /// 找到一块区域里与背景不同的像素包围盒：(min-x, min-y, max-x, max-y)。
 fn bounds(
     frame: &Frame,
@@ -237,7 +246,8 @@ fn face_states_and_decorative_motion_render_deterministically() {
     ] {
         ui.set_talk_state(state.into());
         let mut driver = face_ui::FaceDriver::new(state);
-        driver.render(&ui, 0.25);
+        driver.render(&ui, 0.0);
+        render_to(&ui, &mut driver, &mut 0.0, 0.25);
         let first = snapshot(&ui);
         driver.render(&ui, 0.25);
         assert_eq!(
@@ -276,8 +286,8 @@ fn face_states_and_decorative_motion_render_deterministically() {
         };
         let mut minimum = usize::MAX;
         let mut maximum = 0;
-        for tick in 0..=180 {
-            driver.render(&ui, tick as f64 / 30.0);
+        for tick in 0..=360 {
+            driver.render(&ui, tick as f64 / 60.0);
             let count = white_pixels(&snapshot(&ui));
             minimum = minimum.min(count);
             maximum = maximum.max(count);
@@ -294,13 +304,52 @@ fn face_states_and_decorative_motion_render_deterministically() {
     driver.render(&ui, 0.0);
     let looking = snapshot(&ui);
     assert!(
-        (1..=30).any(|tick| {
-            driver.render(&ui, tick as f64 / 5.0);
+        (1..=360).any(|tick| {
+            driver.render(&ui, tick as f64 / 60.0);
             looking.pixels.as_bytes() != snapshot(&ui).pixels.as_bytes()
         }),
         "聆听时应有装饰动作"
     );
     assert_eq!(ui.get_talk_state(), UiBusinessState::Listening);
+}
+
+#[test]
+fn eye_opacity_composites_white_over_the_software_rendered_bear() {
+    let ui = app();
+    let mut pose = ui.get_face_frame();
+    pose.left_eye.x = -35.0;
+    pose.left_eye.y = 0.0;
+    pose.left_eye.width = 28.0;
+    pose.left_eye.height = 40.0;
+    pose.left_eye.rotation = 0.0;
+    pose.left_eye.opacity = 0.0;
+    pose.right_eye.opacity = 0.0;
+    ui.set_face_frame(pose.clone());
+    let hidden = snapshot(&ui);
+    pose.left_eye.opacity = 1.0;
+    ui.set_face_frame(pose.clone());
+    let opaque = snapshot(&ui);
+    pose.left_eye.opacity = 0.5;
+    ui.set_face_frame(pose);
+    let partial = snapshot(&ui);
+    let black = hidden.pixel(145, 180);
+    let white = opaque.pixel(145, 180);
+    let gray = partial.pixel(145, 180);
+    assert_eq!(black, [8, 9, 11, 255], "隐藏眼睛应露出熊身");
+    assert_eq!(white, [255, 255, 255, 255], "不透明眼睛应为白色");
+    for channel in 0..3 {
+        let midpoint = (u16::from(black[channel]) + u16::from(white[channel])) / 2;
+        assert!((i32::from(gray[channel]) - i32::from(midpoint)).abs() <= 2);
+    }
+    assert_eq!(gray[3], 255, "半透明眼睛应与不透明背景合成");
+    for y in 0..360 {
+        for x in 0..360 {
+            if !(130..160).contains(&x) || !(158..202).contains(&y) {
+                assert_eq!(hidden.pixel(x, y), opaque.pixel(x, y));
+                assert_eq!(hidden.pixel(x, y), partial.pixel(x, y));
+            }
+        }
+    }
 }
 
 #[test]
@@ -433,8 +482,10 @@ fn projected_eyes_stay_inside_the_morphed_bear() {
     ] {
         ui.set_talk_state(state.into());
         let mut driver = face_ui::FaceDriver::new(state);
+        driver.render(&ui, 0.0);
+        let mut elapsed = 0.0;
         for seconds in [0.0, 0.25, 0.7, 1.8, 3.6, 5.0] {
-            driver.render(&ui, seconds);
+            render_to(&ui, &mut driver, &mut elapsed, seconds);
             let pose = ui.get_face_frame();
             let eyes = snapshot(&ui);
             let mut silhouette = pose.clone();
@@ -525,9 +576,11 @@ fn interrupted_face_transition_starts_at_the_displayed_pose() {
     let ui = app();
     let mut driver = face_ui::FaceDriver::new(protocol::BusinessState::Offline);
     driver.render(&ui, 0.0);
+    let mut elapsed = 0.0;
+    render_to(&ui, &mut driver, &mut elapsed, 1.0);
     ui.set_talk_state(UiBusinessState::Listening);
     driver.render(&ui, 1.0);
-    driver.render(&ui, 1.09);
+    render_to(&ui, &mut driver, &mut elapsed, 1.09);
     let midway = snapshot(&ui);
     ui.set_talk_state(UiBusinessState::Working);
     driver.render(&ui, 1.09);
@@ -536,7 +589,7 @@ fn interrupted_face_transition_starts_at_the_displayed_pose() {
         snapshot(&ui).pixels.as_bytes(),
         "连续切态应承接当前画面"
     );
-    driver.render(&ui, 1.5);
+    render_to(&ui, &mut driver, &mut elapsed, 1.5);
     assert_ne!(
         midway.pixels.as_bytes(),
         snapshot(&ui).pixels.as_bytes(),
@@ -710,8 +763,8 @@ fn reused_framebuffer_matches_full_render_through_motion_and_navigation() {
     {
         partial.set_talk_state(state);
         full.set_talk_state(state);
-        for tick in 0..30 {
-            let time = index as f64 * 2.0 + tick as f64 / 30.0;
+        for tick in 0..120 {
+            let time = index as f64 * 2.0 + tick as f64 / 60.0;
             partial_driver.render(&partial, time);
             full_driver.render(&full, time);
             windows.borrow()[0].draw_if_needed(|renderer| {

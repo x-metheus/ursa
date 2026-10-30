@@ -33,22 +33,131 @@ impl From<UiBusinessState> for BusinessState {
     }
 }
 
-pub struct FaceDriver(FaceAnimation);
+#[path = "face_perf.rs"]
+pub mod perf;
+
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+static PERF: Mutex<perf::Collector> =
+    Mutex::new(perf::Collector::new(cfg!(feature = "face-30fps")));
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn timestamp(at: Instant) -> u64 {
+    let epoch = *EPOCH;
+    at.saturating_duration_since(epoch).as_micros() as u64
+}
+
+pub fn is_reduced_quality() -> bool {
+    PERF.lock().expect("face performance").reduced()
+}
+
+pub fn timer_interval() -> Duration {
+    Duration::from_millis(if is_reduced_quality() { 33 } else { 16 })
+}
+
+/// Hidden periods break consecutive performance windows, never the quality latch.
+pub fn set_visible(visible: bool) {
+    PERF.lock()
+        .expect("face performance")
+        .set_visible(visible, timestamp(Instant::now()));
+}
+
+/// Called after the final display transfer completes, including its idle wait.
+pub fn drawn(started: Instant, rendered: Instant, finished: Instant) {
+    let mut perf = PERF.lock().expect("face performance");
+    perf.drawn(
+        timestamp(started),
+        rendered.saturating_duration_since(started).as_micros() as u64,
+        finished.saturating_duration_since(rendered).as_micros() as u64,
+    );
+}
+
+/// Polled by the display loop even when no frame completed in the window.
+pub fn report_performance() {
+    let mut perf = PERF.lock().expect("face performance");
+    let reported_at = timestamp(Instant::now());
+    if let Some(summary) = perf.report(reported_at) {
+        #[cfg(feature = "face-debug")]
+        {
+            for sample in perf.samples() {
+                debug_log(format_args!(
+                    "FACE_FRAME {} {} {} {} {}",
+                    sample.seq, sample.sample_us, sample.render_us, sample.flush_us, sample.gap_us
+                ));
+            }
+            debug_log(format_args!(
+                "FACE_DEBUG perf fps={:.2} p50_total_us={} p95_total_us={} max_total_us={} frames={} overwritten={}",
+                summary.fps,
+                summary.p50_total_us,
+                summary.p95_total_us,
+                summary.max_total_us,
+                summary.frames,
+                summary.overwritten
+            ));
+            if summary.downgraded {
+                debug_log(format_args!("FACE_DEBUG quality=reduced"));
+            }
+        }
+        #[cfg(not(feature = "face-debug"))]
+        let _ = summary;
+        perf.reset_window(reported_at);
+    }
+}
+
+#[cfg(feature = "face-debug")]
+fn debug_log(message: std::fmt::Arguments<'_>) {
+    #[cfg(target_os = "espidf")]
+    log::info!("{message}");
+    #[cfg(not(target_os = "espidf"))]
+    eprintln!("{message}");
+}
+
+pub struct FaceDriver {
+    animation: FaceAnimation,
+    last_seconds: f64,
+    reduced: bool,
+}
 
 impl FaceDriver {
     pub fn new(state: BusinessState) -> Self {
-        Self(FaceAnimation::new(state))
+        #[cfg(all(feature = "face-debug", feature = "face-30fps"))]
+        {
+            static ANNOUNCED: LazyLock<()> =
+                LazyLock::new(|| debug_log(format_args!("FACE_DEBUG quality=reduced")));
+            LazyLock::force(&ANNOUNCED);
+        }
+        let reduced = is_reduced_quality();
+        let mut animation = FaceAnimation::new(state, 0x5552_5341);
+        if reduced {
+            animation.set_reduced_quality();
+        }
+        Self {
+            animation,
+            last_seconds: 0.0,
+            reduced,
+        }
     }
 
     pub fn render(&mut self, ui: &AppWindow, seconds: f64) {
-        self.0.set_state(ui.get_talk_state().into(), seconds);
-        let frame = self.0.sample(seconds);
+        let started = Instant::now();
+        if !self.reduced && is_reduced_quality() {
+            self.reduced = true;
+            self.animation.set_reduced_quality();
+        }
+        self.animation.set_state(ui.get_talk_state().into());
+        if seconds.is_finite() && seconds > self.last_seconds {
+            self.animation.advance((seconds - self.last_seconds) as f32);
+            self.last_seconds = seconds;
+        }
+        let frame = self.animation.frame();
         let eye = |eye: protocol::face::EyePose| FaceEye {
             x: eye.x,
             y: eye.y,
             width: eye.width,
             height: eye.height,
             rotation: eye.rotation,
+            opacity: eye.opacity,
         };
         let body = FaceBody {
             x: frame.body.x,
@@ -64,31 +173,38 @@ impl FaceDriver {
             left_eye: eye(frame.left_eye),
             right_eye: eye(frame.right_eye),
         });
+        PERF.lock()
+            .expect("face performance")
+            .sampled(started.elapsed().as_micros() as u64);
     }
 }
 
 /// The UI contains no expression timers. Hidden faces skip sampling and drawing.
-pub fn start(ui: &AppWindow) -> slint::Timer {
+pub fn start(ui: &AppWindow) -> std::rc::Rc<slint::Timer> {
     let mut driver = FaceDriver::new(ui.get_talk_state().into());
     driver.render(ui, 0.0);
-    let epoch = std::time::Instant::now();
+    let epoch = Instant::now();
     let weak = ui.as_weak();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(33),
-        move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            if ui.window().is_visible()
-                && ui.get_page() == 0
-                && !ui.get_wifi_open()
-                && !ui.get_screen_asleep()
-            {
-                driver.render(&ui, epoch.elapsed().as_secs_f64());
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    let weak_timer = std::rc::Rc::downgrade(&timer);
+    timer.start(slint::TimerMode::Repeated, timer_interval(), move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let visible = ui.window().is_visible()
+            && ui.get_page() == 0
+            && !ui.get_wifi_open()
+            && !ui.get_screen_asleep();
+        set_visible(visible);
+        if visible {
+            driver.render(&ui, epoch.elapsed().as_secs_f64());
+        }
+        if let Some(timer) = weak_timer.upgrade() {
+            let interval = timer_interval();
+            if timer.interval() != interval {
+                timer.set_interval(interval);
             }
-        },
-    );
+        }
+    });
     timer
 }
