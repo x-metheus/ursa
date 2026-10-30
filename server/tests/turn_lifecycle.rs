@@ -913,16 +913,18 @@ fn failing_summary_once() -> SessionDoubles {
                 vec![0x1E61; 320]
             })
         }),
-        summarize: Arc::new(move |_previous, _fallen, _persona, _profile| {
+        summarize: Arc::new(move |previous, _fallen, _persona, _profile| {
             let calls = Arc::clone(&calls);
             Box::pin(async move {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err("summary refused (503)".to_string())
                 } else {
-                    Ok(
-                        serde_json::json!({"observations":[],"profile":null,"reflection":"folded"})
-                            .to_string(),
-                    )
+                    let envelope: serde_json::Value =
+                        serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+                    let observations: Vec<_> = envelope["sources"].as_array().unwrap().iter().map(|source| {
+                        serde_json::json!({"text":source["heard"],"kind":"question","source_ids":[source["id"]]})
+                    }).collect();
+                    Ok(serde_json::json!({"observations":observations,"profile":null,"reflection":""}).to_string())
                 }
             }) as BoxFuture<Result<String, String>>
         }),

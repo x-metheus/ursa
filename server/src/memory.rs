@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::context::{ContextBudget, estimate_tokens};
+use crate::context::{ContextBudget, estimate_tokens, validate_tokenizer};
 use crate::{BoxFuture, FinishedTurn, PromptView, TextTarget};
 
 const SCHEMA: u32 = 3;
@@ -145,6 +145,13 @@ type Summarize = Arc<
         + Send
         + Sync,
 >;
+#[derive(Default)]
+struct MaintenanceJob {
+    task: Option<JoinHandle<()>>,
+    running: bool,
+    requested: bool,
+}
+
 pub(crate) struct MemoryStore {
     path: PathBuf,
     doc: Mutex<Document>,
@@ -153,7 +160,7 @@ pub(crate) struct MemoryStore {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     epoch: AtomicU64,
     maintenance: Mutex<()>,
-    folding: StdMutex<Vec<JoinHandle<()>>>,
+    folding: StdMutex<MaintenanceJob>,
     text_commit: StdMutex<()>,
 }
 impl MemoryStore {
@@ -162,6 +169,8 @@ impl MemoryStore {
         summarize: Summarize,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> std::io::Result<Self> {
+        validate_tokenizer().map_err(invalid)?;
+        let budget = ContextBudget::from_env().map_err(invalid)?;
         fs::create_dir_all(dir)?;
         let path = dir.join("memory.json");
         let mut doc = match fs::read(&path) {
@@ -217,7 +226,6 @@ impl MemoryStore {
             Err(error) => return Err(error),
         };
         recover_profile(&path, &mut doc)?;
-        let budget = ContextBudget::from_env().map_err(invalid)?;
         Ok(Self {
             path,
             epoch: AtomicU64::new(doc.generation),
@@ -226,7 +234,7 @@ impl MemoryStore {
             budget,
             clock,
             maintenance: Mutex::new(()),
-            folding: StdMutex::new(Vec::new()),
+            folding: StdMutex::new(MaintenanceJob::default()),
             text_commit: StdMutex::new(()),
         })
     }
@@ -324,46 +332,62 @@ impl MemoryStore {
     }
 
     fn spawn_maintenance(self: &Arc<Self>) {
-        let mut tasks = self.folding.lock().expect("memory maintenance");
-        tasks.retain(|task| !task.is_finished());
-        if !tasks.is_empty() {
+        let mut job = self.folding.lock().expect("memory maintenance");
+        job.requested = true;
+        if job.running {
             return;
         }
+        job.running = true;
+        job.requested = false;
         let memory = Arc::clone(self);
-        tasks.push(tokio::spawn(async move {
+        job.task = Some(tokio::spawn(async move {
             loop {
-                if let Err(error) = memory.maintain().await {
-                    tracing::warn!(%error,"observation extraction deferred; raw sources retained");
-                    break;
+                let result = memory.maintain(false).await;
+                if let Err(error) = &result {
+                    tracing::warn!(%error,"memory maintenance deferred; sources and observations retained");
                 }
-                let pending = {
-                    let doc = memory.doc.lock().await;
-                    doc.sources.iter().any(|source| {
-                        (source.state != SourceState::InProgress || !source.reply.is_empty())
-                            && !doc.observed.contains(&source.id)
-                    })
-                };
-                if !pending {
-                    break;
+                let doc = memory.doc.lock().await;
+                let mut job = memory.folding.lock().expect("memory maintenance");
+                let pending = memory.pending(&doc, false);
+                if pending && (result.is_ok() || job.requested) {
+                    job.requested = false;
+                    continue;
                 }
+                // Retire under the source lock so a terminal write cannot miss its worker.
+                job.running = false;
+                job.task.take();
+                break;
             }
         }));
     }
-    async fn maintain(&self) -> Result<(), String> {
+    fn needs_reflection(&self, doc: &Document) -> bool {
+        doc.observations.len() > MAX_OBSERVATIONS
+            || estimate_tokens(&json!(doc.observations).to_string()) > self.reflection_budget() * 2
+    }
+    fn pending(&self, doc: &Document, force: bool) -> bool {
+        self.needs_reflection(doc)
+            || doc.sources.iter().any(|source| {
+                (force || source.state != SourceState::InProgress)
+                    && !doc.observed.contains(&source.id)
+            })
+    }
+    async fn maintain(&self, force: bool) -> Result<(), String> {
         let _single = self.maintenance.lock().await;
-        let (sources, previous, epoch, supplied_ids) = {
+        let (sources, snapshots, previous, epoch, supplied_ids, reflecting) = {
             let mut doc = self.doc.lock().await;
             {
                 let _guard = self.text_commit.lock().expect("memory text");
                 recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
             }
+            let reflecting = self.needs_reflection(&doc);
             let mut used = 0usize;
             let sources: Vec<_> = doc
                 .sources
                 .iter()
-                .filter(|s| {
-                    (s.state != SourceState::InProgress || !s.reply.is_empty())
-                        && !doc.observed.contains(&s.id)
+                .filter(|source| {
+                    !reflecting
+                        && (force || source.state != SourceState::InProgress)
+                        && !doc.observed.contains(&source.id)
                 })
                 .take_while(|s| {
                     let fits = used == 0 || used.saturating_add(s.tokens()) <= self.recent_budget();
@@ -374,7 +398,7 @@ impl MemoryStore {
                 })
                 .cloned()
                 .collect();
-            if sources.is_empty() {
+            if sources.is_empty() && !reflecting {
                 return Ok(());
             }
             let supplied_ids: HashSet<String> = sources
@@ -386,14 +410,39 @@ impl MemoryStore {
                         .flat_map(|observation| observation.source_ids.iter().cloned()),
                 )
                 .collect();
-            let previous=json!({"reflection":doc.reflection,"observations":doc.observations,"sources":sources}).to_string();
-            (sources, previous, doc.generation, supplied_ids)
+            let snapshots: Vec<_> = doc
+                .sources
+                .iter()
+                .filter(|source| supplied_ids.contains(&source.id))
+                .map(|source| (source.id.clone(), source.revision))
+                .collect();
+            let previous = json!({
+                "phase": if reflecting { "reflection" } else { "observation" },
+                "reflection": doc.reflection,
+                "observations": doc.observations,
+                "sources": sources,
+                "observation_limit": MAX_OBSERVATIONS,
+                "observation_token_budget": self.reflection_budget() * 2,
+            })
+            .to_string();
+            (
+                sources,
+                snapshots,
+                previous,
+                doc.generation,
+                supplied_ids,
+                reflecting,
+            )
         };
         let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
         let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
         let result = (self.summarize)(
             Some(previous),
-            sources.iter().map(MemorySource::turn).collect(),
+            if reflecting {
+                Vec::new()
+            } else {
+                sources.iter().map(MemorySource::turn).collect()
+            },
             persona,
             profile.clone(),
         )
@@ -402,11 +451,11 @@ impl MemoryStore {
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");
         if doc.generation != epoch
-            || sources.iter().any(|snapshot| {
+            || snapshots.iter().any(|(id, revision)| {
                 doc.sources
                     .iter()
-                    .find(|source| source.id == snapshot.id)
-                    .is_none_or(|source| source.revision != snapshot.revision)
+                    .find(|source| source.id == *id)
+                    .is_none_or(|source| source.revision != *revision)
             })
         {
             return Ok(());
@@ -414,6 +463,31 @@ impl MemoryStore {
         let mut next = doc.clone();
         let all_ids: HashSet<_> = next.sources.iter().map(|s| s.id.clone()).collect();
         let observation_ids: HashSet<_> = next.observations.iter().map(|o| o.id.clone()).collect();
+        if reflecting {
+            if extraction.profile.is_some()
+                || extraction
+                    .observations
+                    .iter()
+                    .any(|entry| !entry.supersedes.is_empty())
+            {
+                return Err("reflection must replace observations without editing profile or superseding IDs".into());
+            }
+            let replacement_sources: HashSet<_> = extraction
+                .observations
+                .iter()
+                .flat_map(|entry| entry.source_ids.iter())
+                .collect();
+            if supplied_ids
+                .iter()
+                .any(|id| !replacement_sources.contains(id))
+            {
+                return Err(
+                    "reflection omitted observation source references; previous log retained"
+                        .into(),
+                );
+            }
+            next.observations.clear();
+        }
         for entry in extraction.observations {
             if entry.source_ids.is_empty()
                 || entry
@@ -434,6 +508,9 @@ impl MemoryStore {
                 .any(|id| !observation_ids.contains(id))
             {
                 return Err("correction supersedes unknown observation IDs".into());
+            }
+            if !entry.supersedes.is_empty() {
+                next.reflection.clear();
             }
             next.observations
                 .retain(|old| !entry.supersedes.contains(&old.id));
@@ -459,8 +536,24 @@ impl MemoryStore {
             }) {
                 continue;
             }
-            let id = format!("observation-{}", next.next_id);
-            next.next_id += 1;
+            let id = if reflecting {
+                doc.observations
+                    .iter()
+                    .find(|old| {
+                        old.text == entry.text
+                            && old.kind == entry.kind
+                            && old.at_ms == at_ms
+                            && old.source_ids.iter().collect::<HashSet<_>>() == entry_sources
+                    })
+                    .map(|old| old.id.clone())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                let id = format!("observation-{}", next.next_id);
+                next.next_id += 1;
+                id
+            });
             next.observations.push(Observation {
                 id,
                 text: entry.text,
@@ -469,18 +562,24 @@ impl MemoryStore {
                 at_ms,
             });
         }
-        while next.observations.len() > MAX_OBSERVATIONS
-            || estimate_tokens(
-                &serde_json::to_string(&next.observations).map_err(|e| e.to_string())?,
-            ) > self.reflection_budget() * 2
-        {
-            if next.observations.is_empty() {
-                break;
+        if reflecting {
+            if self.needs_reflection(&next) {
+                return Err(
+                    "reflection did not fit the observation budget; previous log retained".into(),
+                );
             }
-            next.observations.remove(0);
+            if next.observations.len() >= doc.observations.len()
+                && estimate_tokens(&json!(next.observations).to_string())
+                    >= estimate_tokens(&json!(doc.observations).to_string())
+            {
+                return Err(
+                    "reflection did not reduce the observation log; previous log retained".into(),
+                );
+            }
+            next.reflection = extraction.reflection;
+        } else {
+            next.observed.extend(sources.iter().map(|s| s.id.clone()));
         }
-        next.reflection = extraction.reflection;
-        next.observed.extend(sources.iter().map(|s| s.id.clone()));
         if let Some(body) = extraction.profile {
             if body.chars().count() > crate::TEXT_CHAR_LIMIT {
                 return Err("extracted profile exceeds text limit".into());
@@ -623,7 +722,9 @@ impl MemoryStore {
         save(&self.path, &next)?;
         *doc = next;
         drop(doc);
-        self.spawn_maintenance();
+        if state != SourceState::InProgress {
+            self.spawn_maintenance();
+        }
         Ok(())
     }
 
@@ -743,15 +844,12 @@ impl MemoryStore {
         loop {
             let pending = {
                 let doc = self.doc.lock().await;
-                doc.sources.iter().any(|s| {
-                    (s.state != SourceState::InProgress || !s.reply.is_empty())
-                        && !doc.observed.contains(&s.id)
-                })
+                self.pending(&doc, true)
             };
             if !pending {
                 break;
             }
-            self.maintain().await?;
+            self.maintain(true).await?;
         }
         let doc = self.doc.lock().await;
         let current_source_id = args.get("current_source_id").and_then(Value::as_str);
@@ -795,13 +893,13 @@ impl MemoryStore {
         };
         let total_matches = sources.len();
         let mut values = Vec::new();
-        let byte_budget = self.budget.app_input_tokens / 6;
+        let token_budget = self.budget.app_input_tokens / 6;
         if let Some(flag) = args.get("include_all_ids") {
             let include = flag.as_bool().ok_or("include_all_ids must be boolean")?;
             if include {
                 let matching_source_ids: Vec<_> = sources.iter().map(|s| s.id.as_str()).collect();
                 let result = json!({"matching_source_ids":matching_source_ids,"total_matches":total_matches,"next_page_offset":null,"sources":[],"observations":[]});
-                if estimate_tokens(&result.to_string()) > byte_budget {
+                if estimate_tokens(&result.to_string()) > token_budget {
                     return Err("complete matching IDs exceed recall budget; narrow query and collect all pages before claiming complete deletion".into());
                 }
                 return Ok(result);
@@ -813,7 +911,7 @@ impl MemoryStore {
                 let value = source_value(source, offset, size);
                 let mut candidate = values.clone();
                 candidate.push(value.clone());
-                if estimate_tokens(&json!({"sources":candidate,"observations":[],"total_matches":total_matches,"next_page_offset":page_offset+candidate.len()}).to_string())<=byte_budget {values.push(value);break;}
+                if estimate_tokens(&json!({"sources":candidate,"observations":[],"total_matches":total_matches,"next_page_offset":page_offset+candidate.len()}).to_string())<=token_budget {values.push(value);break;}
                 if !values.is_empty() {
                     break 'page;
                 }
@@ -835,7 +933,7 @@ impl MemoryStore {
         {
             let mut candidate = observations.clone();
             candidate.push(observation);
-            if estimate_tokens(&json!({"sources":values,"observations":candidate,"total_matches":total_matches,"next_page_offset":next_page_offset}).to_string())>byte_budget {break;}
+            if estimate_tokens(&json!({"sources":values,"observations":candidate,"total_matches":total_matches,"next_page_offset":next_page_offset}).to_string())>token_budget {break;}
             observations.push(observation);
         }
         Ok(
@@ -873,8 +971,15 @@ impl MemoryStore {
         }
         let mut next = doc.clone();
         next.sources.retain(|s| !ids.contains(&s.id));
-        next.observations
-            .retain(|o| !o.source_ids.iter().any(|id| ids.contains(id)));
+        next.observations.retain(|observation| {
+            let removed = observation.source_ids.iter().any(|id| ids.contains(id));
+            if removed {
+                for id in &observation.source_ids {
+                    next.observed.remove(id);
+                }
+            }
+            !removed
+        });
         next.observed.retain(|id| !ids.contains(id));
         next.profile_sources.retain(|id| !ids.contains(id));
         // Reflection mixes sources; discard it instead of retaining an untraceable deleted fact.
@@ -895,25 +1000,19 @@ impl MemoryStore {
         Ok(json!({"forgotten":ids}))
     }
     pub(crate) fn abort_maintenance(&self) {
-        for task in self.folding.lock().expect("memory maintenance").drain(..) {
+        let mut job = self.folding.lock().expect("memory maintenance");
+        if let Some(task) = job.task.take() {
             task.abort();
         }
+        job.running = false;
+        job.requested = false;
     }
     pub(crate) async fn quiesce(&self) {
-        let tasks: Vec<_> = self
-            .folding
-            .lock()
-            .expect("memory maintenance")
-            .drain(..)
-            .collect();
-        let deadline = tokio::time::Instant::now() + QUIESCE_BOUND;
-        for mut task in tasks {
-            if tokio::time::timeout(
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                &mut task,
-            )
-            .await
-            .is_err()
+        let task = self.folding.lock().expect("memory maintenance").task.take();
+        if let Some(mut task) = task {
+            if tokio::time::timeout(QUIESCE_BOUND, &mut task)
+                .await
+                .is_err()
             {
                 task.abort();
             }

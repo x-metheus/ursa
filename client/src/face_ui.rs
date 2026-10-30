@@ -1,8 +1,8 @@
 //! Shared by the desktop preview, firmware, and public-window rendering tests.
 
 use crate::{AppWindow, FaceBody, FaceEye, FaceFrame, UiBusinessState};
-use protocol::BusinessState;
 use protocol::face::FaceAnimation;
+use protocol::BusinessState;
 use slint::ComponentHandle;
 
 impl From<BusinessState> for UiBusinessState {

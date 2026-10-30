@@ -14,8 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use super::protocol::{
-    VolcInboundFrame, build_client_audio_request, build_client_full_request,
-    parse_volc_server_frame,
+    VolcInboundFrame, build_client_audio_request, build_client_full_request, parse_asr_server_frame,
 };
 
 fn retryable_io(error: &std::io::Error) -> bool {
@@ -222,7 +221,7 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
         let msg = msg_res.map_err(|e| websocket_error("读取火山 ASR 响应失败", e))?;
         match msg {
             Message::Binary(bytes) => {
-                let frame = parse_volc_server_frame(&bytes)?;
+                let frame = parse_asr_server_frame(&bytes)?;
                 match frame {
                     VolcInboundFrame::Json { flags, payload, .. } => {
                         let val: Value = serde_json::from_slice(&payload)
@@ -251,8 +250,8 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
                             }
                         }
 
-                        // Final packet is signaled by flags == 0x03 or is_final == true
-                        if flags == 0x03
+                        // The terminal bit is independent of the optional sequence bit.
+                        if flags & 0x02 != 0
                             || val.pointer("/result/is_final").and_then(Value::as_bool)
                                 == Some(true)
                             || val.pointer("/result/end").and_then(Value::as_bool) == Some(true)
@@ -552,13 +551,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transcription_uses_payload_length_even_when_it_contains_an_open_brace() {
+        for (flags, header_size, payload_len) in [(3, 1, 123), (2, 1, 379), (3, 2, 31_490)] {
+            let mut payload = br#"{"result":{"text":"hello"},"padding":""#.to_vec();
+            payload.resize(payload_len - 2, b'x');
+            payload.extend_from_slice(b"\"}");
+            let mut frame = vec![0x10 | header_size, 0x90 | flags, 0x10, 0];
+            frame.resize(usize::from(header_size) * 4, 0);
+            if flags & 1 != 0 {
+                frame.extend_from_slice(&(-1_i32).to_be_bytes());
+            }
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&payload);
+            let url = websocket_reply(frame, false).await;
+            assert_eq!(
+                transcribe_volc_ws(&endpoint(url), &[]).await.unwrap(),
+                "hello"
+            );
+        }
+        let mut frame = vec![0x11, 0x92, 0x10, 0, 0, 0, 0, 20];
+        frame.extend_from_slice(br#"{"text":"hello"}"#);
+        let url = websocket_reply(frame, false).await;
+        assert!(
+            transcribe_volc_ws(&endpoint(url), &[])
+                .await
+                .unwrap_err()
+                .contains("响应长度不符")
+        );
+        let mut frame = vec![0x11, 0xf0, 0x10, 0];
+        frame.extend_from_slice(&45000001_i32.to_be_bytes());
+        frame.extend_from_slice(&4_u32.to_be_bytes());
+        frame.extend_from_slice(b"busy");
+        let url = websocket_reply(frame, false).await;
+        assert_eq!(
+            transcribe_volc_ws(&endpoint(url), &[]).await.unwrap_err(),
+            "火山 ASR 报错: code=Some(45000001), message=busy"
+        );
+    }
+
+    #[tokio::test]
     async fn speech_adapters_retry_incomplete_websocket_results() {
         use super::super::tts::{VolcTtsEndpoint, synthesize_volc};
 
         let http = reqwest::Client::new();
         for close in [false, true] {
-            let mut frame = vec![0x11, 0x90, 0x10, 0, 0, 0, 0, 1];
-            frame.extend_from_slice(br#"{"result":{"text":"partial"}}"#);
+            let payload = br#"{"result":{"text":"partial"}}"#;
+            let mut frame = vec![0x11, 0x91, 0x10, 0, 0, 0, 0, 1];
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(payload);
             let url = websocket_reply(frame, close).await;
             let error = transcribe_volc(&http, &endpoint(url), &[])
                 .await
@@ -591,7 +631,9 @@ mod tests {
 
         let http = reqwest::Client::new();
         let mut frame = vec![0x11, 0x93, 0x10, 0, 0xff, 0xff, 0xff, 0xff];
-        frame.extend_from_slice(br#"{"result":{"text":"EMO"}}"#);
+        let payload = br#"{"result":{"text":"EMO"}}"#;
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
         let url = websocket_reply(frame, false).await;
         assert_eq!(
             transcribe_volc(&http, &endpoint(url), &[]).await.unwrap(),

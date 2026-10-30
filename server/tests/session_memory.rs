@@ -536,24 +536,126 @@ async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
 }
 
 #[tokio::test]
-async fn observation_of_a_played_segment_cannot_cover_later_completion_state() {
+async fn ordinary_maintenance_observes_one_completed_snapshot_after_all_segments() {
+    let (observed, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
+    let mut doubles = remembering();
+    doubles.complete = Arc::new(move |_, view| {
+        sent.send(view).unwrap();
+        Box::pin(futures::stream::iter([
+            Ok(server::CompletionEvent::Text("First sentence.".into())),
+            Ok(server::CompletionEvent::Boundary),
+            Ok(server::CompletionEvent::Text("Second sentence.".into())),
+            Ok(server::CompletionEvent::Boundary),
+        ])) as CompletionStream
+    });
+    doubles.summarize = sync4(
+        move |previous: Option<String>, turns: Vec<server::FinishedTurn>, _, _| {
+            let snapshot = serde_json::from_str::<serde_json::Value>(&previous.unwrap()).unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].heard, FIRST_TRANSCRIPT);
+            observed.send(snapshot).unwrap();
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        },
+    );
+    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, FIRST_SAMPLE).await;
+    let view = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (segments, final_id) = timeout(Duration::from_secs(3), async {
+        let mut segments = Vec::new();
+        loop {
+            if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                if let Some(id) = protocol::parse_segment_end(&text) {
+                    segments.push(id);
+                }
+                if let Some(id) = protocol::parse_audio_end(&text) {
+                    break (segments, id);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(segments.len(), 2);
+    for id in segments {
+        socket
+            .send(Message::Text(protocol::played_text(id).into()))
+            .await
+            .unwrap();
+        socket.send(Message::Ping(vec![7].into())).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+        })
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(80), snapshots.recv())
+                .await
+                .is_err(),
+            "ordinary maintenance started before the final playback confirmation"
+        );
+    }
+    socket
+        .send(Message::Text(protocol::played_text(final_id).into()))
+        .await
+        .unwrap();
+    let snapshot = timeout(Duration::from_secs(3), snapshots.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["sources"][0]["heard"], FIRST_TRANSCRIPT);
+    assert_eq!(
+        snapshot["sources"][0]["reply"],
+        "First sentence.Second sentence."
+    );
+    assert_eq!(
+        snapshot["sources"][0]["segments"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(snapshot["sources"][0]["state"], "completed");
+    view.memory()
+        .call(serde_json::json!({"action":"compact","budget":0}))
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(80), snapshots.recv())
+            .await
+            .is_err(),
+        "a short completed source was summarized more than once"
+    );
+    bound.shutdown().await;
+}
+
+#[tokio::test]
+async fn forced_observation_of_a_played_segment_cannot_cover_later_completion_state() {
     let (observed, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
     let released = release.clone();
     let calls = Arc::new(AtomicU64::new(0));
     let mut doubles = remembering();
+    let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
+    doubles.complete = Arc::new(move |_, view| {
+        sent.send(view).unwrap();
+        Box::pin(futures::stream::iter([Ok(FIRST_REPLY.into())])) as CompletionStream
+    });
     doubles.summarize = Arc::new(move |previous, _, _, _| {
         let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
         let released = released.clone();
         let observed = observed.clone();
         Box::pin(async move {
-            observed
-                .send(serde_json::from_str::<serde_json::Value>(&previous.unwrap()).unwrap())
-                .unwrap();
+            let snapshot = serde_json::from_str::<serde_json::Value>(&previous.unwrap()).unwrap();
+            observed.send(snapshot.clone()).unwrap();
             if first {
                 released.notified().await;
             }
-            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+            Ok(serde_json::json!({"observations":[{"text":snapshot["sources"][0]["state"],"kind":"fact","source_ids":[snapshot["sources"][0]["id"]]}],"profile":null,"reflection":""}).to_string())
         })
     });
     let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
@@ -561,6 +663,10 @@ async fn observation_of_a_played_segment_cannot_cover_later_completion_state() {
         .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket, FIRST_SAMPLE).await;
+    let view = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let (segment, final_id) = timeout(Duration::from_secs(3), async {
         let mut segment = None;
         loop {
@@ -580,6 +686,18 @@ async fn observation_of_a_played_segment_cannot_cover_later_completion_state() {
         .send(Message::Text(protocol::played_text(segment).into()))
         .await
         .unwrap();
+    socket.send(Message::Ping(vec![6].into())).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+    })
+    .await
+    .unwrap();
+    let tools = view.memory().clone();
+    let compact = tokio::spawn(async move {
+        tools
+            .call(serde_json::json!({"action":"compact","budget":0}))
+            .await
+    });
     let old = timeout(Duration::from_secs(3), snapshots.recv())
         .await
         .unwrap()
@@ -604,6 +722,19 @@ async fn observation_of_a_played_segment_cannot_cover_later_completion_state() {
     assert_eq!(new["sources"][0]["id"], old["sources"][0]["id"]);
     assert_eq!(new["sources"][0]["reply"], FIRST_REPLY);
     assert_eq!(new["sources"][0]["state"], "completed");
+    timeout(Duration::from_secs(3), compact)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let recalled = view
+        .memory()
+        .call(serde_json::json!({"action":"recall","source_ids":[old["sources"][0]["id"]]}))
+        .await
+        .unwrap();
+    let observations = recalled["observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0]["text"], "completed");
     bound.shutdown().await;
 }
 

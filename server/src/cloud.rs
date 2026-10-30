@@ -21,7 +21,7 @@ use rig::agent::{
     InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason, ModelTurnAction,
     ModelTurnFinished, MultiTurnStreamItem, OutcomeAction, OutcomeEvent,
 };
-use rig::completion::{FinishReason, Message};
+use rig::completion::{CompletionRequest, FinishReason, Message, ToolDefinition};
 use rig::effect::{EffectKind, HandlerDescriptor, family};
 use rig::providers::openai::wire::OpenAIConfig;
 use rig::serve::{Dispatch, Reply, Serve};
@@ -29,6 +29,7 @@ use rig::streaming::{Item, Relayed, StreamEvent};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::ToolServer;
 use rig::tool::{Tool, ToolContext};
+use rig::wire::{Body, Mode, Wire};
 use rmcp::model::{ClientCapabilities, ClientInfo, Implementation};
 use rmcp::service::RunningService;
 use rmcp::transport::StreamableHttpClientTransport;
@@ -39,7 +40,7 @@ use tokio::task::JoinHandle;
 #[path = "prompts.rs"]
 pub(crate) mod prompts;
 
-use server::context::ContextBudget;
+use server::context::{ContextBudget, estimate_tokens, tokenizer_name};
 use server::{
     CompletionEvent, CompletionStream, FinishedTurn, MemoryTools, PromptView, TaskTools,
     TextTarget, TextWriter, WriteOutcome,
@@ -61,6 +62,7 @@ struct AgentSession {
     >,
     prompt_file: std::path::PathBuf,
     budget: ContextBudget,
+    token_counter: RequestTokenCounter,
     tools: rig::tool::server::ToolServerHandle,
 }
 
@@ -136,6 +138,7 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
         _mcp: mcp,
         prompt_file: config.system_prompt_file.clone(),
         budget: config.context_budget,
+        token_counter: RequestTokenCounter::default(),
         tools,
     })
 }
@@ -349,20 +352,32 @@ async fn prepare_completion(
     }
     let defaults = prompts::Defaults::load(&session.prompt_file)?;
     let preamble = defaults.completion(view.background);
-    let tool_schema = serde_json::to_value(session.tools.static_tool_defs())
-        .map_err(|error| format!("live tool schema: {error}"))?;
+    let tool_schema = session.tools.static_tool_defs();
     let current = if view.background {
         format!("Saved background task command (not current user speech):\n{transcript}")
     } else {
         transcript.to_string()
     };
     let fixed = request_estimate(
+        &session.token_counter,
         &preamble,
         &tool_schema,
         &Message::user(current.clone()),
         &[persona_profile_message(&view)],
     )?;
-    session.budget.check(fixed)?;
+    if let Err(error) = session.budget.check(fixed) {
+        log_budget_parts(
+            "fixed_input",
+            &serde_json::json!({
+                "system": preamble, "tools": tool_schema,
+                "current": Message::user(current.clone()),
+                "persona_profile": persona_profile_message(&view),
+            }),
+            fixed,
+            session.budget,
+        );
+        return Err(error);
+    }
     let available = session.budget.app_input_tokens.saturating_sub(fixed);
     let mut compacted = false;
     loop {
@@ -395,6 +410,7 @@ async fn prepare_completion(
         if session
             .budget
             .check(request_estimate(
+                &session.token_counter,
                 &preamble,
                 &tool_schema,
                 &Message::user(prompt.clone()),
@@ -449,6 +465,22 @@ async fn prepare_completion(
         } else if view.summary.is_some() {
             view.summary = None;
         } else {
+            let estimate = request_estimate(
+                &session.token_counter,
+                &preamble,
+                &tool_schema,
+                &Message::user(prompt.clone()),
+                &history,
+            )?;
+            log_budget_parts(
+                "memory_input",
+                &serde_json::json!({
+                    "system": preamble, "tools": tool_schema,
+                    "current": Message::user(prompt), "history": history,
+                }),
+                estimate,
+                session.budget,
+            );
             return Err("context budget: acknowledged pending source cannot fit after observation; increase URSA_APP_INPUT_TOKENS or shorten current input".into());
         }
     }
@@ -477,12 +509,14 @@ fn summarize(
         let session = Arc::clone(&session);
         Box::pin(async move {
             let defaults = prompts::Defaults::load(&session.prompt_file)?;
-            let preamble = defaults.observation();
             let sources = previous
                 .as_deref()
                 .map(serde_json::from_str::<Value>)
                 .transpose()
                 .map_err(|error| format!("observation source envelope: {error}"))?;
+            let preamble = defaults.maintenance(
+                sources.as_ref().and_then(|value| value["phase"].as_str()) == Some("reflection"),
+            );
             let prompt =
                 serde_json::json!({"previous_and_sources":sources,"profile":profile}).to_string();
             collect_summary(&session.summary, prompt, preamble, session.budget).await
@@ -490,25 +524,109 @@ fn summarize(
     })
 }
 
+const FRAMING_ALLOWANCE_TOKENS: usize = 1024;
+
+fn framing_allowance_tokens(json_tokens: usize) -> usize {
+    // Provider tool framing exceeded wire-JSON tokens by 6.5% in the live DeepSeek fixture.
+    FRAMING_ALLOWANCE_TOKENS.max(json_tokens.div_ceil(10))
+}
+
+#[derive(Default)]
+struct RequestTokenCounter {
+    tools: std::sync::Mutex<Option<(String, usize)>>,
+}
+
+impl RequestTokenCounter {
+    fn estimate(&self, json: &str) -> Result<(usize, usize), String> {
+        let mut body: Value =
+            serde_json::from_str(json).map_err(|error| format!("estimate Chat JSON: {error}"))?;
+        let tools_tokens =
+            if let Some(tools) = body.as_object_mut().and_then(|body| body.remove("tools")) {
+                let tools = tools.to_string();
+                let mut cached = self.tools.lock().expect("tool token estimate");
+                match cached.as_ref() {
+                    Some((previous, tokens)) if previous == &tools => *tokens,
+                    _ => {
+                        let tokens = estimate_tokens(&tools);
+                        *cached = Some((tools, tokens));
+                        tokens
+                    }
+                }
+            } else {
+                0
+            };
+        let json_tokens = estimate_tokens(&body.to_string()).saturating_add(tools_tokens);
+        let framing = framing_allowance_tokens(json_tokens);
+        Ok((json_tokens.saturating_add(framing), framing))
+    }
+}
+
+/// Use Rig's actual Chat serializer, without a transport or real credentials.
+fn request_json(request: CompletionRequest) -> Result<String, String> {
+    static CHAT: std::sync::LazyLock<rig::providers::openai::wire::Chat> =
+        std::sync::LazyLock::new(|| {
+            OpenAIConfig::new("token-estimate-only").chat("token-estimate")
+        });
+    let encoded = CHAT
+        .encode(request, Mode::Streaming)
+        .map_err(|error| format!("estimate model request: {error}"))?;
+    match encoded.request.into_body() {
+        Body::Bytes(bytes) => String::from_utf8(bytes)
+            .map_err(|error| format!("estimate model request UTF-8: {error}")),
+        Body::Multipart(_) => Err("estimate model request: unexpected multipart Chat body".into()),
+    }
+}
+
 fn request_estimate(
+    token_counter: &RequestTokenCounter,
     preamble: &str,
-    tools: &Value,
+    tools: &[ToolDefinition],
     prompt: &Message,
     history: &[Message],
 ) -> Result<usize, String> {
-    // JSON escaping and generous framing allowance exceed raw text-byte counting.
-    let envelope =
-        serde_json::json!({"system":preamble,"history":history,"current":prompt,"tools":tools});
-    serde_json::to_vec(&envelope)
-        .map(|bytes| bytes.len().saturating_add(1024))
-        .map_err(|error| format!("estimate model request: {error}"))
+    let request = CompletionRequest::new(prompt.clone())
+        .messages(history.iter().cloned())
+        .preamble(preamble)
+        .tools(tools.to_vec());
+    token_counter
+        .estimate(&request_json(request)?)
+        .map(|(tokens, _)| tokens)
+}
+
+/// Log sizes only: never request text, tool arguments, results, or credentials.
+fn log_budget_parts(stage: &str, request: &Value, estimate: usize, budget: ContextBudget) {
+    if let Some(parts) = request.as_object() {
+        for (part, value) in parts {
+            let json = value.to_string();
+            tracing::warn!(
+                stage,
+                part,
+                json_bytes = json.len(),
+                estimated_tokens = estimate_tokens(&json),
+                tokenizer = tokenizer_name(),
+                items = value.as_array().map(Vec::len),
+                "上下文预算分项（tokenizer 估算与 JSON 字节）"
+            );
+        }
+    }
+    tracing::warn!(
+        stage,
+        estimated_input_tokens = estimate,
+        tokenizer = tokenizer_name(),
+        app_input_budget_tokens = budget.app_input_tokens,
+        minimum_framing_allowance_tokens = FRAMING_ALLOWANCE_TOKENS,
+        framing_allowance_percent = 10,
+        "上下文预算超限（tokenizer 估算加 framing 余量，未发送模型请求）"
+    );
 }
 
 struct BudgetHook {
     budget: ContextBudget,
+    token_counter: RequestTokenCounter,
     errors: Option<tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>>,
     failure: Arc<std::sync::Mutex<Option<String>>>,
     retries: Option<RetryDispatches>,
+    latest_estimate: Arc<std::sync::Mutex<Option<(rig::effect::EffectId, usize, usize)>>>,
 }
 
 impl BudgetHook {
@@ -530,9 +648,26 @@ impl AgentHook for BudgetHook {
             }
             return DispatchAction::Proceed;
         };
-        let result = serde_json::to_vec(request)
-            .map_err(|error| format!("estimate prepared model request: {error}"))
-            .and_then(|bytes| self.budget.check(bytes.len().saturating_add(1024)));
+        let result = request_json(request.clone()).and_then(|json| {
+            let (estimate, framing) = self.token_counter.estimate(&json)?;
+            self.budget.check(estimate).inspect_err(|_| {
+                if let Ok(value) = serde_json::from_str::<Value>(&json) {
+                    log_budget_parts("model_dispatch", &value, estimate, self.budget);
+                }
+            })?;
+            *self.latest_estimate.lock().expect("dispatch estimate") =
+                Some((event.id, estimate, framing));
+            tracing::info!(
+                dispatch_id = %event.id,
+                request_json_bytes = json.len(),
+                estimated_input_tokens = estimate,
+                tokenizer = tokenizer_name(),
+                framing_allowance_tokens = framing,
+                app_input_budget_tokens = self.budget.app_input_tokens,
+                "模型请求 token 预算估算"
+            );
+            Ok(())
+        });
         match result {
             Ok(()) => {
                 if let (Some(retries), Some(tx)) = (&self.retries, &self.errors) {
@@ -722,6 +857,7 @@ async fn push_completion(
         .with_scope(Arc::new(memory))
         .with_scope(Arc::new(ChannelPolicy { background }))
         .with_scope(Arc::new(CompletionNotifications(tx.clone())));
+    let latest_estimate = Arc::new(std::sync::Mutex::new(None));
     let run = agent
         .prompt(prompt)
         .history(history)
@@ -732,9 +868,11 @@ async fn push_completion(
         .max_tokens(budget.output_tokens as u64)
         .add_hook(BudgetHook {
             budget,
+            token_counter: RequestTokenCounter::default(),
             errors: Some(tx.clone()),
             failure: Arc::new(std::sync::Mutex::new(None)),
             retries,
+            latest_estimate: Arc::clone(&latest_estimate),
         });
     let mut streamed = run.stream();
     while let Some(item) = streamed.next().await {
@@ -756,6 +894,9 @@ async fn push_completion(
             Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
                 tracing::info!(tool = %tool_result.name, is_error = tool_result.is_error, "工具返回结果");
             }
+            Ok(MultiTurnStreamItem::CompletionCall(call)) => {
+                log_completion_usage(&call, &latest_estimate);
+            }
             Ok(_) => {}
             Err(err) => {
                 let _ = tx.send(Err(format!("text model refused the completion: {err}")));
@@ -772,6 +913,7 @@ async fn collect_summary(
     budget: ContextBudget,
 ) -> Result<String, String> {
     let failure = Arc::new(std::sync::Mutex::new(None));
+    let latest_estimate = Arc::new(std::sync::Mutex::new(None));
     let run = agent
         .prompt(prompt)
         .max_turns(1)
@@ -779,9 +921,11 @@ async fn collect_summary(
         .max_tokens(budget.output_tokens as u64)
         .add_hook(BudgetHook {
             budget,
+            token_counter: RequestTokenCounter::default(),
             errors: None,
             failure: Arc::clone(&failure),
             retries: None,
+            latest_estimate: Arc::clone(&latest_estimate),
         });
     let mut streamed = run.stream();
     let mut summary = String::new();
@@ -791,6 +935,9 @@ async fn collect_summary(
                 text,
                 ..
             }))) => summary.push_str(&text),
+            Ok(MultiTurnStreamItem::CompletionCall(call)) => {
+                log_completion_usage(&call, &latest_estimate);
+            }
             Ok(_) => {}
             Err(err) => return Err(format!("text model refused the summary: {err}")),
         }
@@ -802,6 +949,26 @@ async fn collect_summary(
         return Err("observation model returned empty output".into());
     }
     Ok(summary)
+}
+
+fn log_completion_usage(
+    call: &rig::agent::CompletionCall,
+    latest_estimate: &std::sync::Mutex<Option<(rig::effect::EffectId, usize, usize)>>,
+) {
+    if let Some((dispatch_id, estimate, framing)) =
+        latest_estimate.lock().expect("dispatch estimate").take()
+    {
+        tracing::info!(
+            %dispatch_id,
+            call_index = call.call_index,
+            estimated_input_tokens = estimate,
+            provider_input_tokens = call.usage.input_tokens,
+            provider_output_tokens = call.usage.output_tokens,
+            tokenizer = tokenizer_name(),
+            framing_allowance_tokens = framing,
+            "模型请求 token 估算与 provider usage"
+        );
+    }
 }
 
 /// Dropping the stream aborts the provider task, so a 打断 does not leave it running.
@@ -2080,6 +2247,60 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn repetitive_tool_schema_reaches_provider_within_token_budget() {
+            struct RepetitiveTool;
+            impl rig::tool::Tool for RepetitiveTool {
+                const NAME: &'static str = "repetitive_tool";
+                type Args = Value;
+                type Output = Value;
+                type Error = std::io::Error;
+                fn description(&self) -> String {
+                    "repetitive ".repeat(24_364)
+                }
+                fn parameters(&self) -> Value {
+                    json!({"type":"object"})
+                }
+                async fn call(
+                    &self,
+                    _: &mut rig::tool::ToolContext,
+                    _: Value,
+                ) -> Result<Value, Self::Error> {
+                    Err(std::io::Error::other("not called in this scenario"))
+                }
+            }
+            let mut fixture = Fixture::new(&[]).await;
+            let mut config = fixture.config();
+            config.context_budget.app_input_tokens = 64_000;
+            config.context_budget.model_context_tokens = 131_072;
+            let session = Arc::new(super::super::agent_session(&config).await.unwrap());
+            session.tools.add_tool(RepetitiveTool);
+            let stream = super::super::complete(session)("你好".into(), Default::default());
+            let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+            let request = fixture.next().await;
+            let tools = request.body["tools"].as_array().unwrap();
+            let description = tools
+                .iter()
+                .find(|tool| tool["function"]["name"] == "repetitive_tool")
+                .unwrap()["function"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(description.len() >= 268_000);
+            assert!(
+                serde_json::to_vec(&request.body["tools"]).unwrap().len()
+                    > config.context_budget.app_input_tokens
+            );
+            request.tool("scheduled_tasks", json!({"action":"list"}));
+            let next = fixture.next().await;
+            assert!(next.body["tools"].as_array().unwrap().iter().any(|tool| {
+                tool["function"]["name"] == "repetitive_tool"
+                    && tool["function"]["description"].as_str().unwrap().len() >= 268_000
+            }));
+            assert!(!next.tool_result().is_null());
+            next.text("你好。");
+            assert!(response.await.unwrap().iter().all(Result::is_ok));
+        }
+
+        #[tokio::test]
         async fn live_tool_registration_is_budgeted_before_next_http_request() {
             struct AddedTool;
             impl rig::tool::Tool for AddedTool {
@@ -2088,7 +2309,7 @@ mod tests {
                 type Output = Value;
                 type Error = std::io::Error;
                 fn description(&self) -> String {
-                    "large refreshed tool definition ".repeat(2000)
+                    "中文".repeat(60_000)
                 }
                 fn parameters(&self) -> Value {
                     json!({"type":"object"})
@@ -2204,7 +2425,7 @@ mod tests {
             let mut config = fixture.config();
             config.context_budget.app_input_tokens = 24_000;
             let doubles = super::super::doubles(&config).await.unwrap();
-            let errors = (doubles.complete)("中文".repeat(30_000), Default::default())
+            let errors = (doubles.complete)("中文".repeat(60_000), Default::default())
                 .collect::<Vec<_>>()
                 .await;
             assert!(errors.iter().any(|item| {
@@ -2221,7 +2442,7 @@ mod tests {
             std::fs::write(
                 dir.0.join("tasks.json"),
                 json!({"next_id":1,"tasks":[{
-                    "id":"task-1","revision":0,"prompt":"x".repeat(30_000),"schedule":"every 1h",
+                    "id":"task-1","revision":0,"prompt":"中文".repeat(60_000),"schedule":"every 1h",
                     "next_run":null,"cancelled":false,"latest":null
                 }]})
                 .to_string(),

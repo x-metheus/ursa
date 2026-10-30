@@ -1,4 +1,41 @@
-//! Conservative text-context admission limits shared by memory selection and cloud calls.
+//! Tokenizer-based text estimates shared by memory selection and cloud admission.
+
+use std::sync::LazyLock;
+
+use tokenizers::Tokenizer;
+
+static TOKENIZER: LazyLock<Result<(Tokenizer, &'static str), String>> = LazyLock::new(|| {
+    let (mut tokenizer, name) = match std::env::var_os("URSA_TOKENIZER_FILE") {
+        Some(path) => {
+            let tokenizer = Tokenizer::from_file(&path).map_err(|error| {
+                format!("URSA_TOKENIZER_FILE {}: {error}", path.to_string_lossy())
+            })?;
+            (tokenizer, "URSA_TOKENIZER_FILE (override)")
+        }
+        None => {
+            let tokenizer = Tokenizer::from_bytes(include_bytes!("../tokenizers/deepseek-v4.json"))
+                .map_err(|error| format!("bundled DeepSeek v4 tokenizer: {error}"))?;
+            (tokenizer, "deepseek-v4 (bundled official)")
+        }
+    };
+    tokenizer.with_padding(None);
+    tokenizer
+        .with_truncation(None)
+        .map_err(|error| format!("tokenizer configuration: {error}"))?;
+    Ok((tokenizer, name))
+});
+
+/// Load once and reject an unusable override before startup mutates persistent data.
+pub fn validate_tokenizer() -> Result<(), String> {
+    TOKENIZER.as_ref().map(|_| ()).map_err(Clone::clone)
+}
+
+pub fn tokenizer_name() -> &'static str {
+    TOKENIZER
+        .as_ref()
+        .expect("tokenizer must be validated during startup")
+        .1
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextBudget {
@@ -58,7 +95,7 @@ impl ContextBudget {
         self.validate()?;
         if input_estimate > self.app_input_tokens {
             return Err(format!(
-                "context budget exceeded: conservative input estimate {input_estimate} > app input budget {} (model window {}, output reserve {}). Reduce recalled/context data or raise URSA_APP_INPUT_TOKENS within the verified provider window; current input and developer rules are never truncated.",
+                "context budget exceeded: tokenizer input estimate {input_estimate} > app input budget {} (model window {}, output reserve {}). Reduce recalled/context data or raise URSA_APP_INPUT_TOKENS within the verified provider window; current input and developer rules are never truncated.",
                 self.app_input_tokens, self.model_context_tokens, self.output_tokens
             ));
         }
@@ -66,8 +103,32 @@ impl ContextBudget {
     }
 }
 
-/// Upper estimate for text tokenizers: count every UTF-8 byte, including Chinese.
-/// This is deliberately conservative, not an exact provider tokenizer.
+/// Count text with the configured offline tokenizer, without added special tokens.
+/// Request framing remains a separate allowance; this is not provider-exact usage.
 pub fn estimate_tokens(text: &str) -> usize {
-    text.len()
+    TOKENIZER
+        .as_ref()
+        .expect("tokenizer must be validated during startup")
+        .0
+        .encode(text, false)
+        .expect("validated tokenizer failed to encode text")
+        .len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::estimate_tokens;
+
+    #[test]
+    fn text_estimates_match_official_deepseek_v4_tokenizer() {
+        // Golden counts: official tokenizer.json with Python tokenizers 0.23.3,
+        // add_special_tokens=false and no padding or truncation.
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("Hello!"), 2);
+        assert_eq!(estimate_tokens("你好，世界！"), 4);
+        assert_eq!(
+            estimate_tokens(&"The quick brown fox jumps over the lazy dog. ".repeat(100)),
+            1_001
+        );
+    }
 }

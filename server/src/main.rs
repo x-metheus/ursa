@@ -54,6 +54,13 @@ async fn run(config: config::Config) -> Result<(), String> {
     tracing::info!(url = %config.transcribe.base_url, model = %config.transcribe.model, "听写");
     tracing::info!(url = %config.text.base_url, model = %config.text.model, "文本模型");
     tracing::info!(
+        tokenizer = server::context::tokenizer_name(),
+        app_input_budget_tokens = config.context_budget.app_input_tokens,
+        configured_model_window_tokens = config.context_budget.model_context_tokens,
+        output_reserve_tokens = config.context_budget.output_tokens,
+        "上下文预算（tokenizer 估算，模型窗口由配置提供）"
+    );
+    tracing::info!(
         url = %config.synthesize.base_url,
         model = %config.synthesize.model,
         voice = %config.synthesize_voice.as_deref().unwrap_or("未设置"),

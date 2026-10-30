@@ -74,6 +74,19 @@ pub fn load() -> Result<Config, String> {
     if !missing.is_empty() {
         return Err(format!("missing configuration: {}", missing.join(", ")));
     }
+    let text = text.expect("required text endpoint checked");
+    if std::env::var_os("URSA_TOKENIZER_FILE").is_none()
+        && !matches!(
+            text.model.as_str(),
+            "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-pro" | "deepseek-v4.1-flash"
+        )
+    {
+        return Err(format!(
+            "no verified bundled tokenizer for model {}; set URSA_TOKENIZER_FILE to its Hugging Face tokenizer.json",
+            text.model
+        ));
+    }
+    server::context::validate_tokenizer()?;
     let bind_addr = parse_bind_addr(env::var("URSA_BIND_ADDR").ok().as_deref())?;
     let synthesize_voice = match env::var("URSA_SYNTHESIZE_VOICE") {
         Ok(voice) if !voice.trim().is_empty() => Some(voice.trim().to_string()),
@@ -88,7 +101,7 @@ pub fn load() -> Result<Config, String> {
     );
     Ok(Config {
         transcribe: transcribe.unwrap(),
-        text: text.unwrap(),
+        text,
         synthesize: synthesize.unwrap(),
         synthesize_voice,
         disable_thinking,

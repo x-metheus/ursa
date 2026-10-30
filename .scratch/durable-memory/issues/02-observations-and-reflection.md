@@ -17,3 +17,5 @@ Status: ready-for-agent
 ## Comments
 
 2026-10-28：Main 实际运行 `retrieve` 5 项通过，含 12 KB 待提炼原文的下一轮不阻塞、更正观察去重及档案重启恢复、压缩后的档案快照刷新。真实模型 smoke 观察到恐龙改太空立即生效及故事续接；不能据此勾选所有提问/引用/故事归属、来源时间和反思并发复合场景。完整证据及局限见[规格记录](../spec.md#observed-verification)。
+
+2026-10-28：修复短分段应答重复维护。普通观察等待来源结束，近预算强制压缩仍可观察活跃快照；观察与达到预算后的反思分开，取消旧观察的先进先出删除。明确更正作废旧反思；遗忘混合来源观察后，其余来源重新待提炼。Main 先观察新增短应答回归失败，再运行 `cargo test`：339 项通过；`cargo build -p server`、`cargo clippy` 状态码 0（clippy 有 warning）。实际 server binary + 本地 HTTP 模型替身 + WebSocket smoke：两个片段确认后、最终确认前观察调用 0 次，最终确认后 1 次，快照含两段且 completed；81 条旧观察触发独立 reflection 请求，sources 为空，替换后继续普通观察，来源关联保留。此 smoke 不证明真实模型压缩的语义质量或板上表现。

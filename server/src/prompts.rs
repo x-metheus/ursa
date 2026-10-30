@@ -98,11 +98,12 @@ impl Defaults {
         )
     }
 
-    pub fn observation(&self) -> String {
-        format!(
-            "{}\n\n{}",
-            self.sections["observation"], self.sections["reflection"]
-        )
+    pub fn maintenance(&self, reflection: bool) -> String {
+        self.sections[if reflection {
+            "reflection"
+        } else {
+            "observation"
+        }]
         .replace(
             "{{local_time}}",
             &chrono::Local::now()

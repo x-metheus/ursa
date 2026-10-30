@@ -31,7 +31,8 @@ fn doubles(script: Vec<String>, hold: Option<(Arc<Notify>, Arc<Notify>)>) -> Ses
         complete: Arc::new(|heard, view| {
             Box::pin(futures::stream::once(async move {
                 if heard.starts_with("filler") {
-                    return Ok("Unrelated scenery. ".repeat(400).into());
+                    // Exercise token pressure without thousands of separately paced audio segments.
+                    return Ok("Unrelated scenery ".repeat(2_000).into());
                 }
                 if heard == FACT {
                     return Ok("I will remember.".into());
@@ -463,7 +464,8 @@ async fn pending_raw_above_recent_allocation_does_not_block_an_ordinary_next_tur
     adapter.complete = Arc::new(|heard, view| {
         Box::pin(futures::stream::once(async move {
             if heard == "seed" {
-                return Ok("Recorded context. ".repeat(720).into());
+                // 12,001 tokenizer tokens exceed the recent allocation in one audio segment.
+                return Ok("Recorded context ".repeat(4_000).into());
             }
             Ok(if view.recent.iter().any(|turn| turn.heard == "seed") {
                 "Raw context available."
@@ -509,6 +511,435 @@ async fn pending_raw_above_recent_allocation_does_not_block_an_ordinary_next_tur
     say(&mut socket).await;
     assert_eq!(playback(&mut socket).await, pcm(0x7878));
     release.notify_waiters();
+    bound.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named_facts() {
+    const CORRECTION: &str = "Correction: my cat is Nori.";
+    let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
+    let phases = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = phases.clone();
+    let mut adapter = doubles(
+        vec![FACT.into(), "I prefer tea.".into(), CORRECTION.into()],
+        None,
+    );
+    adapter.complete = Arc::new(move |_, view| {
+        sent.send(view).unwrap();
+        Box::pin(futures::stream::iter([Ok("Understood.".into())]))
+    });
+    adapter.summarize = sync4(
+        move |previous: Option<String>, turns: Vec<server::FinishedTurn>, _, _| {
+            let envelope: serde_json::Value =
+                serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+            let phase = envelope["phase"].as_str().unwrap();
+            recorded.lock().unwrap().push(phase.to_owned());
+            if phase == "reflection" {
+                assert!(turns.is_empty(), "reflection re-observed raw turns");
+                assert!(envelope["sources"].as_array().unwrap().is_empty());
+                let old = envelope["observations"].as_array().unwrap();
+                assert_eq!(old.len(), 81);
+                let text = old[..80]
+                    .iter()
+                    .map(|entry| entry["text"].as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Ok(json!({"observations":[
+                {"text":text,"kind":"fact","source_ids":old[0]["source_ids"]},
+                old[80]
+            ],"profile":null,"reflection":"My cat is Miso. I prefer tea."})
+                .to_string());
+            }
+            assert_eq!(turns.len(), 1);
+            let source = &envelope["sources"][0];
+            let observations: Vec<_> = if source["heard"] == FACT {
+                (0..80).map(|index| json!({
+                "text":if index == 0 { FACT.to_owned() } else { format!("Marker {index}.") },
+                "kind":"fact","source_ids":[source["id"]]
+            })).collect()
+            } else if source["heard"] == CORRECTION {
+                let old = envelope["observations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["text"].as_str().unwrap().contains("Miso"))
+                    .unwrap();
+                vec![
+                    json!({"text":"My cat is Nori.","kind":"correction","source_ids":[source["id"]],"supersedes":[old["id"]]}),
+                ]
+            } else {
+                vec![
+                    json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]}),
+                ]
+            };
+            Ok(json!({"observations":observations,"profile":null,"reflection":"Observer must not rewrite reflection."}).to_string())
+        },
+    );
+    let dir = memory_dir();
+    let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket).await;
+    let first = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    playback(&mut socket).await;
+    socket.send(Message::Ping(vec![1].into())).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+    })
+    .await
+    .unwrap();
+    let compacted = first
+        .memory()
+        .call(json!({"action":"compact","budget":0}))
+        .await
+        .unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_str(compacted["summary"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["observations"].as_array().unwrap().len(), 80);
+    assert_eq!(summary["reflection"], "");
+    assert_eq!(*phases.lock().unwrap(), ["observation"]);
+
+    say(&mut socket).await;
+    let second = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    playback(&mut socket).await;
+    socket.send(Message::Ping(vec![2].into())).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+    })
+    .await
+    .unwrap();
+    let compacted = second
+        .memory()
+        .call(json!({"action":"compact","budget":0}))
+        .await
+        .unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_str(compacted["summary"].as_str().unwrap()).unwrap();
+    let log = summary["observations"].as_array().unwrap();
+    assert_eq!(log.len(), 2);
+    assert!(log[0]["text"].as_str().unwrap().contains("Miso"));
+    assert!(log[0]["text"].as_str().unwrap().contains("Marker 79."));
+    assert_eq!(log[1]["text"], "I prefer tea.");
+    assert_eq!(log[1]["id"], "observation-83");
+    assert_eq!(summary["reflection"], "My cat is Miso. I prefer tea.");
+    assert_eq!(
+        *phases.lock().unwrap(),
+        ["observation", "observation", "reflection"]
+    );
+    let recalled = second
+        .memory()
+        .call(json!({"action":"recall","query":"Miso"}))
+        .await
+        .unwrap();
+    assert_eq!(recalled["sources"][0]["heard"], FACT);
+    assert!(
+        recalled["observations"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Marker 79.")
+    );
+
+    say(&mut socket).await;
+    let third = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    playback(&mut socket).await;
+    socket.send(Message::Ping(vec![3].into())).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+    })
+    .await
+    .unwrap();
+    let compacted = third
+        .memory()
+        .call(json!({"action":"compact","budget":0}))
+        .await
+        .unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_str(compacted["summary"].as_str().unwrap()).unwrap();
+    let log = summary["observations"].as_array().unwrap();
+    assert_eq!(
+        summary["reflection"], "",
+        "correction left the outdated Miso reflection visible"
+    );
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().any(|entry| entry["text"] == "I prefer tea."));
+    assert!(log.iter().any(|entry| entry["text"] == "My cat is Nori."));
+    assert!(!summary.to_string().contains("Miso"));
+    assert_eq!(
+        *phases.lock().unwrap(),
+        ["observation", "observation", "reflection", "observation"]
+    );
+    bound.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn reflection_failure_keeps_the_old_log_and_all_raw_sources() {
+    for failure in ["provider", "missing_source", "too_large"] {
+        let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
+        let mut adapter = doubles(vec![FACT.into(), "I prefer tea.".into(), ASK.into()], None);
+        adapter.complete = Arc::new(move |_, view| {
+            sent.send(view).unwrap();
+            Box::pin(futures::stream::iter([Ok("Understood.".into())]))
+        });
+        adapter.summarize = sync4(move |previous: Option<String>, _, _, _| {
+            let envelope: serde_json::Value =
+                serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+            if envelope["phase"] == "reflection" {
+                return match failure {
+                    "provider" => Err("reflection provider unavailable".to_owned()),
+                    "missing_source" => Ok(json!({"observations":[envelope["observations"][80]],"profile":null,"reflection":"Tea."}).to_string()),
+                    _ => Ok(json!({"observations":envelope["observations"],"profile":null,"reflection":"Unchanged log."}).to_string()),
+                };
+            }
+            let source = &envelope["sources"][0];
+            let observations: Vec<_> = if source["heard"] == FACT {
+                (0..80).map(|index| json!({
+                    "text":if index == 0 { FACT.to_owned() } else { format!("Marker {index}.") },
+                    "kind":"fact","source_ids":[source["id"]]
+                })).collect()
+            } else {
+                vec![
+                    json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]}),
+                ]
+            };
+            Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
+        });
+        let dir = memory_dir();
+        let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+        let mut socket = open(bound.local_addr).await;
+        say(&mut socket).await;
+        let first = timeout(Duration::from_secs(3), views.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        playback(&mut socket).await;
+        socket.send(Message::Ping(vec![1].into())).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+        })
+        .await
+        .unwrap();
+        first
+            .memory()
+            .call(json!({"action":"compact","budget":0}))
+            .await
+            .unwrap();
+        say(&mut socket).await;
+        let second = timeout(Duration::from_secs(3), views.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        playback(&mut socket).await;
+        socket.send(Message::Ping(vec![2].into())).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+        })
+        .await
+        .unwrap();
+        assert!(
+            second
+                .memory()
+                .call(json!({"action":"compact","budget":0}))
+                .await
+                .is_err()
+        );
+        say(&mut socket).await;
+        let third = timeout(Duration::from_secs(3), views.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(third.summary.as_deref().unwrap()).unwrap();
+        let log = summary["observations"].as_array().unwrap();
+        assert_eq!(log.len(), 81, "{failure} discarded existing observations");
+        assert_eq!(log[0]["text"], FACT);
+        assert_eq!(log[79]["text"], "Marker 79.");
+        assert_eq!(log[80]["text"], "I prefer tea.");
+        let recalled = third
+            .memory()
+            .call(json!({"action":"recall","query":"Miso"}))
+            .await
+            .unwrap();
+        assert_eq!(recalled["sources"][0]["heard"], FACT);
+        assert_eq!(recalled["observations"][0]["text"], FACT);
+        assert_eq!(summary["reflection"], "");
+        bound.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn forgetting_during_forced_reflection_cannot_restore_deleted_facts() {
+    let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut adapter = doubles(vec![FACT.into(), "I prefer tea.".into()], None);
+    adapter.complete = Arc::new(move |_, view| {
+        sent.send(view).unwrap();
+        Box::pin(futures::stream::iter([Ok("Understood.".into())]))
+    });
+    adapter.summarize = {
+        let started = started.clone();
+        let release = release.clone();
+        Arc::new(move |previous: Option<String>, _, _, _| {
+            let started = started.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                let envelope: serde_json::Value =
+                    serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+                if envelope["phase"] == "reflection" {
+                    started.notify_one();
+                    release.notified().await;
+                    let old = envelope["observations"].as_array().unwrap();
+                    return Ok(json!({"observations":[
+                        {"text":FACT,"kind":"fact","source_ids":old[0]["source_ids"]},
+                        old[80]
+                    ],"profile":null,"reflection":"Miso likes tea."})
+                    .to_string());
+                }
+                let source = &envelope["sources"][0];
+                let observations: Vec<_> = if source["heard"] == FACT {
+                    (0..80).map(|index| json!({
+                        "text":if index == 0 { FACT.to_owned() } else { format!("Marker {index}.") },
+                        "kind":"fact","source_ids":[source["id"]]
+                    })).collect()
+                } else {
+                    vec![
+                        json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]}),
+                    ]
+                };
+                Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
+            })
+        })
+    };
+    let dir = memory_dir();
+    let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket).await;
+    let first = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    playback(&mut socket).await;
+    socket.send(Message::Ping(vec![1].into())).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+    })
+    .await
+    .unwrap();
+    first
+        .memory()
+        .call(json!({"action":"compact","budget":0}))
+        .await
+        .unwrap();
+    say(&mut socket).await;
+    let second = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let tools = second.memory().clone();
+    let compact =
+        tokio::spawn(async move { tools.call(json!({"action":"compact","budget":0})).await });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    let matched = second
+        .memory()
+        .call(json!({"action":"recall","query":"Miso","include_all_ids":true}))
+        .await
+        .unwrap();
+    second
+        .memory()
+        .call(json!({"action":"forget","source_ids":matched["matching_source_ids"]}))
+        .await
+        .unwrap();
+    release.notify_one();
+    let compacted = timeout(Duration::from_secs(3), compact)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_str(compacted["summary"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["reflection"], "");
+    let log = summary["observations"].as_array().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["text"], "I prefer tea.");
+    let recalled = second
+        .memory()
+        .call(json!({"action":"recall","query":"Miso"}))
+        .await
+        .unwrap();
+    assert_eq!(recalled["total_matches"], 0);
+    assert!(!compacted.to_string().contains("Miso"));
+    bound.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn forgetting_one_reflected_source_keeps_other_sources_available_for_observation() {
+    let dir = memory_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("memory.json"), json!({
+        "schema_version":3,"next_id":4,"generation":0,
+        "sources":[
+            {"id":"source-1","at_ms":1,"heard":FACT,"reply":"","revision":1,"state":"completed","segments":[]},
+            {"id":"source-2","at_ms":2,"heard":"I prefer tea.","reply":"","revision":1,"state":"completed","segments":[]}
+        ],
+        "observed":["source-1","source-2"],
+        "observations":[{"id":"observation-3","text":"My cat is Miso. I prefer tea.","kind":"fact","source_ids":["source-1","source-2"],"at_ms":2}],
+        "reflection":"My cat is Miso. I prefer tea.","profile_sources":[],"profile_commit":null
+    }).to_string()).unwrap();
+    let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
+    let mut adapter = doubles(vec![ASK.into()], None);
+    adapter.complete = Arc::new(move |_, view| {
+        sent.send(view).unwrap();
+        Box::pin(futures::stream::iter([Ok("Understood.".into())]))
+    });
+    adapter.summarize = sync4(|previous: Option<String>, _, _, _| {
+        let envelope: serde_json::Value =
+            serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+        let observations: Vec<_> = envelope["sources"].as_array().unwrap().iter()
+            .filter(|source| source["id"] == "source-2")
+            .map(|source| json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]})).collect();
+        Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
+    });
+    let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket).await;
+    let view = timeout(Duration::from_secs(3), views.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    view.memory()
+        .call(json!({"action":"forget","source_ids":["source-1"]}))
+        .await
+        .unwrap();
+    let compacted = view
+        .memory()
+        .call(json!({"action":"compact","budget":0}))
+        .await
+        .unwrap();
+    let summary: serde_json::Value =
+        serde_json::from_str(compacted["summary"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["observations"][0]["text"], "I prefer tea.");
+    assert_eq!(summary["reflection"], "");
+    assert!(!compacted.to_string().contains("Miso"));
+    let recalled = view
+        .memory()
+        .call(json!({"action":"recall","source_ids":["source-2"]}))
+        .await
+        .unwrap();
+    assert_eq!(recalled["sources"][0]["heard"], "I prefer tea.");
     bound.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
 }

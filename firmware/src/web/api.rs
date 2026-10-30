@@ -375,7 +375,11 @@ fn respond_error(
     status: u16,
     invalid: InvalidCredentials,
 ) -> Result<(), EspIOError> {
-    respond_json(request, status, &format!(r#"{{"error":"{}"}}"#, invalid.as_str()))
+    respond_json(
+        request,
+        status,
+        &format!(r#"{{"error":"{}"}}"#, invalid.as_str()),
+    )
 }
 
 fn respond_json(
@@ -506,4 +510,3 @@ fn hex(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
-

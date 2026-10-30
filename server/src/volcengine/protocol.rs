@@ -66,17 +66,66 @@ pub enum VolcInboundFrame {
         payload: Vec<u8>,
     },
     /// Audio-only chunk returned from TTS
-    Audio {
-        seq: i32,
-        pcm: Vec<u8>,
-    },
+    Audio { seq: i32, pcm: Vec<u8> },
     /// Server error message
-    Error {
-        code: Option<i32>,
-        message: String,
-    },
+    Error { code: Option<i32>, message: String },
     /// Other / Ignored
     Other,
+}
+
+/// ASR responses have an optional sequence followed by the declared payload length.
+pub fn parse_asr_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> {
+    if data.len() < 4 || data[0] >> 4 != PROTOCOL_VERSION_1 {
+        return Err("火山 ASR 协议头无效".into());
+    }
+    let header_size = usize::from(data[0] & 0x0f) * 4;
+    if header_size < 4 || header_size > data.len() {
+        return Err("火山 ASR 协议头长度无效".into());
+    }
+    let msg_type = data[1] >> 4;
+    let flags = data[1] & 0x0f;
+    let mut body = &data[header_size..];
+    let mut take_i32 = || {
+        let bytes: [u8; 4] = body
+            .get(..4)
+            .ok_or("火山 ASR 协议字段截断")?
+            .try_into()
+            .unwrap();
+        body = &body[4..];
+        Ok::<_, String>(i32::from_be_bytes(bytes))
+    };
+    let (seq, code) = match msg_type {
+        MSG_TYPE_FULL_SERVER_RESPONSE => {
+            if data[2] >> 4 != SERIALIZATION_JSON {
+                return Err("火山 ASR 响应序列化方式不是 JSON".into());
+            }
+            (if flags & 1 != 0 { take_i32()? } else { 0 }, None)
+        }
+        MSG_TYPE_SERVER_ERROR => (0, Some(take_i32()?)),
+        _ => return Ok(VolcInboundFrame::Other),
+    };
+    let payload_len = take_i32()? as u32 as usize;
+    if body.len() != payload_len {
+        return Err(format!(
+            "火山 ASR 响应长度不符: declared={payload_len}, actual={}",
+            body.len()
+        ));
+    }
+    if data[2] & 0x0f != COMPRESSION_NONE {
+        return Err("火山 ASR 响应压缩方式与未压缩请求不一致".into());
+    }
+    Ok(if let Some(code) = code {
+        VolcInboundFrame::Error {
+            code: Some(code),
+            message: String::from_utf8_lossy(body).into_owned(),
+        }
+    } else {
+        VolcInboundFrame::Json {
+            seq,
+            flags,
+            payload: body.to_vec(),
+        }
+    })
 }
 
 /// Parse a server response binary packet according to Volcengine V3 protocol.
@@ -118,7 +167,8 @@ pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> 
             }
             // 2. TTS format with 4-byte session_id length prefix at byte 8
             if data.len() >= 12 {
-                let session_len = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+                let session_len =
+                    u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
                 let payload_start = 12 + session_len;
                 if data.len() > payload_start && data[payload_start] == b'{' {
                     return Ok(VolcInboundFrame::Json {
@@ -146,7 +196,8 @@ pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> 
             let seq = i32::from_be_bytes([data[4], data[5], data[6], data[7]]);
             // Structure: [4-byte header][4-byte seq][4-byte session_id_len][session_id][4-byte audio_len][audio_data]
             if data.len() >= 12 {
-                let session_id_len = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+                let session_id_len =
+                    u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
                 let audio_len_start = 12 + session_id_len;
                 if data.len() >= audio_len_start + 4 {
                     let audio_len = u32::from_be_bytes([

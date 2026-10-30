@@ -16,18 +16,17 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::wifi::{
-    config::ScanConfig, AccessPointConfiguration, AccessPointInfo, AuthMethod,
-    ClientConfiguration, Configuration, EspWifi, PmfConfiguration,
+    config::ScanConfig, AccessPointConfiguration, AccessPointInfo, AuthMethod, ClientConfiguration,
+    Configuration, EspWifi, PmfConfiguration,
 };
 use heapless::String as HeapString;
 use ursa_provision::{
     decode_saved, dns_reply, encode_saved, hotspot_state, link_phase,
     management_status_json as status_json, merge, name_line, networks_json as build_networks_json,
     portal_line, reads_signal, saved_network_json, saved_networks_json as build_saved_json,
-    signal_line,
-    usable_station_address, AccessPoint, Action, CredentialStore, Credentials, ForgetError,
-    ForgottenNetwork, Hotspot, InvalidCredentials, LinkPhase, NetworkId, Presence, Provision,
-    Recovery, RecoveryInput, RequestError, SaveServerError, SavedError, SavedNetwork,
+    signal_line, usable_station_address, AccessPoint, Action, CredentialStore, Credentials,
+    ForgetError, ForgottenNetwork, Hotspot, InvalidCredentials, LinkPhase, NetworkId, Presence,
+    Provision, Recovery, RecoveryInput, RequestError, SaveServerError, SavedError, SavedNetwork,
     SavedNetworkInfo, ScanSchedule, Security, ServerSettings, ServerStore, StoredCredentials,
     VisibleNetwork, MAX_SAVED_BYTES, MAX_SERVER_BYTES,
 };
@@ -49,9 +48,8 @@ impl CredentialStore for NvsStore {
         let mut buf = [0u8; MAX_SAVED_BYTES];
         let networks = match self.0.get_blob(SAVED_KEY, &mut buf) {
             Ok(None) => Vec::new(),
-            Ok(Some(bytes)) => {
-                decode_saved(bytes).ok_or_else(|| format!("已保存网络损坏 ({} 字节)", bytes.len()))?
-            }
+            Ok(Some(bytes)) => decode_saved(bytes)
+                .ok_or_else(|| format!("已保存网络损坏 ({} 字节)", bytes.len()))?,
             Err(err) => return Err(err.to_string()),
         };
         // 旧版只有名称和密码；`sec` / `hid` 是 01 之后才有的。按密码推断类型，
@@ -188,7 +186,6 @@ pub struct Refresh {
     pub signal: Option<String>,
     pub portal: Option<String>,
 }
-
 
 /// 站点网卡拿到地址的事件序号。重配 Wi-Fi 会异步清掉旧地址，`sta_address`
 /// 读到的值可能在事件处理之前仍是上一个网络的。每次新连接都记下当时的序号，
@@ -682,7 +679,12 @@ pub fn request_password(id: NetworkId, password: String) -> Result<(), SavedRequ
 
 /// 修改自动加入。关闭当前网络的自动加入不会立即断开；写不进 NVS 就报错。
 pub fn request_autojoin(id: NetworkId, autojoin: bool) -> Result<(), SavedRequestError> {
-    with_state(|state| state.provision.set_autojoin(&id, autojoin).map_err(Into::into))
+    with_state(|state| {
+        state
+            .provision
+            .set_autojoin(&id, autojoin)
+            .map_err(Into::into)
+    })
 }
 
 /// 忘记一条已保存网络。当前网络也可以忘记：记录先可靠删除，接口返回真实的
@@ -781,7 +783,6 @@ fn note_snapshot(provision: &mut Provision<NvsStore>, wifi: &EspWifi<'static>) {
     provision.note_signal(signal);
     *SNAPSHOT.lock().unwrap() = Some(status_json(provision.status(), hotspot));
 }
-
 
 fn note_qr(ssid: &str) {
     *PENDING_QR.lock().unwrap() = Some(format!("WIFI:T:nopass;S:{ssid};;"));
@@ -896,7 +897,10 @@ fn client_config(credentials: &Credentials) -> ClientConfiguration {
             PmfConfiguration::Capable { required: false },
         ),
         // 其余类型在 `Credentials::validate` 就拒了，这里不给驱动。
-        Security::Wpa2Personal | Security::Wep | Security::Wpa2Enterprise | Security::WapiPersonal
+        Security::Wpa2Personal
+        | Security::Wep
+        | Security::Wpa2Enterprise
+        | Security::WapiPersonal
         | Security::Unknown => (AuthMethod::WPA2Personal, PmfConfiguration::NotCapable),
     };
     ClientConfiguration {
@@ -1095,8 +1099,8 @@ fn apply_wifi(
 /// 板上实测之前，WPA2/WPA3 的具体模式仍按扫描结果如实展示，不声称已经验证。
 fn apply_pmf(conf: &Configuration) {
     use esp_idf_svc::sys::{
-        esp_wifi_get_config, esp_wifi_set_config, wifi_config_t,
-        wifi_interface_t_WIFI_IF_STA, ESP_OK,
+        esp_wifi_get_config, esp_wifi_set_config, wifi_config_t, wifi_interface_t_WIFI_IF_STA,
+        ESP_OK,
     };
     let desired = match conf {
         Configuration::Client(client) | Configuration::Mixed(client, _) => client.pmf_cfg,
@@ -1145,9 +1149,7 @@ fn start_ap(state: &mut WifiState) -> Result<(), esp_idf_svc::sys::EspError> {
         &Configuration::Mixed(client, ap_config(&state.ap_ssid)),
         connect,
     )?;
-    state
-        .recovery
-        .note_hotspot(ap_enabled(&state.wifi));
+    state.recovery.note_hotspot(ap_enabled(&state.wifi));
     publish_portal(&state.wifi);
     Ok(())
 }
@@ -1213,9 +1215,7 @@ fn retry_pending_forget(state: &mut WifiState, elapsed: Duration) {
     state.pending_forget = None;
     state.forget_retry = Duration::ZERO;
     state.forget_retry_delay = FORGET_RETRY_MIN;
-    state
-        .recovery
-        .note_hotspot(ap_enabled(&state.wifi));
+    state.recovery.note_hotspot(ap_enabled(&state.wifi));
     note_link(LinkPhase::Failed, &id.ssid, None);
 }
 
@@ -1324,7 +1324,6 @@ fn qr_image(payload: &str) -> Option<slint::Image> {
     }
     Some(slint::Image::from_rgb8(buffer))
 }
-
 
 fn dns() {
     // 热点地址不是常量：重配 Wi-Fi 之后 AP 网卡可能拿到另一个地址，热点也会
