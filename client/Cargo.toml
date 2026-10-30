@@ -6,6 +6,8 @@ publish = false
 
 [features]
 ui = ["dep:slint", "dep:image"]
+face-debug = []
+face-30fps = []
 
 [[bin]]
 name = "ui"

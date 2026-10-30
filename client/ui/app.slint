@@ -10,7 +10,7 @@ export struct SettingItem {
 export enum UiBusinessState { offline, connecting, listening, thinking, working, speaking, error }
 
 export struct FaceBody { x: float, y: float, scale-x: float, scale-y: float, morph: float }
-export struct FaceEye { x: float, y: float, width: float, height: float, rotation: float }
+export struct FaceEye { x: float, y: float, width: float, height: float, rotation: float, opacity: float }
 export struct FaceFrame { left-eye: FaceEye, right-eye: FaceEye }
 
 component WhiteEye inherits Path {
@@ -33,7 +33,7 @@ component WhiteEye inherits Path {
     viewbox-width: 2 * root.half-width;
     viewbox-height: 2 * root.half-height;
     fit: fill;
-    fill: #ffffff;
+    fill: #ffffff.transparentize(1 - root.pose.opacity);
     // Bake rotation into the vector contour: the software renderer ignores transforms.
     MoveTo {
         x: 40 - root.run * root.dx - root.radius * root.dy;
@@ -399,8 +399,8 @@ export component AppWindow inherits Window {
     in-out property <UiBusinessState> talk-state: UiBusinessState.offline;
     in-out property <FaceBody> face-body: { x: 0, y: 0, scale-x: 1, scale-y: 1, morph: 0 };
     in-out property <FaceFrame> face-frame: {
-        left-eye: { x: -40, y: 0, width: 28, height: 5, rotation: 0 },
-        right-eye: { x: 40, y: 0, width: 28, height: 5, rotation: 0 },
+        left-eye: { x: -40, y: 0, width: 28, height: 5, rotation: 0, opacity: 1 },
+        right-eye: { x: 40, y: 0, width: 28, height: 5, rotation: 0, opacity: 1 },
     };
     in-out property <string> wifi-portal: "打开";
     in-out property <image> wifi-qr;

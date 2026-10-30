@@ -131,10 +131,8 @@ impl slint::platform::Platform for Panel {
             let mut draw_error = ESP_OK;
             let mut drain_error = ESP_OK;
             self.window.draw_if_needed(|renderer| {
-                #[cfg(feature = "face-debug")]
                 let debug_started = std::time::Instant::now();
                 let damage = renderer.render(&mut buffer, WIDTH);
-                #[cfg(feature = "face-debug")]
                 let debug_rendered = std::time::Instant::now();
                 // iter() 在 Slint 1.18 会分配 Vec；包围框覆盖全部 damage 且无需分配。
                 let origin = damage.bounding_box_origin();
@@ -194,11 +192,11 @@ impl slint::platform::Platform for Panel {
                 if pending {
                     drain_error = unsafe { ursa_display_wait_idle() };
                 }
-                #[cfg(feature = "face-debug")]
                 if draw_error == ESP_OK && drain_error == ESP_OK {
                     crate::face_debug::drawn(debug_started, debug_rendered);
                 }
             });
+            crate::face_ui::report_performance();
             if drain_error != ESP_OK {
                 return Err(slint::PlatformError::Other(
                     format!("等待刷屏完成失败 {drain_error}").into(),

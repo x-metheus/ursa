@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 face-debug = []
+face-30fps = []
 
 [[bin]]
 name = "ursa-firmware"

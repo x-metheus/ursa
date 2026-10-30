@@ -1,5 +1,4 @@
 mod battery;
-#[cfg(feature = "face-debug")]
 mod face_debug;
 mod loopback;
 mod platform;
@@ -77,6 +76,8 @@ fn main() {
 
     let presentation_timer = slint::Timer::default();
     let presentation_ui = weak.clone();
+    let presentation_started = std::time::Instant::now();
+    let mut state_debouncer = protocol::debounce::StateDebouncer::new();
     presentation_timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(33),
@@ -88,12 +89,17 @@ fn main() {
                 screen::note_activity();
             }
             ui.set_screen_asleep(screen::is_asleep());
-            let state = talk::status();
-            ui.set_talk_state(state.into());
-            #[cfg(feature = "face-debug")]
+            let raw = talk::status();
+            let now_ms = presentation_started.elapsed().as_millis() as u64;
+            let output = state_debouncer.update(raw, now_ms);
+            ui.set_talk_state(output.into());
             face_debug::observe(
-                state,
-                ui.get_page() == 0 && !ui.get_wifi_open() && !ui.get_screen_asleep(),
+                raw,
+                output,
+                ui.window().is_visible()
+                    && ui.get_page() == 0
+                    && !ui.get_wifi_open()
+                    && !ui.get_screen_asleep(),
             );
         },
     );

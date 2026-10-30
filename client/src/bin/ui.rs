@@ -1,7 +1,7 @@
 //! 客户端界面测试快照与交互测试夹具。
 //!
-//! 没有板子也能跑：`URSA_UI_SCREENSHOT` 指定路径时只渲染一张 360×360 快照；
-//! 其余 `URSA_UI_*` 环境变量把界面推到某个状态，供快照与人工核对。
+//! `URSA_UI_SCREENSHOT` saves a software snapshot; `URSA_UI_CAPTURE_SECONDS`
+//! saves a numbered 60fps sequence in that directory, replaying fixed 1/60s steps.
 //! 背光由 `screen-brightness` / `screen-asleep` 两个属性表示，宿主没有真背光，
 //! 这里只做与固件同一套的闲置熄屏状态机。
 
@@ -114,14 +114,16 @@ fn main() {
         .unwrap_or(Ok(Vec::new()))
         .unwrap_or_else(preview_error);
     let mut driver = face_ui::FaceDriver::new(initial);
-    let mut transition_index = 0;
-    render_scene(
-        &ui,
-        &mut driver,
-        &transitions,
-        &mut transition_index,
-        frozen.unwrap_or(0.0),
-    );
+    let mut scene = Scene {
+        transitions,
+        index: 0,
+        raw: initial,
+        debounce: (std::env::var("URSA_UI_DEBOUNCE").ok().as_deref() == Some("1"))
+            .then(protocol::debounce::StateDebouncer::default),
+        next_presentation_ms: 0,
+        output: initial,
+    };
+    render_scene(&ui, &mut driver, &mut scene, 0.0);
     if let Ok(page) = std::env::var("URSA_UI_PAGE")
         && let Ok(page) = page.parse()
     {
@@ -141,46 +143,64 @@ fn main() {
 
     if let Some(path) = screenshot {
         ui.window().set_size(slint::LogicalSize::new(360.0, 360.0));
-        let image = ui.window().take_snapshot().unwrap_or_else(|err| {
-            eprintln!("{err}");
-            std::process::exit(1);
-        });
-        if let Err(err) = image::save_buffer(
-            &path,
-            image.as_bytes(),
-            image.width(),
-            image.height(),
-            image::ExtendedColorType::Rgba8,
-        ) {
-            eprintln!("{err}");
-            std::process::exit(1);
+        if let Ok(duration) = std::env::var("URSA_UI_CAPTURE_SECONDS") {
+            let duration = parse_time(&duration).unwrap_or_else(preview_error);
+            if duration == 0.0 {
+                preview_error::<()>("Capture duration must be positive".into());
+            }
+            std::fs::create_dir_all(&path).unwrap_or_else(|err| preview_error(err.to_string()));
+            for frame in 0..(duration * 60.0).ceil() as u64 {
+                let time = frame as f64 / 60.0;
+                render_scene(&ui, &mut driver, &mut scene, time);
+                save_snapshot(
+                    &ui,
+                    &std::path::Path::new(&path).join(format!("{frame:05}.png")),
+                );
+            }
+        } else {
+            let time = frozen.unwrap_or(0.0);
+            for frame in 1..=(time * 60.0).floor() as u64 {
+                render_scene(&ui, &mut driver, &mut scene, frame as f64 / 60.0);
+            }
+            if time * 60.0 != (time * 60.0).floor() {
+                render_scene(&ui, &mut driver, &mut scene, time);
+            }
+            save_snapshot(&ui, std::path::Path::new(&path));
         }
         return;
     }
+    if let Some(time) = frozen {
+        for frame in 1..=(time * 60.0).floor() as u64 {
+            render_scene(&ui, &mut driver, &mut scene, frame as f64 / 60.0);
+        }
+        render_scene(&ui, &mut driver, &mut scene, time);
+    }
 
-    let animation = slint::Timer::default();
+    let animation = std::rc::Rc::new(slint::Timer::default());
     if frozen.is_none() {
         let weak = ui.as_weak();
         let epoch = Instant::now();
+        let animation_weak = std::rc::Rc::downgrade(&animation);
         animation.start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(33),
+            face_ui::timer_interval(),
             move || {
                 let Some(ui) = weak.upgrade() else {
                     return;
                 };
-                if ui.window().is_visible()
+                if let Some(timer) = animation_weak.upgrade() {
+                    let interval = face_ui::timer_interval();
+                    if timer.interval() != interval {
+                        timer.set_interval(interval);
+                    }
+                }
+                let visible = ui.window().is_visible()
                     && ui.get_page() == 0
                     && !ui.get_wifi_open()
-                    && !ui.get_screen_asleep()
-                {
-                    render_scene(
-                        &ui,
-                        &mut driver,
-                        &transitions,
-                        &mut transition_index,
-                        epoch.elapsed().as_secs_f64(),
-                    );
+                    && !ui.get_screen_asleep();
+                face_ui::set_visible(visible);
+                if visible {
+                    render_scene(&ui, &mut driver, &mut scene, epoch.elapsed().as_secs_f64());
                 }
             },
         );
@@ -251,20 +271,56 @@ fn parse_transitions(value: &str) -> Result<Vec<(f64, BusinessState)>, String> {
     Ok(transitions)
 }
 
-fn render_scene(
-    ui: &AppWindow,
-    driver: &mut face_ui::FaceDriver,
-    transitions: &[(f64, BusinessState)],
-    index: &mut usize,
-    time: f64,
-) {
-    while let Some(&(at, state)) = transitions.get(*index).filter(|(at, _)| *at <= time) {
-        driver.render(ui, at);
-        ui.set_talk_state(state.into());
-        driver.render(ui, at);
-        *index += 1;
+struct Scene {
+    transitions: Vec<(f64, BusinessState)>,
+    index: usize,
+    raw: BusinessState,
+    debounce: Option<protocol::debounce::StateDebouncer>,
+    next_presentation_ms: u64,
+    output: BusinessState,
+}
+
+fn render_scene(ui: &AppWindow, driver: &mut face_ui::FaceDriver, scene: &mut Scene, time: f64) {
+    let now_ms = (time * 1000.0).round() as u64;
+    if let Some(debounce) = scene.debounce.as_mut() {
+        while scene.next_presentation_ms <= now_ms {
+            while let Some(&(at, state)) = scene.transitions.get(scene.index) {
+                if at * 1000.0 > scene.next_presentation_ms as f64 {
+                    break;
+                }
+                scene.raw = state;
+                scene.index += 1;
+            }
+            scene.output = debounce.update(scene.raw, scene.next_presentation_ms);
+            scene.next_presentation_ms += 33;
+        }
+    } else {
+        while let Some(&(at, state)) = scene.transitions.get(scene.index) {
+            if at > time {
+                break;
+            }
+            scene.raw = state;
+            scene.index += 1;
+        }
+        scene.output = scene.raw;
     }
+    ui.set_talk_state(scene.output.into());
     driver.render(ui, time);
+}
+
+fn save_snapshot(ui: &AppWindow, path: &std::path::Path) {
+    let image = ui
+        .window()
+        .take_snapshot()
+        .unwrap_or_else(|err| preview_error(err.to_string()));
+    image::save_buffer(
+        path,
+        image.as_bytes(),
+        image.width(),
+        image.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .unwrap_or_else(|err| preview_error(err.to_string()));
 }
 
 /// 一档一档地走；未接上的值落到第一档。

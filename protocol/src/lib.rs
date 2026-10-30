@@ -575,6 +575,7 @@ impl Default for JitterBuffer {
     }
 }
 
+pub mod debounce;
 pub mod face;
 
 /// The seven connection and dialogue facts presented by the face.
