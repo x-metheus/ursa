@@ -660,6 +660,183 @@ fn authored_clip_tables_have_strict_keys_holds_and_working_scan_range() {
 }
 
 #[test]
+fn authored_bag_clips_close_at_a_shared_state_baseline_with_visible_amplitude() {
+    for state in STATES {
+        let bag = clips::clips(state);
+        assert_eq!(bag.len(), 3, "{state:?}: E_0 is separate from the bag");
+        let baseline = bag[0].sample(0.);
+        let mut upper_displacement = false;
+        let mut upper_scale = false;
+        let mut positive_morph = false;
+        let mut negative_morph = false;
+        for clip in bag {
+            assert!((2.0..=7.0).contains(&clip.duration), "{}", clip.name);
+            let start = clip.sample(0.);
+            let end = clip.sample(clip.duration);
+            assert_eq!(start.head, baseline.head, "{}", clip.name);
+            assert_eq!(start.body, baseline.body, "{}", clip.name);
+            assert_eq!(start.lids, baseline.lids, "{}", clip.name);
+            assert_eq!(end.head, start.head, "{}", clip.name);
+            assert_eq!(end.body, start.body, "{}", clip.name);
+            assert_eq!(end.lids, start.lids, "{}", clip.name);
+            for key in clip.body {
+                let [x, y, sx, sy, morph] = key.value;
+                assert!(x.abs() <= 12. && y.abs() <= 12., "{}", clip.name);
+                assert!((0.92..=1.08).contains(&sx), "{}", clip.name);
+                assert!((0.92..=1.08).contains(&sy), "{}", clip.name);
+                assert!((-1.0..=1.0).contains(&morph), "{}", clip.name);
+                // E_C retreats uniformly; the other poses pair squash with stretch.
+                assert!(
+                    (sx - 1.) * (sy - 1.) <= 0. || (clip.name == "E_C" && sx == sy),
+                    "{}: {:?}",
+                    clip.name,
+                    key.value
+                );
+                upper_displacement |= x.abs().max(y.abs()) >= 8.;
+                upper_scale |= sx <= 0.92 || sx >= 1.08 || sy <= 0.92 || sy >= 1.08;
+                positive_morph |= morph > 0.6;
+                negative_morph |= morph < -0.6;
+            }
+        }
+        assert!(upper_displacement && upper_scale, "{state:?}: subdued bag");
+        assert!(positive_morph && negative_morph, "{state:?}: morph range");
+    }
+}
+
+#[test]
+fn authored_head_turns_retain_the_original_large_angles() {
+    for (state, index, minimum, maximum) in [
+        (BusinessState::Connecting, 0, -24., 22.),
+        (BusinessState::Thinking, 0, -16., 14.),
+        (BusinessState::Thinking, 2, -14., 18.),
+        (BusinessState::Working, 0, -32., 34.),
+        (BusinessState::Working, 1, 0., 62.),
+    ] {
+        let clip = &clips::clips(state)[index];
+        let yaw_min = clip
+            .head
+            .iter()
+            .map(|key| key.value[0])
+            .fold(f32::INFINITY, f32::min);
+        let yaw_max = clip
+            .head
+            .iter()
+            .map(|key| key.value[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            yaw_min <= minimum && yaw_max >= maximum,
+            "{}: {yaw_min}..{yaw_max}",
+            clip.name
+        );
+    }
+    assert_eq!(
+        clips::clips(BusinessState::Thinking)[1].sample(1.2).head[1],
+        16.
+    );
+    assert_eq!(
+        clips::clips(BusinessState::Working)[2].sample(0.5).head[1],
+        -16.
+    );
+}
+
+#[test]
+fn authored_motifs_retain_their_requested_peaks_and_rhythms() {
+    let offline = clips::clips(BusinessState::Offline);
+    assert!((-5.0..=-3.0).contains(&offline[0].sample(2.6).body.y));
+    assert_eq!(offline[1].sample(2.8).head[1], 10.);
+    assert_eq!(offline[1].sample(3.4).head[1], -8.);
+    assert_eq!(offline[2].sample(2.).head[2], 8.);
+    assert_eq!(offline[2].sample(4.6).head[2], -8.);
+    assert_eq!(offline[2].sample(2.).body.x, 8.);
+
+    let connecting = clips::clips(BusinessState::Connecting);
+    assert_eq!(connecting[0].sample(0.35).head[0], -24.);
+    assert_eq!(connecting[0].sample(1.45).head[0], 22.);
+    assert_eq!(connecting[1].sample(0.2).body.y, -10.);
+    let landing = connecting[1].sample(0.45).body;
+    assert_eq!((landing.scale_x, landing.scale_y), (1.07, 0.93));
+    assert_eq!(connecting[2].sample(0.4).head[1], -8.);
+    assert_eq!(connecting[2].sample(0.4).body.scale_y, 1.05);
+
+    let listening = clips::clips(BusinessState::Listening);
+    let lean = listening[0].sample(0.6);
+    assert_eq!((lean.body.y, lean.head[1]), (-6., -6.));
+    assert_eq!(listening[1].sample(0.4).head[2], 8.);
+    assert_eq!(listening[1].sample(2.).head[2], -8.);
+    for at in [0.25, 0.65] {
+        assert_eq!(listening[2].sample(at).head[1], -10.);
+    }
+    assert!(listening[2].sample(0.45).head[1] > 0.);
+
+    let thinking = clips::clips(BusinessState::Thinking);
+    assert_eq!(thinking[0].sample(1.9).head, [15., 13., 4.]);
+    assert_eq!(thinking[1].sample(0.4).head[2], -6.);
+    assert_eq!(thinking[1].sample(1.2).head[2], -8.);
+    assert_eq!(thinking[2].sample(0.4).body.x, -8.);
+    assert_eq!(thinking[2].sample(1.8).body.x, 8.);
+    assert!(thinking[2].sample(1.8).lids >= 0.5);
+
+    let working = clips::clips(BusinessState::Working);
+    for (at, x) in [(0.2, -10.), (0.6, 10.), (1., -10.), (1.4, 10.)] {
+        assert_eq!(working[0].sample(at).body.x, x);
+    }
+    for (at, yaw) in [(0.2, -32.), (0.6, 34.), (1., -32.), (1.4, 34.)] {
+        assert_eq!(working[0].sample(at).head[0], yaw);
+    }
+    for at in [0.4, 1.2, 2., 2.8] {
+        assert_eq!(working[1].sample(at).head[1], -10.);
+    }
+    for at in [0.8, 1.6, 2.4] {
+        assert_eq!(working[1].sample(at).head[1], -6.);
+    }
+    let turned = working[1].sample(1.2);
+    assert_eq!(turned.head[0], 62.);
+    let frame = project(
+        turned.body,
+        turned.head[0].to_radians(),
+        turned.head[1].to_radians(),
+        turned.head[2],
+        Expression::Busy.shape(),
+        1.,
+    );
+    assert!(frame.left_eye.opacity == 0. || frame.right_eye.opacity == 0.);
+    let squash = working[2].sample(0.5).body;
+    let stretch = working[2].sample(1.3).body;
+    assert_eq!((squash.scale_x, squash.scale_y), (1.08, 0.92));
+    assert_eq!((stretch.scale_x, stretch.scale_y), (0.92, 1.08));
+
+    let speaking = clips::clips(BusinessState::Speaking);
+    for at in [0.15, 0.45, 0.75, 1.05, 1.35, 1.65, 1.95, 2.25] {
+        let pulse = speaking[0].sample(at).body;
+        assert_eq!((pulse.y, pulse.scale_y), (-4., 1.04));
+    }
+    assert_eq!(speaking[0].sample(0.3).body.y, 4.);
+    assert_eq!(speaking[1].sample(0.45).body.x, 8.);
+    assert_eq!(speaking[1].sample(1.2).body.x, -8.);
+    assert_eq!(speaking[2].sample(0.45).head[1..], [10., -8.]);
+    assert_eq!(speaking[2].sample(1.2).head[1..], [-10., 8.]);
+
+    let error = clips::clips(BusinessState::Error);
+    for (at, yaw) in [
+        (0.13, -15.),
+        (0.26, 15.),
+        (0.39, -15.),
+        (0.52, 15.),
+        (0.65, -15.),
+        (0.78, 15.),
+        (0.91, -15.),
+        (1.04, 15.),
+    ] {
+        assert_eq!(error[0].sample(at).head[0], yaw);
+    }
+    let collapse = error[1].sample(0.7).body;
+    assert_eq!((collapse.y, collapse.scale_y), (10., 0.92));
+    let retreat = error[2].sample(1.);
+    assert_eq!(retreat.head[2], -8.);
+    assert_eq!((retreat.body.scale_x, retreat.body.scale_y), (0.93, 0.93));
+}
+
+#[test]
 fn shuffle_bags_survive_state_exits_and_do_not_repeat_across_refills() {
     for state in STATES {
         let mut animation = FaceAnimation::new(state, 1);
