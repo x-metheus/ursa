@@ -11,7 +11,7 @@
 | [Connecting](Connecting.mp4) | 24 s | 1440 | 左右张望、小跳落地、前倾等待 |
 | [Listening](Listening.mp4) | 24 s | 1440 | 前倾注视、歪头听、两次点头 |
 | [Thinking](Thinking.mp4) | 24 s | 1440 | 右上注视、歪头慢摇、微眯慢移 |
-| [Working](Working.mp4) | 24 s | 1440 | 快速扫描、62° 转头加低头点头、蓄力压扁拉伸 |
+| [Working](Working.mp4) | 24 s | 1440 | 快速扫描、随机左右 65°–68° 转头加低头点头、蓄力压扁拉伸 |
 | [Speaking](Speaking.mp4) | 24 s | 1440 | 0.3 s 说话律动、左右摆身、强调点头歪头 |
 | [Error](Error.mp4) | 24 s | 1440 | E_0 入态、甩头、下沉塌缩、困惑后退 |
 | [短 Thinking](Thinking-short.mp4) | 4 s | 240 | 上一版参考：Listening 起始，1.0 s 切 Thinking，2.2 s 切 Working |
@@ -28,4 +28,4 @@ ffmpeg -framerate 60 -i /tmp/ursa-frames/Working/%05d.png -c:v libx264 -crf 18 -
 
 短停留使用 `URSA_UI_STATE=Listening URSA_UI_TRANSITIONS=1.0:Thinking,2.2:Working URSA_UI_CAPTURE_SECONDS=4`。抖动使用 `URSA_UI_STATE=Listening URSA_UI_TRANSITIONS=1.0:Speaking,1.2:Listening URSA_UI_DEBOUNCE=1 URSA_UI_CAPTURE_SECONDS=4`。特写在编码时加 `-vf crop=240:184:60:80,scale=720:552:flags=neighbor`。`URSA_UI_SCREENSHOT` 为目录，保留每张原始 PNG；仅单张快照时使用文件名并可设置 `URSA_UI_TIME`。
 
-本轮只更新片段数据及对应测试，没有烧录。W_A 保留 −32°/+34°（66° 跨度），W_B 保留 62° 转头和远侧眼隐藏，其他原有大转头也保留。眼睛边界回放及 workspace 测试用于验证数据约束；影片只用于动作幅度与多样性审阅，等认可后再讨论板上验证。
+W_A 保留 −32°/+34°（66° 跨度），W_B 每次入段随机选择左或右及 65°–68° 的幅度，整段保持方向和幅度；低头点头节奏不变。独立的 seeded 随机序列不影响洗牌袋和眨眼时钟，同 seed 可复现。65° 下限包含微视线偏移的余量，仍保留远侧眼隐藏。其他原有大转头也保留。眼睛边界回放及 workspace 测试用于验证数据约束；影片只用于动作幅度与多样性审阅，等认可后再讨论板上验证。本轮没有烧录。

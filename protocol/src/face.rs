@@ -138,6 +138,12 @@ impl Clip {
             lids: sample_track(self.lids, time, [0.])[0],
         }
     }
+    fn sample_with_turn(&self, time: f64, turn: f32) -> TrackPose {
+        let mut pose = self.sample(time);
+        pose.head[0] *= turn;
+        pose.head[2] *= turn.signum();
+        pose
+    }
 }
 fn sample_track<const N: usize>(keys: &[Key<N>], time: f64, default: [f32; N]) -> [f32; N] {
     let mut previous = Key {
@@ -305,6 +311,14 @@ fn splitmix32(state: &mut u32) -> f32 {
     // Rounding the largest u32 values to f32 can otherwise produce 1.0.
     ((z ^ (z >> 16)) as f32 / 4_294_967_296.).min(f32::from_bits(0x3f7f_ffff))
 }
+fn working_turn(clip: &Clip, rng: &mut u32) -> f32 {
+    if clip.name != "W_B" {
+        return 1.;
+    }
+    let direction = if splitmix32(rng) < 0.5 { -1. } else { 1. };
+    // 65° leaves the far eye hidden even against the ±0.06 rad gaze drift.
+    direction * (65. + 3. * splitmix32(rng)) / 62.
+}
 #[derive(Clone, Copy)]
 struct Bag {
     order: [usize; 3],
@@ -378,6 +392,8 @@ pub struct FaceAnimation {
     pending_state: Option<BusinessState>,
     seed: u32,
     rng: u32,
+    working_rng: u32,
+    working_turn: f32,
     bag: [Bag; 7],
     clock: f64,
     schedule_clock: f64,
@@ -414,18 +430,22 @@ impl FaceAnimation {
             &clips::clips(state)[bag[state_index(state)].next(&mut rng)]
         };
         let clip_time = f64::from(splitmix32(&mut rng)) * clip.duration;
+        let mut working_rng = seed ^ 0xA511_E9B3;
+        let working_turn = working_turn(clip, &mut working_rng);
         let mut animation = Self {
             state,
             pending_state: None,
             seed,
             rng,
+            working_rng,
+            working_turn,
             bag,
             clock,
             schedule_clock: clock,
             clip,
             clip_time,
             event_index: 0,
-            displayed: clip.sample(clip_time),
+            displayed: clip.sample_with_turn(clip_time, working_turn),
             bridge: None,
             shape: expression.shape().map(Spring::new),
             expression,
@@ -556,6 +576,7 @@ impl FaceAnimation {
         } else {
             &clips::clips(self.state)[self.bag[state_index(self.state)].next(&mut self.rng)]
         };
+        self.working_turn = working_turn(self.clip, &mut self.working_rng);
         self.clip_time = 0.;
         self.event_index = 0;
         let target = self.sample_clip(0.);
@@ -606,7 +627,7 @@ impl FaceAnimation {
         {
             self.iterations += self.clip.head.len() + self.clip.body.len() + self.clip.lids.len();
         }
-        self.clip.sample(time)
+        self.clip.sample_with_turn(time, self.working_turn)
     }
     fn dispatch_events(&mut self, through: f64, origin: f64) {
         while self.event_index < self.clip.events.len() {

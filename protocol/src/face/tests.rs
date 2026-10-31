@@ -284,6 +284,120 @@ fn seed_and_operation_sequence_determine_every_frame() {
 }
 
 #[test]
+fn working_side_turns_vary_per_entry_and_hold_their_seeded_direction_and_angle() {
+    let mut angles = std::collections::BTreeSet::new();
+    let mut directions = [false; 2];
+    let mut initial_turns = 0;
+    let mut seeds_with_both_directions = 0;
+    for seed in 0..16 {
+        let mut animation = FaceAnimation::new(BusinessState::Working, seed);
+        let mut twin = FaceAnimation::new(BusinessState::Working, seed);
+        let mut held_angle = None;
+        let mut entry_angles = std::collections::BTreeSet::new();
+        let mut entry_directions = [false; 2];
+        for tick in 0..4800 {
+            let frame = animation.frame();
+            assert_eq!(frame, twin.frame(), "seed {seed}, tick {tick}");
+            assert_eq!(frame, animation.frame(), "sampling must not reroll a turn");
+            assert_bounds(frame, BusinessState::Working, f64::from(tick) / 120.);
+            if animation.clip.name == "W_B"
+                && animation.bridge.is_none()
+                && (0.4..=2.4).contains(&animation.clip_time)
+            {
+                let angle = animation.displayed.head[0];
+                assert!((65.0..=68.0).contains(&angle.abs()), "{angle}");
+                if let Some(previous) = held_angle {
+                    assert_eq!(angle, previous, "the held turn must not reroll");
+                } else {
+                    angles.insert(angle.abs().to_bits());
+                    entry_angles.insert(angle.abs().to_bits());
+                    entry_directions[usize::from(angle > 0.)] = true;
+                    directions[usize::from(angle > 0.)] = true;
+                    initial_turns += usize::from(tick == 0);
+                }
+                held_angle = Some(angle);
+                assert_eq!(animation.displayed.head[2], angle.signum() * 5.);
+                assert!(mean_x(frame) * angle > 0., "{angle}: {frame:?}");
+                let (hidden, visible) = if angle > 0. {
+                    (frame.right_eye, frame.left_eye)
+                } else {
+                    (frame.left_eye, frame.right_eye)
+                };
+                assert_eq!(hidden.opacity, 0., "{angle}: {frame:?}");
+                assert_eq!(visible.opacity, 1., "{angle}: {frame:?}");
+            } else {
+                held_angle = None;
+            }
+            animation.advance(1. / 120.);
+            twin.advance(1. / 120.);
+        }
+        assert!(
+            entry_angles.len() > 1,
+            "seed {seed}: vary successive entries"
+        );
+        seeds_with_both_directions += usize::from(entry_directions.into_iter().all(|seen| seen));
+    }
+    assert!(initial_turns > 0, "exercise a random starting phase in W_B");
+    assert!(
+        directions.into_iter().all(|seen| seen) && seeds_with_both_directions > 0,
+        "show both directions across successive entries"
+    );
+    assert!(
+        angles.len() > 8,
+        "entries must vary the angle, not only its sign"
+    );
+}
+
+#[test]
+fn working_turn_range_hides_the_far_eye_even_against_maximum_gaze_drift() {
+    let body = clips::clips(BusinessState::Working)[1].sample(1.2).body;
+    for angle in [-68.0_f32, -65., 65., 68.] {
+        for drift in [-0.06, 0.06] {
+            let frame = project(
+                body,
+                angle.to_radians() + drift,
+                -10.0_f32.to_radians(),
+                angle.signum() * 5.,
+                Expression::Busy.shape(),
+                1.,
+            );
+            let (hidden, visible) = if angle > 0. {
+                (frame.right_eye, frame.left_eye)
+            } else {
+                (frame.left_eye, frame.right_eye)
+            };
+            assert_eq!(hidden.opacity, 0., "angle={angle}, drift={drift}");
+            assert_eq!(visible.opacity, 1., "angle={angle}, drift={drift}");
+            assert_bounds(frame, BusinessState::Working, 1.2);
+        }
+    }
+}
+
+#[test]
+fn working_turn_randomness_preserves_clip_selection_and_scheduled_blinks() {
+    for seed in [0, 1, SEED] {
+        let mut working = FaceAnimation::new(BusinessState::Working, seed);
+        let mut thinking = FaceAnimation::new(BusinessState::Thinking, seed);
+        for _ in 0..24 {
+            working.set_state(BusinessState::Working);
+            thinking.set_state(BusinessState::Thinking);
+            working.advance(0.);
+            thinking.advance(0.);
+            for animation in [&mut working, &mut thinking] {
+                animation.set_state(BusinessState::Connecting);
+                animation.advance(0.);
+            }
+            assert_eq!(working.clip.name, thinking.clip.name);
+        }
+        replay(&mut working, 12.);
+        replay(&mut thinking, 12.);
+        assert_eq!(working.frame(), thinking.frame());
+        assert_eq!(working.blink_starts(), thinking.blink_starts());
+        assert!(working.blink_starts().len() >= 3);
+    }
+}
+
+#[test]
 fn state_jitter_does_not_reset_the_global_blink_schedule() {
     let mut a = FaceAnimation::new(BusinessState::Listening, SEED);
     let mut b = FaceAnimation::new(BusinessState::Listening, SEED);
