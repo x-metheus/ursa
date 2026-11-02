@@ -159,6 +159,13 @@ struct State {
     /// Jobs whose 应答 a 连接 is speaking right now. Not persisted: a stopped
     /// server leaves the answer owed, and a new delivery says it.
     speaking: HashSet<String>,
+    /// Facts a running job reported that nobody has started hearing yet. A newer
+    /// report for the same job replaces this one, so only the latest useful
+    /// progress is left to say. Not persisted: progress belongs to the execution,
+    /// which a server stop already ends as interrupted.
+    progress: HashMap<String, String>,
+    /// Progress a 连接 is speaking right now, with the text nobody confirmed yet.
+    speaking_progress: HashMap<String, String>,
     error: Option<String>,
 }
 
@@ -220,6 +227,8 @@ impl JobStore {
                 doc,
                 running: HashMap::new(),
                 speaking: HashSet::new(),
+                progress: HashMap::new(),
+                speaking_progress: HashMap::new(),
                 error: None,
             }),
             changed: Notify::new(),
@@ -338,6 +347,7 @@ impl JobStore {
             .expect("cancelled job")
             .clone();
         state.doc = doc;
+        state.progress.remove(id);
         let token = state.running.remove(id);
         drop(state);
         if let Some(token) = token {
@@ -418,6 +428,7 @@ impl JobStore {
             .expect("accepted job")
             .clone();
         state.doc = doc;
+        state.progress.remove(old);
         let token = state.running.remove(old);
         drop(state);
         if let Some(token) = token {
@@ -446,6 +457,7 @@ impl JobStore {
             "list" => &["action"],
             "cancel" => &["action", "id"],
             "replace" => &["action", "id", "goal"],
+            "progress" => &["action", "facts"],
             _ => return Err("unknown job action".into()),
         };
         if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -493,6 +505,10 @@ impl JobStore {
                 }
                 Ok(accepted)
             }
+            "progress" => Err(
+                "只有正在执行的独立任务可以用 progress 上报进展；这次对话没有上报，也没有派发新任务"
+                    .into(),
+            ),
             _ => Err("unknown job action".into()),
         }
     }
@@ -606,6 +622,10 @@ impl JobStore {
             Ok(output)
         });
         let finished_at = (self.clock)();
+        // Completion replaces anything the job found but nobody heard yet. The
+        // final result is owed on its own, and an in-flight progress finishes by
+        // the existing 打断 and played rules.
+        state.progress.remove(id);
         let mut doc = state.doc.clone();
         let answer = {
             let job = doc
@@ -650,27 +670,77 @@ impl JobStore {
         }
     }
 
-    /// Wakes an idle 连接 when a finished answer is waiting to be said.
+    /// Record one fact a running execution actually found. Only what the
+    /// execution reports is ever spoken; streamed preparation text and tool
+    /// events stay internal. A newer report for the same job replaces a fact
+    /// nobody started hearing, so the user later hears the latest useful news.
+    pub(crate) fn report_progress(&self, id: &str, facts: &str) -> Result<Value, String> {
+        let facts = facts.trim();
+        if facts.is_empty() {
+            return Err("progress must not be empty".into());
+        }
+        let mut state = self.state.lock().expect("jobs");
+        if let Some(error) = &state.error {
+            return Err(format!("job storage error: {error}"));
+        }
+        let running = state
+            .doc
+            .jobs
+            .iter()
+            .any(|job| job.id == id && job.status == Status::Running);
+        if !running {
+            return Err(format!(
+                "job {id} is not running; no progress was reported"
+            ));
+        }
+        state.progress.insert(id.to_string(), facts.to_string());
+        drop(state);
+        self.deliverable.send_modify(|version| *version += 1);
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Wakes an idle 连接 when a finished answer or a real progress fact is
+    /// waiting to be said.
     pub(crate) fn delivery_ready(&self) -> watch::Receiver<u64> {
         self.deliverable.subscribe()
     }
 
-    /// The finished answer one 连接 may speak now. Claiming is the single
-    /// delivery event: two 连接, or a repeated notification, cannot say the same
-    /// result twice.
+    /// The answer or progress one 连接 may speak now. A finished result comes
+    /// before a running job's progress. Claiming is the single delivery event:
+    /// two 连接, or a repeated notification, cannot say the same content twice.
     pub(crate) fn claim_delivery(&self) -> Option<Delivery> {
         let mut state = self.state.lock().expect("jobs");
         if state.error.is_some() {
             return None;
         }
-        let claim = state
+        if let Some(claim) = state
             .doc
             .deliveries
             .iter()
             .find(|delivery| !state.speaking.contains(&delivery.job))
+            .cloned()
+        {
+            state.speaking.insert(claim.job.clone());
+            return Some(claim);
+        }
+        let job = state
+            .progress
+            .keys()
+            .find(|job| {
+                !state.speaking.contains(*job)
+                    && state
+                        .doc
+                        .jobs
+                        .iter()
+                        .any(|record| &record.id == *job && record.status == Status::Running)
+            })
             .cloned()?;
-        state.speaking.insert(claim.job.clone());
-        Some(claim)
+        let remaining = state.progress.remove(&job).expect("reported progress");
+        state.speaking.insert(job.clone());
+        state
+            .speaking_progress
+            .insert(job.clone(), remaining.clone());
+        Some(Delivery { job, remaining })
     }
 
     /// A 连接 stopped before the whole answer was confirmed. Only the text nobody
@@ -700,32 +770,69 @@ impl JobStore {
         if release {
             state.speaking.remove(job);
         }
-        let Some(index) = state
-            .doc
-            .deliveries
-            .iter()
-            .position(|delivery| delivery.job == job)
-        else {
-            return;
-        };
-        let remaining = remaining.map(str::trim);
-        if remaining.is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining) {
+        // A claimed progress keeps its own in-flight text even when the job's
+        // final result is already waiting in `deliveries`.
+        if !state.speaking_progress.contains_key(job)
+            && let Some(index) = state
+                .doc
+                .deliveries
+                .iter()
+                .position(|delivery| delivery.job == job)
+        {
+            let remaining = remaining.map(str::trim);
+            if remaining
+                .is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining)
+            {
+                return;
+            }
+            let mut doc = state.doc.clone();
+            match remaining {
+                Some(remaining) if !remaining.is_empty() => {
+                    doc.deliveries[index].remaining = remaining.to_string();
+                }
+                _ => {
+                    doc.deliveries.remove(index);
+                }
+            }
+            match self.save(&doc) {
+                Ok(()) => state.doc = doc,
+                Err(error) => {
+                    tracing::error!(%error, job, "job answer progress persistence failed");
+                    state.error = Some(error.to_string());
+                }
+            }
             return;
         }
-        let mut doc = state.doc.clone();
+        // Progress was never written into `deliveries`: while it is in flight the
+        // claim sits in `speaking_progress`, and a newer report waits in
+        // `progress` instead of disturbing what is already being said.
+        if !state.speaking_progress.contains_key(job) {
+            return;
+        }
+        let remaining = remaining.map(str::trim);
         match remaining {
+            Some(remaining) if !remaining.is_empty() && release => {
+                state.speaking_progress.remove(job);
+                let still_running = state
+                    .doc
+                    .jobs
+                    .iter()
+                    .any(|record| record.id == job && record.status == Status::Running);
+                // A newer fact already waiting replaces this unheard tail, and a
+                // finished job's old progress is never resumed after the result.
+                if still_running && !state.progress.contains_key(job) {
+                    state
+                        .progress
+                        .insert(job.to_string(), remaining.to_string());
+                }
+            }
             Some(remaining) if !remaining.is_empty() => {
-                doc.deliveries[index].remaining = remaining.to_string();
+                state
+                    .speaking_progress
+                    .insert(job.to_string(), remaining.to_string());
             }
             _ => {
-                doc.deliveries.remove(index);
-            }
-        }
-        match self.save(&doc) {
-            Ok(()) => state.doc = doc,
-            Err(error) => {
-                tracing::error!(%error, job, "job answer progress persistence failed");
-                state.error = Some(error.to_string());
+                state.speaking_progress.remove(job);
             }
         }
     }
@@ -812,6 +919,29 @@ async fn execute(
             memory.clone(),
             tasks.clone(),
         );
+        // The execution may report facts it already found. This handle is scoped
+        // to its own job: it cannot dispatch, read or control another job.
+        let progress = Arc::clone(&store);
+        let job_id = job.id.clone();
+        let view = view.with_jobs(JobTools::new(move |args| {
+            let object = args.as_object().ok_or("job progress arguments must be an object")?;
+            if object.get("action").and_then(Value::as_str) != Some("progress") {
+                return Err(format!(
+                    "job {job_id} is already running; it cannot dispatch, read or control jobs. Use progress to report a fact it found"
+                ));
+            }
+            if let Some(key) = object
+                .keys()
+                .find(|key| !matches!(key.as_str(), "action" | "facts"))
+            {
+                return Err(format!("unexpected argument {key} for progress"));
+            }
+            let facts = object
+                .get("facts")
+                .and_then(Value::as_str)
+                .ok_or("facts must be a string")?;
+            progress.report_progress(&job_id, facts)
+        }));
         let mut chunks = (doubles.complete)(job.goal.clone(), view);
         let mut output = String::new();
         while let Some(chunk) = chunks.next().await {
