@@ -1,12 +1,15 @@
 //! Server-owned schedules and latest execution records. Voice mutations remain staged until played.
 use crate::{
-    BackgroundRun, PromptView, SessionDoubles, TurnSlot, memory::MemoryStore, schedule::Schedule,
+    BackgroundRun, PromptView, SessionDoubles, TurnSlot,
+    execution::{ExecutionSlot, ExecutionSlots},
+    memory::MemoryStore,
+    schedule::Schedule,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -66,6 +69,11 @@ struct Task {
     schedule: String,
     next_run: Option<u64>,
     cancelled: bool,
+    /// One trigger came due while the shared background resource was busy. It
+    /// runs once that resource frees, with this task's prompt as saved then, so
+    /// another due trigger of the same task adds no second execution.
+    #[serde(default)]
+    waiting: bool,
     latest: Option<Execution>,
     #[serde(default)]
     commit_error: Option<String>,
@@ -88,7 +96,9 @@ struct Document {
 struct State {
     doc: Document,
     reserved: u64,
-    running: HashSet<String>,
+    /// Executions in flight keyed by task id, each holding a share of the shared
+    /// background resource until it ends.
+    running: HashMap<String, ExecutionSlot>,
     error: Option<String>,
 }
 pub(crate) struct TaskStore {
@@ -96,6 +106,8 @@ pub(crate) struct TaskStore {
     state: Mutex<State>,
     pub(crate) changed: Notify,
     clock: Clock,
+    /// Shared with 独立任务; neither starts while the other holds it.
+    slots: Arc<ExecutionSlots>,
 }
 #[derive(Default)]
 pub(crate) struct StagedTasks {
@@ -126,7 +138,11 @@ impl StagedTasks {
 }
 
 impl TaskStore {
-    pub(crate) fn open(dir: &Path, clock: Clock) -> std::io::Result<Self> {
+    pub(crate) fn open(
+        dir: &Path,
+        clock: Clock,
+        slots: Arc<ExecutionSlots>,
+    ) -> std::io::Result<Self> {
         let path = dir.join("tasks.json");
         let mut doc: Document = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
@@ -183,11 +199,12 @@ impl TaskStore {
             state: Mutex::new(State {
                 reserved: doc.next_id,
                 doc,
-                running: HashSet::new(),
+                running: HashMap::new(),
                 error: None,
             }),
             changed: Notify::new(),
             clock,
+            slots,
         };
         {
             let state = store.state.lock().expect("tasks");
@@ -354,48 +371,69 @@ impl TaskStore {
         self.changed.notify_one();
         Ok(())
     }
+    /// Start the executions whose turn has come. A trigger that came due while
+    /// the shared background resource was busy keeps one waiting execution, and a
+    /// fresh trigger of the same task merges into it or into the execution that
+    /// just started, so one task never runs twice for one pass. A running task
+    /// skips its overlaps as before. Starting re-reads the saved task, so a
+    /// cancelled one does not run and an edited one runs its current prompt.
     fn due(&self) -> Result<(Vec<Task>, Option<Duration>), String> {
         let now = (self.clock)();
         let mut state = self.state.lock().expect("tasks");
         if let Some(error) = &state.error {
             return Err(error.clone());
         }
-        let next = state.doc.tasks.iter().filter_map(|t| t.next_run).min();
-        if next.is_none_or(|due| due > now) {
-            return Ok((
-                Vec::new(),
-                next.map(|due| Duration::from_millis(due.saturating_sub(now).min(1_000))),
-            ));
-        }
         let mut doc = state.doc.clone();
         let mut starts = Vec::new();
         let mut changed = false;
         for task in &mut doc.tasks {
-            if let Some(due) = task.next_run
-                && due <= now
-            {
-                changed = true;
-                task.next_run = Schedule::parse(&task.schedule)?.next(Some(due), now);
-                if !state.running.contains(&task.id) {
-                    task.latest = Some(Execution {
-                        started_at: now,
-                        finished_at: None,
-                        status: "running".into(),
-                        result: None,
-                        error: None,
-                    });
-                    starts.push(task.clone());
+            if task.cancelled {
+                // A cancelled task runs nothing; a stored waiting trigger is stale.
+                if task.waiting {
+                    task.waiting = false;
+                    changed = true;
                 }
+                continue;
             }
+            let mut resumed = false;
+            if task.waiting
+                && let Some(share) = self.slots.take()
+            {
+                // A trigger that waited for the resource starts here, with the
+                // task as saved now.
+                task.waiting = false;
+                task.latest = Some(running(now));
+                starts.push((task.clone(), share));
+                changed = true;
+                resumed = true;
+            }
+            let Some(due) = task.next_run.filter(|due| *due <= now) else {
+                continue;
+            };
+            changed = true;
+            task.next_run = Schedule::parse(&task.schedule)?.next(Some(due), now);
+            if resumed || task.waiting || state.running.contains_key(&task.id) {
+                // This trigger merges into the waiting, just-started or running
+                // execution instead of adding a second one.
+                continue;
+            }
+            let Some(share) = self.slots.take() else {
+                task.waiting = true;
+                continue;
+            };
+            task.latest = Some(running(now));
+            starts.push((task.clone(), share));
         }
+        let mut ready = Vec::new();
         if changed {
             self.save(&doc).map_err(|e| {
                 state.error = Some(e.to_string());
                 e.to_string()
             })?;
             state.doc = doc;
-            for task in &starts {
-                state.running.insert(task.id.clone());
+            for (task, share) in starts {
+                state.running.insert(task.id.clone(), share);
+                ready.push(task);
             }
         }
         let delay = state
@@ -405,7 +443,7 @@ impl TaskStore {
             .filter_map(|t| t.next_run)
             .min()
             .map(|due| Duration::from_millis(due.saturating_sub(now).min(1_000)));
-        Ok((starts, delay))
+        Ok((ready, delay))
     }
     fn finish(&self, id: &str, result: Result<String, String>) {
         let mut state = self.state.lock().expect("tasks");
@@ -449,6 +487,17 @@ impl TaskStore {
         self.changed.notify_one();
     }
 }
+/// The record of an execution that has just started.
+fn running(now: u64) -> Execution {
+    Execution {
+        started_at: now,
+        finished_at: None,
+        status: "running".into(),
+        result: None,
+        error: None,
+    }
+}
+
 fn validate(schedule: &str, prompt: &str, now: u64) -> Result<(), String> {
     if prompt.trim().is_empty() {
         return Err("prompt must not be empty".into());
@@ -476,6 +525,7 @@ fn apply(doc: &mut Document, operation: &Operation, now: u64) -> Result<(), Stri
                 schedule: schedule.clone(),
                 next_run: Schedule::parse(schedule)?.next(None, now),
                 cancelled: false,
+                waiting: false,
                 latest: None,
                 commit_error: None,
             });
@@ -527,6 +577,9 @@ fn apply(doc: &mut Document, operation: &Operation, now: u64) -> Result<(), Stri
             }
             task.next_run = None;
             task.cancelled = true;
+            // A trigger already waiting for the background resource must not run
+            // after the user cancelled the task.
+            task.waiting = false;
             task.revision = task
                 .revision
                 .checked_add(1)
@@ -544,6 +597,7 @@ pub(crate) async fn run(
     cancel: CancellationToken,
 ) {
     let mut jobs = JoinSet::new();
+    let mut released = store.slots.released();
     loop {
         if cancel.is_cancelled() {
             break;
@@ -600,6 +654,9 @@ pub(crate) async fn run(
             biased;
             _ = cancel.cancelled() => break,
             _ = notified => {},
+            changed = released.changed() => {
+                if changed.is_err() { break; }
+            }
             _ = async { match delay { Some(delay) => tokio::time::sleep(delay).await, None => std::future::pending().await } } => {},
             _ = jobs.join_next(), if !jobs.is_empty() => {},
         }

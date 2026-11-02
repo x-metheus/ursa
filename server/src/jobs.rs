@@ -3,7 +3,7 @@
 //! The 对话 agent dispatches a job through the `jobs` tool before it says the work
 //! has started. Execution belongs to this module, not to a connection: the job
 //! goal runs through the same model and tool registry as a background
-//! completion, a bounded number of executions run at a time, and the real
+//! completion, executions share one bounded resource with 定时执行, and the real
 //! status and result stay on disk. A finished result is owed to the user until a
 //! 应答 says it and the client confirms playback; until then an idle 连接 may
 //! claim it, so the answer is said naturally after the turn that asked has ended
@@ -18,6 +18,7 @@
 //! already happened is never claimed to be undone.
 use crate::{
     BackgroundRun, CompletionEvent, PendingPlayback, PromptView, SessionDoubles, TurnSlot,
+    execution::{ExecutionSlot, ExecutionSlots},
     memory::MemoryStore,
 };
 use futures::StreamExt;
@@ -40,10 +41,6 @@ use crate::tasks::{Clock, TaskStore};
 /// Jobs that may wait or run before a new dispatch is refused. The refusal is
 /// reported to the model, so the 应答 never claims a rejected request started.
 const JOB_CAPACITY: usize = 4;
-
-/// Bounded background execution for jobs. Scheduled executions get their own
-/// slot today; sharing one slot is a later ticket.
-const EXECUTION_SLOTS: usize = 1;
 
 /// A started job whose server stopped. Rerunning could repeat an external effect.
 const INTERRUPTED: &str = "server stopped before this job finished; external actions may have taken effect; this job will not be retried";
@@ -154,8 +151,9 @@ pub(crate) struct Delivery {
 struct State {
     doc: Document,
     /// Executions in flight keyed by job id, so a cancel can stop local work and
-    /// the slot frees at that moment instead of when the task unwinds.
-    running: HashMap<String, CancellationToken>,
+    /// the share of the background resource frees at that moment instead of when
+    /// the task unwinds.
+    running: HashMap<String, Running>,
     /// Jobs whose 应答 a 连接 is speaking right now. Not persisted: a stopped
     /// server leaves the answer owed, and a new delivery says it.
     speaking: HashSet<String>,
@@ -169,6 +167,13 @@ struct State {
     error: Option<String>,
 }
 
+/// One running job's stop handle and its share of the bounded background
+/// resource.
+struct Running {
+    stop: CancellationToken,
+    _share: ExecutionSlot,
+}
+
 pub(crate) struct JobStore {
     path: PathBuf,
     state: Mutex<State>,
@@ -176,10 +181,16 @@ pub(crate) struct JobStore {
     /// Bumped when a finished answer starts waiting, so an idle 连接 speaks it.
     deliverable: watch::Sender<u64>,
     clock: Clock,
+    /// Shared with 定时执行; neither starts while the other holds it.
+    slots: Arc<ExecutionSlots>,
 }
 
 impl JobStore {
-    pub(crate) fn open(dir: &Path, clock: Clock) -> std::io::Result<Self> {
+    pub(crate) fn open(
+        dir: &Path,
+        clock: Clock,
+        slots: Arc<ExecutionSlots>,
+    ) -> std::io::Result<Self> {
         let path = dir.join("jobs.json");
         let mut doc: Document = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
@@ -234,6 +245,7 @@ impl JobStore {
             changed: Notify::new(),
             deliverable: watch::channel(0).0,
             clock,
+            slots,
         };
         {
             let state = store.state.lock().expect("jobs");
@@ -348,10 +360,10 @@ impl JobStore {
             .clone();
         state.doc = doc;
         state.progress.remove(id);
-        let token = state.running.remove(id);
+        let running = state.running.remove(id);
         drop(state);
-        if let Some(token) = token {
-            token.cancel();
+        if let Some(running) = running {
+            running.stop.cancel();
         }
         self.changed.notify_one();
         serde_json::to_value(&cancelled).map_err(|error| error.to_string())
@@ -429,10 +441,10 @@ impl JobStore {
             .clone();
         state.doc = doc;
         state.progress.remove(old);
-        let token = state.running.remove(old);
+        let running = state.running.remove(old);
         drop(state);
-        if let Some(token) = token {
-            token.cancel();
+        if let Some(running) = running {
+            running.stop.cancel();
         }
         self.changed.notify_one();
         serde_json::to_value(&accepted).map_err(|error| error.to_string())
@@ -539,15 +551,13 @@ impl JobStore {
         serde_json::to_value(job).map_err(|error| error.to_string())
     }
 
-    /// Claim the next queued job for execution, if a slot is free. The token stops
-    /// this execution when the job is cancelled or replaced.
+    /// Claim the next queued job for execution, if the shared background
+    /// resource is free. The token stops this execution when the job is
+    /// cancelled or replaced.
     fn take_next(&self) -> Result<Option<(Job, CancellationToken)>, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
             return Err(error.clone());
-        }
-        if state.running.len() >= EXECUTION_SLOTS {
-            return Ok(None);
         }
         let Some(next) = state
             .doc
@@ -556,6 +566,10 @@ impl JobStore {
             .find(|job| job.status == Status::Queued)
             .cloned()
         else {
+            return Ok(None);
+        };
+        // A busy resource keeps this job queued: it has not started.
+        let Some(share) = self.slots.take() else {
             return Ok(None);
         };
         let started_at = (self.clock)();
@@ -573,7 +587,13 @@ impl JobStore {
         })?;
         state.doc = doc;
         let token = CancellationToken::new();
-        state.running.insert(next.id.clone(), token.clone());
+        state.running.insert(
+            next.id.clone(),
+            Running {
+                stop: token.clone(),
+                _share: share,
+            },
+        );
         Ok(Some((
             Job {
                 status: Status::Running,
@@ -857,6 +877,7 @@ pub(crate) async fn run(
     cancel: CancellationToken,
 ) {
     let mut jobs = JoinSet::new();
+    let mut released = store.slots.released();
     loop {
         if cancel.is_cancelled() {
             break;
@@ -886,6 +907,9 @@ pub(crate) async fn run(
             biased;
             _ = cancel.cancelled() => break,
             _ = notified => {},
+            changed = released.changed() => {
+                if changed.is_err() { break; }
+            }
             _ = jobs.join_next(), if !jobs.is_empty() => {},
         }
     }
