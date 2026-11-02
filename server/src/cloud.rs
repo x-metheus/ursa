@@ -5595,5 +5595,200 @@ mod tests {
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
+
+        #[tokio::test]
+        async fn a_played_confirmation_on_the_wire_at_a_button_interrupt_is_not_said_again() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let first = segment_end(&mut socket).await;
+
+            // The user presses to 打断 while the confirmation of the finished
+            // first 应答片段 is already on the wire: the button marker and the
+            // `played` leave the client before its `clear` arrives.
+            socket
+                .send(Message::Text(protocol::interrupt_text().into()))
+                .await
+                .unwrap();
+            socket
+                .send(Message::Text(protocol::played_text(first).into()))
+                .await
+                .unwrap();
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Text(text) if text.trim() == protocol::clear_text() => break,
+                    Message::Text(_) | Message::Binary(_) => {}
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            }
+            // The button comes back up without an utterance, so the interrupted
+            // answer is owed again at the next idle moment.
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+
+            let delivered = audio_end(&mut socket).await;
+            played(&mut socket, delivered).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "a confirmation already on the wire keeps that sentence heard: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the unconfirmed rest is still said after the interruption: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_disconnect_after_a_confirmed_played_keeps_only_the_unheard_tail() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let first = segment_end(&mut socket).await;
+
+            // The confirmation of the first 应答片段 is on the wire when the user
+            // presses to 打断, and this 连接 drops before saying anything else.
+            socket
+                .send(Message::Text(protocol::interrupt_text().into()))
+                .await
+                .unwrap();
+            socket
+                .send(Message::Text(protocol::played_text(first).into()))
+                .await
+                .unwrap();
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Text(text) if text.trim() == protocol::clear_text() => break,
+                    Message::Text(_) | Message::Binary(_) => {}
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            }
+            drop(socket);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // Only the unconfirmed tail is owed, so a reconnect does not say the
+            // confirmed sentence again.
+            let mut reconnected = harness.open().await;
+            let delivered = audio_end(&mut reconnected).await;
+            played(&mut reconnected, delivered).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "a disconnect keeps only unconfirmed text: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the unconfirmed rest is still said after reconnecting: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_failed_delivery_source_write_is_retried_without_a_reconnect() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const ANSWER: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            // The turn's 记忆 write must finish before the store is broken.
+            wait_memory(&harness.data_dir(), |memory| {
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["reply"]
+                        .as_str()
+                        .is_some_and(|reply| reply.contains("已经接下了"))
+                })
+            })
+            .await;
+
+            // 记忆 cannot name the delivery source for a while, as a disk hiccup
+            // would. The answer stays owed in the job.
+            let blocked = harness.data_dir().join("memory.tmp");
+            std::fs::create_dir(&blocked).expect("block the 记忆 write");
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(ANSWER);
+            quiet(&mut socket).await;
+
+            // The disk is writable again. The same still-open 连接 says the
+            // answer once it is idle again, without a reconnect.
+            std::fs::remove_dir(&blocked).expect("unblock the 记忆 write");
+            let delivered = audio_end(&mut socket).await;
+            played(&mut socket, delivered).await;
+            assert_eq!(
+                harness.spoken().matches("CA1234").count(),
+                1,
+                "the finished answer is said once: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
     }
 }

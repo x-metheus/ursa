@@ -70,6 +70,10 @@ pub const STOP_SILENCE: std::time::Duration = std::time::Duration::from_millis(3
 /// about half a second of every 应答.
 pub const ONSET_SPEECH: std::time::Duration = std::time::Duration::from_millis(280);
 
+/// A source-write failure must not retire an open 连接. The finished answer stays
+/// owed in the job and is tried again at this interval while the 连接 is idle.
+const DELIVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A future returned by a [`SessionDoubles`] cloud call.
 ///
 /// Dropping it drops the local request. Over these HTTP APIs that cancels our
@@ -888,6 +892,12 @@ struct ActiveDelivery {
     /// confirmation that was already on the wire has had its chance to name a
     /// heard sentence.
     interrupted: bool,
+    /// Generation when 打断 cleared playback. Until the turn 打断 started has
+    /// begun, a confirmation the client had already sent may still be read.
+    interrupted_generation: u64,
+    /// The turn 打断 started has begun, so a confirmation already on the wire
+    /// has been read. Only then may the unheard tail go back.
+    new_turn_seen: bool,
 }
 
 impl ActiveDelivery {
@@ -973,8 +983,9 @@ async fn session(
     let mut failure_playback: Option<FailurePlayback> = None;
     // A finished 独立任务's answer this 连接 is speaking right now.
     let mut delivery: Option<ActiveDelivery> = None;
-    // 记忆 could not name a delivery reply; this 连接 stops trying to say one.
-    let mut delivery_blocked = false;
+    // 记忆 could not name a delivery reply; this 连接 tries again after a
+    // short wait rather than retiring while it is still open.
+    let mut delivery_retry_at: Option<tokio::time::Instant> = None;
     let mut finished_jobs = stores.jobs.delivery_ready();
     // The generation the client has been told to clear. A newer one must not
     // send PCM before its `clear`, even if the wake is still queued.
@@ -982,11 +993,19 @@ async fn session(
     loop {
         // 打断 hands back only what the user did not confirm. A confirmation the
         // client had already put on the wire may arrive after `clear`, so the
-        // interrupted 应答 stays claimed until the connection is idle again and
-        // that confirmation has had its chance to name a heard sentence.
+        // interrupted 应答 stays claimed until the turn 打断 started has begun
+        // and ended, and that confirmation has had its chance to name a heard
+        // sentence.
+        if let Some(active) = delivery.as_mut()
+            && active.interrupted
+            && !active.new_turn_seen
+            && (gate.generation() != active.interrupted_generation || !gate.is_idle())
+        {
+            active.new_turn_seen = true;
+        }
         let settle_interrupted = delivery
             .as_ref()
-            .is_some_and(|active| active.interrupted)
+            .is_some_and(|active| active.interrupted && active.new_turn_seen)
             && unacked.is_none()
             && failure_playback.is_none()
             && !bot_playback
@@ -998,7 +1017,7 @@ async fn session(
         // A finished job result is said as an ordinary 应答 once nothing else is
         // in flight, so it never talks over the user or joins an older reply.
         if delivery.is_none()
-            && !delivery_blocked
+            && delivery_retry_at.is_none()
             && unacked.is_none()
             && failure_playback.is_none()
             && !bot_playback
@@ -1040,13 +1059,15 @@ async fn session(
                             announced: Vec::new(),
                             played: 0,
                             interrupted: false,
+                            interrupted_generation: generation,
+                            new_turn_seen: true,
                         });
                     }
                     Err(error) => {
                         // A reply the 记忆 cannot name is not spoken at all; it stays
                         // in the job, and another 连接 may try to say it.
                         tracing::error!(%error, job = %claim.job, "独立任务结果来源保存失败");
-                        delivery_blocked = true;
+                        delivery_retry_at = Some(tokio::time::Instant::now() + DELIVERY_RETRY);
                         turns.cancel_older_than(generation + 1);
                         gate.end_turn(generation);
                         stores.jobs.release_delivery(&claim.job, &claim.remaining);
@@ -1058,6 +1079,15 @@ async fn session(
             _ = cancel.cancelled() => break,
             changed = finished_jobs.changed() => {
                 if changed.is_err() { break; }
+            }
+            _ = tokio::time::sleep_until(delivery_retry_at.unwrap_or_else(tokio::time::Instant::now)), if delivery_retry_at.is_some() => {
+                // Retry only at an idle moment; a turn in progress keeps the
+                // answer owed without writing 记忆 mid-utterance.
+                delivery_retry_at = if gate.is_idle() {
+                    None
+                } else {
+                    Some(tokio::time::Instant::now() + DELIVERY_RETRY)
+                };
             }
             _ = std::future::ready(()), if failure_playback.is_some() => {
                 let notice = failure_playback.as_mut().expect("失败播报");
@@ -1102,9 +1132,12 @@ async fn session(
                 if let Some(active) = delivery.as_mut() {
                     // 打断 stops this 应答, not the job. What nobody confirmed is
                     // still owed; a confirmed sentence is not said again. The
-                    // remaining tail is settled after any confirmation already
-                    // on the wire has been applied.
+                    // remaining tail is settled after the turn this 打断 starts
+                    // has begun, so a confirmation already on the wire is read
+                    // first.
                     active.interrupted = true;
+                    active.interrupted_generation = gate.generation();
+                    active.new_turn_seen = !gate.is_idle();
                 }
                 turns.cancel_older_than(cleared);
                 if let Some(id) = turns.take_source_older_than(cleared)
@@ -1184,6 +1217,9 @@ async fn session(
                                     && let Some(index) = active.announced.iter().position(|announced| *announced == id)
                                 {
                                     active.played = active.played.max(index + 1);
+                                    // The user heard it; keep it out of the tail even
+                                    // if this 连接 drops before it settles.
+                                    stores.jobs.update_delivery_remaining(&active.job, &active.remaining());
                                     tracing::info!(?peer, id, "打断前的播放确认仍算已听到");
                                     continue;
                                 }

@@ -684,9 +684,22 @@ impl JobStore {
         self.settle_delivery(job, None);
     }
 
+    /// A confirmation that arrived after 打断 narrowed the text still owed while
+    /// this 连接 keeps the claim. Persist it now, so a disconnect before the
+    /// next deliverable moment cannot put a heard sentence back.
+    pub(crate) fn update_delivery_remaining(&self, job: &str, remaining: &str) {
+        self.write_delivery(job, Some(remaining), false);
+    }
+
     fn settle_delivery(&self, job: &str, remaining: Option<&str>) {
+        self.write_delivery(job, remaining, true);
+    }
+
+    fn write_delivery(&self, job: &str, remaining: Option<&str>, release: bool) {
         let mut state = self.state.lock().expect("jobs");
-        state.speaking.remove(job);
+        if release {
+            state.speaking.remove(job);
+        }
         let Some(index) = state
             .doc
             .deliveries
@@ -695,8 +708,12 @@ impl JobStore {
         else {
             return;
         };
+        let remaining = remaining.map(str::trim);
+        if remaining.is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining) {
+            return;
+        }
         let mut doc = state.doc.clone();
-        match remaining.map(str::trim) {
+        match remaining {
             Some(remaining) if !remaining.is_empty() => {
                 doc.deliveries[index].remaining = remaining.to_string();
             }
