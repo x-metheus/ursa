@@ -744,9 +744,12 @@ impl JobStore {
     }
 
     /// A 连接 stopped before the whole answer was confirmed. Only the text nobody
-    /// heard is still owed; empty `remaining` means all of it was played.
+    /// heard is still owed; empty `remaining` means all of it was played. The
+    /// newest suitable 连接 is woken, because the 连接 that released the answer
+    /// is no longer the one that may say it.
     pub(crate) fn release_delivery(&self, job: &str, remaining: &str) {
         self.settle_delivery(job, Some(remaining));
+        self.deliverable.send_modify(|version| *version += 1);
     }
 
     /// The answer was played and confirmed in 记忆. It is never said again.
