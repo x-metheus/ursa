@@ -5790,5 +5790,399 @@ mod tests {
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
+
+        /// A job's allowed 档案 change is committed when the work succeeds, not
+        /// when the user hears the answer about it. Talking over that answer
+        /// stops the 应答 only; the committed change stands.
+        #[tokio::test]
+        async fn a_successful_job_commits_its_staged_profile_change_before_the_answer_is_heard() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const STAGED: &str = "孩子喜欢靠窗的座位";
+            const ANSWER: &str = "查到了，明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班", "我们坐哪里好"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1");
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The execution stages a 档案 change and then blocks in the external
+            // tool: the change exists, and the work has not succeeded yet.
+            let execution = harness.next(true).await;
+            execution.tool("write_text", json!({"target":"档案","text":STAGED}));
+            let staged = harness.next(true).await;
+            assert!(
+                staged.tool_result().to_string().contains("true"),
+                "{}",
+                staged.tool_result()
+            );
+            staged.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // The work succeeds while the user is talking, so the answer is not
+            // said over the turn in progress.
+            say(&mut socket).await;
+            let chatting = harness.next(false).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text(ANSWER);
+            quiet(&mut socket).await;
+
+            // The answer follows that turn, and the user talks over it before
+            // confirming any 应答片段.
+            chatting.text("你们家孩子喜欢靠窗。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            talk(&mut socket, 8_000, frame_count(server::ONSET_SPEECH)).await;
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Text(text) if text.trim() == protocol::clear_text() => break,
+                    Message::Text(_) | Message::Binary(_) => {}
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            }
+            talk(&mut socket, 0, frame_count(server::STOP_SILENCE)).await;
+
+            // The next ordinary 应答 already reads the committed 档案, so the
+            // change did not wait for the job's answer to be played.
+            let next_turn = harness.next(false).await;
+            assert!(
+                next_turn.body.to_string().contains(STAGED),
+                "a successful job's 档案 change is committed without waiting for its answer to be heard: {}",
+                next_turn.body
+            );
+            next_turn.text("靠窗的座位好。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // What the user never confirmed is still owed: 打断 stopped the 应答
+            // it was said in, not the job or its completed work.
+            hear_delivery(&mut socket).await;
+            assert!(
+                harness.spoken().ends_with(ANSWER),
+                "the interrupted answer is still delivered: {}",
+                harness.spoken()
+            );
+            let answered = harness.wait_job(&mut socket, "job-1", GOAL).await;
+            let state = job(&answered);
+            assert_eq!(state["status"], "succeeded", "{state}");
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// A replaced job's staged 档案 and 定时 changes are dropped: only the
+        /// execution that succeeds may commit them.
+        #[tokio::test]
+        async fn a_replaced_job_discards_its_staged_changes() {
+            const OLD: &str = "查询明天上午上海到北京的航班";
+            const NEW: &str = "查询周五上午上海到北京的航班";
+            const STAGED: &str = "孩子喜欢靠窗的座位";
+            const REMINDER: &str = "带伞提醒";
+
+            let mut harness = Harness::new(&[
+                "帮我查一下明天去北京的航班",
+                "日期说错了，改成周五",
+                "现在还有什么安排",
+            ])
+            .await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":OLD}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1");
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The old execution stages both an allowed 档案 change and a 定时
+            // change, then blocks in the external tool before succeeding.
+            let execution = harness.next(true).await;
+            execution.tool("write_text", json!({"target":"档案","text":STAGED}));
+            let staged = harness.next(true).await;
+            assert!(
+                staged.tool_result().to_string().contains("true"),
+                "{}",
+                staged.tool_result()
+            );
+            staged.tool(
+                "scheduled_tasks",
+                json!({"action":"create","schedule":"in 10m","prompt":REMINDER}),
+            );
+            let scheduled = harness.next(true).await;
+            assert!(
+                scheduled.tool_result().to_string().contains("staged"),
+                "{}",
+                scheduled.tool_result()
+            );
+            scheduled.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // Changing the goal stops that execution before it succeeded.
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "replace",
+                "jobs",
+                json!({"action":"replace","id":"job-1","goal":NEW}),
+            );
+            let replaced = harness.next(false).await;
+            assert_eq!(job(&replaced)["id"], "job-2", "{}", replaced.tool_result());
+            replaced.text("改成周五了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The changed goal runs and succeeds, so the user hears a result.
+            harness.gate.add_permits(1);
+            let execution = harness.next(true).await;
+            assert!(
+                execution.body.to_string().contains(NEW),
+                "the replacement goal is what runs: {}",
+                execution.body
+            );
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(2).await;
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("周五上午十点有一班 CA1234。");
+            hear_delivery(&mut socket).await;
+
+            // Neither staged change of the stopped execution took effect.
+            say(&mut socket).await;
+            let asking = harness.next(false).await;
+            assert!(
+                !asking.body.to_string().contains(STAGED),
+                "a replaced job's staged 档案 change must not be committed: {}",
+                asking.body
+            );
+            asking.tool("scheduled_tasks", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            let tasks = listed.tool_result().to_string();
+            assert!(
+                !tasks.contains(REMINDER),
+                "a replaced job's staged 定时 change must not be committed: {tasks}"
+            );
+            listed.text("周五的还在查，也没有别的安排。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 2);
+            harness.shutdown().await;
+        }
+
+        /// A staged change is only committed while the version it was written
+        /// against still stands. A 档案 the user saved in the meantime wins, and
+        /// the discarded change is reported instead of silently disappearing.
+        #[tokio::test]
+        async fn a_profile_saved_during_a_job_makes_its_staged_change_answerable_as_a_conflict() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const JOB_PROFILE: &str = "孩子喜欢靠窗的座位";
+            const USER_PROFILE: &str = "孩子喜欢靠走道的座位";
+
+            let mut harness = Harness::new(&[
+                "帮我查一下明天的航班",
+                "记一下孩子喜欢靠走道",
+                "刚才那个查到了吗",
+            ])
+            .await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1");
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The execution stages a 档案 change and blocks in the external tool.
+            let execution = harness.next(true).await;
+            execution.tool("write_text", json!({"target":"档案","text":JOB_PROFILE}));
+            let staged = harness.next(true).await;
+            assert!(
+                staged.tool_result().to_string().contains("true"),
+                "{}",
+                staged.tool_result()
+            );
+            staged.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // The user saves a different 档案 by talking, and that 应答 plays out.
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("write_text", json!({"target":"档案","text":USER_PROFILE}));
+            let saved = harness.next(false).await;
+            assert!(
+                saved.tool_result().to_string().contains("true"),
+                "{}",
+                saved.tool_result()
+            );
+            saved.text("好的，记下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            wait_memory(&harness.data_dir(), |memory| {
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["reply"]
+                        .as_str()
+                        .is_some_and(|reply| reply.contains("记下了"))
+                })
+            })
+            .await;
+
+            // The job's own completion then commits against a 档案 that changed.
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了，明天上午十点有一班 CA1234。");
+            quiet(&mut socket).await;
+
+            // Asking about it reports the conflict, and the 档案 the user saved stands.
+            say(&mut socket).await;
+            let query = harness.next(false).await;
+            assert!(
+                query.body.to_string().contains(USER_PROFILE),
+                "the 档案 the user saved is the one that stands: {}",
+                query.body
+            );
+            assert!(
+                !query.body.to_string().contains(JOB_PROFILE),
+                "a conflicting staged 档案 change is not committed: {}",
+                query.body
+            );
+            query.tool("jobs", json!({"action":"get","id":"job-1"}));
+            let answered = harness.next(false).await;
+            let state = job(&answered);
+            assert_eq!(state["status"], "failed", "{state}");
+            let error = state["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("档案 changed since completion began"),
+                "the discarded change names the conflict: {error}"
+            );
+            assert!(
+                error.contains("retained current version"),
+                "the current 档案 is not described as rolled back: {error}"
+            );
+            answered.text("那次没存上，用你刚说的。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// A 定时 change that cannot be saved fails the run, but the 档案 change
+        /// committed before it stands, and the report names it instead of
+        /// pretending the whole run was rolled back.
+        #[tokio::test]
+        async fn a_failed_task_commit_names_the_staged_change_that_already_took_effect() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const STAGED: &str = "孩子喜欢靠窗的座位";
+            const REMINDER: &str = "带伞提醒";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班", "刚才那个查到了吗"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1");
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The saved tasks cannot be written from here on, as a disk failure
+            // would leave them.
+            let tasks = harness.data_dir().join("tasks.json");
+            std::fs::remove_file(&tasks).expect("the tasks file is there");
+            std::fs::create_dir(&tasks).expect("block the task write");
+
+            // The execution stages a 档案 and a 定时 change, then succeeds.
+            let execution = harness.next(true).await;
+            execution.tool("write_text", json!({"target":"档案","text":STAGED}));
+            let staged = harness.next(true).await;
+            assert!(
+                staged.tool_result().to_string().contains("true"),
+                "{}",
+                staged.tool_result()
+            );
+            staged.tool(
+                "scheduled_tasks",
+                json!({"action":"create","schedule":"in 10m","prompt":REMINDER}),
+            );
+            let scheduled = harness.next(true).await;
+            assert!(
+                scheduled.tool_result().to_string().contains("staged"),
+                "{}",
+                scheduled.tool_result()
+            );
+            scheduled.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了，明天上午十点有一班 CA1234。");
+            quiet(&mut socket).await;
+
+            // The failed 定时 change does not undo the 档案 change already written.
+            say(&mut socket).await;
+            let query = harness.next(false).await;
+            assert!(
+                query.body.to_string().contains(STAGED),
+                "a committed 档案 change is not rolled back by a later task failure: {}",
+                query.body
+            );
+            query.tool("jobs", json!({"action":"get","id":"job-1"}));
+            let answered = harness.next(false).await;
+            let state = job(&answered);
+            assert_eq!(state["status"], "failed", "{state}");
+            let error = state["error"].as_str().unwrap_or_default();
+            assert!(error.contains("task commit failed"), "{error}");
+            assert!(
+                error.contains("人格/档案"),
+                "the report names the change that already took effect: {error}"
+            );
+            answered.text("档案存下了，提醒没排上。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            harness.shutdown().await;
+        }
     }
 }

@@ -411,7 +411,7 @@ impl StagedTexts {
         self.slots[target.index()].take()
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.slots.iter().all(Option::is_none)
     }
 }
@@ -428,6 +428,42 @@ pub(crate) struct PendingPlayback {
     pub(crate) tasks: tasks::StagedTasks,
     pub(crate) memory_epoch: u64,
     pub(crate) source_id: Option<String>,
+}
+
+impl PendingPlayback {
+    /// Commit the 人格, 档案 and 定时 changes a 独立任务 or 定时执行 staged, once
+    /// that run has succeeded outside the 语音轮. A file or task that changed
+    /// since the run began keeps what it has now. A failure names the changes
+    /// that already took effect, so a partial commit is never reported as a
+    /// rollback and never silently disappears.
+    pub(crate) fn commit_background(
+        &mut self,
+        memory: &memory::MemoryStore,
+        tasks: &tasks::TaskStore,
+    ) -> Result<(), String> {
+        if self.memory_epoch != memory.epoch() {
+            return Err("memory changed during the run; staged changes discarded".into());
+        }
+        let staged_text = !self.texts.is_empty();
+        memory
+            .commit_texts_at(self.memory_epoch, std::mem::take(&mut self.texts))
+            .map_err(|error| {
+                if staged_text {
+                    format!("text commit failed: {error}; changes may be partially committed")
+                } else {
+                    format!("text commit failed: {error}")
+                }
+            })?;
+        tasks
+            .commit(std::mem::take(&mut self.tasks))
+            .map_err(|error| {
+                if staged_text {
+                    format!("{error}; the 人格/档案 changes this run staged were committed first")
+                } else {
+                    error
+                }
+            })
+    }
 }
 
 impl TurnSlot {

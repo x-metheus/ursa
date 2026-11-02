@@ -686,7 +686,7 @@ async fn background_text_conflict_retains_human_edit_and_records_commit_failure(
         result["latest"]["error"]
             .as_str()
             .unwrap()
-            .contains("text changed")
+            .contains("档案 changed since completion began")
     );
     f.request(&mut socket, json!({"action":"list"}), true).await;
     assert_eq!(f.view.lock().unwrap().profile, "human profile");
