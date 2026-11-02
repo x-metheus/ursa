@@ -109,6 +109,21 @@ pub(crate) struct AnswerEnd {
     pub(crate) heard: String,
 }
 
+/// One sentence of a 应答 that reports a finished 独立任务, instead of answering
+/// 听写. It joins the same aggregation, 合成 and playback as any other 应答 text.
+#[derive(Debug)]
+pub(crate) struct DeliveryText {
+    pub(crate) generation: u64,
+    pub(crate) text: String,
+}
+
+/// The last sentence of that 应答, with the whole text it reports for 记忆.
+#[derive(Debug)]
+pub(crate) struct DeliveryEnd {
+    pub(crate) generation: u64,
+    pub(crate) reply: String,
+}
+
 /// One sentence's 合成 audio.
 #[derive(Debug)]
 pub(crate) struct PlaybackAudio {
@@ -148,6 +163,8 @@ custom_frame!(HeardText, FrameClass::Data);
 custom_frame!(AnswerText, FrameClass::Data);
 custom_frame!(AnswerBoundary, FrameClass::Data);
 custom_frame!(AnswerEnd, FrameClass::Control);
+custom_frame!(DeliveryText, FrameClass::Data);
+custom_frame!(DeliveryEnd, FrameClass::Control);
 custom_frame!(PlaybackAudio, FrameClass::Data);
 custom_frame!(ResponseFailed, FrameClass::Control);
 
@@ -220,6 +237,38 @@ custom_frame!(UtteranceWake, FrameClass::Control);
 
 pub(crate) fn utterance_wake(control: UtteranceControl) -> Frame {
     Frame::Custom(Arc::new(UtteranceWake(control)))
+}
+
+/// One sentence of a finished 独立任务's 应答, queued by the socket task.
+pub(crate) fn delivery_text(generation: u64, text: impl Into<String>) -> Frame {
+    Frame::Custom(Arc::new(DeliveryText {
+        generation,
+        text: text.into(),
+    }))
+}
+
+/// The end of that 应答.
+pub(crate) fn delivery_end(generation: u64, reply: impl Into<String>) -> Frame {
+    Frame::Custom(Arc::new(DeliveryEnd {
+        generation,
+        reply: reply.into(),
+    }))
+}
+
+/// The sentences one stored 独立任务 result is spoken in. A delivery queues them
+/// in order, one 应答片段 each, so a played ack names the part of the answer the
+/// user has heard.
+pub(crate) fn delivery_sentences(text: &str) -> Vec<String> {
+    let mut aggregate = SimpleTextAggregator::new();
+    let mut sentences = aggregate.aggregate(&spoken_chars(text));
+    if let Some(tail) = aggregate.flush() {
+        sentences.push(tail);
+    }
+    sentences
+        .iter()
+        .map(|sentence| spoken_reply(sentence))
+        .filter(|sentence| !sentence.is_empty())
+        .collect()
 }
 
 /// A button press, ahead of the PCM it starts. The press must reach the gate
@@ -431,6 +480,11 @@ impl FrameProcessor for Listen {
         let Frame::Custom(custom) = &env.frame else {
             return Ok(());
         };
+        if custom.as_any().is::<DeliveryText>() || custom.as_any().is::<DeliveryEnd>() {
+            // A finished job's answer has no 听写 to take; it goes straight on.
+            link.push(env.meta, env.frame, env.direction).await;
+            return Ok(());
+        }
         let Some(heard) = custom.as_any().downcast_ref::<Heard>() else {
             return Ok(());
         };
@@ -653,6 +707,48 @@ impl FrameProcessor for Answer {
         let Frame::Custom(custom) = &env.frame else {
             return Ok(());
         };
+        if let Some(delivery) = custom.as_any().downcast_ref::<DeliveryText>() {
+            // A finished job's answer is already written; it only has to be said.
+            // Each sentence ends one 应答片段, so a played ack names what the user
+            // has heard and a later delivery says only the rest.
+            let generation = delivery.generation;
+            if generation != self.gate.generation() {
+                return Ok(());
+            }
+            let text = spoken_chars(&delivery.text);
+            if text.is_empty() {
+                return Ok(());
+            }
+            link.push_down(Frame::Custom(Arc::new(AnswerText { generation, text })))
+                .await;
+            link.push_down(Frame::Custom(Arc::new(AnswerBoundary { generation })))
+                .await;
+            return Ok(());
+        }
+        if let Some(end) = custom.as_any().downcast_ref::<DeliveryEnd>() {
+            let generation = end.generation;
+            if generation != self.gate.generation() {
+                return Ok(());
+            }
+            let reply = spoken_reply(&end.reply);
+            if reply.is_empty() {
+                tracing::info!("交付的结果没有可说的话");
+            } else {
+                self.turns.stage(
+                    generation,
+                    FinishedTurn {
+                        heard: String::new(),
+                        reply,
+                    },
+                );
+            }
+            link.push_down(Frame::Custom(Arc::new(AnswerEnd {
+                generation,
+                heard: String::new(),
+            })))
+            .await;
+            return Ok(());
+        }
         let Some(heard) = custom.as_any().downcast_ref::<HeardText>() else {
             return Ok(());
         };

@@ -42,11 +42,16 @@ pub struct MemorySegment {
 pub struct MemorySource {
     pub id: String,
     pub at_ms: u64,
+    /// The user's own 听写, empty for a 应答 that only reports a 独立任务.
     pub heard: String,
     pub reply: String,
     pub revision: u64,
     pub state: SourceState,
     pub segments: Vec<MemorySegment>,
+    /// The 独立任务 this 应答 reports, so the answer is attributed to the work
+    /// rather than to words the user never said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
 }
 impl MemorySource {
     fn turn(&self) -> FinishedTurn {
@@ -624,6 +629,7 @@ impl MemoryStore {
             revision: 1,
             state: SourceState::InProgress,
             segments: Vec::new(),
+            job: None,
         });
         let bytes = serde_json::to_vec_pretty(&next).map_err(invalid)?;
         let tmp = self.path.with_extension("tmp");
@@ -643,6 +649,32 @@ impl MemoryStore {
         *doc = next;
         drop(doc);
         Ok(Some(id))
+    }
+
+    /// A 应答 that reports one finished 独立任务. It has no 听写: the source is
+    /// attributed to the job instead, and only confirmed segments join it.
+    pub(crate) async fn record_delivery(&self, job: &str) -> std::io::Result<String> {
+        let mut doc = self.doc.lock().await;
+        let mut next = doc.clone();
+        let id = format!("source-{}", next.next_id);
+        next.next_id = next
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| invalid("memory ID exhausted"))?;
+        next.sources.push(MemorySource {
+            id: id.clone(),
+            at_ms: (self.clock)(),
+            heard: String::new(),
+            reply: String::new(),
+            revision: 1,
+            state: SourceState::InProgress,
+            segments: Vec::new(),
+            job: Some(job.to_owned()),
+        });
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        Ok(id)
     }
 
     pub(crate) async fn finish_source(
@@ -1104,7 +1136,11 @@ fn source_value(source: &MemorySource, offset: usize, limit: usize) -> Value {
         start = end;
         (from < to).then(|| json!({"index":index,"at_ms":segment.at_ms,"text":segment.text.chars().skip(from).take(to-from).collect::<String>(),"offset":from,"text_chars":count}))
     }).collect();
-    json!({"id":source.id,"at_ms":source.at_ms,"heard":heard,"reply":reply,"segments":segments,"state":source.state,"revision":source.revision,"offset":offset,"heard_chars":heard_chars,"reply_chars":reply_chars,"truncated":heard_chars>offset.saturating_add(limit)||reply_chars>offset.saturating_add(limit)})
+    let mut value = json!({"id":source.id,"at_ms":source.at_ms,"heard":heard,"reply":reply,"segments":segments,"state":source.state,"revision":source.revision,"offset":offset,"heard_chars":heard_chars,"reply_chars":reply_chars,"truncated":heard_chars>offset.saturating_add(limit)||reply_chars>offset.saturating_add(limit)});
+    if let Some(job) = &source.job {
+        value["job"] = json!(job);
+    }
+    value
 }
 fn search_sources<'a>(
     doc: &'a Document,
