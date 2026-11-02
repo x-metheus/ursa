@@ -26,7 +26,7 @@ pub mod retry;
 mod schedule;
 pub mod tasks;
 mod turn;
-pub use jobs::JobTools;
+pub use jobs::{AskUserTools, JobTools};
 pub use memory::{MemorySegment, MemorySource, MemoryTools, SourceState};
 pub use tasks::TaskTools;
 pub mod volcengine;
@@ -243,6 +243,7 @@ pub struct PromptView {
     pub background: Option<BackgroundRun>,
     tasks: TaskTools,
     jobs: JobTools,
+    ask: AskUserTools,
     writer: TextWriter,
 }
 
@@ -345,6 +346,11 @@ impl PromptView {
         self.jobs.clone()
     }
 
+    /// Asking the user for information only they can supply, from a 独立任务 run.
+    pub fn ask(&self) -> AskUserTools {
+        self.ask.clone()
+    }
+
     pub fn memory(&self) -> MemoryTools {
         self.memory.clone()
     }
@@ -360,6 +366,11 @@ impl PromptView {
 
     pub(crate) fn with_jobs(mut self, jobs: JobTools) -> Self {
         self.jobs = jobs;
+        self
+    }
+
+    pub(crate) fn with_ask(mut self, ask: AskUserTools) -> Self {
+        self.ask = ask;
         self
     }
 
