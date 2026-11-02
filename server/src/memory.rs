@@ -677,6 +677,33 @@ impl MemoryStore {
         Ok(id)
     }
 
+    /// The 应答 that reported a finished 独立任务 in its own reply keeps the job it
+    /// reports, so the answer is 记忆 as that work's result rather than only as a
+    /// chat turn.
+    pub(crate) async fn attach_source_job(
+        &self,
+        epoch: u64,
+        id: &str,
+        job: &str,
+    ) -> std::io::Result<()> {
+        let mut doc = self.doc.lock().await;
+        if doc.generation != epoch {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
+            return Ok(());
+        };
+        if source.job.as_deref() == Some(job) {
+            return Ok(());
+        }
+        source.job = Some(job.to_owned());
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        Ok(())
+    }
+
     pub(crate) async fn finish_source(
         self: &Arc<Self>,
         id: &str,

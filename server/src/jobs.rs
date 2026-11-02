@@ -7,9 +7,11 @@
 //! status and result stay on disk. A finished result is owed to the user until a
 //! 应答 says it and the client confirms playback; until then an idle 连接 may
 //! claim it, so the answer is said naturally after the turn that asked has ended
-//! and is never said twice. The goal is never written to 记忆 as 听写, and a job
-//! run's `jobs` call is skipped before it reaches this store, so an execution
-//! cannot dispatch or read another job.
+//! and is never said twice. A 应答 that can still speak may also read a result
+//! with `get`: a result that is nearly here finishes inside that same reply, and
+//! the same claim keeps it from being said again afterwards. The goal is never
+//! written to 记忆 as 听写, and a job run's `jobs` call is skipped before it
+//! reaches this store, so an execution cannot dispatch or read another job.
 //!
 //! The user's clear 取消 stops a queued or running job's local execution, and a
 //! changed goal becomes a new job linked to the old one; both are decided under
@@ -45,6 +47,13 @@ const JOB_CAPACITY: usize = 4;
 /// slot today; sharing one slot is a later ticket.
 const EXECUTION_SLOTS: usize = 1;
 
+/// How long a `get` waits for a result that is about to arrive, so a 应答 that can
+/// still speak says a fast result in the same reply instead of leaving the turn
+/// open until the work ends. This is a resource bound, not the result's lifetime:
+/// when it runs out the real status is returned and the result stays owed for a
+/// later ordinary 应答 or a query.
+const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A started job whose server stopped. Rerunning could repeat an external effect.
 const INTERRUPTED: &str = "server stopped before this job finished; external actions may have taken effect; this job will not be retried";
 
@@ -79,14 +88,24 @@ impl Status {
     }
 }
 
+/// The voice 应答 that may report a finished job in its own reply. Reading the
+/// result claims the same delivery an idle 连接 would speak, so the result is said
+/// once; the turn settles the claim when its reply is confirmed played, or hands
+/// it back when the turn stops speaking first.
+#[derive(Clone)]
+pub(crate) struct TurnClaim {
+    pub(crate) generation: u64,
+    pub(crate) turns: Arc<TurnSlot>,
+}
+
 /// Job dispatch and read access for one completion. Same shape as [`crate::TaskTools`]:
 /// a missing handle fails every call instead of pretending the job exists.
 #[derive(Clone)]
-pub struct JobTools(Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>);
+pub struct JobTools(Arc<dyn Fn(Value) -> crate::BoxFuture<Result<Value, String>> + Send + Sync>);
 impl Default for JobTools {
     fn default() -> Self {
         Self(Arc::new(|_| {
-            Err("jobs are unavailable in this context".into())
+            Box::pin(async { Err("jobs are unavailable in this context".into()) })
         }))
     }
 }
@@ -102,11 +121,11 @@ impl PartialEq for JobTools {
 }
 impl Eq for JobTools {}
 impl JobTools {
-    pub fn call(&self, args: Value) -> Result<Value, String> {
-        (self.0)(args)
+    pub async fn call(&self, args: Value) -> Result<Value, String> {
+        (self.0)(args).await
     }
     pub(crate) fn new(
-        call: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
+        call: impl Fn(Value) -> crate::BoxFuture<Result<Value, String>> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(call))
     }
@@ -168,6 +187,9 @@ pub(crate) struct JobStore {
     changed: Notify,
     /// Bumped when a finished answer starts waiting, so an idle 连接 speaks it.
     deliverable: watch::Sender<u64>,
+    /// Bumped when a job reaches a terminal state, so a `get` waiting for a fast
+    /// result reads the real status instead of sleeping out its bound.
+    settled: watch::Sender<u64>,
     clock: Clock,
 }
 
@@ -224,6 +246,7 @@ impl JobStore {
             }),
             changed: Notify::new(),
             deliverable: watch::channel(0).0,
+            settled: watch::channel(0).0,
             clock,
         };
         {
@@ -344,6 +367,7 @@ impl JobStore {
             token.cancel();
         }
         self.changed.notify_one();
+        self.settled.send_modify(|version| *version += 1);
         serde_json::to_value(&cancelled).map_err(|error| error.to_string())
     }
 
@@ -424,6 +448,7 @@ impl JobStore {
             token.cancel();
         }
         self.changed.notify_one();
+        self.settled.send_modify(|version| *version += 1);
         serde_json::to_value(&accepted).map_err(|error| error.to_string())
     }
 
@@ -432,7 +457,12 @@ impl JobStore {
     /// running, so one turn does not run the same external work twice. A job that
     /// already ended is not restored by repeating its goal, so the goal is accepted
     /// as new work.
-    fn call(&self, started: &mut HashMap<String, String>, args: Value) -> Result<Value, String> {
+    async fn call(
+        &self,
+        started: &mut HashMap<String, String>,
+        turn: Option<&TurnClaim>,
+        args: Value,
+    ) -> Result<Value, String> {
         let field = |name: &str| {
             args[name]
                 .as_str()
@@ -464,7 +494,7 @@ impl JobStore {
                 started.insert(goal.trim().to_string(), id.to_string());
                 Ok(accepted)
             }
-            "get" => self.status(field("id")?),
+            "get" => self.read(field("id")?, turn).await,
             "list" => {
                 let state = self.state.lock().expect("jobs");
                 if let Some(error) = &state.error {
@@ -521,6 +551,72 @@ impl JobStore {
             .find(|job| job.id == id)
             .ok_or_else(|| format!("job {id} not found"))?;
         serde_json::to_value(job).map_err(|error| error.to_string())
+    }
+
+    /// `get` once the work is done, and a bounded wait for a result that is about
+    /// to arrive. A 应答 that can still speak reads a fast result and says it in the
+    /// same reply; the read claims the delivery, so an idle 连接 does not say it
+    /// again. When the wait runs out the real status is the answer and the result
+    /// stays owed for a later 应答.
+    async fn read(&self, id: &str, turn: Option<&TurnClaim>) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now() + READ_WAIT;
+        let mut settled = self.settled.subscribe();
+        loop {
+            let job = self.status(id)?;
+            if !matches!(job["status"].as_str(), Some("queued" | "running"))
+                || tokio::time::Instant::now() >= deadline
+            {
+                // The result is here, or the wait ran out: either way this is the
+                // real status, and a result it reports belongs to this 应答.
+                if let Some(turn) = turn {
+                    self.claim_result(&job, id, turn);
+                }
+                return Ok(job);
+            }
+            tokio::select! {
+                _ = settled.changed() => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
+    /// The result this 应答 is about to report is claimed as the same single
+    /// delivery event an idle 连接 uses. A turn that already ended, or an answer
+    /// another 应答 owns, says nothing, so the claim is not kept.
+    fn claim_result(&self, job: &Value, id: &str, turn: &TurnClaim) {
+        if job["status"] != "succeeded"
+            || job["result"]
+                .as_str()
+                .is_none_or(|result| result.trim().is_empty())
+        {
+            return;
+        }
+        if self.claim_delivery_of(id) && !turn.turns.claim_delivery(turn.generation, id) {
+            self.unclaim_delivery(id);
+        }
+    }
+
+    /// Claim one job's finished answer for the 应答 that is about to say it.
+    /// False when it was already played, or another 应答 is saying it now.
+    fn claim_delivery_of(&self, job: &str) -> bool {
+        let mut state = self.state.lock().expect("jobs");
+        if state.error.is_some()
+            || !state
+                .doc
+                .deliveries
+                .iter()
+                .any(|delivery| delivery.job == job)
+        {
+            return false;
+        }
+        state.speaking.insert(job.to_string())
+    }
+
+    /// The 应答 that read this result ended without the client confirming it: the
+    /// answer is owed again and a later ordinary 应答 or query says it.
+    pub(crate) fn unclaim_delivery(&self, job: &str) {
+        let mut state = self.state.lock().expect("jobs");
+        state.speaking.remove(job);
     }
 
     /// Claim the next queued job for execution, if a slot is free. The token stops
@@ -645,6 +741,7 @@ impl JobStore {
         }
         drop(state);
         self.changed.notify_one();
+        self.settled.send_modify(|version| *version += 1);
         if answer.is_some() {
             self.deliverable.send_modify(|version| *version += 1);
         }
@@ -730,13 +827,20 @@ impl JobStore {
         }
     }
 
-    /// Give one completion's model a `jobs` handle. The handle remembers the
-    /// goals this completion already dispatched, cancelled or replaced.
-    pub(crate) fn attach(self: &Arc<Self>, view: PromptView) -> PromptView {
+    /// Give one 应答's model a `jobs` handle. The handle remembers the goals this
+    /// completion already dispatched, cancelled or replaced, and the turn it may
+    /// report a finished result in.
+    pub(crate) fn attach(self: &Arc<Self>, view: PromptView, turn: TurnClaim) -> PromptView {
         let store = Arc::clone(self);
-        let started = Arc::new(Mutex::new(HashMap::new()));
+        let started = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         view.with_jobs(JobTools::new(move |args| {
-            store.call(&mut started.lock().expect("jobs"), args)
+            let store = Arc::clone(&store);
+            let started = Arc::clone(&started);
+            let turn = turn.clone();
+            Box::pin(async move {
+                let mut started = started.lock().await;
+                store.call(&mut started, Some(&turn), args).await
+            })
         }))
     }
 }

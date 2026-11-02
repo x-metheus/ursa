@@ -393,6 +393,10 @@ struct TurnInner {
     origins: [String; 2],
     memory_epoch: u64,
     source: Option<(u64, String)>,
+    /// Finished 独立任务 answers this 应答 reports, with the turn that reports
+    /// them. A played reply settles them; a turn that stops speaking first gives
+    /// them back, so nobody hears the result twice and nobody loses it.
+    deliveries: Vec<(u64, String)>,
 }
 
 enum TurnState {
@@ -441,12 +445,56 @@ impl TurnSlot {
                 origins: [String::new(), String::new()],
                 memory_epoch: 0,
                 source: None,
+                deliveries: Vec::new(),
             }),
         }
     }
 
     pub(crate) fn set_source(&self, generation: u64, id: String) {
         self.inner.lock().expect("记忆").source = Some((generation, id));
+    }
+
+    /// This 应答 reports the finished answer of `job`. False when the turn it was
+    /// read in already ended, so nothing of that 应答 may be said now.
+    pub(crate) fn claim_delivery(&self, generation: u64, job: &str) -> bool {
+        let mut inner = self.inner.lock().expect("记忆");
+        if inner.owner != Some(generation) {
+            return false;
+        }
+        if !inner
+            .deliveries
+            .iter()
+            .any(|(claimed, claimed_job)| *claimed == generation && claimed_job == job)
+        {
+            inner.deliveries.push((generation, job.to_string()));
+        }
+        true
+    }
+
+    /// The reply was played in full: the finished results it reported are not
+    /// owed again.
+    pub(crate) fn take_deliveries(&self, generation: u64) -> Vec<String> {
+        self.take_deliveries_where(|claimed| claimed == generation)
+    }
+
+    /// Turns older than `live` stopped speaking: the finished results they
+    /// reported are owed again.
+    pub(crate) fn take_deliveries_older_than(&self, live: u64) -> Vec<String> {
+        self.take_deliveries_where(|claimed| claimed < live)
+    }
+
+    fn take_deliveries_where(&self, drop_claim: impl Fn(u64) -> bool) -> Vec<String> {
+        let mut inner = self.inner.lock().expect("记忆");
+        let mut taken = Vec::new();
+        inner.deliveries.retain(|(generation, job)| {
+            if drop_claim(*generation) {
+                taken.push(job.clone());
+                false
+            } else {
+                true
+            }
+        });
+        taken
     }
 
     pub(crate) fn source(&self, generation: u64) -> Option<String> {
@@ -876,6 +924,33 @@ struct FailurePlayback {
     segment: UnackedSegment,
 }
 
+/// Finished results a voice 应答 read but the client never confirmed. They go
+/// back to the job once nothing is speaking, so a later ordinary 应答 says them
+/// instead of talking over the turn the user started.
+struct UnsaidDelivery {
+    jobs: Vec<String>,
+    /// The generation left behind when the 应答 stopped.
+    since: u64,
+    /// A turn has begun since, so the results may go back at the next idle.
+    turn_seen: bool,
+}
+
+/// A 应答 stopped before the client confirmed the result it read: the results go
+/// back when nothing is speaking, so they are said later instead of lost.
+fn unsay(unsaid: &mut Option<UnsaidDelivery>, turns: &TurnSlot, before: u64, idle: bool) {
+    let jobs = turns.take_deliveries_older_than(before);
+    if jobs.is_empty() {
+        return;
+    }
+    let entry = unsaid.get_or_insert_with(|| UnsaidDelivery {
+        jobs: Vec::new(),
+        since: before,
+        turn_seen: !idle,
+    });
+    entry.jobs.extend(jobs);
+    entry.turn_seen |= !idle;
+}
+
 /// A finished 独立任务's result this 连接 is saying as an ordinary 应答.
 struct ActiveDelivery {
     generation: u64,
@@ -1001,6 +1076,8 @@ async fn session(
     // The generation the client has been told to clear. A newer one must not
     // send PCM before its `clear`, even if the wake is still queued.
     let mut cleared = gate.generation();
+    // Results a voice 应答 read but the client never confirmed.
+    let mut unsaid: Option<UnsaidDelivery> = None;
     loop {
         // 打断 hands back only what the user did not confirm. A confirmation the
         // client had already put on the wire may arrive after `clear`, so the
@@ -1024,6 +1101,28 @@ async fn session(
             && gate.is_idle();
         if settle_interrupted && let Some(active) = delivery.take() {
             stores.jobs.release_delivery(&active.job, &active.remaining());
+        }
+        // A 应答 that read a finished result and was stopped before the client
+        // confirmed it gives the answer back once the turn that stopped it has
+        // ended, so a later ordinary 应答 says it instead of talking over the user.
+        if let Some(entry) = unsaid.as_mut()
+            && !entry.turn_seen
+            && (gate.generation() != entry.since || !gate.is_idle())
+        {
+            entry.turn_seen = true;
+        }
+        let release_unsaid = unsaid.as_ref().is_some_and(|entry| {
+            entry.turn_seen
+                && gate.is_idle()
+                && unacked.is_none()
+                && failure_playback.is_none()
+                && !bot_playback
+                && segments.is_empty()
+        });
+        if release_unsaid {
+            for job in unsaid.take().expect("未确认的结果").jobs {
+                stores.jobs.unclaim_delivery(&job);
+            }
         }
         // A finished job result is said as an ordinary 应答 once nothing else is
         // in flight, so it never talks over the user or joins an older reply.
@@ -1153,6 +1252,9 @@ async fn session(
                     active.new_turn_seen = !gate.is_idle();
                 }
                 turns.cancel_older_than(cleared);
+                // A result this 应答 read is not owed as an extra answer: 打断
+                // stopped the reply, so it goes back for a later ordinary 应答.
+                unsay(&mut unsaid, &turns, cleared, gate.is_idle());
                 if let Some(id) = turns.take_source_older_than(cleared)
                     && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await {
                     tracing::error!(%error, "打断状态保存失败");
@@ -1302,6 +1404,7 @@ async fn session(
                                 gate.end_turn(waiting.generation);
                                 tracing::info!(?peer, id, "播放完成");
                                 let pending = waiting.pending;
+                                let source_id = pending.source_id.clone();
                                 let committed = match memory.commit_playback_at(pending.memory_epoch, pending.source_id, pending.turn, pending.texts).await {
                                     Ok(()) => true,
                                     Err(error) => {
@@ -1312,6 +1415,24 @@ async fn session(
                                 if committed && pending.memory_epoch == memory.epoch()
                                     && let Err(error) = stores.tasks.commit(pending.tasks) {
                                     tracing::error!(%error, "定时任务变更未提交");
+                                }
+                                // A finished result this 应答 read is settled by
+                                // the same played confirmation: the user heard
+                                // it, so it is not owed again, and the reply keeps
+                                // the job it reports.
+                                for job in turns.take_deliveries(waiting.generation) {
+                                    if !committed {
+                                        stores.jobs.unclaim_delivery(&job);
+                                        continue;
+                                    }
+                                    if let Some(source_id) = source_id.as_deref()
+                                        && let Err(error) = memory
+                                            .attach_source_job(pending.memory_epoch, source_id, &job)
+                                            .await
+                                    {
+                                        tracing::error!(%error, %job, "应答来源保存失败");
+                                    }
+                                    stores.jobs.finish_delivery(&job);
                                 }
                                 if delivery
                                     .as_ref()
@@ -1354,6 +1475,7 @@ async fn session(
                             unacked = None;
                             segments.clear();
                             turns.cancel_older_than(generation);
+                            unsay(&mut unsaid, &turns, generation, gate.is_idle());
                             if let Some(id) = turns.take_source_older_than(generation)
                                 && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await {
                                 tracing::error!(%error, "打断状态保存失败");
@@ -1409,6 +1531,7 @@ async fn session(
                             unacked = None;
                             segments.clear();
                             turns.cancel_older_than(generation);
+                            unsay(&mut unsaid, &turns, generation, gate.is_idle());
                             if let Some(id) = turns.take_source_older_than(generation)
                                 && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await {
                                 tracing::error!(%error, "打断状态保存失败");
@@ -1461,6 +1584,11 @@ async fn session(
                             // still answerable through `jobs get`.
                             stores.jobs.release_delivery(&active.job, &active.remaining());
                         }
+                        // A result this failed 应答 read is owed again; nobody is
+                        // speaking, so the idle 连接 may say it in a later 应答.
+                        for job in turns.take_deliveries_older_than(generation) {
+                            stores.jobs.unclaim_delivery(&job);
+                        }
                         if bot_playback {
                             bot_playback = false;
                             let _ = queue.send(Frame::BotStoppedSpeaking);
@@ -1478,6 +1606,10 @@ async fn session(
     if let Some(active) = delivery.take() {
         // The connection went away mid-answer. Only what nobody heard is owed.
         stores.jobs.release_delivery(&active.job, &active.remaining());
+    }
+    for job in turns.take_deliveries_older_than(u64::MAX) {
+        // Nobody is left to hear this 应答; the result is owed to the next one.
+        stores.jobs.unclaim_delivery(&job);
     }
     pipe_cancel.cancel();
     pipe.abort();
