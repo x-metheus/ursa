@@ -175,6 +175,10 @@ pub(crate) struct JobStore {
     changed: Notify,
     /// Bumped when a finished answer starts waiting, so an idle 连接 speaks it.
     deliverable: watch::Sender<u64>,
+    /// Whether any job execution is running. A 连接 presents its idle state as
+    /// Working without making it active, so background work never wakes the
+    /// screen or covers a foreground turn.
+    executing: watch::Sender<bool>,
     clock: Clock,
 }
 
@@ -233,6 +237,7 @@ impl JobStore {
             }),
             changed: Notify::new(),
             deliverable: watch::channel(0).0,
+            executing: watch::channel(false).0,
             clock,
         };
         {
@@ -240,6 +245,29 @@ impl JobStore {
             store.save(&state.doc)?;
         }
         Ok(store)
+    }
+
+    /// Publish whether a background execution is running. Called with the
+    /// state lock held, so the last writer of `running` also publishes the truth.
+    fn publish_execution(&self, state: &State) {
+        let executing = !state.running.is_empty();
+        self.executing.send_if_modified(|current| {
+            if *current == executing {
+                false
+            } else {
+                *current = executing;
+                true
+            }
+        });
+    }
+
+    /// A 连接 watches this to keep its idle presentation on the real baseline.
+    pub(crate) fn execution(&self) -> watch::Receiver<bool> {
+        self.executing.subscribe()
+    }
+
+    pub(crate) fn is_executing(&self) -> bool {
+        !self.state.lock().expect("jobs").running.is_empty()
     }
 
     fn save(&self, doc: &Document) -> std::io::Result<()> {
@@ -349,6 +377,7 @@ impl JobStore {
         state.doc = doc;
         state.progress.remove(id);
         let token = state.running.remove(id);
+        self.publish_execution(&state);
         drop(state);
         if let Some(token) = token {
             token.cancel();
@@ -430,6 +459,7 @@ impl JobStore {
         state.doc = doc;
         state.progress.remove(old);
         let token = state.running.remove(old);
+        self.publish_execution(&state);
         drop(state);
         if let Some(token) = token {
             token.cancel();
@@ -574,6 +604,7 @@ impl JobStore {
         state.doc = doc;
         let token = CancellationToken::new();
         state.running.insert(next.id.clone(), token.clone());
+        self.publish_execution(&state);
         Ok(Some((
             Job {
                 status: Status::Running,
@@ -597,6 +628,7 @@ impl JobStore {
     ) {
         let mut state = self.state.lock().expect("jobs");
         state.running.remove(id);
+        self.publish_execution(&state);
         if !state
             .doc
             .jobs

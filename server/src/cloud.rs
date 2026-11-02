@@ -1868,7 +1868,7 @@ mod tests {
                 self.respond.send(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).unwrap();
             }
 
-            fn fail(self) {
+            pub(super) fn fail(self) {
                 // A corrupt SSE chunk exercises Rig's provider error path after the tool ran.
                 self.respond.send("data: {\"object\":\"chat.completion.chunk\",\"choices\":false}\n\ndata: [DONE]\n\n".into()).unwrap();
             }
@@ -3412,6 +3412,7 @@ mod tests {
         use rig::tool::{Tool, ToolExecutionError};
         use serde_json::{Value, json};
         use tokio::sync::Semaphore;
+        use tokio::time::timeout;
         use tokio_tungstenite::tungstenite::Message;
 
         use server::{SessionDoubles, sync1, sync3, sync4};
@@ -3542,6 +3543,19 @@ mod tests {
                 calls: Arc<AtomicUsize>,
                 gate: Arc<Semaphore>,
             ) -> Self {
+                Self::with_tool_and_synth(transcripts, tool, calls, gate, |_| Ok(vec![4000; 320]))
+                    .await
+            }
+
+            /// A harness whose 合成 substitute answers through `synth`, so one
+            /// test can make a particular sentence (the failure notice) unavailable.
+            async fn with_tool_and_synth(
+                transcripts: &[&str],
+                tool: impl Tool + Send + Sync + 'static,
+                calls: Arc<AtomicUsize>,
+                gate: Arc<Semaphore>,
+                synth: impl Fn(String) -> Result<Vec<i16>, String> + Send + Sync + 'static,
+            ) -> Self {
                 let fixture = Fixture::new(&[]).await;
                 let session = Arc::new(
                     super::super::agent_session(&fixture.config())
@@ -3560,6 +3574,7 @@ mod tests {
                 let heard = Arc::clone(&queue);
                 let last = Arc::new(Mutex::new(String::new()));
                 let repeat = Arc::clone(&last);
+                let synth = Arc::new(synth);
                 let doubles = SessionDoubles {
                     transcribe: sync1(move |_: Arc<[i16]>| {
                         let mut queue = heard.lock().unwrap();
@@ -3572,7 +3587,7 @@ mod tests {
                     complete: super::super::complete(session),
                     synthesize: sync3(move |text: String, _: String, _: u64| {
                         voice.lock().unwrap().push(text.clone());
-                        Ok(vec![4000; 320])
+                        synth.as_ref()(text)
                     }),
                     summarize: sync4(|_, _, _, _| {
                         Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -3681,6 +3696,79 @@ mod tests {
             async fn shutdown(self) {
                 self.bound.shutdown().await;
             }
+        }
+
+        type StateFact = (u64, protocol::BusinessState, bool);
+
+        /// Presentation states until `done` accepts the sequence collected so far.
+        async fn states_until(
+            socket: &mut Socket,
+            mut done: impl FnMut(&[StateFact]) -> bool,
+        ) -> Vec<StateFact> {
+            let mut states = Vec::new();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    match socket.next().await {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Some(state) = protocol::parse_state(&text) {
+                                states.push(state);
+                                if done(&states) {
+                                    return;
+                                }
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        other => panic!("connection ended before the expected state: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("presentation state timed out");
+            states
+        }
+
+        /// Wait for one presentation fact and return its turn.
+        async fn wait_state(
+            socket: &mut Socket,
+            wanted: protocol::BusinessState,
+            active: bool,
+        ) -> u64 {
+            let states = states_until(socket, |states| {
+                states
+                    .iter()
+                    .any(|(_, state, is_active)| *state == wanted && *is_active == active)
+            })
+            .await;
+            states
+                .iter()
+                .rev()
+                .find(|(_, state, is_active)| *state == wanted && *is_active == active)
+                .map(|(turn, _, _)| *turn)
+                .expect("matching state")
+        }
+
+        /// The final barrier and every presentation state that preceded it.
+        async fn audio_end_with_states(socket: &mut Socket) -> (u64, Vec<StateFact>) {
+            let mut states = Vec::new();
+            let id = timeout(Duration::from_secs(5), async {
+                loop {
+                    match socket.next().await {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Some(id) = protocol::parse_audio_end(&text) {
+                                return id;
+                            }
+                            if let Some(state) = protocol::parse_state(&text) {
+                                states.push(state);
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        other => panic!("connection ended before audio_end: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("audio_end timed out");
+            (id, states)
         }
 
         /// No 应答 is being spoken: only presentation text may arrive.
@@ -3943,6 +4031,235 @@ mod tests {
             played(&mut socket, playback).await;
             assert!(harness.spoken().contains("CA1234"));
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn background_working_is_inactive_and_never_covers_the_foreground_turn() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班", "现在几点了", "刚才那个航班呢"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1", "{}", accepted.tool_result());
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The execution is blocked in the external tool, so the only work in
+            // flight is background work. It may show Working, but as an idle
+            // baseline: active=false is what lets the screen sleep.
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let working = wait_state(&mut socket, protocol::BusinessState::Working, false).await;
+
+            // The user speaks while the job runs. The foreground turn takes the
+            // screen at once, and the background state does not cover it.
+            say(&mut socket).await;
+            let listening = wait_state(&mut socket, protocol::BusinessState::Listening, true).await;
+            assert!(
+                listening >= working,
+                "the foreground turn starts after the background baseline"
+            );
+            let foreground = harness.next(false).await;
+            let thinking = wait_state(&mut socket, protocol::BusinessState::Thinking, true).await;
+            assert!(thinking >= listening, "thinking belongs to the foreground turn");
+
+            // The job finishes while the foreground answer is still being
+            // produced. Its completion must not repaint the active turn, and its
+            // result waits until the user has heard the current answer.
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了，明天上午十点有一班 CA1234。");
+            wait_job_finished(&harness.data_dir(), "job-1").await;
+            foreground.text("现在是下午两点。");
+
+            let (playback, states) = audio_end_with_states(&mut socket).await;
+            assert!(
+                states.iter().all(|(_, _, active)| *active),
+                "a background state covered the active foreground turn: {states:?}"
+            );
+            played(&mut socket, playback).await;
+
+            // Said as an ordinary 应答 after the turn; the background work
+            // itself did not keep the screen awake or take over the conversation.
+            hear_delivery(&mut socket).await;
+            assert!(harness.spoken().contains("CA1234"));
+            wait_state(&mut socket, protocol::BusinessState::Listening, false).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn an_error_falls_back_to_the_running_job_baseline_and_a_new_turn_clears_it() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(Semaphore::new(0));
+            let mut harness = Harness::with_tool_and_synth(
+                &["帮我查一下明天的航班", "现在几点了", "那现在几点"],
+                LookupFlights {
+                    calls: Arc::clone(&calls),
+                    gate: Arc::clone(&gate),
+                },
+                calls,
+                gate,
+                |text| {
+                    if text.contains("刚才处理没能完成") {
+                        Err("notice synthesis unavailable".into())
+                    } else {
+                        Ok(vec![4000; 320])
+                    }
+                },
+            )
+            .await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1", "{}", accepted.tool_result());
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let working = wait_state(&mut socket, protocol::BusinessState::Working, false).await;
+
+            // The foreground model fails. The failure notice cannot be spoken,
+            // so the client is left on Error; it must fall back to the baseline
+            // that is true now (the running job), not to an old Thinking.
+            say(&mut socket).await;
+            let foreground = harness.next(false).await;
+            let thinking = wait_state(&mut socket, protocol::BusinessState::Thinking, true).await;
+            assert!(thinking >= working);
+            foreground.fail();
+            let error_states = states_until(&mut socket, |states| {
+                states
+                    .iter()
+                    .any(|(_, state, active)| {
+                        *state == protocol::BusinessState::Error && !*active
+                    })
+            })
+            .await;
+            let error_index = error_states
+                .iter()
+                .position(|(_, state, active)| {
+                    *state == protocol::BusinessState::Error && !*active
+                })
+                .expect("error state");
+            let error_generation = error_states[error_index].0;
+            let baseline = error_states[..error_index]
+                .iter()
+                .rev()
+                .find(|(generation, state, _)| {
+                    *generation == error_generation && *state != protocol::BusinessState::Error
+                })
+                .expect("the Error is preceded by its idle baseline");
+            assert_eq!(
+                (baseline.1, baseline.2),
+                (protocol::BusinessState::Working, false),
+                "the error must fall back to the running job, never to stale Thinking: {error_states:?}"
+            );
+
+            // A new normal turn ends the Error display at once. No stale Thinking
+            // from the failed turn is restored before it.
+            say(&mut socket).await;
+            let cleared = states_until(&mut socket, |states| {
+                states.iter().any(|(generation, state, active)| {
+                    *generation > error_generation
+                        && *state == protocol::BusinessState::Listening
+                        && *active
+                })
+            })
+            .await;
+            let new_states: Vec<_> = cleared
+                .iter()
+                .filter(|(generation, _, _)| *generation > error_generation)
+                .collect();
+            assert_eq!(
+                new_states
+                    .first()
+                    .map(|(generation, state, active)| (*generation, *state, *active)),
+                new_states
+                    .first()
+                    .map(|(generation, _, _)| (*generation, protocol::BusinessState::Listening, true)),
+                "the new turn starts on Listening, not on the failed turn's face: {cleared:?}"
+            );
+
+            let foreground = harness.next(false).await;
+            foreground.text("现在是下午两点。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            // The job is still running, so listening ends on the background baseline.
+            wait_state(&mut socket, protocol::BusinessState::Working, false).await;
+
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了，明天上午十点有一班 CA1234。");
+            hear_delivery(&mut socket).await;
+            wait_state(&mut socket, protocol::BusinessState::Listening, false).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_reconnected_client_gets_the_current_background_baseline_not_the_old_turn_face() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1", "{}", accepted.tool_result());
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            wait_state(&mut socket, protocol::BusinessState::Working, false).await;
+
+            // The old connection's face is not carried over. A fresh connection
+            // establishes the baseline that is true now: the job is still running,
+            // and that Working is inactive so the screen can sleep.
+            socket.close(None).await.unwrap();
+            let mut socket = harness.open().await;
+            let states = states_until(&mut socket, |states| !states.is_empty()).await;
+            assert_eq!(
+                states[0],
+                (states[0].0, protocol::BusinessState::Working, false),
+                "a reconnected client starts from the current background baseline: {states:?}"
+            );
             harness.shutdown().await;
         }
 

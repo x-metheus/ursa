@@ -921,14 +921,30 @@ impl ActiveDelivery {
 async fn send_presentation(
     write: &mut futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, Message>,
     gate: &TurnGate,
-    presentation: &mut tokio::sync::watch::Receiver<(u64, protocol::BusinessState, bool)>,
-    sent: &mut Option<(u64, protocol::BusinessState, bool)>,
+    presentation: &mut tokio::sync::mpsc::UnboundedReceiver<turn::Presentation>,
+    first: Option<turn::Presentation>,
+    sent: &mut Option<turn::Presentation>,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    let current = *presentation.borrow_and_update();
-    if current.0 == gate.generation() && *sent != Some(current) {
+    let queued = std::iter::from_fn(|| presentation.try_recv().ok());
+    for current in first.into_iter().chain(queued) {
+        if current.generation != gate.generation() || *sent == Some(current) {
+            continue;
+        }
+        // An Error is a temporary face over the idle baseline. Send that
+        // baseline first so the client can fall back to the state that is true
+        // now, not to an old Thinking.
+        if let (protocol::BusinessState::Error, false, Some(baseline)) =
+            (current.state, current.active, current.error_baseline)
+        {
+            write
+                .send(Message::Text(
+                    protocol::state_text(current.generation, baseline, false).into(),
+                ))
+                .await?;
+        }
         write
             .send(Message::Text(
-                protocol::state_text(current.0, current.1, current.2).into(),
+                protocol::state_text(current.generation, current.state, current.active).into(),
             ))
             .await?;
         *sent = Some(current);
@@ -956,6 +972,8 @@ async fn session(
     tracing::info!(?peer, "会话接入");
     let (down_tx, mut down_rx) = mpsc::unbounded_channel();
     let gate = Arc::new(TurnGate::new());
+    let mut execution_rx = stores.jobs.execution();
+    gate.set_background(stores.jobs.is_executing());
     let turns = Arc::new(TurnSlot::new());
     let pipeline = build_pipeline(
         doubles,
@@ -985,7 +1003,7 @@ async fn session(
     let (mut write, mut read) = ws.split();
     let mut cancel_rx = gate.cancelled();
     let mut presentation_rx = gate.presentation();
-    let mut sent_presentation = None;
+    let mut sent_presentation: Option<turn::Presentation> = None;
     let mut bot_playback = false;
     let mut hearing = false;
     let mut next_id = 0u64;
@@ -1128,9 +1146,13 @@ async fn session(
                     if write.send(Message::Text(protocol::segment_end_text(next_id).into())).await.is_err() { break; }
                 }
             }
-            changed = presentation_rx.changed() => {
+            incoming = presentation_rx.recv() => {
+                let Some(current) = incoming else { break; };
+                if send_presentation(&mut write, &gate, &mut presentation_rx, Some(current), &mut sent_presentation).await.is_err() { break; }
+            }
+            changed = execution_rx.changed() => {
                 if changed.is_err() { break; }
-                if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                gate.set_background(*execution_rx.borrow_and_update());
             }
             changed = cancel_rx.changed() => {
                 if changed.is_err() {
@@ -1169,7 +1191,7 @@ async fn session(
                     break;
                 }
                 sent_presentation = None;
-                if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
             }
             incoming = read.next() => {
                 match incoming {
@@ -1372,7 +1394,7 @@ async fn session(
                             sent_presentation = None;
                         }
                         cleared = generation;
-                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         if !bot_playback {
                             bot_playback = true;
                             tracing::info!(?peer, "开始播放");
@@ -1389,7 +1411,7 @@ async fn session(
                     }
                     Some(processors::DownlinkMessage::SegmentEnded { generation, text }) => {
                         if generation != gate.generation() { continue; }
-                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         let Some(source_id) = turns.source(generation) else { continue; };
                         next_id += 1;
                         let Some(memory_epoch) = turns.source_epoch(generation) else { continue; };
@@ -1422,7 +1444,7 @@ async fn session(
                             sent_presentation = None;
                         }
                         if generation != gate.generation() { continue; }
-                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         bot_playback = true;
                         if queue.send(Frame::BotStartedSpeaking).is_err() { break; }
                         failure_playback = Some(FailurePlayback {
@@ -1435,7 +1457,7 @@ async fn session(
                         if generation != gate.generation() {
                             continue;
                         }
-                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         next_id += 1;
                         let id = next_id;
                         tracing::info!(?peer, id, "应答已交付，等播放确认");

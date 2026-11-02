@@ -79,6 +79,10 @@ struct Presentation {
     turn: u64,
     minimum_turn: u64,
     state: BusinessState,
+    /// The accepted idle state an Error falls back to. Only non-Error, inactive
+    /// presentations establish it; a background Working is such a baseline and
+    /// never keeps the screen awake.
+    baseline: BusinessState,
     active: bool,
     capturing: bool,
     pending_input: bool,
@@ -90,6 +94,7 @@ static PRESENTATION: Mutex<Presentation> = Mutex::new(Presentation {
     turn: 0,
     minimum_turn: 0,
     state: BusinessState::Listening,
+    baseline: BusinessState::Listening,
     active: false,
     capturing: false,
     pending_input: false,
@@ -213,11 +218,9 @@ pub fn status() -> BusinessState {
         .is_some_and(|at| at.elapsed() >= Duration::from_millis(2960))
     {
         state.error_since = None;
-        state.state = if state.active {
-            BusinessState::Thinking
-        } else {
-            BusinessState::Listening
-        };
+        // Restore the idle state that was true when the Error arrived. The failed
+        // turn's Thinking is not a baseline, so it cannot come back here.
+        state.state = state.baseline;
     }
     if state.pending_input && !state.active {
         BusinessState::Thinking
@@ -237,6 +240,7 @@ fn reset_presentation() {
         turn: 0,
         minimum_turn: 0,
         state: BusinessState::Listening,
+        baseline: BusinessState::Listening,
         active: false,
         capturing: false,
         pending_input: false,
@@ -261,6 +265,9 @@ fn receive_state(turn: u64, remote: BusinessState, active: bool) {
         }
     } else {
         state.error_since = None;
+        if !active {
+            state.baseline = remote;
+        }
     }
 }
 
