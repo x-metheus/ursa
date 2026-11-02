@@ -244,6 +244,57 @@ impl JobStore {
         fs::File::open(self.path.parent().expect("job directory"))?.sync_all()
     }
 
+    /// Narrow the text still owed for each finished result to what 记忆 has not
+    /// confirmed as heard. 记忆 saves a 应答片段 as it is played, while this store
+    /// narrows the same answer when the 应答 settles, so a server that stopped
+    /// mid-answer leaves a fragment saved in one file and still owed in the
+    /// other. Saying it again would repeat what the user heard; the two files
+    /// cannot commit together, so recovery compares them before anything is
+    /// said. Only the newest 应答 reporting a job can be ahead, and only when it
+    /// really is the head of that text.
+    pub(crate) async fn reconcile_deliveries(&self, memory: &MemoryStore) -> std::io::Result<()> {
+        let owed: Vec<(String, String)> = {
+            let state = self.state.lock().expect("jobs");
+            state
+                .doc
+                .deliveries
+                .iter()
+                .map(|delivery| (delivery.job.clone(), delivery.remaining.clone()))
+                .collect()
+        };
+        let mut heard = Vec::new();
+        for (job, remaining) in owed {
+            if let Some(reply) = memory.job_reply(&job).await
+                && !reply.is_empty()
+                && let Some(rest) = remaining.strip_prefix(&reply)
+            {
+                heard.push((job, rest.to_string()));
+            }
+        }
+        if heard.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().expect("jobs");
+        let mut doc = state.doc.clone();
+        for (job, remaining) in heard {
+            let Some(index) = doc
+                .deliveries
+                .iter()
+                .position(|delivery| delivery.job == job)
+            else {
+                continue;
+            };
+            if remaining.is_empty() {
+                doc.deliveries.remove(index);
+            } else {
+                doc.deliveries[index].remaining = remaining;
+            }
+        }
+        self.save(&doc)?;
+        state.doc = doc;
+        Ok(())
+    }
+
     /// Add one accepted job to `doc`. The caller persists `doc`: nothing exists
     /// and no id is spent until that write succeeds.
     fn accept(
