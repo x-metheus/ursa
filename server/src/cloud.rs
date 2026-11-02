@@ -42,7 +42,7 @@ pub(crate) mod prompts;
 
 use server::context::{ContextBudget, estimate_tokens, tokenizer_name};
 use server::{
-    CompletionEvent, CompletionStream, FinishedTurn, MemoryTools, PromptView, TaskTools,
+    CompletionEvent, CompletionStream, FinishedTurn, JobTools, MemoryTools, PromptView, TaskTools,
     TextTarget, TextWriter, WriteOutcome,
 };
 
@@ -90,6 +90,7 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
     let tools = ToolServer::new()
         .tool(WriteText)
         .tool(ScheduledTasks)
+        .tool(Jobs)
         .tool(Memory)
         .run();
     let mcp = match std::env::var("URSA_MCP_URL")
@@ -325,6 +326,7 @@ fn complete(
                         preamble,
                         view.writer(),
                         view.tasks(),
+                        view.jobs(),
                         view.memory(),
                         view.background,
                         session.budget,
@@ -354,7 +356,7 @@ async fn prepare_completion(
     let preamble = defaults.completion(view.background);
     let tool_schema = session.tools.static_tool_defs();
     let current = if view.background {
-        format!("Saved background task command (not current user speech):\n{transcript}")
+        format!("Saved background command (not current user speech):\n{transcript}")
     } else {
         transcript.to_string()
     };
@@ -711,7 +713,7 @@ impl AgentHook for BudgetHook {
             tracing::warn!(tool = event.tool_name(), error = %error, "tool execution failed");
             if !matches!(
                 event.tool_name(),
-                Some("memory" | "scheduled_tasks" | "write_text")
+                Some("memory" | "scheduled_tasks" | "write_text" | "jobs")
             ) || server::retry::is_transient(error.message())
                 || event.tool_name() == Some("memory")
             {
@@ -845,6 +847,7 @@ async fn push_completion(
     preamble: String,
     writer: TextWriter,
     tasks: TaskTools,
+    jobs: JobTools,
     memory: MemoryTools,
     background: bool,
     budget: ContextBudget,
@@ -854,6 +857,7 @@ async fn push_completion(
     let context = ToolContext::new()
         .with_scope(Arc::new(writer))
         .with_scope(Arc::new(tasks))
+        .with_scope(Arc::new(jobs))
         .with_scope(Arc::new(memory))
         .with_scope(Arc::new(ChannelPolicy { background }))
         .with_scope(Arc::new(CompletionNotifications(tx.clone())));
@@ -1386,6 +1390,49 @@ impl Tool for ScheduledTasks {
     }
 }
 
+struct Jobs;
+
+impl Tool for Jobs {
+    const NAME: &'static str = "jobs";
+    type Args = Value;
+    type Output = Value;
+    type Error = rig::tool::ToolExecutionError;
+
+    fn description(&self) -> String {
+        "派发、查看或列出独立任务（Job）。外部业务工作（查航班、搜网页、发消息等）必须先成功 start 才能说已经开始，然后继续和用户聊别的；本地查询、澄清和任务控制直接处理，不派发。目标里写清要查什么。用 get 或 list 看真实等待、执行、结果或错误。任务目标不是用户听写。".into()
+    }
+
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["start", "get", "list"]},
+                "goal": {"type": "string", "minLength": 1, "description": "用户已说清的外部工作目标"},
+                "id": {"type": "string", "minLength": 1}
+            },
+            "required": ["action"],
+            "additionalProperties": false,
+            "oneOf": [
+                {"properties": {"action": {"const": "start"}}, "required": ["goal"]},
+                {"properties": {"action": {"const": "get"}}, "required": ["id"]},
+                {"properties": {"action": {"const": "list"}}}
+            ]
+        })
+    }
+
+    async fn call(
+        &self,
+        context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let jobs = context.scope::<JobTools>().ok_or_else(|| {
+            rig::tool::ToolExecutionError::other("jobs are unavailable in this run")
+        })?;
+        jobs.call(args)
+            .map_err(rig::tool::ToolExecutionError::other)
+    }
+}
+
 pub(crate) fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
     if from == 0 || to == 0 || input.is_empty() || from == to {
         return input.to_vec();
@@ -1415,7 +1462,7 @@ mod tests {
 
     use rig::agent::AgentBuilder;
     use rig::providers::openai::wire::OpenAIConfig;
-    use server::{TaskTools, TextWriter};
+    use server::{JobTools, TaskTools, TextWriter};
 
     use super::{Endpoint, synthesize, synthesize_http, transcribe, transcribe_http};
 
@@ -1589,6 +1636,7 @@ mod tests {
             "Developer rules".into(),
             TextWriter::default(),
             TaskTools::default(),
+            JobTools::default(),
             server::MemoryTools::default(),
             false,
             Default::default(),
@@ -1626,7 +1674,9 @@ mod tests {
         assert!(again.contains("text model refused the summary"), "{again}");
     }
 
-    mod scheduled {
+    /// Real Rig dispatch against a local model protocol double, through a
+    /// running WebSocket server. 定时任务 and 独立任务 behavior share this harness.
+    mod real_rig {
         use std::collections::VecDeque;
         use std::net::SocketAddr;
         use std::path::PathBuf;
@@ -1643,15 +1693,15 @@ mod tests {
 
         use crate::config::Config;
 
-        type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+        pub(super) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-        struct ModelRequest {
-            body: Value,
-            respond: oneshot::Sender<String>,
+        pub(super) struct ModelRequest {
+            pub(super) body: Value,
+            pub(super) respond: oneshot::Sender<String>,
         }
 
         impl ModelRequest {
-            fn tool(self, name: &str, args: Value) {
+            pub(super) fn tool(self, name: &str, args: Value) {
                 self.respond
                     .send(sse(
                         json!({
@@ -1666,7 +1716,7 @@ mod tests {
                     .unwrap();
             }
 
-            fn text(self, text: &str) {
+            pub(super) fn text(self, text: &str) {
                 self.respond
                     .send(sse(json!({"role": "assistant", "content": text}), "stop"))
                     .unwrap();
@@ -1681,7 +1731,7 @@ mod tests {
                 self.respond.send(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).unwrap();
             }
 
-            fn action_tool(self, text: &str, id: &str, name: &str, args: Value) {
+            pub(super) fn action_tool(self, text: &str, id: &str, name: &str, args: Value) {
                 self.respond
                     .send(sse(
                         json!({
@@ -1695,7 +1745,7 @@ mod tests {
                     .unwrap();
             }
 
-            fn unavailable(self) {
+            pub(super) fn unavailable(self) {
                 let body = r#"{"error":{"message":"temporarily unavailable"}}"#;
                 self.respond.send(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).unwrap();
             }
@@ -1705,7 +1755,7 @@ mod tests {
                 self.respond.send("data: {\"object\":\"chat.completion.chunk\",\"choices\":false}\n\ndata: [DONE]\n\n".into()).unwrap();
             }
 
-            fn tool_result(&self) -> &Value {
+            pub(super) fn tool_result(&self) -> &Value {
                 self.body["messages"]
                     .as_array()
                     .unwrap()
@@ -1726,10 +1776,10 @@ mod tests {
             )
         }
 
-        struct Fixture {
+        pub(super) struct Fixture {
             addr: SocketAddr,
-            requests: mpsc::UnboundedReceiver<ModelRequest>,
-            spoken: Arc<Mutex<Vec<String>>>,
+            pub(super) requests: mpsc::UnboundedReceiver<ModelRequest>,
+            pub(super) spoken: Arc<Mutex<Vec<String>>>,
             listener: tokio::task::JoinHandle<()>,
         }
 
@@ -1740,7 +1790,7 @@ mod tests {
         }
 
         impl Fixture {
-            async fn new(transcripts: &[&str]) -> Self {
+            pub(super) async fn new(transcripts: &[&str]) -> Self {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 let transcripts = Arc::new(Mutex::new(
@@ -1819,7 +1869,7 @@ mod tests {
                 }
             }
 
-            fn config(&self) -> Config {
+            pub(super) fn config(&self) -> Config {
                 Config {
                     transcribe: super::endpoint(self.addr),
                     text: super::endpoint(self.addr),
@@ -1833,7 +1883,7 @@ mod tests {
                 }
             }
 
-            async fn next(&mut self) -> ModelRequest {
+            pub(super) async fn next(&mut self) -> ModelRequest {
                 timeout(Duration::from_secs(5), self.requests.recv())
                     .await
                     .expect("model request timed out")
@@ -2523,10 +2573,10 @@ mod tests {
             }
         }
 
-        struct DataDir(PathBuf);
+        pub(super) struct DataDir(pub(super) PathBuf);
 
         impl DataDir {
-            fn new() -> Self {
+            pub(super) fn new() -> Self {
                 static NEXT: AtomicU64 = AtomicU64::new(0);
                 Self(std::env::temp_dir().join(format!(
                     "ursa-rig-tasks-{}-{}",
@@ -2542,14 +2592,14 @@ mod tests {
             }
         }
 
-        async fn open(addr: SocketAddr) -> Socket {
+        pub(super) async fn open(addr: SocketAddr) -> Socket {
             tokio_tungstenite::connect_async(format!("ws://{addr}"))
                 .await
                 .unwrap()
                 .0
         }
 
-        async fn say(socket: &mut Socket) {
+        pub(super) async fn say(socket: &mut Socket) {
             for (sample, count) in [
                 (8000i16, server::ONSET_SPEECH.as_millis() / 20),
                 (0, server::STOP_SILENCE.as_millis() / 20),
@@ -2564,7 +2614,7 @@ mod tests {
             }
         }
 
-        async fn audio_end(socket: &mut Socket) -> u64 {
+        pub(super) async fn audio_end(socket: &mut Socket) -> u64 {
             timeout(Duration::from_secs(5), async {
                 loop {
                     if let Message::Text(text) = socket.next().await.unwrap().unwrap()
@@ -2578,7 +2628,7 @@ mod tests {
             .expect("audio_end timed out")
         }
 
-        async fn played(socket: &mut Socket, id: u64) {
+        pub(super) async fn played(socket: &mut Socket, id: u64) {
             socket
                 .send(Message::Text(protocol::played_text(id).into()))
                 .await
@@ -2646,7 +2696,7 @@ mod tests {
             bound.shutdown().await;
         }
 
-        async fn segment_end(socket: &mut Socket) -> u64 {
+        pub(super) async fn segment_end(socket: &mut Socket) -> u64 {
             timeout(Duration::from_secs(5), async {
                 loop {
                     if let Message::Text(text) = socket.next().await.unwrap().unwrap()
@@ -2796,6 +2846,7 @@ mod tests {
                         "Developer rules".into(),
                         Default::default(),
                         Default::default(),
+                        Default::default(),
                         memory,
                         false,
                         Default::default(),
@@ -2872,6 +2923,7 @@ mod tests {
                     "Write record".into(),
                     Vec::new(),
                     "Developer rules".into(),
+                    Default::default(),
                     Default::default(),
                     Default::default(),
                     Default::default(),
@@ -3224,6 +3276,578 @@ mod tests {
                 "failed task retried"
             );
             bound.shutdown().await;
+        }
+    }
+
+    /// 独立任务 through the running-server seam: the model dispatches with a real
+    /// Rig tool call, execution runs outside the turn and the connection, and a
+    /// later ordinary 应答 reports the real result.
+    mod jobs {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use futures::SinkExt;
+        use rig::tool::Tool;
+        use serde_json::{Value, json};
+        use tokio::sync::Semaphore;
+        use tokio_tungstenite::tungstenite::Message;
+
+        use server::{SessionDoubles, sync1, sync3, sync4};
+
+        use super::real_rig::{
+            DataDir, Fixture, ModelRequest, Socket, audio_end, open, played, say,
+        };
+
+        /// The external business tool's substitute. It counts its effects and
+        /// holds until the test lets it return, so a job can be observed running.
+        struct LookupFlights {
+            calls: Arc<AtomicUsize>,
+            gate: Arc<Semaphore>,
+        }
+
+        impl Tool for LookupFlights {
+            const NAME: &'static str = "lookup_flights";
+            type Args = Value;
+            type Output = Value;
+            type Error = std::io::Error;
+
+            fn description(&self) -> String {
+                "查询航班的外部工具".into()
+            }
+
+            fn parameters(&self) -> Value {
+                json!({"type":"object","properties":{"destination":{"type":"string"}}})
+            }
+
+            async fn call(
+                &self,
+                _: &mut rig::tool::ToolContext,
+                _: Value,
+            ) -> Result<Value, Self::Error> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let _permit = self.gate.acquire().await.map_err(std::io::Error::other)?;
+                Ok(json!({"flights":[{"number":"CA1234","depart":"10:00"}]}))
+            }
+        }
+
+        /// A running server whose model protocol is driven per channel: foreground
+        /// 应答 and job execution answer independently, and the voice and external
+        /// tool are substitutes.
+        struct Harness {
+            fixture: Fixture,
+            bound: server::BoundSession,
+            dir: DataDir,
+            foreground: VecDeque<ModelRequest>,
+            background: VecDeque<ModelRequest>,
+            calls: Arc<AtomicUsize>,
+            gate: Arc<Semaphore>,
+            spoken: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Harness {
+            async fn new(transcripts: &[&str]) -> Self {
+                let fixture = Fixture::new(&[]).await;
+                let calls = Arc::new(AtomicUsize::new(0));
+                let gate = Arc::new(Semaphore::new(0));
+                let session = Arc::new(
+                    super::super::agent_session(&fixture.config())
+                        .await
+                        .unwrap(),
+                );
+                session.tools.add_tool(LookupFlights {
+                    calls: Arc::clone(&calls),
+                    gate: Arc::clone(&gate),
+                });
+                let spoken = Arc::new(Mutex::new(Vec::new()));
+                let voice = Arc::clone(&spoken);
+                let queue = Arc::new(Mutex::new(
+                    transcripts
+                        .iter()
+                        .map(|text| text.to_string())
+                        .collect::<VecDeque<_>>(),
+                ));
+                let heard = Arc::clone(&queue);
+                let last = Arc::new(Mutex::new(String::new()));
+                let repeat = Arc::clone(&last);
+                let doubles = SessionDoubles {
+                    transcribe: sync1(move |_: Arc<[i16]>| {
+                        let mut queue = heard.lock().unwrap();
+                        let mut last = repeat.lock().unwrap();
+                        if let Some(text) = queue.pop_front() {
+                            *last = text;
+                        }
+                        Ok(last.clone())
+                    }),
+                    complete: super::super::complete(session),
+                    synthesize: sync3(move |text: String, _: String, _: u64| {
+                        voice.lock().unwrap().push(text.clone());
+                        Ok(vec![4000; 320])
+                    }),
+                    summarize: sync4(|_, _, _, _| {
+                        Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+                    }),
+                };
+                let dir = DataDir::new();
+                let bound = server::bind(doubles, &dir.0, "127.0.0.1:0").await.unwrap();
+                Self {
+                    fixture,
+                    bound,
+                    dir,
+                    foreground: VecDeque::new(),
+                    background: VecDeque::new(),
+                    calls,
+                    gate,
+                    spoken,
+                }
+            }
+
+            async fn open(&self) -> Socket {
+                open(self.bound.local_addr).await
+            }
+
+            fn data_dir(&self) -> std::path::PathBuf {
+                self.dir.0.clone()
+            }
+
+            /// The next model request of one channel, buffering the other channel's.
+            async fn next(&mut self, background: bool) -> ModelRequest {
+                let buffered = if background {
+                    self.background.pop_front()
+                } else {
+                    self.foreground.pop_front()
+                };
+                if let Some(request) = buffered {
+                    return request;
+                }
+                loop {
+                    let request = self.fixture.next().await;
+                    if is_background(&request) == background {
+                        return request;
+                    }
+                    if is_background(&request) {
+                        self.background.push_back(request);
+                    } else {
+                        self.foreground.push_back(request);
+                    }
+                }
+            }
+
+            async fn wait_calls(&self, expected: usize) {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while self.calls.load(Ordering::SeqCst) < expected {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the external tool was not called")
+            }
+
+            fn spoken(&self) -> String {
+                self.spoken.lock().unwrap().join(" ")
+            }
+
+            /// Ask the agent about one job through ordinary 语音, and fail if the
+            /// goal was ever replayed as the user's own 听写.
+            async fn ask(&mut self, socket: &mut Socket, id: &str, goal: &str) -> ModelRequest {
+                say(socket).await;
+                let query = self.next(false).await;
+                assert!(
+                    !replays_goal(&query.body, goal),
+                    "the job goal must not become a user 听写: {}",
+                    query.body
+                );
+                query.tool("jobs", json!({"action":"get","id":id}));
+                self.next(false).await
+            }
+
+            /// Query through 语音 until the job reaches a terminal status.
+            async fn wait_job(
+                &mut self,
+                socket: &mut Socket,
+                id: &str,
+                goal: &str,
+            ) -> ModelRequest {
+                for _ in 0..8 {
+                    let answered = self.ask(socket, id, goal).await;
+                    let result = answered.tool_result().to_string();
+                    if ["succeeded", "failed", "interrupted"]
+                        .iter()
+                        .any(|status| result.contains(status))
+                    {
+                        return answered;
+                    }
+                    assert!(
+                        result.contains("queued") || result.contains("running"),
+                        "{result}"
+                    );
+                    answered.text("还在查。");
+                    let playback = audio_end(socket).await;
+                    played(socket, playback).await;
+                }
+                panic!("the job did not finish");
+            }
+
+            async fn shutdown(self) {
+                self.bound.shutdown().await;
+            }
+        }
+
+        fn is_background(request: &ModelRequest) -> bool {
+            request
+                .body
+                .to_string()
+                .contains("(not current user speech)")
+        }
+
+        fn replays_goal(body: &Value, goal: &str) -> bool {
+            body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains(goal))
+                })
+            })
+        }
+
+        #[tokio::test]
+        async fn job_runs_outside_turn_and_connection_and_its_result_is_answerable() {
+            let mut harness = Harness::new(&[
+                "帮我查一下明天去上海的航班",
+                "现在几点了",
+                "刚才那个航班查到了吗",
+            ])
+            .await;
+            let mut socket = harness.open().await;
+
+            // Dispatch happens before the agent says the work started, and before
+            // any external call.
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "我先去查，你接着说别的也行。",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":"查询明天上午上海到北京的航班"}),
+            );
+            let accepted = harness.next(false).await;
+            let result = accepted.tool_result().to_string();
+            assert!(result.contains("job-1"), "{result}");
+            assert!(result.contains("queued"), "{result}");
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                0,
+                "external work must not run before acceptance"
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(harness.spoken().contains("已经接下了"));
+
+            // The job executes outside the turn and blocks in the external tool.
+            let execution = harness.next(true).await;
+            assert!(
+                execution
+                    .body
+                    .to_string()
+                    .contains("查询明天上午上海到北京的航班")
+            );
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // The user keeps talking and a local query still answers directly.
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "我看看时间。",
+                "clock",
+                "scheduled_tasks",
+                json!({"action":"list"}),
+            );
+            let local = harness.next(false).await;
+            assert_eq!(local.tool_result()["tool_call_id"], "clock");
+            local.text("现在是下午两点。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(harness.spoken().contains("两点"));
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                1,
+                "chatting did not repeat the external call"
+            );
+
+            // The connection closes; the started execution continues.
+            socket.close(None).await.unwrap();
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了，明天上午十点有一班 CA1234。");
+
+            // A fresh connection asks through ordinary 语音.
+            let mut socket = harness.open().await;
+            let answered = harness
+                .wait_job(&mut socket, "job-1", "查询明天上午上海到北京的航班")
+                .await;
+            assert!(
+                replays_goal(&answered.body, "刚才那个航班查到了吗"),
+                "the user's own 听写 reaches the model: {}",
+                answered.body
+            );
+            let result = answered.tool_result().to_string();
+            assert!(result.contains("CA1234"), "{result}");
+            answered.text("查到了，明天上午十点有一班 CA1234。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(harness.spoken().contains("CA1234"));
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn interrupting_the_reply_does_not_redo_the_accepted_job() {
+            let mut harness = Harness::new(&["帮我查一下航班", "现在几点了"]).await;
+            harness.gate.add_permits(2);
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":"查询明天上海到北京的航班"}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(accepted.tool_result().to_string().contains("job-1"));
+            accepted.text("我这就去查。");
+            let _ = audio_end(&mut socket).await;
+
+            // The user talks over the reply instead of letting it play out.
+            socket
+                .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+                .await
+                .unwrap();
+            say(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            let next = harness.next(false).await;
+            next.text("现在是下午两点。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(harness.spoken().contains("两点"));
+
+            // The accepted job still runs once, outside the interrupted turn.
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            assert!(finished.tool_result().to_string().contains("CA1234"));
+            finished.text("查到了 CA1234。");
+
+            let answered = harness
+                .wait_job(&mut socket, "job-1", "查询明天上海到北京的航班")
+                .await;
+            assert!(
+                answered.tool_result().to_string().contains("CA1234"),
+                "{}",
+                answered.tool_result()
+            );
+            answered.text("查到了 CA1234。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn repeating_the_same_dispatch_in_one_turn_runs_the_job_once() {
+            let mut harness = Harness::new(&["帮我查一下航班", "查到什么了"]).await;
+            let mut socket = harness.open().await;
+            harness.gate.add_permits(2);
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start-1",
+                "jobs",
+                json!({"action":"start","goal":"查询明天上海到北京的航班"}),
+            );
+            let first = harness.next(false).await;
+            assert!(first.tool_result().to_string().contains("job-1"));
+            first.action_tool(
+                "",
+                "start-2",
+                "jobs",
+                json!({"action":"start","goal":"查询明天上海到北京的航班"}),
+            );
+            let repeated = harness.next(false).await;
+            let result = repeated.tool_result().to_string();
+            assert!(
+                result.contains("job-1"),
+                "a repeated dispatch in the same turn reuses the accepted job: {result}"
+            );
+            repeated.action_tool("", "list", "jobs", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            let jobs = listed.tool_result().to_string();
+            assert!(jobs.contains("job-1"), "{jobs}");
+            assert!(!jobs.contains("job-2"), "{jobs}");
+            listed.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            assert!(finished.tool_result().to_string().contains("CA1234"));
+            finished.text("查到了 CA1234。");
+
+            let answered = harness
+                .wait_job(&mut socket, "job-1", "查询明天上海到北京的航班")
+                .await;
+            assert!(
+                answered.tool_result().to_string().contains("CA1234"),
+                "{}",
+                answered.tool_result()
+            );
+            answered.text("查到了 CA1234。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_full_queue_refuses_the_job_instead_of_queuing_it() {
+            let goals = [
+                "查询第一个航班",
+                "查询第二个航班",
+                "查询第三个航班",
+                "查询第四个航班",
+                "查询第五个航班",
+            ];
+            let mut harness = Harness::new(&["帮我查几个航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start-1",
+                "jobs",
+                json!({"action":"start","goal":goals[0]}),
+            );
+            let first = harness.next(false).await;
+            assert!(first.tool_result().to_string().contains("job-1"));
+            first.action_tool(
+                "",
+                "start-2",
+                "jobs",
+                json!({"action":"start","goal":goals[1]}),
+            );
+            // The first job holds the only execution slot in the external tool.
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            let mut request = harness.next(false).await;
+            for (number, goal) in goals.iter().enumerate().skip(2) {
+                let result = request.tool_result().to_string();
+                assert!(result.contains(&format!("job-{number}")), "{result}");
+                assert!(result.contains("queued"), "{result}");
+                request.action_tool(
+                    "",
+                    &format!("start-{}", number + 1),
+                    "jobs",
+                    json!({"action":"start","goal":goal}),
+                );
+                request = harness.next(false).await;
+            }
+            let result = request.tool_result().to_string();
+            assert!(result.contains("not accepted"), "{result}");
+            request.action_tool("", "list", "jobs", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            let jobs = listed.tool_result().to_string();
+            assert!(jobs.contains("job-4"), "{jobs}");
+            assert!(!jobs.contains("job-5"), "{jobs}");
+            listed.text("现在没法再接新的查询了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(harness.spoken().contains("没法再接"));
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_job_that_cannot_be_saved_is_reported_and_not_started() {
+            let mut harness = Harness::new(&["帮我查一下航班"]).await;
+            // Fault injection only: a directory cannot be replaced by the atomic rename.
+            let jobs = harness.data_dir().join("jobs.json");
+            std::fs::remove_file(&jobs).unwrap();
+            std::fs::create_dir(&jobs).unwrap();
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":"查询明天上海到北京的航班"}),
+            );
+            let refused = harness.next(false).await;
+            let result = refused.tool_result().to_string();
+            assert!(result.contains("not accepted"), "{result}");
+            assert!(result.contains("persistence failed"), "{result}");
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                0,
+                "a rejected job must not start executing"
+            );
+            refused.action_tool("", "list", "jobs", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            assert!(!listed.tool_result().to_string().contains("job-1"));
+            listed.text("这次没能接下来。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), harness.fixture.requests.recv())
+                    .await
+                    .is_err(),
+                "a rejected job must not produce a background execution"
+            );
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_failed_job_is_answerable_with_its_error() {
+            let mut harness = Harness::new(&["帮我查一下航班", "查到了吗"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":"查询明天上海到北京的航班"}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(accepted.tool_result().to_string().contains("job-1"));
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            for _ in 0..3 {
+                harness.next(true).await.unavailable();
+            }
+            let answered = harness
+                .wait_job(&mut socket, "job-1", "查询明天上海到北京的航班")
+                .await;
+            let result = answered.tool_result().to_string();
+            assert!(result.contains("failed"), "{result}");
+            assert!(result.contains("refused the completion"), "{result}");
+            answered.text("刚才那次没查成。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(harness.spoken().contains("没查成"));
+            harness.shutdown().await;
         }
     }
 }

@@ -15,12 +15,14 @@
 
 pub mod audio;
 pub mod context;
+pub mod jobs;
 mod memory;
 mod processors;
 pub mod retry;
 mod schedule;
 pub mod tasks;
 mod turn;
+pub use jobs::JobTools;
 pub use memory::{MemorySegment, MemorySource, MemoryTools, SourceState};
 pub use tasks::TaskTools;
 pub mod volcengine;
@@ -221,6 +223,7 @@ pub struct PromptView {
     /// Scheduled completions execute without synthesis or playback.
     pub background: bool,
     tasks: TaskTools,
+    jobs: JobTools,
     writer: TextWriter,
 }
 
@@ -318,6 +321,11 @@ impl PromptView {
         self.tasks.clone()
     }
 
+    /// 独立任务 dispatch and reads for this completion.
+    pub fn jobs(&self) -> JobTools {
+        self.jobs.clone()
+    }
+
     pub fn memory(&self) -> MemoryTools {
         self.memory.clone()
     }
@@ -328,6 +336,11 @@ impl PromptView {
 
     pub(crate) fn with_tasks(mut self, tasks: TaskTools) -> Self {
         self.tasks = tasks;
+        self
+    }
+
+    pub(crate) fn with_jobs(mut self, jobs: JobTools) -> Self {
+        self.jobs = jobs;
         self
     }
 
@@ -583,6 +596,7 @@ pub struct BoundSession {
     join: Option<JoinHandle<()>>,
     memory: Arc<memory::MemoryStore>,
     tasks_job: Option<JoinHandle<()>>,
+    jobs_job: Option<JoinHandle<()>>,
 }
 
 impl BoundSession {
@@ -596,6 +610,9 @@ impl BoundSession {
         if let Some(job) = self.tasks_job.take() {
             let _ = job.await;
         }
+        if let Some(job) = self.jobs_job.take() {
+            let _ = job.await;
+        }
         self.memory.quiesce().await;
     }
 }
@@ -607,6 +624,9 @@ impl Drop for BoundSession {
             join.abort();
         }
         if let Some(job) = self.tasks_job.take() {
+            job.abort();
+        }
+        if let Some(job) = self.jobs_job.take() {
             job.abort();
         }
         // Background folds hold their own `Arc` of the store, so dropping the
@@ -659,7 +679,8 @@ async fn bind_configured(
         Arc::clone(&doubles.summarize),
         Arc::clone(&clock),
     )?);
-    let tasks = Arc::new(tasks::TaskStore::open(memory_dir, clock)?);
+    let tasks = Arc::new(tasks::TaskStore::open(memory_dir, Arc::clone(&clock))?);
+    let jobs = Arc::new(jobs::JobStore::open(memory_dir, clock)?);
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -671,6 +692,18 @@ async fn bind_configured(
         doubles.clone(),
         cancel.clone(),
     ));
+    let jobs_job = tokio::spawn(jobs::run(
+        jobs.clone(),
+        tasks.clone(),
+        memory.clone(),
+        doubles.clone(),
+        cancel.clone(),
+    ));
+    let stores = Stores {
+        memory: Arc::clone(&bound_memory),
+        tasks: tasks.clone(),
+        jobs: Arc::clone(&jobs),
+    };
     let join = tokio::spawn(async move {
         let mut sessions = tokio::task::JoinSet::new();
         loop {
@@ -680,12 +713,11 @@ async fn bind_configured(
                 accepted = listener.accept() => {
                     let Ok((socket, _)) = accepted else { break };
                     let doubles = doubles.clone();
-                    let memory = Arc::clone(&memory);
-                    let tasks = tasks.clone();
+                    let stores = stores.clone();
                     let cancel = cancel_loop.clone();
                     let options = options.clone();
                     sessions.spawn(async move {
-                        session(socket, doubles, memory, tasks, cancel, options).await;
+                        session(socket, doubles, stores, cancel, options).await;
                     });
                 }
             }
@@ -698,6 +730,7 @@ async fn bind_configured(
         join: Some(join),
         memory: bound_memory,
         tasks_job: Some(tasks_job),
+        jobs_job: Some(jobs_job),
     })
 }
 
@@ -711,14 +744,21 @@ fn pipeline_params() -> PipelineTaskParams {
     }
 }
 
+/// Server-owned state every 连接 shares.
+#[derive(Clone)]
+struct Stores {
+    memory: Arc<memory::MemoryStore>,
+    tasks: Arc<tasks::TaskStore>,
+    jobs: Arc<jobs::JobStore>,
+}
+
 /// Build one connection's pipeline.
 fn build_pipeline(
     doubles: SessionDoubles,
-    memory: Arc<memory::MemoryStore>,
+    stores: &Stores,
     downlink: mpsc::UnboundedSender<processors::DownlinkMessage>,
     gate: Arc<TurnGate>,
     turns: Arc<TurnSlot>,
-    tasks: Arc<tasks::TaskStore>,
     options: SessionOptions,
 ) -> Pipeline {
     let mut vad_params = VadParams::default();
@@ -737,7 +777,7 @@ fn build_pipeline(
         processors::listen(
             Arc::clone(&doubles.transcribe),
             Arc::clone(&gate),
-            Arc::clone(&memory),
+            Arc::clone(&stores.memory),
             Arc::clone(&turns),
             Arc::clone(&doubles.synthesize),
             downlink.clone(),
@@ -745,17 +785,18 @@ fn build_pipeline(
         ),
         processors::answer(
             Arc::clone(&doubles.complete),
-            Arc::clone(&memory),
+            Arc::clone(&stores.memory),
             Arc::clone(&turns),
             Arc::clone(&gate),
-            tasks,
+            Arc::clone(&stores.tasks),
+            Arc::clone(&stores.jobs),
         ),
         processors::speak_sentences(Arc::clone(&doubles.synthesize), Arc::clone(&gate)),
         processors::downlink(
             downlink,
             gate,
             turns,
-            memory,
+            Arc::clone(&stores.memory),
             Arc::clone(&doubles.synthesize),
         ),
     ];
@@ -825,11 +866,11 @@ async fn send_presentation(
 async fn session(
     socket: TcpStream,
     doubles: SessionDoubles,
-    memory: Arc<memory::MemoryStore>,
-    tasks: Arc<tasks::TaskStore>,
+    stores: Stores,
     cancel: CancellationToken,
     options: SessionOptions,
 ) {
+    let memory = Arc::clone(&stores.memory);
     let peer = socket.peer_addr().ok();
     let ws = tokio::select! {
         biased;
@@ -845,11 +886,10 @@ async fn session(
     let turns = Arc::new(TurnSlot::new());
     let pipeline = build_pipeline(
         doubles,
-        Arc::clone(&memory),
+        &stores,
         down_tx,
         Arc::clone(&gate),
         Arc::clone(&turns),
-        tasks.clone(),
         options,
     );
     let task = PipelineTask::new(pipeline, pipeline_params(), vec![]);
@@ -1043,7 +1083,7 @@ async fn session(
                                     }
                                 };
                                 if committed && pending.memory_epoch == memory.epoch()
-                                    && let Err(error) = tasks.commit(pending.tasks) {
+                                    && let Err(error) = stores.tasks.commit(pending.tasks) {
                                     tracing::error!(%error, "定时任务变更未提交");
                                 }
                                 if bot_playback {
