@@ -183,7 +183,10 @@ impl TaskStore {
                 && due <= now
             {
                 task.next_run = schedule.next(Some(due), now);
-                if task.next_run.is_none() {
+                // A trigger that was waiting for the shared background resource
+                // is owed one run after the restart, so it is not a miss even
+                // when no following trigger is left to save.
+                if task.next_run.is_none() && !task.waiting {
                     task.latest = Some(Execution {
                         started_at: due,
                         finished_at: Some(now),
@@ -662,4 +665,69 @@ pub(crate) async fn run(
         }
     }
     while jobs.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A restart must not turn a trigger that was waiting for the shared
+    /// background resource into a missed one, even after the user changed the
+    /// schedule while it waited, so that it can still run once.
+    #[test]
+    fn open_keeps_a_waiting_trigger_instead_of_recording_it_missed() {
+        let dir = std::env::temp_dir().join(format!("ursa-task-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let clock: Clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+
+        // The resource is busy, so the only trigger of an `in 1s` plan waits
+        // and the plan is left with no next trigger.
+        let slots = ExecutionSlots::new();
+        let busy = slots.take().expect("a free execution share");
+        let store = TaskStore::open(&dir, Arc::clone(&clock), Arc::clone(&slots)).unwrap();
+        let mut staged = store.snapshot();
+        store
+            .call(
+                &mut staged,
+                json!({"action":"create","schedule":"in 1s","prompt":"MORNING_CHECK"}),
+            )
+            .unwrap();
+        store.commit(staged).unwrap();
+        now.fetch_add(1_000, Ordering::SeqCst);
+        assert!(store.due().unwrap().0.is_empty());
+        let waiting = store.snapshot().snapshot;
+        assert!(waiting[0].waiting, "the trigger waits for the resource");
+        assert!(waiting[0].next_run.is_none());
+
+        // The user changes the schedule while the trigger waits, so that next
+        // trigger also comes due before the server restarts.
+        let mut staged = store.snapshot();
+        store
+            .call(
+                &mut staged,
+                json!({"action":"update","id":"task-1","schedule":"in 2s"}),
+            )
+            .unwrap();
+        store.commit(staged).unwrap();
+        now.fetch_add(2_000, Ordering::SeqCst);
+        drop(busy);
+
+        // After the restart the waiting trigger is still owed exactly one run,
+        // not replaced by a missed record.
+        let reopened = TaskStore::open(&dir, clock, ExecutionSlots::new()).unwrap();
+        let task = reopened.snapshot().snapshot.remove(0);
+        assert!(task.waiting, "the waiting trigger is kept");
+        assert!(task.latest.is_none(), "a waiting trigger is not missed");
+        let (starts, _) = reopened.due().unwrap();
+        assert_eq!(starts.len(), 1, "the kept trigger starts once");
+        assert_eq!(starts[0].id, "task-1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

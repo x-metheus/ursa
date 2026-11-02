@@ -7063,6 +7063,70 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_one_shot_waiting_trigger_runs_once_after_a_restart() {
+            const COMMAND: &str = "MORNING_CHECK";
+            const COMMAND_RESULT: &str = "早上检查完成。";
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const START: u64 = 1_800_000_000_000;
+
+            let mut harness = Harness::at(&["安排一个一秒后的检查"], START).await;
+            let mut socket = harness.open().await;
+            dispatch_job(&mut socket, &mut harness, GOAL).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // The only trigger of an `in 1s` plan comes due while the job holds
+            // the resource, so the plan keeps one waiting trigger and no next one.
+            change_task(
+                &mut socket,
+                &mut harness,
+                json!({"action":"create","schedule":"in 1s","prompt":COMMAND}),
+                "设好了。",
+            )
+            .await;
+            let saved = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                !task["next_run"].is_null()
+            })
+            .await;
+            let due = saved["next_run"].as_u64().expect("a saved trigger time");
+            harness.advance(due - harness.now.load(Ordering::SeqCst));
+            let waiting = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["waiting"] == true
+            })
+            .await;
+            assert!(waiting["next_run"].is_null(), "{waiting}");
+            assert!(waiting["latest"].is_null(), "{waiting}");
+
+            // The server is stopped past that trigger's time with the one trigger
+            // still waiting. The job it waited behind does not run again, and the
+            // waiting trigger runs once now that the resource is free, instead of
+            // being recorded as missed.
+            harness.advance(1_000);
+            harness.restart().await;
+            let run = harness.next(true).await;
+            let body = run.body.to_string();
+            assert!(
+                body.contains("Saved background command") && body.contains(COMMAND),
+                "{body}"
+            );
+            run.text(COMMAND_RESULT);
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+
+            let mut socket = harness.open().await;
+            let done = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                !task["latest"].is_null()
+            })
+            .await;
+            assert_eq!(done["latest"]["status"], "succeeded", "{done}");
+            assert_eq!(done["latest"]["result"], COMMAND_RESULT, "{done}");
+            assert_eq!(done["waiting"], false, "{done}");
+            assert!(!harness.spoken().contains(COMMAND_RESULT));
+            harness.no_further_runs().await;
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
         async fn a_saved_execution_holds_the_shared_resource_so_a_job_waits() {
             const COMMAND: &str = "MORNING_CHECK";
             const COMMAND_RESULT: &str = "早上检查完成。";
