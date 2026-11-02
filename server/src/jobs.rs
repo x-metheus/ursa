@@ -5,8 +5,8 @@
 //! goal runs through the same model and tool registry as a background
 //! completion, a bounded number of executions run at a time, and the real
 //! status and result stay on disk for a later 应答 to report. The goal is never
-//! written to 记忆 as 听写, and a job runs without the `jobs` tool, so it cannot
-//! dispatch another job.
+//! written to 记忆 as 听写, and a job run's `jobs` call is skipped before it reaches
+//! this store, so an execution cannot dispatch or read another job.
 use crate::{
     BackgroundRun, CompletionEvent, PromptView, SessionDoubles, TurnSlot, memory::MemoryStore,
 };

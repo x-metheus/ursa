@@ -635,16 +635,20 @@ struct BudgetHook {
     latest_estimate: Arc<std::sync::Mutex<Option<(rig::effect::EffectId, usize, usize)>>>,
     /// A 独立任务 run is committed only when it succeeds, so a failed tool
     /// outcome ends it instead of letting a later model text turn it into one.
+    /// It is already the accepted job, so it may not dispatch or read other jobs.
     job: bool,
     /// A 语音轮 runs only local tools: external work happens after `jobs` accept
     /// it, so its effects cannot land before the user is told it started.
     voice_turn: bool,
 }
 
+/// The tool name of the job dispatch and read tool.
+const JOBS_TOOL: &str = "jobs";
+
 /// The tools a run may call without an accepted 独立任务: what this server owns.
 /// Everything else (MCP tools, business APIs) has effects outside it.
 fn is_local_tool(name: &str) -> bool {
-    matches!(name, "memory" | "scheduled_tasks" | "write_text" | "jobs")
+    matches!(name, "memory" | "scheduled_tasks" | "write_text" | JOBS_TOOL)
 }
 
 impl BudgetHook {
@@ -659,6 +663,14 @@ impl BudgetHook {
 impl AgentHook for BudgetHook {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let Some(request) = event.completion_request() else {
+            if self.job && event.tool_name() == Some(JOBS_TOOL) {
+                // Before the tool body: the run is the accepted job, not a 语音轮
+                // that could dispatch another one, so the call is skipped with a
+                // reason instead of failing the execution it belongs to.
+                return DispatchAction::skip(
+                    "这是正在执行的独立任务本身，不能派发或查询其他独立任务，也没有派发。直接用工具完成当前目标，并按真实结果回答。",
+                );
+            }
             if self.voice_turn
                 && let Some(name) = event.tool_name()
                 && !is_local_tool(name)
@@ -1425,7 +1437,7 @@ impl Tool for ScheduledTasks {
 struct Jobs;
 
 impl Tool for Jobs {
-    const NAME: &'static str = "jobs";
+    const NAME: &'static str = JOBS_TOOL;
     type Args = Value;
     type Output = Value;
     type Error = rig::tool::ToolExecutionError;
@@ -3799,6 +3811,83 @@ mod tests {
                 finished.tool_result()
             );
             finished.text("查到了，明天上午十点有一班 CA1234。");
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_running_job_cannot_dispatch_another_job_and_still_finishes() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const NESTED: &str = "再查一个去广州的航班";
+
+            let mut harness = Harness::new(&["帮我查一下明天去上海的航班", "查到了吗"]).await;
+            harness.gate.add_permits(1);
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The execution reaches for `jobs` itself. It is already the accepted
+            // job, so the call cannot start nested work, and answering it must not
+            // end the accepted execution.
+            let execution = harness.next(true).await;
+            execution.action_tool(
+                "",
+                "job-nested",
+                "jobs",
+                json!({"action":"start","goal":NESTED}),
+            );
+            let skipped = harness.next(true).await;
+            let result = skipped.tool_result().to_string();
+            assert_eq!(skipped.tool_result()["tool_call_id"], "job-nested");
+            assert!(
+                result.contains("不能派发或查询其他独立任务"),
+                "a job's own `jobs` call says it cannot dispatch another job: {result}"
+            );
+            assert!(
+                !result.contains("job-2"),
+                "a job must not accept nested work: {result}"
+            );
+
+            // The same execution keeps working on its own goal and finishes it.
+            skipped.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了，明天上午十点有一班 CA1234。");
+
+            let answered = harness.wait_job(&mut socket, "job-1", GOAL).await;
+            let result = answered.tool_result().to_string();
+            assert!(
+                result.contains("succeeded"),
+                "a `jobs` call inside the job must not fail the accepted job: {result}"
+            );
+            assert!(result.contains("CA1234"), "{result}");
+            let persisted = std::fs::read_to_string(harness.data_dir().join("jobs.json")).unwrap();
+            assert!(
+                persisted.contains("job-1") && !persisted.contains("job-2"),
+                "only the accepted job exists: {persisted}"
+            );
+            answered.text("查到了 CA1234。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
 
