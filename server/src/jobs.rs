@@ -171,21 +171,64 @@ pub(crate) struct Delivery {
 }
 
 /// What a stored answer still owes after one confirmed 应答片段. Only the
-/// answer's own next sentence, said verbatim inside that fragment, counts as
-/// heard; anything the fragment does not say stays owed, so a reply that
-/// paraphrases the answer repeats it later instead of dropping it.
+/// answer's own next sentence, said as a whole clause inside that fragment,
+/// counts as heard; anything the fragment does not say stays owed, so a reply
+/// that paraphrases (or merely embeds the words in a longer sentence) repeats the
+/// answer later instead of dropping it.
 fn unseen_tail(remaining: &str, spoken: &str) -> Option<String> {
     let sentences = crate::processors::delivery_sentences(remaining);
     let spoken = crate::processors::delivery_sentences(spoken).join("");
     let mut heard = 0;
     while heard < sentences.len() {
-        let sentence = &sentences[heard];
-        if spoken.is_empty() || !spoken.contains(sentence.as_str()) {
+        if !says_whole_clause(&spoken, &sentences[heard]) {
             break;
         }
         heard += 1;
     }
     (heard > 0).then(|| sentences[heard..].join(""))
+}
+
+/// `sentence` stands on its own inside `spoken`: it is not glued to other words on
+/// either side, so the fragment really said it rather than passing through it.
+/// The answer's own sentence keeps its closing punctuation, which is what makes
+/// this evidence the sentence was spoken instead of coincidence.
+fn says_whole_clause(spoken: &str, sentence: &str) -> bool {
+    if sentence.is_empty() || spoken.is_empty() {
+        return false;
+    }
+    let mut rest = spoken;
+    while let Some(at) = rest.find(sentence) {
+        let before = rest[..at].chars().next_back();
+        let after = rest[at + sentence.len()..].chars().next();
+        if before.is_none_or(clause_break) && after.is_none_or(clause_break) {
+            return true;
+        }
+        rest = &rest[at + sentence.len()..];
+    }
+    false
+}
+
+/// Characters that end a spoken clause or sentence. Quotes and hyphens are not
+/// breaks: words they join are part of the same phrase.
+fn clause_break(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '，' | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '…'
+                | '—'
+                | ','
+                | '.'
+                | '!'
+                | '?'
+                | ';'
+                | ':'
+        )
 }
 
 struct State {

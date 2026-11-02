@@ -489,6 +489,19 @@ impl TurnSlot {
             .collect()
     }
 
+    /// The finished results the turns older than `live` report. A 应答 the user
+    /// interrupted keeps its claims readable until the client's late confirmation
+    /// has had its chance to account for what was heard.
+    pub(crate) fn deliveries_older_than(&self, live: u64) -> Vec<String> {
+        let inner = self.inner.lock().expect("记忆");
+        inner
+            .deliveries
+            .iter()
+            .filter(|(claimed, _)| *claimed < live)
+            .map(|(_, job)| job.clone())
+            .collect()
+    }
+
     /// Turns older than `live` stopped speaking: the finished results they
     /// reported are owed again.
     pub(crate) fn take_deliveries_older_than(&self, live: u64) -> Vec<String> {
@@ -938,9 +951,10 @@ struct FailurePlayback {
 
 /// Finished results a voice 应答 read but the client never confirmed. They go
 /// back to the job once nothing is speaking, so a later ordinary 应答 says them
-/// instead of talking over the turn the user started.
+/// instead of talking over the turn the user started. The claims stay on the
+/// turn until then, so a `played` already on the wire can still account for the
+/// sentence the user heard.
 struct UnsaidDelivery {
-    jobs: Vec<String>,
     /// The generation left behind when the 应答 stopped.
     since: u64,
     /// A turn has begun since, so the results may go back at the next idle.
@@ -950,17 +964,91 @@ struct UnsaidDelivery {
 /// A 应答 stopped before the client confirmed the result it read: the results go
 /// back when nothing is speaking, so they are said later instead of lost.
 fn unsay(unsaid: &mut Option<UnsaidDelivery>, turns: &TurnSlot, before: u64, idle: bool) {
-    let jobs = turns.take_deliveries_older_than(before);
-    if jobs.is_empty() {
+    if turns.deliveries_older_than(before).is_empty() {
         return;
     }
     let entry = unsaid.get_or_insert_with(|| UnsaidDelivery {
-        jobs: Vec::new(),
         since: before,
         turn_seen: !idle,
     });
-    entry.jobs.extend(jobs);
     entry.turn_seen |= !idle;
+}
+
+/// A finished result this confirmed 应答片段 actually said is heard now: the
+/// stored answer no longer owes that sentence, and the 记忆 source keeps the job
+/// it reported. A fragment that does not say it leaves the whole answer owed.
+async fn account_result_segments(
+    memory: &Arc<memory::MemoryStore>,
+    jobs: &jobs::JobStore,
+    turns: &TurnSlot,
+    segment: &UnackedSegment,
+) {
+    let Some(source_id) = segment.source_id.as_deref() else {
+        return;
+    };
+    for job in turns.deliveries_of(segment.generation) {
+        if jobs.account_heard_segment(&job, &segment.text)
+            && let Err(error) = memory
+                .attach_source_job(segment.memory_epoch, source_id, &job)
+                .await
+        {
+            tracing::error!(%error, %job, "应答来源保存失败");
+        }
+    }
+}
+
+/// The client confirmed, after 打断 cleared playback, one 应答片段 of the turn
+/// that stopped. When the fragment said a finished result the turn reported, that
+/// sentence is heard: it is kept in the interrupted source and the answer stops
+/// owing it, so the result is not said again. Other fragments keep the 打断 rule
+/// and stay unconfirmed. True when the fragment said such a result.
+async fn record_heard_result_segment(
+    memory: &Arc<memory::MemoryStore>,
+    jobs: &jobs::JobStore,
+    turns: &TurnSlot,
+    segment: &UnackedSegment,
+) -> bool {
+    let Some(source_id) = segment.source_id.as_deref() else {
+        return false;
+    };
+    let mut heard = false;
+    for job in turns.deliveries_of(segment.generation) {
+        if !jobs.account_heard_segment(&job, &segment.text) {
+            continue;
+        }
+        heard = true;
+        if let Err(error) = memory
+            .attach_source_job(segment.memory_epoch, source_id, &job)
+            .await
+        {
+            tracing::error!(%error, %job, "应答来源保存失败");
+        }
+    }
+    if heard
+        && let Err(error) = memory
+            .append_heard_segment(segment.memory_epoch, source_id, &segment.text)
+            .await
+    {
+        tracing::error!(%error, "打断后的应答片段保存失败");
+    }
+    heard
+}
+
+/// The announced 应答片段 of the turn 打断 stopped that this `played` names. They
+/// left the live queue before the confirmation arrived, so they are taken from
+/// the interrupted ones instead.
+fn heard_interrupted(interrupted: &mut Vec<UnackedSegment>, id: u64) -> Vec<UnackedSegment> {
+    let mut heard = Vec::new();
+    let mut kept = Vec::new();
+    for segment in std::mem::take(interrupted) {
+        if segment.id <= id {
+            heard.push(segment);
+        } else {
+            kept.push(segment);
+        }
+    }
+    *interrupted = kept;
+    heard
 }
 
 /// A finished 独立任务's result this 连接 is saying as an ordinary 应答.
@@ -1090,6 +1178,9 @@ async fn session(
     let mut cleared = gate.generation();
     // Results a voice 应答 read but the client never confirmed.
     let mut unsaid: Option<UnsaidDelivery> = None;
+    // Announced 应答片段 of the turn 打断 just stopped. A `played` already on the
+    // wire still names them, so they stay readable after playback was cleared.
+    let mut interrupted: Vec<UnackedSegment> = Vec::new();
     loop {
         // 打断 hands back only what the user did not confirm. A confirmation the
         // client had already put on the wire may arrive after `clear`, so the
@@ -1132,7 +1223,8 @@ async fn session(
                 && segments.is_empty()
         });
         if release_unsaid {
-            for job in unsaid.take().expect("未确认的结果").jobs {
+            let entry = unsaid.take().expect("未确认的结果");
+            for job in turns.take_deliveries_older_than(entry.since) {
                 stores.jobs.unclaim_delivery(&job);
             }
         }
@@ -1251,7 +1343,14 @@ async fn session(
                 tracing::info!(?peer, "清空播放");
                 cleared = gate.generation();
                 unacked = None;
-                segments.clear();
+                // What this 应答 already announced can still be named by a
+                // confirmation the client had on the wire; the delivery's own
+                // 应答片段 are handled with it below.
+                let delivery_generation = delivery.as_ref().map(|active| active.generation);
+                interrupted = segments
+                    .drain(..)
+                    .filter(|segment| Some(segment.generation) != delivery_generation)
+                    .collect();
                 failure_playback = None;
                 if let Some(active) = delivery.as_mut() {
                     // 打断 stops this 应答, not the job. What nobody confirmed is
@@ -1337,6 +1436,25 @@ async fn session(
                             let segment_match = segments.iter().any(|segment| segment.id == id && segment.generation == current);
                             if !final_match && !segment_match {
                                 // A confirmation already readable when 打断 cleared
+                                // playback still names what the user heard in the
+                                // interrupted 应答: record those 应答片段 and account
+                                // the finished result they report.
+                                let heard = heard_interrupted(&mut interrupted, id);
+                                let mut said_result = false;
+                                for segment in &heard {
+                                    said_result |= record_heard_result_segment(
+                                        &memory,
+                                        &stores.jobs,
+                                        &turns,
+                                        segment,
+                                    )
+                                    .await;
+                                }
+                                if said_result {
+                                    tracing::info!(?peer, id, "打断前后的播放确认仍算已听到");
+                                    continue;
+                                }
+                                // A confirmation already readable when 打断 cleared
                                 // playback still names a sentence the user heard.
                                 // Whether this loop applied the 打断 before or after
                                 // reading it, the 应答片段 counts before the tail goes
@@ -1389,25 +1507,7 @@ async fn session(
                                     break;
                                 }
                                 notice_played |= segment.failure_notice;
-                                // A finished result this fragment actually said is
-                                // heard now: the stored answer no longer owes that
-                                // sentence, and the 记忆 source keeps the job it
-                                // reported. A fragment that does not say it leaves
-                                // the whole answer owed.
-                                for job in turns.deliveries_of(current) {
-                                    if stores.jobs.account_heard_segment(&job, &segment.text)
-                                        && let Some(source_id) = segment.source_id.as_deref()
-                                        && let Err(error) = memory
-                                            .attach_source_job(
-                                                segment.memory_epoch,
-                                                source_id,
-                                                &job,
-                                            )
-                                            .await
-                                    {
-                                        tracing::error!(%error, %job, "应答来源保存失败");
-                                    }
-                                }
+                                account_result_segments(&memory, &stores.jobs, &turns, segment).await;
                                 segments.pop_front();
                                 confirmed += 1;
                             }
@@ -1436,6 +1536,9 @@ async fn session(
                                 }
                             }
                             if final_match {
+                                // A completed 应答 proves any earlier confirmation
+                                // has been read, so nothing interrupted is pending.
+                                interrupted.clear();
                                 let waiting = unacked.take().expect("应答");
                                 gate.end_turn(waiting.generation);
                                 tracing::info!(?peer, id, "播放完成");

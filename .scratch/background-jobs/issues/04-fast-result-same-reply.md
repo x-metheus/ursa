@@ -20,3 +20,6 @@
 - `interrupting_the_fast_result_keeps_the_job_and_says_it_later`：打断只停止这一句；未确认的结果不被记成已听到，也不挂到被打断的应答；Job 不迁移、不重启，结果随后自然说出，外部调用仍 1 次。
 - `a_confirmed_result_sentence_is_not_said_again_after_an_interrupt`：同轮结果的第一句已收到 played 后打断，已听到的那句不再重说，只有未确认的尾段留待后续自然应答；被打断的应答记忆里只有确认过的句子并带着它报出的 Job。
 - `reading_a_result_without_saying_it_leaves_it_owed`：下一轮只读到结果却没说出时，结果仍待说并随后自然说出一次；只读过结果的那轮记忆不挂这个 Job，外部调用仍 1 次。
+- `a_confirmation_after_the_interrupt_clear_keeps_the_result_sentence`：played 与按键/上行打断竞争、确认落在 clear 之后时，用户听到的结果句仍记入对应已中断记忆来源并带上它报出的 Job，同一 Job 只留未确认尾段待说；已听句不重说，外部调用 1 次。
+- `an_old_claim_is_not_settled_by_a_later_turn`：上一轮 `jobs get` 领取的结果不会被下一轮与结果无关的 played 结清或归属，结果仍作为普通应答说出一次。
+- `a_reply_that_only_echoes_the_answer_sentence_still_owes_it`：把结果句嵌在别的句子里说（分句边界不成立）不算说过，结果仍待说；已播证据只认整句在分句边界上出现。
