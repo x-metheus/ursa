@@ -5514,5 +5514,86 @@ mod tests {
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
+
+        #[tokio::test]
+        async fn a_played_confirmation_in_flight_when_the_user_interrupts_is_not_said_again() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness =
+                Harness::new(&["帮我查一下明天的航班", "等一下，现在几点了"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The job finishes, and its answer is spoken as an ordinary 应答.
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text(&format!("{FIRST}{REST}"));
+            let first = segment_end(&mut socket).await;
+
+            // The first 应答片段 finished playing on the client just as the user
+            // talked over the answer: its confirmation was already on the wire
+            // when the server cleared playback for the 打断, so it arrives after
+            // the clear.
+            talk(&mut socket, 8_000, frame_count(server::ONSET_SPEECH)).await;
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Text(text) if text.trim() == protocol::clear_text() => break,
+                    Message::Text(_) | Message::Binary(_) => {}
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            }
+            played(&mut socket, first).await;
+
+            // 停说 ends the new utterance after the clear, as the client plays
+            // out what it had already buffered.
+            talk(&mut socket, 0, frame_count(server::STOP_SILENCE)).await;
+            let next_turn = harness.next(false).await;
+            next_turn.text("现在是下午两点。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The confirmed sentence was heard; only the rest is owed.
+            let delivered = audio_end(&mut socket).await;
+            played(&mut socket, delivered).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "a confirmation already on the wire keeps that sentence heard: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the unconfirmed rest is still said after the interruption: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
     }
 }

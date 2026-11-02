@@ -879,8 +879,15 @@ struct ActiveDelivery {
     /// One sentence per 应答片段. Only the sentences the client confirms leave
     /// this list; a later delivery says the rest.
     sentences: Vec<String>,
+    /// Segment ids announced for `sentences`, in order. A `played` already on
+    /// the wire when 打断 cleared playback still names one of these.
+    announced: Vec<u64>,
     /// Sentences confirmed played, in order.
     played: usize,
+    /// 打断 stopped this 应答. The tail goes back to the job only after a
+    /// confirmation that was already on the wire has had its chance to name a
+    /// heard sentence.
+    interrupted: bool,
 }
 
 impl ActiveDelivery {
@@ -973,6 +980,21 @@ async fn session(
     // send PCM before its `clear`, even if the wake is still queued.
     let mut cleared = gate.generation();
     loop {
+        // 打断 hands back only what the user did not confirm. A confirmation the
+        // client had already put on the wire may arrive after `clear`, so the
+        // interrupted 应答 stays claimed until the connection is idle again and
+        // that confirmation has had its chance to name a heard sentence.
+        let settle_interrupted = delivery
+            .as_ref()
+            .is_some_and(|active| active.interrupted)
+            && unacked.is_none()
+            && failure_playback.is_none()
+            && !bot_playback
+            && segments.is_empty()
+            && gate.is_idle();
+        if settle_interrupted && let Some(active) = delivery.take() {
+            stores.jobs.release_delivery(&active.job, &active.remaining());
+        }
         // A finished job result is said as an ordinary 应答 once nothing else is
         // in flight, so it never talks over the user or joins an older reply.
         if delivery.is_none()
@@ -1015,7 +1037,9 @@ async fn session(
                             generation,
                             job: claim.job,
                             sentences,
+                            announced: Vec::new(),
                             played: 0,
+                            interrupted: false,
                         });
                     }
                     Err(error) => {
@@ -1075,10 +1099,12 @@ async fn session(
                 unacked = None;
                 segments.clear();
                 failure_playback = None;
-                if let Some(active) = delivery.take() {
+                if let Some(active) = delivery.as_mut() {
                     // 打断 stops this 应答, not the job. What nobody confirmed is
-                    // still owed; a confirmed sentence is not said again.
-                    stores.jobs.release_delivery(&active.job, &active.remaining());
+                    // still owed; a confirmed sentence is not said again. The
+                    // remaining tail is settled after any confirmation already
+                    // on the wire has been applied.
+                    active.interrupted = true;
                 }
                 turns.cancel_older_than(cleared);
                 if let Some(id) = turns.take_source_older_than(cleared)
@@ -1150,6 +1176,17 @@ async fn session(
                             let final_match = unacked.as_ref().is_some_and(|waiting| waiting.id == id && waiting.generation == current);
                             let segment_match = segments.iter().any(|segment| segment.id == id && segment.generation == current);
                             if !final_match && !segment_match {
+                                // A confirmation already on the wire when 打断
+                                // cleared playback still names a sentence the user
+                                // heard; it can arrive after `clear`.
+                                if let Some(active) = delivery.as_mut()
+                                    && active.interrupted
+                                    && let Some(index) = active.announced.iter().position(|announced| *announced == id)
+                                {
+                                    active.played = active.played.max(index + 1);
+                                    tracing::info!(?peer, id, "打断前的播放确认仍算已听到");
+                                    continue;
+                                }
                                 tracing::info!(?peer, id, "忽略过期或重复的播放确认");
                                 continue;
                             }
@@ -1289,6 +1326,10 @@ async fn session(
                         let Some(memory_epoch) = turns.source_epoch(generation) else { continue; };
                         segments.push_back(UnackedSegment { id: next_id, generation, source_id: Some(source_id), memory_epoch, text, failure_notice: false });
                         if write.send(Message::Text(protocol::segment_end_text(next_id).into())).await.is_err() { break; }
+                        if let Some(active) = delivery.as_mut()
+                            && active.generation == generation {
+                            active.announced.push(next_id);
+                        }
                     }
                     Some(processors::DownlinkMessage::FailureNotice { generation, pcm, text, source_id, memory_epoch }) => {
                         if generation != gate.generation() || pcm.is_empty() { continue; }
@@ -1344,7 +1385,9 @@ async fn session(
                         }
                         // No `audio_end`: there is no complete 应答 to ack.
                         tracing::info!(?peer, "应答没有交付，不提交记忆");
-                        if let Some(active) = delivery.take() {
+                        if delivery.as_ref().is_some_and(|active| active.generation == generation)
+                            && let Some(active) = delivery.take()
+                        {
                             // A result that could not be spoken is still owed, and
                             // still answerable through `jobs get`.
                             stores.jobs.release_delivery(&active.job, &active.remaining());
