@@ -888,6 +888,10 @@ struct ActiveDelivery {
     announced: Vec<u64>,
     /// Sentences confirmed played, in order.
     played: usize,
+    /// The 记忆 source this 应答 reports the result in, so a 应答片段 confirmed
+    /// after 打断 is still recorded as heard.
+    source_id: String,
+    memory_epoch: u64,
     /// 打断 stopped this 应答. The tail goes back to the job only after a
     /// confirmation that was already on the wire has had its chance to name a
     /// heard sentence.
@@ -904,6 +908,13 @@ impl ActiveDelivery {
     /// The answer nobody has confirmed hearing yet.
     fn remaining(&self) -> String {
         self.sentences[self.played.min(self.sentences.len())..].join("")
+    }
+
+    /// The index of the newest 应答片段 a `played` confirms, when this answer has
+    /// announced that `id` and has not counted it yet.
+    fn newly_heard(&self, id: u64) -> Option<usize> {
+        let index = self.announced.iter().position(|announced| *announced == id)?;
+        (index >= self.played).then_some(index)
     }
 }
 
@@ -1034,7 +1045,7 @@ async fn session(
                 turns.begin_delivery(generation, memory.epoch());
                 match memory.record_delivery(&claim.job).await {
                     Ok(source_id) => {
-                        turns.set_source(generation, source_id);
+                        turns.set_source(generation, source_id.clone());
                         if generation != gate.generation() {
                             // The user spoke while the source was being saved. The
                             // answer stays owed and nothing of it was said yet.
@@ -1058,6 +1069,8 @@ async fn session(
                             sentences,
                             announced: Vec::new(),
                             played: 0,
+                            source_id,
+                            memory_epoch: memory.epoch(),
                             interrupted: false,
                             interrupted_generation: generation,
                             new_turn_seen: true,
@@ -1209,18 +1222,38 @@ async fn session(
                             let final_match = unacked.as_ref().is_some_and(|waiting| waiting.id == id && waiting.generation == current);
                             let segment_match = segments.iter().any(|segment| segment.id == id && segment.generation == current);
                             if !final_match && !segment_match {
-                                // A confirmation already on the wire when 打断
-                                // cleared playback still names a sentence the user
-                                // heard; it can arrive after `clear`.
+                                // A confirmation already readable when 打断 cleared
+                                // playback still names a sentence the user heard.
+                                // Whether this loop applied the 打断 before or after
+                                // reading it, the 应答片段 counts before the tail goes
+                                // back, and the interrupted 应答 keeps it.
                                 if let Some(active) = delivery.as_mut()
-                                    && active.interrupted
-                                    && let Some(index) = active.announced.iter().position(|announced| *announced == id)
+                                    && current != active.generation
+                                    && let Some(index) = active.newly_heard(id)
                                 {
-                                    active.played = active.played.max(index + 1);
-                                    // The user heard it; keep it out of the tail even
-                                    // if this 连接 drops before it settles.
-                                    stores.jobs.update_delivery_remaining(&active.job, &active.remaining());
-                                    tracing::info!(?peer, id, "打断前的播放确认仍算已听到");
+                                    let heard = active.sentences[active.played..=index].to_vec();
+                                    let mut saved = true;
+                                    for text in &heard {
+                                        if let Err(error) = memory
+                                            .append_heard_segment(active.memory_epoch, &active.source_id, text)
+                                            .await
+                                        {
+                                            tracing::error!(%error, job = %active.job, "打断后的应答片段保存失败");
+                                            saved = false;
+                                            break;
+                                        }
+                                    }
+                                    if saved {
+                                        active.played = index + 1;
+                                        // The user heard it; keep it out of the tail even
+                                        // if this 连接 drops before it settles.
+                                        stores.jobs.update_delivery_remaining(&active.job, &active.remaining());
+                                        tracing::info!(?peer, id, "打断前后的播放确认仍算已听到");
+                                    }
+                                    // The stale copy can never be counted by the
+                                    // live path; drop it so it does not stand in
+                                    // front of a later 应答片段.
+                                    segments.retain(|segment| !(segment.id <= id && segment.generation != current));
                                     continue;
                                 }
                                 tracing::info!(?peer, id, "忽略过期或重复的播放确认");
