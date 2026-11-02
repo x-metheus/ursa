@@ -371,9 +371,11 @@ impl JobStore {
         serde_json::to_value(&accepted).map_err(|error| error.to_string())
     }
 
-    /// The `jobs` tool. A goal this completion already dispatched or cancelled is
-    /// answered with that job instead of being dispatched again, so one turn
-    /// neither runs the same external work twice nor restores cancelled work.
+    /// The `jobs` tool. A goal this completion already started, cancelled or
+    /// replaced is answered with that job while the recorded job is still queued or
+    /// running, so one turn does not run the same external work twice. A job that
+    /// already ended is not restored by repeating its goal, so the goal is accepted
+    /// as new work.
     fn call(&self, started: &mut HashMap<String, String>, args: Value) -> Result<Value, String> {
         let field = |name: &str| {
             args[name]
@@ -396,7 +398,9 @@ impl JobStore {
         match action {
             "start" => {
                 let goal = field("goal")?;
-                if let Some(id) = started.get(goal.trim()) {
+                if let Some(id) = started.get(goal.trim())
+                    && self.is_pending(id)
+                {
                     return self.status(id);
                 }
                 let accepted = self.start(goal)?;
@@ -435,6 +439,17 @@ impl JobStore {
             }
             _ => Err("unknown job action".into()),
         }
+    }
+
+    /// Work a later dispatch of the same goal may be answered with: queued or
+    /// running here, because a cancelled or replaced job must not be restored.
+    fn is_pending(&self, id: &str) -> bool {
+        let state = self.state.lock().expect("jobs");
+        state
+            .doc
+            .jobs
+            .iter()
+            .any(|job| job.id == id && matches!(job.status, Status::Queued | Status::Running))
     }
 
     /// `get` and the repeat-dispatch answer: identity plus the committed state.

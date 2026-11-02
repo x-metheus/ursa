@@ -4776,18 +4776,9 @@ mod tests {
                 "{}",
                 repeated.tool_result()
             );
-            // Re-dispatching the cancelled goal in the same turn does not restore it.
-            repeated.action_tool(
-                "",
-                "start-again",
-                "jobs",
-                json!({"action":"start","goal":GOAL}),
-            );
-            let restored = harness.next(false).await;
-            let status = job(&restored);
-            assert_eq!(status["id"], "job-1", "{status}");
-            assert_eq!(status["status"], "cancelled", "{status}");
-            restored.text("好，不查了。");
+            // Re-dispatching the cancelled goal in the same turn is covered by
+            // `a_cancelled_goal_can_be_dispatched_again_in_the_same_turn`.
+            repeated.text("好，不查了。");
             let playback = audio_end(&mut socket).await;
             played(&mut socket, playback).await;
             assert!(harness.spoken().contains("不查了"));
@@ -4831,6 +4822,248 @@ mod tests {
             let playback = audio_end(&mut socket).await;
             played(&mut socket, playback).await;
             assert!(harness.spoken().contains("两点"));
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_goal_can_be_dispatched_again_in_the_same_turn() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+
+            let mut harness =
+                Harness::new(&["帮我查一下明天的航班", "先不查了，还是查吧", "查到了吗"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1", "{}", accepted.tool_result());
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The accepted job is running inside the external tool when the user
+            // cancels and then asks for the same goal again in one turn.
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "cancel",
+                "jobs",
+                json!({"action":"cancel","id":"job-1"}),
+            );
+            let cancelled = harness.next(false).await;
+            assert_eq!(
+                job(&cancelled)["status"],
+                "cancelled",
+                "{}",
+                cancelled.tool_result()
+            );
+            cancelled.action_tool(
+                "",
+                "start-again",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let again = harness.next(false).await;
+            let state = job(&again);
+            assert_eq!(
+                state["id"],
+                "job-2",
+                "a goal cancelled in this turn is dispatched again instead of restored: {}",
+                again.tool_result()
+            );
+            assert_eq!(state["status"], "queued", "{state}");
+            again.text("好，重新查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The re-dispatched goal runs once with the slot the cancel freed, and
+            // the cancelled attempt never produces a result.
+            let rerun = harness.next(true).await;
+            assert!(
+                rerun.body.to_string().contains(GOAL),
+                "the re-dispatched goal is what runs: {}",
+                rerun.body
+            );
+            rerun.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(2).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了 CA1234。");
+            let answered = harness.wait_job(&mut socket, "job-2", GOAL).await;
+            let state = job(&answered);
+            assert_eq!(state["status"], "succeeded", "{state}");
+            assert!(
+                state["result"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("CA1234"),
+                "{state}"
+            );
+            answered.text("查到了 CA1234。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The cancelled job itself was never restored or run again.
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("jobs", json!({"action":"get","id":"job-1"}));
+            let first = harness.next(false).await;
+            let state = job(&first);
+            assert_eq!(state["status"], "cancelled", "{state}");
+            assert!(state["result"].is_null(), "{state}");
+            first.text("先前那个不查了，新的查到了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                2,
+                "the cancelled attempt and the re-dispatched goal each called the tool once"
+            );
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_replaced_goal_can_be_dispatched_again_in_the_same_turn() {
+            const OLD: &str = "查询明天上午上海到北京的航班";
+            const NEW: &str = "查询周五上午上海到北京的航班";
+
+            let mut harness =
+                Harness::new(&["帮我查一下明天去北京的航班", "改成周五", "先前那个呢"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":OLD}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1", "{}", accepted.tool_result());
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The old goal is already running when the user changes it.
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // Changing the goal and then re-dispatching the replaced goal in the
+            // same turn: the replaced job stays cancelled, and the old goal is
+            // accepted as new work instead of being restored.
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "replace",
+                "jobs",
+                json!({"action":"replace","id":"job-1","goal":NEW}),
+            );
+            let replaced = harness.next(false).await;
+            let state = job(&replaced);
+            assert_eq!(state["id"], "job-2", "{state}");
+            assert_eq!(state["status"], "queued", "{state}");
+            replaced.action_tool(
+                "",
+                "start-old",
+                "jobs",
+                json!({"action":"start","goal":OLD}),
+            );
+            let again = harness.next(false).await;
+            assert_eq!(
+                job(&again)["id"],
+                "job-3",
+                "a goal replaced in this turn is dispatched again instead of restored: {}",
+                again.tool_result()
+            );
+
+            // The changed goal holds the only execution slot, so the re-dispatched
+            // old goal only waits; stopping both ends the turn without effects.
+            let changed = harness.next(true).await;
+            assert!(
+                changed.body.to_string().contains(NEW),
+                "the changed goal runs first: {}",
+                changed.body
+            );
+            changed.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(2).await;
+            again.action_tool(
+                "",
+                "cancel-2",
+                "jobs",
+                json!({"action":"cancel","id":"job-2"}),
+            );
+            let stopped = harness.next(false).await;
+            assert_eq!(
+                job(&stopped)["status"],
+                "cancelled",
+                "{}",
+                stopped.tool_result()
+            );
+            let waiting = harness.next(true).await;
+            assert!(
+                waiting.body.to_string().contains(OLD),
+                "the freed slot lets the re-dispatched old goal run: {}",
+                waiting.body
+            );
+            waiting.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(3).await;
+            stopped.action_tool(
+                "",
+                "cancel-3",
+                "jobs",
+                json!({"action":"cancel","id":"job-3"}),
+            );
+            let done = harness.next(false).await;
+            assert_eq!(
+                job(&done)["status"],
+                "cancelled",
+                "{}",
+                done.tool_result()
+            );
+            done.text("先不查了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), harness.next(true))
+                    .await
+                    .is_err(),
+                "cancelled work must not reach the model again"
+            );
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                3,
+                "each dispatched job reached the external tool at most once"
+            );
+
+            // The replaced job keeps its real terminal state and points at its successor.
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("jobs", json!({"action":"get","id":"job-1"}));
+            let first = harness.next(false).await;
+            let state = job(&first);
+            assert_eq!(state["status"], "cancelled", "{state}");
+            assert_eq!(state["replaced_by"], "job-2", "{state}");
+            assert!(state["result"].is_null(), "{state}");
+            first.text("先前那个改成周五了，后来两个都停了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
             harness.shutdown().await;
         }
     }
