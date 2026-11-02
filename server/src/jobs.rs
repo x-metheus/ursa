@@ -628,16 +628,8 @@ impl JobStore {
             return;
         }
         let pending = outcome.and_then(|(output, pending)| {
-            if let Some(pending) = pending {
-                if pending.memory_epoch != memory.epoch() {
-                    return Err("memory changed during this job; staged changes discarded".into());
-                }
-                memory
-                    .commit_texts_at(pending.memory_epoch, pending.texts)
-                    .map_err(|error| {
-                        format!("text commit failed: {error}; changes may be partially committed")
-                    })?;
-                tasks.commit(pending.tasks)?;
+            if let Some(mut pending) = pending {
+                pending.commit_background(memory, tasks)?;
             }
             Ok(output)
         });

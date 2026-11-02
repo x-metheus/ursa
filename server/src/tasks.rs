@@ -629,13 +629,8 @@ pub(crate) async fn run(
                                     output.push_str(&text);
                                 }
                             }
-                            let pending = turns.take(0);
-                            if let Some(pending) = pending {
-                                if pending.memory_epoch != memory.epoch() {
-                                    return Err("memory changed during background completion; staged changes discarded".into());
-                                }
-                                memory.commit_texts_at(pending.memory_epoch, pending.texts).map_err(|e| format!("text commit failed: {e}; changes may be partially committed"))?;
-                                store.commit(pending.tasks)?;
+                            if let Some(mut pending) = turns.take(0) {
+                                pending.commit_background(&memory, &store)?;
                             }
                             Ok(output)
                         };

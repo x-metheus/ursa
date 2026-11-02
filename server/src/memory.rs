@@ -853,6 +853,9 @@ impl MemoryStore {
         self.spawn_maintenance();
         result
     }
+    /// Commit the 人格 and 档案 a background run staged. A file that changed
+    /// since the run began keeps what it has now, and the error names it so the
+    /// discarded change is answerable instead of looking committed.
     pub(crate) fn commit_texts_at(
         &self,
         epoch: u64,
@@ -866,9 +869,10 @@ impl MemoryStore {
             if let Some(staged) = texts.take(target) {
                 let path = self.text_path(target);
                 if read_text(&path)? != staged.origin {
-                    return Err(std::io::Error::other(
-                        "text changed since completion began; retained current version",
-                    ));
+                    return Err(std::io::Error::other(format!(
+                        "{} changed since completion began; retained current version",
+                        target.name()
+                    )));
                 }
                 atomic_write(&path, staged.body.as_bytes())?;
             }
