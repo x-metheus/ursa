@@ -7,8 +7,15 @@
 //! status and result stay on disk for a later 应答 to report. The goal is never
 //! written to 记忆 as 听写, and a job run's `jobs` call is skipped before it reaches
 //! this store, so an execution cannot dispatch or read another job.
+//!
+//! The user's clear 取消 stops a queued or running job's local execution, and a
+//! changed goal becomes a new job linked to the old one; both are decided under
+//! this store's lock, so an execution that finishes at the same moment either
+//! commits its result before the control or loses it. An external effect that
+//! already happened is never claimed to be undone.
 use crate::{
-    BackgroundRun, CompletionEvent, PromptView, SessionDoubles, TurnSlot, memory::MemoryStore,
+    BackgroundRun, CompletionEvent, PendingPlayback, PromptView, SessionDoubles, TurnSlot,
+    memory::MemoryStore,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -40,7 +47,8 @@ const INTERRUPTED: &str = "server stopped before this job finished; external act
 const FAILED: &str = "external actions may have taken effect; this job will not be retried";
 
 /// Job lifecycle. `queued` is real waiting, `running` a started execution;
-/// neither is spoken as the other.
+/// neither is spoken as the other. `cancelled` is terminal: the local work will
+/// not run to a result, but an external effect that already happened stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
@@ -49,6 +57,20 @@ enum Status {
     Succeeded,
     Failed,
     Interrupted,
+    Cancelled,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Status::Queued => "queued",
+            Status::Running => "running",
+            Status::Succeeded => "succeeded",
+            Status::Failed => "failed",
+            Status::Interrupted => "interrupted",
+            Status::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// Job dispatch and read access for one completion. Same shape as [`crate::TaskTools`]:
@@ -95,6 +117,12 @@ struct Job {
     finished_at: Option<u64>,
     result: Option<String>,
     error: Option<String>,
+    /// The job this goal replaced, when the user changed the goal.
+    #[serde(default)]
+    replaces: Option<String>,
+    /// The job that took over this goal, so both identities stay linked.
+    #[serde(default)]
+    replaced_by: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -106,7 +134,9 @@ struct Document {
 
 struct State {
     doc: Document,
-    running: HashSet<String>,
+    /// Executions in flight keyed by job id, so a cancel can stop local work and
+    /// the slot frees at that moment instead of when the task unwinds.
+    running: HashMap<String, CancellationToken>,
     error: Option<String>,
 }
 
@@ -151,7 +181,7 @@ impl JobStore {
             path,
             state: Mutex::new(State {
                 doc,
-                running: HashSet::new(),
+                running: HashMap::new(),
                 error: None,
             }),
             changed: Notify::new(),
@@ -175,35 +205,33 @@ impl JobStore {
         fs::File::open(self.path.parent().expect("job directory"))?.sync_all()
     }
 
-    /// Accept one goal. Persistence is the acceptance point: the returned id
-    /// names work that will keep running, and nothing external has happened yet.
-    fn start(&self, goal: &str) -> Result<Value, String> {
+    /// Add one accepted job to `doc`. The caller persists `doc`: nothing exists
+    /// and no id is spent until that write succeeds.
+    fn accept(
+        &self,
+        doc: &mut Document,
+        goal: &str,
+        replaces: Option<&str>,
+    ) -> Result<String, String> {
         let goal = goal.trim();
         if goal.is_empty() {
             return Err("goal must not be empty".into());
         }
-        let mut state = self.state.lock().expect("jobs");
-        if let Some(error) = &state.error {
-            return Err(format!("job storage error: {error}"));
-        }
-        let active = state
-            .doc
+        let active = doc
             .jobs
             .iter()
             .filter(|job| matches!(job.status, Status::Queued | Status::Running))
             .count();
         if active >= JOB_CAPACITY {
             return Err(format!(
-                "{JOB_CAPACITY} jobs are already waiting or running; this job was not accepted"
+                "{JOB_CAPACITY} jobs are already waiting or running; the new job was not accepted"
             ));
         }
-        let next_id = state
-            .doc
+        let next_id = doc
             .next_id
             .checked_add(1)
             .ok_or("job identifiers exhausted")?;
         let id = format!("job-{next_id}");
-        let mut doc = state.doc.clone();
         doc.next_id = next_id;
         doc.jobs.push(Job {
             id: id.clone(),
@@ -214,7 +242,21 @@ impl JobStore {
             finished_at: None,
             result: None,
             error: None,
+            replaces: replaces.map(str::to_string),
+            replaced_by: None,
         });
+        Ok(id)
+    }
+
+    /// Accept one goal. Persistence is the acceptance point: the returned id
+    /// names work that will keep running, and nothing external has happened yet.
+    fn start(&self, goal: &str) -> Result<Value, String> {
+        let mut state = self.state.lock().expect("jobs");
+        if let Some(error) = &state.error {
+            return Err(format!("job storage error: {error}"));
+        }
+        let mut doc = state.doc.clone();
+        let id = self.accept(&mut doc, goal, None)?;
         self.save(&doc).map_err(|error| {
             format!("job persistence failed: {error}; the job was not accepted")
         })?;
@@ -224,8 +266,114 @@ impl JobStore {
         Ok(json!({"id": id, "status": Status::Queued}))
     }
 
-    /// The `jobs` tool. A second identical goal inside one completion reuses the
-    /// accepted job, so one turn cannot start the same external work twice.
+    /// Stop a queued or running job. Its local execution stops before it can
+    /// produce a result; an external effect that already happened stands, and a
+    /// job that already finished keeps its real outcome instead of reading
+    /// cancelled.
+    fn cancel(&self, id: &str) -> Result<Value, String> {
+        let mut state = self.state.lock().expect("jobs");
+        if let Some(error) = &state.error {
+            return Err(format!("job storage error: {error}"));
+        }
+        let current = state
+            .doc
+            .jobs
+            .iter()
+            .find(|job| job.id == id)
+            .ok_or_else(|| format!("job {id} not found"))?
+            .clone();
+        if !matches!(current.status, Status::Queued | Status::Running) {
+            return serde_json::to_value(&current).map_err(|error| error.to_string());
+        }
+        let mut doc = state.doc.clone();
+        let job = doc.jobs.iter_mut().find(|job| job.id == id).expect("job");
+        job.status = Status::Cancelled;
+        job.finished_at = Some((self.clock)());
+        self.save(&doc).map_err(|error| {
+            format!("job persistence failed: {error}; the job was not cancelled")
+        })?;
+        let cancelled = doc
+            .jobs
+            .iter()
+            .find(|job| job.id == id)
+            .expect("cancelled job")
+            .clone();
+        state.doc = doc;
+        let token = state.running.remove(id);
+        drop(state);
+        if let Some(token) = token {
+            token.cancel();
+        }
+        self.changed.notify_one();
+        serde_json::to_value(&cancelled).map_err(|error| error.to_string())
+    }
+
+    /// Accept the new goal first, then invalidate the old execution. A refused or
+    /// unsaved replacement leaves the old job exactly as it was, and the two
+    /// identities point at each other so the agent can explain the change.
+    fn replace(&self, old: &str, goal: &str) -> Result<Value, String> {
+        let mut state = self.state.lock().expect("jobs");
+        if let Some(error) = &state.error {
+            return Err(format!("job storage error: {error}"));
+        }
+        let current = state
+            .doc
+            .jobs
+            .iter()
+            .find(|job| job.id == old)
+            .ok_or_else(|| format!("job {old} not found"))?
+            .clone();
+        if let Some(new) = current.replaced_by.clone() {
+            // Repeating the control in one completion answers with the accepted job.
+            drop(state);
+            return self.status(&new);
+        }
+        match current.status {
+            Status::Queued | Status::Running => {}
+            Status::Cancelled => {
+                return Err(format!(
+                    "job {old} was already cancelled; the replacement was not accepted and nothing changed"
+                ));
+            }
+            status => {
+                return Err(format!(
+                    "job {old} already ended as {}; it was not replaced; report that outcome and dispatch the new goal with start",
+                    status.label()
+                ));
+            }
+        }
+        let mut doc = state.doc.clone();
+        let new_id = self
+            .accept(&mut doc, goal, Some(old))
+            .map_err(|error| format!("{error}; job {old} is unchanged"))?;
+        let old_job = doc.jobs.iter_mut().find(|job| job.id == old).expect("job");
+        old_job.status = Status::Cancelled;
+        old_job.finished_at = Some((self.clock)());
+        old_job.replaced_by = Some(new_id.clone());
+        self.save(&doc).map_err(|error| {
+            format!(
+                "job persistence failed: {error}; the replacement was not accepted and job {old} is unchanged"
+            )
+        })?;
+        let accepted = doc
+            .jobs
+            .iter()
+            .find(|job| job.id == new_id)
+            .expect("accepted job")
+            .clone();
+        state.doc = doc;
+        let token = state.running.remove(old);
+        drop(state);
+        if let Some(token) = token {
+            token.cancel();
+        }
+        self.changed.notify_one();
+        serde_json::to_value(&accepted).map_err(|error| error.to_string())
+    }
+
+    /// The `jobs` tool. A goal this completion already dispatched or cancelled is
+    /// answered with that job instead of being dispatched again, so one turn
+    /// neither runs the same external work twice nor restores cancelled work.
     fn call(&self, started: &mut HashMap<String, String>, args: Value) -> Result<Value, String> {
         let field = |name: &str| {
             args[name]
@@ -238,6 +386,8 @@ impl JobStore {
             "start" => &["action", "goal"],
             "get" => &["action", "id"],
             "list" => &["action"],
+            "cancel" => &["action", "id"],
+            "replace" => &["action", "id", "goal"],
             _ => return Err("unknown job action".into()),
         };
         if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -262,6 +412,27 @@ impl JobStore {
                 }
                 serde_json::to_value(&state.doc.jobs).map_err(|error| error.to_string())
             }
+            "cancel" => {
+                let id = field("id")?;
+                let cancelled = self.cancel(id)?;
+                if let Some(goal) = cancelled["goal"].as_str() {
+                    started.insert(goal.to_string(), id.to_string());
+                }
+                Ok(cancelled)
+            }
+            "replace" => {
+                let id = field("id")?;
+                let goal = field("goal")?;
+                let old = self.status(id)?;
+                let accepted = self.replace(id, goal)?;
+                if let Some(old_goal) = old["goal"].as_str() {
+                    started.insert(old_goal.to_string(), id.to_string());
+                }
+                if let Some(new_id) = accepted["id"].as_str() {
+                    started.insert(goal.trim().to_string(), new_id.to_string());
+                }
+                Ok(accepted)
+            }
             _ => Err("unknown job action".into()),
         }
     }
@@ -281,8 +452,9 @@ impl JobStore {
         serde_json::to_value(job).map_err(|error| error.to_string())
     }
 
-    /// Claim the next queued job for execution, if a slot is free.
-    fn take_next(&self) -> Result<Option<Job>, String> {
+    /// Claim the next queued job for execution, if a slot is free. The token stops
+    /// this execution when the job is cancelled or replaced.
+    fn take_next(&self) -> Result<Option<(Job, CancellationToken)>, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
             return Err(error.clone());
@@ -313,16 +485,55 @@ impl JobStore {
             error.to_string()
         })?;
         state.doc = doc;
-        state.running.insert(next.id.clone());
-        Ok(Some(Job {
-            status: Status::Running,
-            started_at: Some(started_at),
-            ..next
-        }))
+        let token = CancellationToken::new();
+        state.running.insert(next.id.clone(), token.clone());
+        Ok(Some((
+            Job {
+                status: Status::Running,
+                started_at: Some(started_at),
+                ..next
+            },
+            token,
+        )))
     }
 
-    fn finish(&self, id: &str, outcome: Result<String, String>) {
+    /// Record one execution's outcome, committing its staged 人格, 档案 and 定时
+    /// changes only if the job is still the running one. A cancel or replacement
+    /// that reached the store first wins here under the same lock, so the late
+    /// result and its staged changes are dropped instead of coming back.
+    fn finish(
+        &self,
+        id: &str,
+        outcome: Result<(String, Option<PendingPlayback>), String>,
+        memory: &MemoryStore,
+        tasks: &TaskStore,
+    ) {
         let mut state = self.state.lock().expect("jobs");
+        state.running.remove(id);
+        if !state
+            .doc
+            .jobs
+            .iter()
+            .any(|job| job.id == id && job.status == Status::Running)
+        {
+            drop(state);
+            self.changed.notify_one();
+            return;
+        }
+        let pending = outcome.and_then(|(output, pending)| {
+            if let Some(pending) = pending {
+                if pending.memory_epoch != memory.epoch() {
+                    return Err("memory changed during this job; staged changes discarded".into());
+                }
+                memory
+                    .commit_texts_at(pending.memory_epoch, pending.texts)
+                    .map_err(|error| {
+                        format!("text commit failed: {error}; changes may be partially committed")
+                    })?;
+                tasks.commit(pending.tasks)?;
+            }
+            Ok(output)
+        });
         let finished_at = (self.clock)();
         let mut doc = state.doc.clone();
         let job = doc
@@ -331,7 +542,7 @@ impl JobStore {
             .find(|job| job.id == id)
             .expect("running job");
         job.finished_at = Some(finished_at);
-        match outcome {
+        match pending {
             Ok(result) => {
                 job.status = Status::Succeeded;
                 job.result = Some(result);
@@ -348,13 +559,12 @@ impl JobStore {
                 state.error = Some(error.to_string());
             }
         }
-        state.running.remove(id);
         drop(state);
         self.changed.notify_one();
     }
 
     /// Give one completion's model a `jobs` handle. The handle remembers the
-    /// goals this completion already dispatched.
+    /// goals this completion already dispatched, cancelled or replaced.
     pub(crate) fn attach(self: &Arc<Self>, view: PromptView) -> PromptView {
         let store = Arc::clone(self);
         let started = Arc::new(Mutex::new(HashMap::new()));
@@ -380,13 +590,14 @@ pub(crate) async fn run(
         let notified = store.changed.notified();
         loop {
             match store.take_next() {
-                Ok(Some(job)) => {
+                Ok(Some((job, token))) => {
                     jobs.spawn(execute(
                         store.clone(),
                         tasks.clone(),
                         memory.clone(),
                         doubles.clone(),
                         job,
+                        token,
                         cancel.clone(),
                     ));
                 }
@@ -413,6 +624,7 @@ async fn execute(
     memory: Arc<MemoryStore>,
     doubles: SessionDoubles,
     job: Job,
+    stop: CancellationToken,
     cancel: CancellationToken,
 ) {
     let turns = Arc::new(TurnSlot::new());
@@ -440,23 +652,15 @@ async fn execute(
                 output.push_str(&text);
             }
         }
-        let pending = turns.take(0);
-        if let Some(pending) = pending {
-            if pending.memory_epoch != memory.epoch() {
-                return Err("memory changed during this job; staged changes discarded".into());
-            }
-            memory
-                .commit_texts_at(pending.memory_epoch, pending.texts)
-                .map_err(|error| {
-                    format!("text commit failed: {error}; changes may be partially committed")
-                })?;
-            tasks.commit(pending.tasks)?;
-        }
-        Ok(output)
+        Ok((output, turns.take(0)))
     };
     tokio::select! {
         biased;
         _ = cancel.cancelled() => {},
-        result = execution => store.finish(&job.id, result),
+        // The user cancelled or replaced this job: the store already holds the
+        // terminal state, so the staged changes are dropped here instead of
+        // committing into a job that no longer owns them.
+        _ = stop.cancelled() => {},
+        result = execution => store.finish(&job.id, result, &memory, &tasks),
     }
 }
