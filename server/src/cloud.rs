@@ -636,6 +636,15 @@ struct BudgetHook {
     /// A 独立任务 run is committed only when it succeeds, so a failed tool
     /// outcome ends it instead of letting a later model text turn it into one.
     job: bool,
+    /// A 语音轮 runs only local tools: external work happens after `jobs` accept
+    /// it, so its effects cannot land before the user is told it started.
+    voice_turn: bool,
+}
+
+/// The tools a run may call without an accepted 独立任务: what this server owns.
+/// Everything else (MCP tools, business APIs) has effects outside it.
+fn is_local_tool(name: &str) -> bool {
+    matches!(name, "memory" | "scheduled_tasks" | "write_text" | "jobs")
 }
 
 impl BudgetHook {
@@ -650,6 +659,15 @@ impl BudgetHook {
 impl AgentHook for BudgetHook {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let Some(request) = event.completion_request() else {
+            if self.voice_turn
+                && let Some(name) = event.tool_name()
+                && !is_local_tool(name)
+            {
+                // Before the tool body: a 语音轮 may not reach outside the server.
+                return DispatchAction::skip(format!(
+                    "工具 `{name}` 是外部业务工作，这一轮不能直接执行，也还没有执行。先写清目标并用 jobs start 成功派发成独立任务，再按真实状态回答。"
+                ));
+            }
             if let (Some(tx), Some(id)) = (&self.errors, event.call_id) {
                 // Rig suppresses the model-finished hook after tool-name repair.
                 let _ = tx.send(Ok(CompletionEvent::Boundary));
@@ -719,10 +737,7 @@ impl AgentHook for BudgetHook {
         {
             tracing::warn!(tool = event.tool_name(), error = %error, "tool execution failed");
             if self.job
-                || !matches!(
-                    event.tool_name(),
-                    Some("memory" | "scheduled_tasks" | "write_text" | "jobs")
-                )
+                || !event.tool_name().is_some_and(is_local_tool)
                 || server::retry::is_transient(error.message())
                 || event.tool_name() == Some("memory")
             {
@@ -863,6 +878,7 @@ async fn push_completion(
     retries: Option<RetryDispatches>,
     tx: tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>,
 ) {
+    let voice_turn = background.is_none();
     let job = background == Some(BackgroundRun::Job);
     let background = background.is_some();
     let context = ToolContext::new()
@@ -889,6 +905,7 @@ async fn push_completion(
             retries,
             latest_estimate: Arc::clone(&latest_estimate),
             job,
+            voice_turn,
         });
     let mut streamed = run.stream();
     while let Some(item) = streamed.next().await {
@@ -943,6 +960,8 @@ async fn collect_summary(
             retries: None,
             latest_estimate: Arc::clone(&latest_estimate),
             job: false,
+            // 摘要 has no tools; it never dispatches a tool call.
+            voice_turn: false,
         });
     let mut streamed = run.stream();
     let mut summary = String::new();
@@ -2940,7 +2959,9 @@ mod tests {
                     Default::default(),
                     Default::default(),
                     Default::default(),
-                    None,
+                    // A 语音轮 cannot reach an external tool at all, so the
+                    // uncertain write runs in the background where it belongs.
+                    Some(server::BackgroundRun::Scheduled),
                     Default::default(),
                     None,
                     tx,
@@ -3713,6 +3734,62 @@ mod tests {
                 "the goal must be labelled as the accepted goal, not 听写: {current}"
             );
 
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了，明天上午十点有一班 CA1234。");
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_voice_turn_cannot_run_external_work_before_the_job_is_accepted() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+
+            let mut harness = Harness::new(&["帮我查一下明天去上海的航班"]).await;
+            harness.gate.add_permits(1);
+            let mut socket = harness.open().await;
+
+            // The model reaches for the external tool instead of dispatching first.
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("lookup_flights", json!({"destination":"上海"}));
+            let refused = harness.next(false).await;
+            let result = refused.tool_result().to_string();
+            assert!(
+                result.contains("jobs start") && result.contains("还没有执行"),
+                "a refused external call tells the model to dispatch and that nothing ran: {result}"
+            );
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                0,
+                "the external tool must not run before the job is accepted"
+            );
+
+            // The same turn dispatches, and the accepted job does the work once.
+            refused.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("我先去查，你接着说别的也行。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            let execution = harness.next(true).await;
             execution.tool("lookup_flights", json!({"destination":"上海"}));
             harness.wait_calls(1).await;
             let finished = harness.next(true).await;
