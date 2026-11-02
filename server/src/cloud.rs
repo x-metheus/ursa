@@ -4571,6 +4571,123 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_second_different_goal_names_the_successor_instead_of_answering_for_it() {
+            const OLD: &str = "查询明天上午上海到北京的航班";
+            const FRIDAY: &str = "查询周五上午上海到北京的航班";
+            const SATURDAY: &str = "查询周六上午上海到北京的航班";
+
+            let mut harness = Harness::new(&["帮我查一下明天去北京的航班", "那就改成周六"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":OLD}),
+            );
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1");
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // The old goal is replaced once, and the same 轮 changes its mind again.
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "replace",
+                "jobs",
+                json!({"action":"replace","id":"job-1","goal":FRIDAY}),
+            );
+            let replaced = harness.next(false).await;
+            assert_eq!(job(&replaced)["id"], "job-2", "{}", replaced.tool_result());
+            replaced.action_tool(
+                "",
+                "later",
+                "jobs",
+                json!({"action":"replace","id":"job-1","goal":SATURDAY}),
+            );
+            let refused = harness.next(false).await;
+            let error = refused.tool_result().to_string();
+            assert!(error.contains("job-2"), "the successor is named: {error}");
+            assert!(error.contains("not accepted"), "{error}");
+            assert!(
+                !error.contains("job-3"),
+                "no third job was accepted: {error}"
+            );
+            refused.action_tool(
+                "",
+                "successor",
+                "jobs",
+                json!({"action":"get","id":"job-2"}),
+            );
+            let successor = harness.next(false).await;
+            let state = job(&successor);
+            assert_eq!(state["goal"], FRIDAY, "{state}");
+            assert_eq!(state["replaces"], "job-1", "{state}");
+            successor.action_tool("", "list", "jobs", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            let jobs = job(&listed);
+            assert_eq!(jobs.as_array().map(Vec::len), Some(2), "{jobs}");
+            // The refused goal is still new work the agent can dispatch.
+            listed.action_tool(
+                "",
+                "later-start",
+                "jobs",
+                json!({"action":"start","goal":SATURDAY}),
+            );
+            let started = harness.next(false).await;
+            assert_eq!(job(&started)["id"], "job-3", "{}", started.tool_result());
+            started.text("先按周五查，周六那个也接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The accepted goals each run once; the stopped attempt left no result.
+            harness.gate.add_permits(1);
+            let execution = harness.next(true).await;
+            assert!(
+                execution.body.to_string().contains(FRIDAY),
+                "the accepted successor runs its own goal: {}",
+                execution.body
+            );
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(2).await;
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("周五上午十点有一班 CA1234。");
+
+            harness.gate.add_permits(1);
+            let execution = harness.next(true).await;
+            assert!(
+                execution.body.to_string().contains(SATURDAY),
+                "the later goal runs its own goal: {}",
+                execution.body
+            );
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(3).await;
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("周六上午十点有一班 CA1234。");
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                3,
+                "the stopped attempt and the two accepted goals each called the tool once"
+            );
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
         async fn cancelling_a_queued_job_keeps_it_from_ever_running() {
             const FIRST: &str = "查询明天上午上海到北京的航班";
             const SECOND: &str = "查询明天下午北京到上海的航班";

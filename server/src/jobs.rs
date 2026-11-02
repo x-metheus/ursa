@@ -311,6 +311,9 @@ impl JobStore {
     /// Accept the new goal first, then invalidate the old execution. A refused or
     /// unsaved replacement leaves the old job exactly as it was, and the two
     /// identities point at each other so the agent can explain the change.
+    /// Repeating the same change answers with the accepted successor; a different
+    /// goal is refused by name, so it stays new work instead of being recorded as
+    /// an accepted successor that runs another goal.
     fn replace(&self, old: &str, goal: &str) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
@@ -324,9 +327,23 @@ impl JobStore {
             .ok_or_else(|| format!("job {old} not found"))?
             .clone();
         if let Some(new) = current.replaced_by.clone() {
-            // Repeating the control in one completion answers with the accepted job.
-            drop(state);
-            return self.status(&new);
+            let successor = state
+                .doc
+                .jobs
+                .iter()
+                .find(|job| job.id == new)
+                .ok_or_else(|| {
+                    format!(
+                        "job {old} was already replaced, but its replacement {new} is not recorded"
+                    )
+                })?;
+            if successor.goal.trim() == goal.trim() {
+                return serde_json::to_value(successor).map_err(|error| error.to_string());
+            }
+            return Err(format!(
+                "job {old} was already replaced by {new} for \"{}\"; this goal was not accepted and nothing changed; use start to dispatch it",
+                successor.goal
+            ));
         }
         match current.status {
             Status::Queued | Status::Running => {}
