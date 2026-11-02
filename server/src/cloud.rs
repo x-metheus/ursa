@@ -328,7 +328,7 @@ fn complete(
                         view.tasks(),
                         view.jobs(),
                         view.memory(),
-                        view.background.is_some(),
+                        view.background,
                         session.budget,
                         Some(session.retries.clone()),
                         tx,
@@ -633,6 +633,9 @@ struct BudgetHook {
     failure: Arc<std::sync::Mutex<Option<String>>>,
     retries: Option<RetryDispatches>,
     latest_estimate: Arc<std::sync::Mutex<Option<(rig::effect::EffectId, usize, usize)>>>,
+    /// A 独立任务 run is committed only when it succeeds, so a failed tool
+    /// outcome ends it instead of letting a later model text turn it into one.
+    job: bool,
 }
 
 impl BudgetHook {
@@ -715,10 +718,12 @@ impl AgentHook for BudgetHook {
             && let Some(error) = result.error()
         {
             tracing::warn!(tool = event.tool_name(), error = %error, "tool execution failed");
-            if !matches!(
-                event.tool_name(),
-                Some("memory" | "scheduled_tasks" | "write_text" | "jobs")
-            ) || server::retry::is_transient(error.message())
+            if self.job
+                || !matches!(
+                    event.tool_name(),
+                    Some("memory" | "scheduled_tasks" | "write_text" | "jobs")
+                )
+                || server::retry::is_transient(error.message())
                 || event.tool_name() == Some("memory")
             {
                 return OutcomeAction::stop(format!(
@@ -853,11 +858,13 @@ async fn push_completion(
     tasks: TaskTools,
     jobs: JobTools,
     memory: MemoryTools,
-    background: bool,
+    background: Option<BackgroundRun>,
     budget: ContextBudget,
     retries: Option<RetryDispatches>,
     tx: tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>,
 ) {
+    let job = background == Some(BackgroundRun::Job);
+    let background = background.is_some();
     let context = ToolContext::new()
         .with_scope(Arc::new(writer))
         .with_scope(Arc::new(tasks))
@@ -881,6 +888,7 @@ async fn push_completion(
             failure: Arc::new(std::sync::Mutex::new(None)),
             retries,
             latest_estimate: Arc::clone(&latest_estimate),
+            job,
         });
     let mut streamed = run.stream();
     while let Some(item) = streamed.next().await {
@@ -934,6 +942,7 @@ async fn collect_summary(
             failure: Arc::clone(&failure),
             retries: None,
             latest_estimate: Arc::clone(&latest_estimate),
+            job: false,
         });
     let mut streamed = run.stream();
     let mut summary = String::new();
@@ -1642,7 +1651,7 @@ mod tests {
             TaskTools::default(),
             JobTools::default(),
             server::MemoryTools::default(),
-            false,
+            None,
             Default::default(),
             None,
             tx,
@@ -2852,7 +2861,7 @@ mod tests {
                         Default::default(),
                         Default::default(),
                         memory,
-                        false,
+                        None,
                         Default::default(),
                         None,
                         tx,
@@ -2931,7 +2940,7 @@ mod tests {
                     Default::default(),
                     Default::default(),
                     Default::default(),
-                    false,
+                    None,
                     Default::default(),
                     None,
                     tx,
@@ -3713,6 +3722,70 @@ mod tests {
                 finished.tool_result()
             );
             finished.text("查到了，明天上午十点有一班 CA1234。");
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_failed_job_change_discards_staged_text_and_records_the_error() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const STAGED: &str = "孩子喜欢靠窗的座位";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The execution stages a 档案 change, then a local tool call fails.
+            let execution = harness.next(true).await;
+            execution.tool("write_text", json!({"target":"档案","text":STAGED}));
+            let staged = harness.next(true).await;
+            assert!(
+                staged.tool_result().to_string().contains("true"),
+                "{}",
+                staged.tool_result()
+            );
+            staged.tool(
+                "scheduled_tasks",
+                json!({"action":"create","schedule":"in 0s","prompt":"提醒孩子"}),
+            );
+
+            // A failed tool outcome ends the job, so no later model text can turn
+            // the rejected execution into a success.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), harness.next(true))
+                    .await
+                    .is_err(),
+                "a failed job tool outcome must end the job instead of asking the model again"
+            );
+
+            let answered = harness
+                .wait_job(&mut socket, "job-1", GOAL)
+                .await;
+            let result = answered.tool_result().to_string();
+            assert!(result.contains("failed"), "{result}");
+            assert!(result.contains("tool execution failed"), "{result}");
+            assert!(
+                !answered.body.to_string().contains(STAGED),
+                "a failed job must not commit its staged 档案 change: {}",
+                answered.body
+            );
+            answered.text("那次没办成。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
             harness.shutdown().await;
         }
 
