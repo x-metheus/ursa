@@ -56,6 +56,12 @@ impl TurnGate {
         *self.generation.borrow()
     }
 
+    /// No turn is being captured, answered or played. A finished 独立任务 result
+    /// may be said now without talking over the user.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.active.load(Ordering::SeqCst) == IDLE
+    }
+
     /// Hold the generation read lock only across the atomic file rename.
     /// Cancellation's generation change and a successful commit have one order.
     pub(crate) fn commit_if_live<T>(&self, generation: u64, commit: impl FnOnce() -> T) -> Option<T> {

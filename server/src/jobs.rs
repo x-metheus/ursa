@@ -4,9 +4,12 @@
 //! has started. Execution belongs to this module, not to a connection: the job
 //! goal runs through the same model and tool registry as a background
 //! completion, a bounded number of executions run at a time, and the real
-//! status and result stay on disk for a later 应答 to report. The goal is never
-//! written to 记忆 as 听写, and a job run's `jobs` call is skipped before it reaches
-//! this store, so an execution cannot dispatch or read another job.
+//! status and result stay on disk. A finished result is owed to the user until a
+//! 应答 says it and the client confirms playback; until then an idle 连接 may
+//! claim it, so the answer is said naturally after the turn that asked has ended
+//! and is never said twice. The goal is never written to 记忆 as 听写, and a job
+//! run's `jobs` call is skipped before it reaches this store, so an execution
+//! cannot dispatch or read another job.
 //!
 //! The user's clear 取消 stops a queued or running job's local execution, and a
 //! changed goal becomes a new job linked to the old one; both are decided under
@@ -26,7 +29,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::{sync::Notify, task::JoinSet};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::tasks::{Clock, TaskStore};
@@ -130,6 +136,19 @@ struct Job {
 struct Document {
     next_id: u64,
     jobs: Vec<Job>,
+    /// Finished answers the user has not confirmed hearing yet.
+    #[serde(default)]
+    deliveries: Vec<Delivery>,
+}
+
+/// A finished job's 应答 text still owed to the user. Speaking it is one event:
+/// an interrupted or disconnected 应答 puts back only what nobody confirmed.
+/// A delivery that is gone from this list was played and confirmed.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Delivery {
+    pub(crate) job: String,
+    pub(crate) remaining: String,
 }
 
 struct State {
@@ -137,6 +156,9 @@ struct State {
     /// Executions in flight keyed by job id, so a cancel can stop local work and
     /// the slot frees at that moment instead of when the task unwinds.
     running: HashMap<String, CancellationToken>,
+    /// Jobs whose 应答 a 连接 is speaking right now. Not persisted: a stopped
+    /// server leaves the answer owed, and a new delivery says it.
+    speaking: HashSet<String>,
     error: Option<String>,
 }
 
@@ -144,6 +166,8 @@ pub(crate) struct JobStore {
     path: PathBuf,
     state: Mutex<State>,
     changed: Notify,
+    /// Bumped when a finished answer starts waiting, so an idle 连接 speaks it.
+    deliverable: watch::Sender<u64>,
     clock: Clock,
 }
 
@@ -177,14 +201,29 @@ impl JobStore {
                 job.error = Some(INTERRUPTED.into());
             }
         }
+        let mut owed = HashSet::new();
+        for delivery in &doc.deliveries {
+            // Only a finished answer can still be owed, and only once.
+            if delivery.remaining.trim().is_empty()
+                || !owed.insert(delivery.job.clone())
+                || !doc
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == delivery.job && job.status == Status::Succeeded)
+            {
+                return Err(std::io::Error::other("invalid persisted job delivery"));
+            }
+        }
         let store = Self {
             path,
             state: Mutex::new(State {
                 doc,
                 running: HashMap::new(),
+                speaking: HashSet::new(),
                 error: None,
             }),
             changed: Notify::new(),
+            deliverable: watch::channel(0).0,
             clock,
         };
         {
@@ -568,21 +607,34 @@ impl JobStore {
         });
         let finished_at = (self.clock)();
         let mut doc = state.doc.clone();
-        let job = doc
-            .jobs
-            .iter_mut()
-            .find(|job| job.id == id)
-            .expect("running job");
-        job.finished_at = Some(finished_at);
-        match pending {
-            Ok(result) => {
-                job.status = Status::Succeeded;
-                job.result = Some(result);
+        let answer = {
+            let job = doc
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == id)
+                .expect("running job");
+            job.finished_at = Some(finished_at);
+            match pending {
+                Ok(result) => {
+                    job.status = Status::Succeeded;
+                    let owed = !result.trim().is_empty();
+                    job.result = Some(result.clone());
+                    owed.then_some(result)
+                }
+                Err(error) => {
+                    job.status = Status::Failed;
+                    job.error = Some(format!("{error}; {FAILED}"));
+                    None
+                }
             }
-            Err(error) => {
-                job.status = Status::Failed;
-                job.error = Some(format!("{error}; {FAILED}"));
-            }
+        };
+        // The result and the fact that it is still owed commit together, so a
+        // restart cannot lose an answer the user has not heard.
+        if let Some(remaining) = &answer {
+            doc.deliveries.push(Delivery {
+                job: id.to_string(),
+                remaining: remaining.clone(),
+            });
         }
         match self.save(&doc) {
             Ok(()) => state.doc = doc,
@@ -593,6 +645,72 @@ impl JobStore {
         }
         drop(state);
         self.changed.notify_one();
+        if answer.is_some() {
+            self.deliverable.send_modify(|version| *version += 1);
+        }
+    }
+
+    /// Wakes an idle 连接 when a finished answer is waiting to be said.
+    pub(crate) fn delivery_ready(&self) -> watch::Receiver<u64> {
+        self.deliverable.subscribe()
+    }
+
+    /// The finished answer one 连接 may speak now. Claiming is the single
+    /// delivery event: two 连接, or a repeated notification, cannot say the same
+    /// result twice.
+    pub(crate) fn claim_delivery(&self) -> Option<Delivery> {
+        let mut state = self.state.lock().expect("jobs");
+        if state.error.is_some() {
+            return None;
+        }
+        let claim = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| !state.speaking.contains(&delivery.job))
+            .cloned()?;
+        state.speaking.insert(claim.job.clone());
+        Some(claim)
+    }
+
+    /// A 连接 stopped before the whole answer was confirmed. Only the text nobody
+    /// heard is still owed; empty `remaining` means all of it was played.
+    pub(crate) fn release_delivery(&self, job: &str, remaining: &str) {
+        self.settle_delivery(job, Some(remaining));
+    }
+
+    /// The answer was played and confirmed in 记忆. It is never said again.
+    pub(crate) fn finish_delivery(&self, job: &str) {
+        self.settle_delivery(job, None);
+    }
+
+    fn settle_delivery(&self, job: &str, remaining: Option<&str>) {
+        let mut state = self.state.lock().expect("jobs");
+        state.speaking.remove(job);
+        let Some(index) = state
+            .doc
+            .deliveries
+            .iter()
+            .position(|delivery| delivery.job == job)
+        else {
+            return;
+        };
+        let mut doc = state.doc.clone();
+        match remaining.map(str::trim) {
+            Some(remaining) if !remaining.is_empty() => {
+                doc.deliveries[index].remaining = remaining.to_string();
+            }
+            _ => {
+                doc.deliveries.remove(index);
+            }
+        }
+        match self.save(&doc) {
+            Ok(()) => state.doc = doc,
+            Err(error) => {
+                tracing::error!(%error, job, "job answer progress persistence failed");
+                state.error = Some(error.to_string());
+            }
+        }
     }
 
     /// Give one completion's model a `jobs` handle. The handle remembers the

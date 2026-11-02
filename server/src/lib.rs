@@ -12,6 +12,10 @@
 //! Final 听写 is persisted independently; each confirmed `segment_end` saves
 //! spoken text. The final `audio_end` confirmation commits staged tool changes
 //! only after normal completion and all preceding segments are confirmed.
+//!
+//! A finished 独立任务's result is said on an idle 连接 as an ordinary 应答: its
+//! sentences go through the same 合成, `segment_end` and `played` path, so 打断
+//! stops only that answer and the job keeps its result.
 
 pub mod audio;
 pub mod context;
@@ -492,6 +496,18 @@ impl TurnSlot {
         inner.memory_epoch = memory_epoch;
     }
 
+    /// Start staging for a 应答 that reports a finished 独立任务. It has no
+    /// 听写 and runs no tools, so it stages no 人格 or 档案 write either.
+    pub(crate) fn begin_delivery(&self, generation: u64, memory_epoch: u64) {
+        self.begin(
+            generation,
+            String::new(),
+            String::new(),
+            tasks::StagedTasks::default(),
+            memory_epoch,
+        );
+    }
+
     pub(crate) fn stage(&self, generation: u64, turn: FinishedTurn) {
         let mut inner = self.inner.lock().expect("记忆");
         if inner.owner == Some(generation) {
@@ -856,6 +872,24 @@ struct FailurePlayback {
     segment: UnackedSegment,
 }
 
+/// A finished 独立任务's result this 连接 is saying as an ordinary 应答.
+struct ActiveDelivery {
+    generation: u64,
+    job: String,
+    /// One sentence per 应答片段. Only the sentences the client confirms leave
+    /// this list; a later delivery says the rest.
+    sentences: Vec<String>,
+    /// Sentences confirmed played, in order.
+    played: usize,
+}
+
+impl ActiveDelivery {
+    /// The answer nobody has confirmed hearing yet.
+    fn remaining(&self) -> String {
+        self.sentences[self.played.min(self.sentences.len())..].join("")
+    }
+}
+
 async fn send_presentation(
     write: &mut futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, Message>,
     gate: &TurnGate,
@@ -930,12 +964,77 @@ async fn session(
     let mut unacked: Option<Unacked> = None;
     let mut segments = std::collections::VecDeque::<UnackedSegment>::new();
     let mut failure_playback: Option<FailurePlayback> = None;
+    // A finished 独立任务's answer this 连接 is speaking right now.
+    let mut delivery: Option<ActiveDelivery> = None;
+    // 记忆 could not name a delivery reply; this 连接 stops trying to say one.
+    let mut delivery_blocked = false;
+    let mut finished_jobs = stores.jobs.delivery_ready();
     // The generation the client has been told to clear. A newer one must not
     // send PCM before its `clear`, even if the wake is still queued.
     let mut cleared = gate.generation();
     loop {
+        // A finished job result is said as an ordinary 应答 once nothing else is
+        // in flight, so it never talks over the user or joins an older reply.
+        if delivery.is_none()
+            && !delivery_blocked
+            && unacked.is_none()
+            && failure_playback.is_none()
+            && !bot_playback
+            && segments.is_empty()
+            && gate.is_idle()
+            && let Some(claim) = stores.jobs.claim_delivery()
+        {
+            let sentences = processors::delivery_sentences(&claim.remaining);
+            if sentences.is_empty() {
+                stores.jobs.finish_delivery(&claim.job);
+            } else {
+                let generation = gate.begin_turn();
+                gate.begin_reply(generation);
+                turns.begin_delivery(generation, memory.epoch());
+                match memory.record_delivery(&claim.job).await {
+                    Ok(source_id) => {
+                        turns.set_source(generation, source_id);
+                        if generation != gate.generation() {
+                            // The user spoke while the source was being saved. The
+                            // answer stays owed and nothing of it was said yet.
+                            turns.cancel_older_than(generation + 1);
+                            if let Some(id) = turns.take_source_older_than(generation + 1)
+                                && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await
+                            {
+                                tracing::error!(%error, "打断状态保存失败");
+                            }
+                            stores.jobs.release_delivery(&claim.job, &claim.remaining);
+                            continue;
+                        }
+                        tracing::info!(job = %claim.job, "交付独立任务结果");
+                        for sentence in &sentences {
+                            let _ = queue.send(processors::delivery_text(generation, sentence));
+                        }
+                        let _ = queue.send(processors::delivery_end(generation, sentences.join("")));
+                        delivery = Some(ActiveDelivery {
+                            generation,
+                            job: claim.job,
+                            sentences,
+                            played: 0,
+                        });
+                    }
+                    Err(error) => {
+                        // A reply the 记忆 cannot name is not spoken at all; it stays
+                        // in the job, and another 连接 may try to say it.
+                        tracing::error!(%error, job = %claim.job, "独立任务结果来源保存失败");
+                        delivery_blocked = true;
+                        turns.cancel_older_than(generation + 1);
+                        gate.end_turn(generation);
+                        stores.jobs.release_delivery(&claim.job, &claim.remaining);
+                    }
+                }
+            }
+        }
         tokio::select! {
             _ = cancel.cancelled() => break,
+            changed = finished_jobs.changed() => {
+                if changed.is_err() { break; }
+            }
             _ = std::future::ready(()), if failure_playback.is_some() => {
                 let notice = failure_playback.as_mut().expect("失败播报");
                 if notice.segment.generation != gate.generation() {
@@ -976,6 +1075,11 @@ async fn session(
                 unacked = None;
                 segments.clear();
                 failure_playback = None;
+                if let Some(active) = delivery.take() {
+                    // 打断 stops this 应答, not the job. What nobody confirmed is
+                    // still owed; a confirmed sentence is not said again.
+                    stores.jobs.release_delivery(&active.job, &active.remaining());
+                }
                 turns.cancel_older_than(cleared);
                 if let Some(id) = turns.take_source_older_than(cleared)
                     && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await {
@@ -1051,6 +1155,7 @@ async fn session(
                             }
                             let mut saved = true;
                             let mut notice_played = false;
+                            let mut confirmed = 0usize;
                             while segments.front().is_some_and(|segment| segment.id <= id && segment.generation == current) {
                                 let segment = segments.front().expect("片段");
                                 let result = match segment.source_id.as_deref() {
@@ -1065,6 +1170,11 @@ async fn session(
                                 }
                                 notice_played |= segment.failure_notice;
                                 segments.pop_front();
+                                confirmed += 1;
+                            }
+                            if let Some(active) = &mut delivery
+                                && active.generation == current {
+                                active.played += confirmed;
                             }
                             if !saved {
                                 if let Some(source_id) = turns.source(current)
@@ -1096,6 +1206,14 @@ async fn session(
                                 if committed && pending.memory_epoch == memory.epoch()
                                     && let Err(error) = stores.tasks.commit(pending.tasks) {
                                     tracing::error!(%error, "定时任务变更未提交");
+                                }
+                                if delivery
+                                    .as_ref()
+                                    .is_some_and(|active| active.generation == waiting.generation)
+                                    && let Some(active) = delivery.take()
+                                {
+                                    // The user heard the whole answer; it is not owed again.
+                                    stores.jobs.finish_delivery(&active.job);
                                 }
                                 if bot_playback {
                                     bot_playback = false;
@@ -1226,6 +1344,11 @@ async fn session(
                         }
                         // No `audio_end`: there is no complete 应答 to ack.
                         tracing::info!(?peer, "应答没有交付，不提交记忆");
+                        if let Some(active) = delivery.take() {
+                            // A result that could not be spoken is still owed, and
+                            // still answerable through `jobs get`.
+                            stores.jobs.release_delivery(&active.job, &active.remaining());
+                        }
                         if bot_playback {
                             bot_playback = false;
                             let _ = queue.send(Frame::BotStoppedSpeaking);
@@ -1240,6 +1363,10 @@ async fn session(
     gate.cancel();
     turns.cancel_older_than(u64::MAX);
     tracing::info!(?peer, "会话结束");
+    if let Some(active) = delivery.take() {
+        // The connection went away mid-answer. Only what nobody heard is owed.
+        stores.jobs.release_delivery(&active.job, &active.remaining());
+    }
     pipe_cancel.cancel();
     pipe.abort();
     let _ = pipe.await;
