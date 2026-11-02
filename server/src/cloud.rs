@@ -42,8 +42,8 @@ pub(crate) mod prompts;
 
 use server::context::{ContextBudget, estimate_tokens, tokenizer_name};
 use server::{
-    CompletionEvent, CompletionStream, FinishedTurn, JobTools, MemoryTools, PromptView, TaskTools,
-    TextTarget, TextWriter, WriteOutcome,
+    BackgroundRun, CompletionEvent, CompletionStream, FinishedTurn, JobTools, MemoryTools,
+    PromptView, TaskTools, TextTarget, TextWriter, WriteOutcome,
 };
 
 use crate::config::{Config, Endpoint};
@@ -328,7 +328,7 @@ fn complete(
                         view.tasks(),
                         view.jobs(),
                         view.memory(),
-                        view.background,
+                        view.background.is_some(),
                         session.budget,
                         Some(session.retries.clone()),
                         tx,
@@ -355,10 +355,14 @@ async fn prepare_completion(
     let defaults = prompts::Defaults::load(&session.prompt_file)?;
     let preamble = defaults.completion(view.background);
     let tool_schema = session.tools.static_tool_defs();
-    let current = if view.background {
-        format!("Saved background command (not current user speech):\n{transcript}")
-    } else {
-        transcript.to_string()
+    let current = match view.background {
+        Some(BackgroundRun::Scheduled) => {
+            format!("Saved background command (not current user speech):\n{transcript}")
+        }
+        Some(BackgroundRun::Job) => format!(
+            "Accepted 独立任务 goal (not current user speech and not 听写):\n{transcript}"
+        ),
+        None => transcript.to_string(),
     };
     let fixed = request_estimate(
         &session.token_counter,
@@ -3494,11 +3498,39 @@ mod tests {
             }
         }
 
+        /// One message's text, whether the provider sent a string or parts.
+        fn content(message: &Value) -> String {
+            match &message["content"] {
+                Value::String(text) => text.clone(),
+                parts => parts
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }
+        }
+
+        /// The developer prompt sent on one channel. A background run and an
+        /// ordinary 应答 answer through the same model, so this is where the
+        /// run's tool contract is decided.
+        fn system(request: &ModelRequest) -> String {
+            content(
+                request.body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|message| message["role"] == "system")
+                    .expect("the developer prompt reaches the model as a system message"),
+            )
+        }
+
         fn is_background(request: &ModelRequest) -> bool {
             request
                 .body
                 .to_string()
-                .contains("(not current user speech)")
+                .contains("(not current user speech")
         }
 
         fn replays_goal(body: &Value, goal: &str) -> bool {
@@ -3604,6 +3636,83 @@ mod tests {
             played(&mut socket, playback).await;
             assert!(harness.spoken().contains("CA1234"));
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn dispatch_and_job_prompts_keep_external_work_out_of_the_voice_turn() {
+            const DISPATCH_RULE: &str = "用 jobs 成功派发成独立任务";
+            const JOB_GOAL_RULE: &str = "不是用户刚刚说的话，也不是听写";
+            const SCHEDULED_RULE: &str = "已保存的定时任务指令";
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+
+            let mut harness = Harness::new(&["帮我查一下明天去上海的航班"]).await;
+            harness.gate.add_permits(1);
+            let mut socket = harness.open().await;
+
+            // The voice turn is told to dispatch external work and not to run it.
+            say(&mut socket).await;
+            let dispatch = harness.next(false).await;
+            let spoken = system(&dispatch);
+            assert!(
+                spoken.contains(DISPATCH_RULE),
+                "the voice turn must send external work through an accepted job: {spoken}"
+            );
+            assert!(
+                !spoken.contains(JOB_GOAL_RULE) && !spoken.contains(SCHEDULED_RULE),
+                "the voice turn is neither a job run nor a saved command: {spoken}"
+            );
+            dispatch.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // The execution reads the accepted goal, not 听写 and not a saved command.
+            let execution = harness.next(true).await;
+            let preamble = system(&execution);
+            assert!(
+                preamble.contains(JOB_GOAL_RULE),
+                "a job runs under the developer prompt for an accepted goal: {preamble}"
+            );
+            assert!(
+                !preamble.contains(SCHEDULED_RULE),
+                "a job goal is not a saved 定时任务 command: {preamble}"
+            );
+            let current = execution.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user" && content(message).contains(GOAL))
+                .expect("the job goal reaches the model as its current input");
+            let current = content(current);
+            assert!(
+                current.contains(&format!(
+                    "Accepted 独立任务 goal (not current user speech and not 听写):\n{GOAL}"
+                )),
+                "the goal must be labelled as the accepted goal, not 听写: {current}"
+            );
+
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("查到了，明天上午十点有一班 CA1234。");
             harness.shutdown().await;
         }
 

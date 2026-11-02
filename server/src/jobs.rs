@@ -5,8 +5,11 @@
 //! goal runs through the same model and tool registry as a background
 //! completion, a bounded number of executions run at a time, and the real
 //! status and result stay on disk for a later 应答 to report. The goal is never
-//! written to 记忆 as 听写, and a job cannot dispatch another job.
-use crate::{CompletionEvent, PromptView, SessionDoubles, TurnSlot, memory::MemoryStore};
+//! written to 记忆 as 听写, and a job runs without the `jobs` tool, so it cannot
+//! dispatch another job.
+use crate::{
+    BackgroundRun, CompletionEvent, PromptView, SessionDoubles, TurnSlot, memory::MemoryStore,
+};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -422,7 +425,7 @@ async fn execute(
     let _lease = Lease(turns.clone());
     let execution = async {
         let mut view: PromptView = memory.view(&job.goal).await;
-        view.background = true;
+        view.background = Some(BackgroundRun::Job);
         let view = crate::processors::install_writer(
             0,
             view,

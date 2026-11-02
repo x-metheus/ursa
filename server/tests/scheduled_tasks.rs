@@ -45,7 +45,7 @@ impl Fixture {
         let now = Arc::new(AtomicU64::new(1_800_000_000_000));
         let completion_clock = now.clone();
         let complete = Arc::new(move |input: String, view: PromptView| {
-            let result = if view.background {
+            let result = if view.background.is_some() {
                 if input == "block" || input == "write-block" || input == "cancel-self" {
                     let wait = wait.clone();
                     if input == "write-block" {

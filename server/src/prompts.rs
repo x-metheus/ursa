@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use server::BackgroundRun;
+
 pub fn default_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts/default.md")
 }
@@ -39,6 +41,7 @@ impl Defaults {
                     "rules",
                     "spoken",
                     "background",
+                    "job",
                     "scheduling",
                     "observation",
                     "reflection",
@@ -63,6 +66,7 @@ impl Defaults {
             "rules",
             "spoken",
             "background",
+            "job",
             "scheduling",
             "observation",
             "reflection",
@@ -86,14 +90,19 @@ impl Defaults {
         Ok(Self { sections })
     }
 
-    pub fn completion(&self, background: bool) -> String {
+    pub fn completion(&self, background: Option<BackgroundRun>) -> String {
         let local_time = chrono::Local::now()
             .format("%Y-%m-%d %A %H:%M:%S %:z")
             .to_string();
+        let section = match background {
+            Some(BackgroundRun::Scheduled) => "background",
+            Some(BackgroundRun::Job) => "job",
+            None => "spoken",
+        };
         format!(
             "{}\n\n{}\n\n{}",
             self.sections["rules"],
-            self.sections[if background { "background" } else { "spoken" }],
+            self.sections[section],
             self.sections["scheduling"].replace("{{local_time}}", &local_time)
         )
     }

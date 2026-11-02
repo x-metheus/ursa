@@ -1,5 +1,7 @@
 //! Server-owned schedules and latest execution records. Voice mutations remain staged until played.
-use crate::{PromptView, SessionDoubles, TurnSlot, memory::MemoryStore, schedule::Schedule};
+use crate::{
+    BackgroundRun, PromptView, SessionDoubles, TurnSlot, memory::MemoryStore, schedule::Schedule,
+};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -561,7 +563,7 @@ pub(crate) async fn run(
                         let _lease = Lease(turns.clone());
                         let execution = async {
                             let mut view: PromptView = memory.view(&task.prompt).await;
-                            view.background = true;
+                            view.background = Some(BackgroundRun::Scheduled);
                             let view = crate::processors::install_writer(0, view, turns.clone(), memory.clone(), store.clone());
                             let mut chunks = complete(task.prompt, view);
                             let mut output = String::new();

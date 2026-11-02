@@ -202,6 +202,16 @@ impl TextWriter {
     }
 }
 
+/// Why a completion runs outside the 语音轮: it is not synthesized or played,
+/// and it never answers the current user speech.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundRun {
+    /// The saved 定时任务 command that came due.
+    Scheduled,
+    /// The goal the 对话 agent accepted through the `jobs` tool.
+    Job,
+}
+
 /// What the text model sees besides the new 听写.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptView {
@@ -220,8 +230,9 @@ pub struct PromptView {
     pub persona: String,
     /// 档案 text, or empty when that file is missing.
     pub profile: String,
-    /// Scheduled completions execute without synthesis or playback.
-    pub background: bool,
+    /// `Some` when this completion runs outside the 语音轮; `None` for an
+    /// ordinary 应答.
+    pub background: Option<BackgroundRun>,
     tasks: TaskTools,
     jobs: JobTools,
     writer: TextWriter,
