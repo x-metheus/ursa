@@ -3610,6 +3610,31 @@ mod tests {
             }
         }
 
+        /// The 应答 sources one 独立任务 was reported in, oldest first.
+        fn job_sources<'a>(memory: &'a Value, job: &str) -> Vec<&'a Value> {
+            memory["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|source| source["job"] == job)
+                .collect()
+        }
+
+        /// Wait for the `clear` that follows 打断, so a test can act after it.
+        async fn wait_clear(socket: &mut Socket) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match socket.next().await.unwrap().unwrap() {
+                        Message::Text(text) if text.trim() == protocol::clear_text() => return,
+                        Message::Text(_) | Message::Binary(_) => {}
+                        other => panic!("unexpected message: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("clear timed out")
+        }
+
         /// One message's text, whether the provider sent a string or parts.
         fn content(message: &Value) -> String {
             match &message["content"] {
@@ -5484,12 +5509,7 @@ mod tests {
                     })
             })
             .await;
-            let sources: Vec<_> = memory["sources"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|source| source["job"] == "job-1")
-                .collect();
+            let sources: Vec<_> = job_sources(&memory, "job-1");
             let interrupted = sources
                 .iter()
                 .find(|source| source["state"] == "interrupted")
@@ -5662,6 +5682,180 @@ mod tests {
                 2,
                 "the unconfirmed rest is still said after the interruption: {}",
                 harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// The user's 打断 cleared playback before the confirmation of the finished
+        /// first 应答片段 arrived. That sentence was heard, so the interrupted 应答
+        /// keeps it and only the tail is said again.
+        #[tokio::test]
+        async fn a_confirmation_after_the_interrupt_clear_stays_in_the_interrupted_reply() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let first = segment_end(&mut socket).await;
+
+            // The button press reaches the server first: playback is cleared, and
+            // only then does the confirmation arrive, naming a 应答片段 whose turn
+            // is already gone.
+            socket
+                .send(Message::Text(protocol::interrupt_text().into()))
+                .await
+                .unwrap();
+            wait_clear(&mut socket).await;
+            played(&mut socket, first).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+
+            let delivered = audio_end(&mut socket).await;
+            played(&mut socket, delivered).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "the confirmed 应答片段 is not said again: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the unconfirmed rest is still said after the interruption: {}",
+                harness.spoken()
+            );
+
+            // The sentence the user confirmed hearing is in the interrupted 应答;
+            // the tail nobody heard is not.
+            let memory = wait_memory(&harness.data_dir(), |memory| {
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["job"] == "job-1"
+                        && source["state"] == "completed"
+                        && source["reply"].as_str().unwrap().contains(REST)
+                })
+            })
+            .await;
+            let interrupted = job_sources(&memory, "job-1")
+                .into_iter()
+                .find(|source| source["state"] == "interrupted")
+                .expect("the interrupted 应答 is kept");
+            assert_eq!(
+                interrupted["reply"], FIRST,
+                "the interrupted 应答 keeps the 应答片段 the user confirmed hearing: {interrupted}"
+            );
+            assert!(
+                !interrupted["reply"].as_str().unwrap().contains(REST),
+                "the unheard rest is not recorded as heard: {interrupted}"
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// The button press and the confirmation of the finished first 应答片段 leave
+        /// the client together, so the confirmation is already readable when the
+        /// loop applies 打断. Whichever arm runs first, the sentence the user heard
+        /// counts before the tail goes back.
+        #[tokio::test]
+        async fn a_confirmation_readable_when_the_interrupt_is_applied_counts_before_release() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let first = segment_end(&mut socket).await;
+
+            // Both messages are written in one client poll, so both are already
+            // readable when the server applies the press.
+            socket
+                .feed(Message::Text(protocol::interrupt_text().into()))
+                .await
+                .unwrap();
+            socket
+                .feed(Message::Text(protocol::played_text(first).into()))
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            wait_clear(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+
+            let delivered = audio_end(&mut socket).await;
+            played(&mut socket, delivered).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "the confirmed 应答片段 is not said again: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the unconfirmed rest is still said after the interruption: {}",
+                harness.spoken()
+            );
+
+            let memory = wait_memory(&harness.data_dir(), |memory| {
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["job"] == "job-1"
+                        && source["state"] == "completed"
+                        && source["reply"].as_str().unwrap().contains(REST)
+                })
+            })
+            .await;
+            let interrupted = job_sources(&memory, "job-1")
+                .into_iter()
+                .find(|source| source["state"] == "interrupted")
+                .expect("the interrupted 应答 is kept");
+            assert_eq!(
+                interrupted["reply"], FIRST,
+                "the interrupted 应答 keeps the 应答片段 the user confirmed hearing: {interrupted}"
+            );
+            assert!(
+                !interrupted["reply"].as_str().unwrap().contains(REST),
+                "the unheard rest is not recorded as heard: {interrupted}"
             );
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;

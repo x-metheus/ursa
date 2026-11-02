@@ -709,7 +709,7 @@ impl MemoryStore {
         id: &str,
         text: &str,
     ) -> std::io::Result<()> {
-        self.append_source_segment(epoch, id, text, SourceState::InProgress)
+        self.append_source_segment(epoch, id, text, &[SourceState::InProgress])
             .await
     }
 
@@ -719,8 +719,26 @@ impl MemoryStore {
         id: &str,
         text: &str,
     ) -> std::io::Result<()> {
-        self.append_source_segment(epoch, id, text, SourceState::Failed)
+        self.append_source_segment(epoch, id, text, &[SourceState::Failed])
             .await
+    }
+
+    /// A 应答片段 confirmed as heard after 打断 already ended its source: the
+    /// user heard it, so the interrupted 应答 keeps it. The sentence is recorded
+    /// whether the source is still in progress or was already marked interrupted.
+    pub(crate) async fn append_heard_segment(
+        self: &Arc<Self>,
+        epoch: u64,
+        id: &str,
+        text: &str,
+    ) -> std::io::Result<()> {
+        self.append_source_segment(
+            epoch,
+            id,
+            text,
+            &[SourceState::InProgress, SourceState::Interrupted],
+        )
+        .await
     }
 
     async fn append_source_segment(
@@ -728,7 +746,7 @@ impl MemoryStore {
         epoch: u64,
         id: &str,
         text: &str,
-        state: SourceState,
+        states: &[SourceState],
     ) -> std::io::Result<()> {
         let mut doc = self.doc.lock().await;
         if doc.generation != epoch {
@@ -738,7 +756,7 @@ impl MemoryStore {
         let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
             return Ok(());
         };
-        if source.state != state {
+        if !states.contains(&source.state) {
             return Ok(());
         }
         source.segments.push(MemorySegment {
@@ -754,7 +772,7 @@ impl MemoryStore {
         save(&self.path, &next)?;
         *doc = next;
         drop(doc);
-        if state != SourceState::InProgress {
+        if !states.contains(&SourceState::InProgress) {
             self.spawn_maintenance();
         }
         Ok(())
