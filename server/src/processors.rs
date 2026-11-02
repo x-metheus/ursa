@@ -569,6 +569,7 @@ struct Answer {
     turns: Arc<TurnSlot>,
     gate: Arc<TurnGate>,
     tasks: Arc<crate::tasks::TaskStore>,
+    jobs: Arc<crate::jobs::JobStore>,
 }
 
 impl Answer {
@@ -595,6 +596,7 @@ impl Answer {
             Arc::clone(&self.memory),
             Arc::clone(&self.tasks),
         );
+        let view = self.jobs.attach(view);
         let mut chunks = (self.complete)(heard.to_string(), view);
         let mut reply = String::new();
         let mut tools = HashSet::new();
@@ -1133,6 +1135,7 @@ pub(crate) fn answer(
     turns: Arc<TurnSlot>,
     gate: Arc<TurnGate>,
     tasks: Arc<crate::tasks::TaskStore>,
+    jobs: Arc<crate::jobs::JobStore>,
 ) -> Box<dyn FrameProcessor> {
     Box::new(Answer {
         complete,
@@ -1140,6 +1143,7 @@ pub(crate) fn answer(
         turns,
         gate,
         tasks,
+        jobs,
     })
 }
 
