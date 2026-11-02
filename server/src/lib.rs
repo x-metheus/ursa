@@ -19,6 +19,7 @@
 
 pub mod audio;
 pub mod context;
+mod execution;
 pub mod jobs;
 mod memory;
 mod processors;
@@ -710,8 +711,13 @@ async fn bind_configured(
         Arc::clone(&doubles.summarize),
         Arc::clone(&clock),
     )?);
-    let tasks = Arc::new(tasks::TaskStore::open(memory_dir, Arc::clone(&clock))?);
-    let jobs = Arc::new(jobs::JobStore::open(memory_dir, clock)?);
+    let executions = execution::ExecutionSlots::new();
+    let tasks = Arc::new(tasks::TaskStore::open(
+        memory_dir,
+        Arc::clone(&clock),
+        Arc::clone(&executions),
+    )?);
+    let jobs = Arc::new(jobs::JobStore::open(memory_dir, clock, executions)?);
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;

@@ -1382,7 +1382,7 @@ impl Tool for ScheduledTasks {
     type Error = std::io::Error;
 
     fn description(&self) -> String {
-        "Create, list, get, update, or cancel this server's scheduled tasks and query their latest saved results. Changes are staged until voice playback or successful background completion. Times use the server's local timezone.".into()
+        "Create, list, get, update, or cancel this server's scheduled tasks and query their latest saved results. Changes are staged until voice playback or successful background completion. A due trigger that waits for the busy background execution resource reads waiting: true and has not run yet. Times use the server's local timezone.".into()
     }
 
     fn parameters(&self) -> Value {
@@ -3332,12 +3332,13 @@ mod tests {
         }
     }
 
-    /// 独立任务 through the running-server seam: the model dispatches with a real
-    /// Rig tool call, execution runs outside the turn and the connection, and a
+    /// 后台执行 through the running-server seam: 独立任务 and 定时任务 share one
+    /// bounded execution resource, the model dispatches and queries through real
+    /// Rig tool calls, execution runs outside the turn and the connection, and a
     /// later ordinary 应答 reports the real result.
-    mod jobs {
+    mod background {
         use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
@@ -3390,8 +3391,15 @@ mod tests {
         /// tool are substitutes.
         struct Harness {
             fixture: Fixture,
-            bound: server::BoundSession,
+            bound: Option<server::BoundSession>,
             dir: DataDir,
+            doubles: SessionDoubles,
+            /// `Some` when the stores read this harness's own clock instead of
+            /// wall time.
+            start: Option<u64>,
+            /// The clock the server's stores read. Only a harness bound at a fixed
+            /// instant moves it.
+            now: Arc<AtomicU64>,
             foreground: VecDeque<ModelRequest>,
             background: VecDeque<ModelRequest>,
             calls: Arc<AtomicUsize>,
@@ -3401,6 +3409,51 @@ mod tests {
 
         impl Harness {
             async fn new(transcripts: &[&str]) -> Self {
+                Self::build(transcripts, None).await
+            }
+
+            /// A harness whose server reads `start` as now, so a saved plan comes
+            /// due when the test moves time instead of when wall time passes.
+            async fn at(transcripts: &[&str], start: u64) -> Self {
+                Self::build(transcripts, Some(start)).await
+            }
+
+            fn advance(&self, millis: u64) {
+                self.now.fetch_add(millis, Ordering::SeqCst);
+            }
+
+            /// Bind the store files and clock this harness already owns.
+            async fn bind_session(&self) -> server::BoundSession {
+                match self.start {
+                    Some(_) => {
+                        let clock = Arc::clone(&self.now);
+                        server::bind_with_clock(
+                            self.doubles.clone(),
+                            &self.dir.0,
+                            "127.0.0.1:0",
+                            Arc::new(move || clock.load(Ordering::SeqCst)),
+                        )
+                        .await
+                        .unwrap()
+                    }
+                    None => {
+                        server::bind(self.doubles.clone(), &self.dir.0, "127.0.0.1:0")
+                            .await
+                            .unwrap()
+                    }
+                }
+            }
+
+            /// Stop the server and start it again on the same data directory, so
+            /// persisted 记忆, 定时任务 and jobs are read back as a restart would.
+            async fn restart(&mut self) {
+                if let Some(bound) = self.bound.take() {
+                    bound.shutdown().await;
+                }
+                self.bound = Some(self.bind_session().await);
+            }
+
+            async fn build(transcripts: &[&str], start: Option<u64>) -> Self {
                 let fixture = Fixture::new(&[]).await;
                 let calls = Arc::new(AtomicUsize::new(0));
                 let gate = Arc::new(Semaphore::new(0));
@@ -3443,21 +3496,26 @@ mod tests {
                     }),
                 };
                 let dir = DataDir::new();
-                let bound = server::bind(doubles, &dir.0, "127.0.0.1:0").await.unwrap();
-                Self {
+                let now = Arc::new(AtomicU64::new(start.unwrap_or_default()));
+                let mut harness = Self {
                     fixture,
-                    bound,
+                    bound: None,
                     dir,
+                    doubles,
+                    start,
+                    now,
                     foreground: VecDeque::new(),
                     background: VecDeque::new(),
                     calls,
                     gate,
                     spoken,
-                }
+                };
+                harness.bound = Some(harness.bind_session().await);
+                harness
             }
 
             async fn open(&self) -> Socket {
-                open(self.bound.local_addr).await
+                open(self.bound.as_ref().expect("bound server").local_addr).await
             }
 
             fn data_dir(&self) -> std::path::PathBuf {
@@ -3499,6 +3557,23 @@ mod tests {
 
             fn spoken(&self) -> String {
                 self.spoken.lock().unwrap().join(" ")
+            }
+
+            /// Nothing else is executing: no model run is queued or arrives.
+            async fn no_further_runs(&mut self) {
+                assert!(
+                    self.foreground.is_empty() && self.background.is_empty(),
+                    "an unexpected model run is waiting"
+                );
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(300),
+                        self.fixture.requests.recv()
+                    )
+                    .await
+                    .is_err(),
+                    "an extra execution ran"
+                );
             }
 
             /// Ask the agent about one job through ordinary 语音, and fail if the
@@ -3543,7 +3618,9 @@ mod tests {
             }
 
             async fn shutdown(self) {
-                self.bound.shutdown().await;
+                if let Some(bound) = self.bound {
+                    bound.shutdown().await;
+                }
             }
         }
 
@@ -3664,6 +3741,82 @@ mod tests {
                             .is_some_and(|content| content.contains(goal))
                 })
             })
+        }
+
+        /// Run one staged 定时任务 change through 语音 and confirm its playback, so
+        /// the change commits. Returns the tool's answer.
+        async fn change_task(
+            socket: &mut Socket,
+            harness: &mut Harness,
+            args: Value,
+            reply: &str,
+        ) -> Value {
+            say(socket).await;
+            harness.next(false).await.tool("scheduled_tasks", args);
+            let answered = harness.next(false).await;
+            let result = answered.tool_result()["content"]
+                .as_str()
+                .expect("the tool result is the task text")
+                .to_string();
+            answered.text(reply);
+            let playback = audio_end(socket).await;
+            played(socket, playback).await;
+            serde_json::from_str(&result).expect("a staged change answers with JSON")
+        }
+
+        /// Dispatch one 独立任务 through 语音 and confirm its playback.
+        async fn dispatch_job(socket: &mut Socket, harness: &mut Harness, goal: &str) -> Value {
+            say(socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":goal}),
+            );
+            let answered = harness.next(false).await;
+            let accepted = job(&answered);
+            answered.text("接下了。");
+            let playback = audio_end(socket).await;
+            played(socket, playback).await;
+            accepted
+        }
+
+        /// Ask for one saved task until its committed state satisfies `until`. The
+        /// scheduler notices a moved clock on its own loop, so an early 询问 may
+        /// read the previous state first.
+        async fn wait_task(
+            socket: &mut Socket,
+            harness: &mut Harness,
+            id: &str,
+            until: impl Fn(&Value) -> bool,
+        ) -> Value {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                say(socket).await;
+                harness
+                    .next(false)
+                    .await
+                    .tool("scheduled_tasks", json!({"action":"get","id":id}));
+                let answered = harness.next(false).await;
+                let task = serde_json::from_str::<Value>(
+                    answered.tool_result()["content"]
+                        .as_str()
+                        .expect("the tool result is the task text"),
+                )
+                .expect("the scheduled_tasks tool answers with JSON");
+                let reached = until(&task);
+                answered.text("我看看。");
+                let playback = audio_end(socket).await;
+                played(socket, playback).await;
+                if reached {
+                    return task;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the saved task never reached the expected state: {task}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
 
         #[tokio::test]
@@ -5788,6 +5941,395 @@ mod tests {
                 harness.spoken()
             );
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_due_task_waits_for_the_shared_resource_and_merges_its_triggers() {
+            const COMMAND: &str = "MORNING_CHECK";
+            const COMMAND_RESULT: &str = "早上检查完成。";
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const START: u64 = 1_800_000_000_000;
+
+            let mut harness = Harness::at(&["安排早上的检查", "那个检查跑了吗"], START).await;
+            let mut socket = harness.open().await;
+
+            // The saved 定时任务's first trigger is two seconds out.
+            let saved = change_task(
+                &mut socket,
+                &mut harness,
+                json!({"action":"create","schedule":"every 2s","prompt":COMMAND}),
+                "设好了。",
+            )
+            .await;
+            assert_eq!(saved["status"], "staged", "{saved}");
+
+            // The user's job takes the only background execution resource and
+            // blocks inside the external tool.
+            let accepted = dispatch_job(&mut socket, &mut harness, GOAL).await;
+            assert_eq!(accepted["id"], "job-1", "{accepted}");
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // The saved plan comes due while that resource is busy: the trigger
+            // waits, and a real query does not call it executed.
+            harness.advance(2_000);
+            let waiting = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["waiting"] == true
+            })
+            .await;
+            assert!(
+                waiting["latest"].is_null(),
+                "a waiting trigger is not an execution: {waiting}"
+            );
+            assert_eq!(waiting["next_run"], json!(START + 4_000), "{waiting}");
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                1,
+                "only the job reached the external tool"
+            );
+
+            // Another trigger comes due while it waits and merges into that one
+            // waiting execution.
+            harness.advance(2_000);
+            let merged = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["next_run"] == json!(START + 6_000)
+            })
+            .await;
+            assert_eq!(merged["waiting"], true, "{merged}");
+            assert!(merged["latest"].is_null(), "{merged}");
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+
+            // The client leaves. The waiting trigger still runs once the resource
+            // frees, and the saved execution says nothing.
+            socket.close(None).await.unwrap();
+            harness.gate.add_permits(1);
+            let mut command_ran = false;
+            for _ in 0..2 {
+                let run = harness.next(true).await;
+                let body = run.body.to_string();
+                if body.contains("Saved background command") {
+                    assert!(body.contains(COMMAND), "{body}");
+                    command_ran = true;
+                    run.text(COMMAND_RESULT);
+                } else {
+                    assert!(body.contains(GOAL), "{body}");
+                    assert!(
+                        run.tool_result().to_string().contains("CA1234"),
+                        "{}",
+                        run.tool_result()
+                    );
+                    run.text("");
+                }
+            }
+            assert!(command_ran, "the waiting trigger never ran");
+            assert!(
+                !harness.spoken().contains(COMMAND_RESULT),
+                "a saved execution is never synthesized: {}",
+                harness.spoken()
+            );
+
+            // A later 询问 gets the real record, and nothing was said without one.
+            let mut socket = harness.open().await;
+            quiet(&mut socket).await;
+            let done = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["latest"]["status"] == "succeeded"
+            })
+            .await;
+            assert_eq!(done["latest"]["result"], COMMAND_RESULT, "{done}");
+            assert_eq!(done["latest"]["started_at"], json!(START + 4_000), "{done}");
+            assert_eq!(done["waiting"], false, "{done}");
+            assert_eq!(done["next_run"], json!(START + 6_000), "{done}");
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.no_further_runs().await;
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_waiting_trigger_never_runs() {
+            const COMMAND: &str = "MORNING_CHECK";
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const START: u64 = 1_800_000_000_000;
+
+            let mut harness = Harness::at(&["安排早上的检查"], START).await;
+            let mut socket = harness.open().await;
+            change_task(
+                &mut socket,
+                &mut harness,
+                json!({"action":"create","schedule":"every 2s","prompt":COMMAND}),
+                "设好了。",
+            )
+            .await;
+            dispatch_job(&mut socket, &mut harness, GOAL).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.advance(2_000);
+            wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["waiting"] == true
+            })
+            .await;
+
+            // The user cancels the plan while its trigger is only waiting.
+            change_task(
+                &mut socket,
+                &mut harness,
+                json!({"action":"cancel","id":"task-1"}),
+                "好，不跑了。",
+            )
+            .await;
+
+            // Freeing the resource runs the job, not the cancelled trigger.
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("");
+            harness.no_further_runs().await;
+
+            let cancelled = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["cancelled"] == true
+            })
+            .await;
+            assert_eq!(cancelled["waiting"], false, "{cancelled}");
+            assert!(cancelled["latest"].is_null(), "{cancelled}");
+            assert!(cancelled["next_run"].is_null(), "{cancelled}");
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_waiting_trigger_runs_the_prompt_the_user_changed_to() {
+            const OLD: &str = "MORNING_CHECK_OLD";
+            const NEW: &str = "MORNING_CHECK_NEW";
+            const RESULT: &str = "新的检查完成。";
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const START: u64 = 1_800_000_000_000;
+
+            let mut harness = Harness::at(&["安排早上的检查"], START).await;
+            let mut socket = harness.open().await;
+            change_task(
+                &mut socket,
+                &mut harness,
+                json!({"action":"create","schedule":"every 2s","prompt":OLD}),
+                "设好了。",
+            )
+            .await;
+            dispatch_job(&mut socket, &mut harness, GOAL).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.advance(2_000);
+            wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["waiting"] == true
+            })
+            .await;
+
+            // The user changes the saved instruction while its trigger waits.
+            change_task(
+                &mut socket,
+                &mut harness,
+                json!({"action":"update","id":"task-1","prompt":NEW}),
+                "改成新的了。",
+            )
+            .await;
+
+            // The waiting trigger starts at the saved task's current instruction.
+            harness.gate.add_permits(1);
+            let mut ran_new = false;
+            for _ in 0..2 {
+                let run = harness.next(true).await;
+                let body = run.body.to_string();
+                if body.contains("Saved background command") {
+                    assert!(
+                        body.contains(NEW) && !body.contains(OLD),
+                        "a waiting trigger runs the current prompt: {body}"
+                    );
+                    ran_new = true;
+                    run.text(RESULT);
+                } else {
+                    assert!(body.contains(GOAL), "{body}");
+                    run.text("");
+                }
+            }
+            assert!(ran_new, "the waiting trigger never ran");
+            let done = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["latest"]["status"] == "succeeded"
+            })
+            .await;
+            assert_eq!(done["latest"]["result"], RESULT, "{done}");
+            assert_eq!(done["latest"]["started_at"], json!(START + 2_000), "{done}");
+            assert!(!harness.spoken().contains(RESULT));
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_waiting_trigger_runs_after_a_restart() {
+            const COMMAND: &str = "MORNING_CHECK";
+            const COMMAND_RESULT: &str = "早上检查完成。";
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const START: u64 = 1_800_000_000_000;
+
+            let mut harness = Harness::at(&["安排早上的检查"], START).await;
+            let mut socket = harness.open().await;
+            change_task(
+                &mut socket,
+                &mut harness,
+                json!({"action":"create","schedule":"every 2s","prompt":COMMAND}),
+                "设好了。",
+            )
+            .await;
+            dispatch_job(&mut socket, &mut harness, GOAL).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.advance(2_000);
+            wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["waiting"] == true
+            })
+            .await;
+
+            // The server stops with the trigger still waiting. The job it waited
+            // behind does not run again, and the saved waiting trigger runs once.
+            harness.restart().await;
+            let run = harness.next(true).await;
+            let body = run.body.to_string();
+            assert!(
+                body.contains("Saved background command") && body.contains(COMMAND),
+                "{body}"
+            );
+            run.text(COMMAND_RESULT);
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+
+            let mut socket = harness.open().await;
+            let done = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["latest"]["status"] == "succeeded"
+            })
+            .await;
+            assert_eq!(done["latest"]["result"], COMMAND_RESULT, "{done}");
+            assert_eq!(done["waiting"], false, "{done}");
+            assert!(!harness.spoken().contains(COMMAND_RESULT));
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_saved_execution_holds_the_shared_resource_so_a_job_waits() {
+            const COMMAND: &str = "MORNING_CHECK";
+            const COMMAND_RESULT: &str = "早上检查完成。";
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const START: u64 = 1_800_000_000_000;
+
+            let mut harness = Harness::at(&["安排一个一秒后的检查", "现在几点"], START).await;
+            let mut socket = harness.open().await;
+            change_task(
+                &mut socket,
+                &mut harness,
+                json!({"action":"create","schedule":"in 1s","prompt":COMMAND}),
+                "设好了。",
+            )
+            .await;
+
+            // The saved command comes due first and holds the execution resource
+            // inside the external tool. Its next trigger is read back, not
+            // assumed, because the committed delay can start at playback.
+            let saved = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                !task["next_run"].is_null()
+            })
+            .await;
+            let due = saved["next_run"].as_u64().expect("a saved trigger time");
+            harness.advance(due - harness.now.load(Ordering::SeqCst));
+            let running = harness.next(true).await;
+            assert!(
+                running.body.to_string().contains(COMMAND),
+                "{}",
+                running.body
+            );
+            running.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // 语音聊天 still answers while the resource is busy.
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("scheduled_tasks", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            assert!(
+                listed.tool_result().to_string().contains(COMMAND),
+                "{}",
+                listed.tool_result()
+            );
+            listed.text("现在两点。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // A dispatched job waits for the same resource and is not reported as
+            // running.
+            let accepted = dispatch_job(&mut socket, &mut harness, GOAL).await;
+            assert_eq!(accepted["status"], "queued", "{accepted}");
+            assert!(accepted["started_at"].is_null(), "{accepted}");
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("jobs", json!({"action":"get","id":"job-1"}));
+            let waiting = harness.next(false).await;
+            let status = job(&waiting);
+            assert_eq!(status["status"], "queued", "{status}");
+            assert!(status["started_at"].is_null(), "{status}");
+            waiting.text("还在排队。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            harness.no_further_runs().await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+
+            // The saved execution finishes; the freed resource runs the job once.
+            harness.gate.add_permits(1);
+            let scheduled = harness.next(true).await;
+            assert!(
+                scheduled.body.to_string().contains(COMMAND),
+                "{}",
+                scheduled.body
+            );
+            assert!(
+                scheduled.tool_result().to_string().contains("CA1234"),
+                "{}",
+                scheduled.tool_result()
+            );
+            scheduled.text(COMMAND_RESULT);
+            let started = harness.next(true).await;
+            assert!(
+                started.body.to_string().contains(GOAL),
+                "{}",
+                started.body
+            );
+            started.tool("lookup_flights", json!({"destination":"北京"}));
+            harness.wait_calls(2).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text("");
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 2);
+
+            let done = wait_task(&mut socket, &mut harness, "task-1", |task| {
+                task["latest"]["status"] == "succeeded"
+            })
+            .await;
+            assert_eq!(done["latest"]["result"], COMMAND_RESULT, "{done}");
+            assert!(done["next_run"].is_null(), "{done}");
+            assert!(
+                !harness.spoken().contains(COMMAND_RESULT),
+                "a saved execution is never synthesized: {}",
+                harness.spoken()
+            );
             harness.shutdown().await;
         }
     }
