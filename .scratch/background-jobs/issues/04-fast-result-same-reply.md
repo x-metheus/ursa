@@ -18,3 +18,5 @@
 - `a_fast_result_is_said_in_the_same_reply_and_never_twice`：确认语先说出，同一应答接上真实结果；played 后没有第二段应答；记忆来源带 job 且不是听写；之后再查询仍能答出，外部调用 1 次。
 - `a_result_that_has_not_arrived_when_the_reply_ends_is_said_later`：`jobs get` 的有界等待到期时返回真实 `running`，本轮结束后结果作为普通应答自然说出，且只说一次。
 - `interrupting_the_fast_result_keeps_the_job_and_says_it_later`：打断只停止这一句；未确认的结果不被记成已听到，也不挂到被打断的应答；Job 不迁移、不重启，结果随后自然说出，外部调用仍 1 次。
+- `a_confirmed_result_sentence_is_not_said_again_after_an_interrupt`：同轮结果的第一句已收到 played 后打断，已听到的那句不再重说，只有未确认的尾段留待后续自然应答；被打断的应答记忆里只有确认过的句子并带着它报出的 Job。
+- `reading_a_result_without_saying_it_leaves_it_owed`：下一轮只读到结果却没说出时，结果仍待说并随后自然说出一次；只读过结果的那轮记忆不挂这个 Job，外部调用仍 1 次。

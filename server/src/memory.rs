@@ -677,9 +677,10 @@ impl MemoryStore {
         Ok(id)
     }
 
-    /// The 应答 that reported a finished 独立任务 in its own reply keeps the job it
-    /// reports, so the answer is 记忆 as that work's result rather than only as a
-    /// chat turn.
+    /// The 应答 source whose confirmed 应答片段 said a finished 独立任务's own
+    /// sentence keeps that job, so the answer is 记忆 as the work's result rather
+    /// than only as a chat turn. A reply that merely read the result is not
+    /// attributed to it.
     pub(crate) async fn attach_source_job(
         &self,
         epoch: u64,

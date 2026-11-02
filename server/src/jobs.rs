@@ -170,6 +170,24 @@ pub(crate) struct Delivery {
     pub(crate) remaining: String,
 }
 
+/// What a stored answer still owes after one confirmed 应答片段. Only the
+/// answer's own next sentence, said verbatim inside that fragment, counts as
+/// heard; anything the fragment does not say stays owed, so a reply that
+/// paraphrases the answer repeats it later instead of dropping it.
+fn unseen_tail(remaining: &str, spoken: &str) -> Option<String> {
+    let sentences = crate::processors::delivery_sentences(remaining);
+    let spoken = crate::processors::delivery_sentences(spoken).join("");
+    let mut heard = 0;
+    while heard < sentences.len() {
+        let sentence = &sentences[heard];
+        if spoken.is_empty() || !spoken.contains(sentence.as_str()) {
+            break;
+        }
+        heard += 1;
+    }
+    (heard > 0).then(|| sentences[heard..].join(""))
+}
+
 struct State {
     doc: Document,
     /// Executions in flight keyed by job id, so a cancel can stop local work and
@@ -617,6 +635,51 @@ impl JobStore {
     pub(crate) fn unclaim_delivery(&self, job: &str) {
         let mut state = self.state.lock().expect("jobs");
         state.speaking.remove(job);
+    }
+
+    /// A 应答片段 the client confirmed played in the 应答 that claimed `job`. Only
+    /// the answer's own next sentence, spoken verbatim inside that fragment,
+    /// counts as heard: it leaves what is still owed and persists it, so a later
+    /// 打断 cannot put a sentence the user heard back in the queue. A fragment
+    /// that does not say it changes nothing. Returns whether anything was heard.
+    pub(crate) fn account_heard_segment(&self, job: &str, spoken: &str) -> bool {
+        let tail = {
+            let state = self.state.lock().expect("jobs");
+            let Some(delivery) = state
+                .doc
+                .deliveries
+                .iter()
+                .find(|delivery| delivery.job == job)
+            else {
+                return false;
+            };
+            unseen_tail(&delivery.remaining, spoken)
+        };
+        let Some(tail) = tail else {
+            return false;
+        };
+        self.update_delivery_remaining(job, &tail);
+        true
+    }
+
+    /// The 应答 that claimed this answer finished playing. Only an answer every
+    /// stored sentence of which a confirmed 应答片段 accounted for is retired;
+    /// the rest stays owed and a later ordinary 应答 says it.
+    pub(crate) fn settle_claimed_delivery(&self, job: &str) {
+        let heard = {
+            let state = self.state.lock().expect("jobs");
+            state
+                .doc
+                .deliveries
+                .iter()
+                .find(|delivery| delivery.job == job)
+                .is_none_or(|delivery| delivery.remaining.trim().is_empty())
+        };
+        if heard {
+            self.finish_delivery(job);
+        } else {
+            self.unclaim_delivery(job);
+        }
     }
 
     /// Claim the next queued job for execution, if a slot is free. The token stops

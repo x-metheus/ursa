@@ -477,6 +477,18 @@ impl TurnSlot {
         self.take_deliveries_where(|claimed| claimed == generation)
     }
 
+    /// The finished results this 应答 reports, so a confirmed 应答片段 of it can
+    /// account for what the user actually heard.
+    pub(crate) fn deliveries_of(&self, generation: u64) -> Vec<String> {
+        let inner = self.inner.lock().expect("记忆");
+        inner
+            .deliveries
+            .iter()
+            .filter(|(claimed, _)| *claimed == generation)
+            .map(|(_, job)| job.clone())
+            .collect()
+    }
+
     /// Turns older than `live` stopped speaking: the finished results they
     /// reported are owed again.
     pub(crate) fn take_deliveries_older_than(&self, live: u64) -> Vec<String> {
@@ -1377,6 +1389,25 @@ async fn session(
                                     break;
                                 }
                                 notice_played |= segment.failure_notice;
+                                // A finished result this fragment actually said is
+                                // heard now: the stored answer no longer owes that
+                                // sentence, and the 记忆 source keeps the job it
+                                // reported. A fragment that does not say it leaves
+                                // the whole answer owed.
+                                for job in turns.deliveries_of(current) {
+                                    if stores.jobs.account_heard_segment(&job, &segment.text)
+                                        && let Some(source_id) = segment.source_id.as_deref()
+                                        && let Err(error) = memory
+                                            .attach_source_job(
+                                                segment.memory_epoch,
+                                                source_id,
+                                                &job,
+                                            )
+                                            .await
+                                    {
+                                        tracing::error!(%error, %job, "应答来源保存失败");
+                                    }
+                                }
                                 segments.pop_front();
                                 confirmed += 1;
                             }
@@ -1388,6 +1419,11 @@ async fn session(
                                 if let Some(source_id) = turns.source(current)
                                     && let Err(error) = memory.finish_source(&source_id, SourceState::Failed).await {
                                     tracing::error!(%error, "失败状态保存失败");
+                                }
+                                // A failed 应答 said nothing it can own: the results
+                                // it read are owed again.
+                                for job in turns.take_deliveries(current) {
+                                    stores.jobs.unclaim_delivery(&job);
                                 }
                                 gate.fail(current);
                                 continue;
@@ -1404,7 +1440,6 @@ async fn session(
                                 gate.end_turn(waiting.generation);
                                 tracing::info!(?peer, id, "播放完成");
                                 let pending = waiting.pending;
-                                let source_id = pending.source_id.clone();
                                 let committed = match memory.commit_playback_at(pending.memory_epoch, pending.source_id, pending.turn, pending.texts).await {
                                     Ok(()) => true,
                                     Err(error) => {
@@ -1416,23 +1451,12 @@ async fn session(
                                     && let Err(error) = stores.tasks.commit(pending.tasks) {
                                     tracing::error!(%error, "定时任务变更未提交");
                                 }
-                                // A finished result this 应答 read is settled by
-                                // the same played confirmation: the user heard
-                                // it, so it is not owed again, and the reply keeps
-                                // the job it reports.
+                                // A finished result this 应答 read is retired only
+                                // when a confirmed 应答片段 accounted for every
+                                // stored sentence. Otherwise the reply did not say
+                                // it, and the answer stays owed for a later 应答.
                                 for job in turns.take_deliveries(waiting.generation) {
-                                    if !committed {
-                                        stores.jobs.unclaim_delivery(&job);
-                                        continue;
-                                    }
-                                    if let Some(source_id) = source_id.as_deref()
-                                        && let Err(error) = memory
-                                            .attach_source_job(pending.memory_epoch, source_id, &job)
-                                            .await
-                                    {
-                                        tracing::error!(%error, %job, "应答来源保存失败");
-                                    }
-                                    stores.jobs.finish_delivery(&job);
+                                    stores.jobs.settle_claimed_delivery(&job);
                                 }
                                 if delivery
                                     .as_ref()
