@@ -770,6 +770,8 @@ pub struct BoundSession {
     cancel: CancellationToken,
     join: Option<JoinHandle<()>>,
     memory: Arc<memory::MemoryStore>,
+    #[cfg(test)]
+    job_store: Arc<jobs::JobStore>,
     tasks_job: Option<JoinHandle<()>>,
     jobs_job: Option<JoinHandle<()>>,
     /// The live connection's turn gate, so a test can hold its next idle
@@ -969,6 +971,8 @@ async fn bind_configured(
         cancel,
         join: Some(join),
         memory: bound_memory,
+        #[cfg(test)]
+        job_store: Arc::clone(&jobs),
         tasks_job: Some(tasks_job),
         jobs_job: Some(jobs_job),
         gates,
@@ -1809,7 +1813,15 @@ async fn retry_heard_segments(
             }
             pending.after_clear = true;
             match account_result_segments(memory, jobs, turns, &pending.segment).await {
-                HeardProgress::Settled => {}
+                HeardProgress::Settled => {
+                    if let Some(active) = delivery.as_mut()
+                        && active.generation == pending.segment.generation
+                        && !jobs.is_invalid(&active.job)
+                        && let Some(index) = active.newly_heard(pending.segment.id)
+                    {
+                        active.played = index + 1;
+                    }
+                }
                 HeardProgress::Pending => pending_heard.push(pending),
                 HeardProgress::Retracted => {
                     pending.memory_kept = false;
@@ -2239,6 +2251,23 @@ async fn session(
                                     stores.connections.end_delivery(connection);
                                     continue;
                                 }
+                                if !turns.claim_delivery(generation, &claim.job) {
+                                    // Track this result alongside ordinary reply claims so a
+                                    // played segment can reconcile its Job progress.
+                                    tracing::warn!(job = %claim.job, "独立任务结果交付已失去轮次归属");
+                                    turns.cancel_older_than(generation + 1);
+                                    if let Some(id) = turns.take_source_older_than(generation + 1)
+                                        && let Err(error) = memory
+                                            .finish_source(&id, SourceState::Interrupted)
+                                            .await
+                                    {
+                                        tracing::error!(%error, "打断状态保存失败");
+                                    }
+                                    gate.end_turn(generation);
+                                    stores.jobs.release_delivery(&claim.job, &claim.remaining);
+                                    stores.connections.end_delivery(connection);
+                                    continue;
+                                }
                                 tracing::info!(job = %claim.job, "交付独立任务结果");
                                 for sentence in &sentences {
                                     let _ =
@@ -2521,24 +2550,52 @@ async fn session(
                                 if let Some(active) = delivery.as_mut()
                                     && current != active.generation
                                     && !stores.jobs.is_invalid(&active.job)
-                                    && let Some(index) = active.newly_heard(id)
                                 {
-                                    if keep_heard(&memory, &stores.jobs, active, index).await {
-                                        tracing::info!(?peer, id, "打断前后的播放确认仍算已听到");
+                                    if pending_heard.iter().any(|pending| {
+                                        pending.segment.generation == active.generation
+                                            && pending.segment.id == id
+                                    }) {
+                                        tracing::info!(?peer, id, "打断后的播放确认已交给重试");
+                                        continue;
                                     }
-                                    // The stale copy can never be counted by the
-                                    // live path; drop it so it does not stand in
-                                    // front of a later 应答片段.
-                                    segments.retain(|segment| !(segment.id <= id && segment.generation != current));
-                                    continue;
+                                    if let Some(index) = active.newly_heard(id) {
+                                        if keep_heard(&memory, &stores.jobs, active, index).await {
+                                            tracing::info!(?peer, id, "打断前后的播放确认仍算已听到");
+                                        }
+                                        // The stale copy can never be counted by the
+                                        // live path; drop it so it does not stand in
+                                        // front of a later 应答片段.
+                                        segments.retain(|segment| {
+                                            !(segment.id <= id && segment.generation != current)
+                                        });
+                                        continue;
+                                    }
                                 }
                                 tracing::info!(?peer, id, "忽略过期或重复的播放确认");
                                 continue;
                             }
+                            let final_active_claims = if final_match
+                                && delivery
+                                    .as_ref()
+                                    .is_some_and(|active| active.generation == current)
+                                && pending_heard
+                                    .iter()
+                                    .all(|pending| pending.segment.generation != current)
+                            {
+                                // A completed active Job reply commits its heard segments
+                                // as one final fact; failed Job-file progress is reconciled
+                                // from that committed source after restart.
+                                turns.take_deliveries(current)
+                            } else {
+                                Vec::new()
+                            };
                             let PlayedSegments { saved, notice_played, owed_unresolved } = record_played_segments(
                                 &memory, &stores.jobs, &turns, &mut segments, &mut pending_heard,
                                 &mut delivery, id, current,
                             ).await;
+                            for job in final_active_claims {
+                                let _ = turns.claim_delivery(current, &job);
+                            }
                             if final_match {
                                 final_played = Some((id, current));
                             }
@@ -5135,6 +5192,470 @@ mod delivery_stop_tests {
         let owed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("jobs.json")).unwrap()).unwrap();
         assert_eq!(owed["deliveries"][0]["remaining"], "甲的后半还在。");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn active_delivery_played_records_job_attribution_and_exact_tail() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::time::{Duration, timeout};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-active-delivery-claim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let seeded = JobStore::open(
+            &dir,
+            Arc::clone(&clock),
+            super::execution::ExecutionSlots::new(),
+        )
+        .unwrap();
+        let job = seeded.start_for_test("正常交付")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        seeded.finish_for_test(&job, "确认首句。保留尾句。");
+        drop(seeded);
+        let doubles = super::SessionDoubles {
+            transcribe: super::sync1(|_: Arc<[i16]>| Ok(String::new())),
+            complete: Arc::new(|_, _| {
+                Box::pin(futures::stream::empty::<
+                    Result<super::CompletionEvent, String>,
+                >()) as super::CompletionStream
+            }),
+            synthesize: super::sync3(|text: String, _: String, _: u64| {
+                let sample = match text.as_str() {
+                    "确认首句。" => 0x4444,
+                    "保留尾句。" => 0x5555,
+                    other => panic!("unexpected synthesized text: {other}"),
+                };
+                Ok(vec![sample; protocol::SAMPLES_PER_FRAME])
+            }),
+            summarize: super::sync4(|_, _, _, _| {
+                Ok(
+                    serde_json::json!({"observations":[],"profile":null,"reflection":""})
+                        .to_string(),
+                )
+            }),
+        };
+        let bound = super::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
+                .await
+                .unwrap();
+        let pcm = |sample: i16| {
+            let mut bytes = Vec::with_capacity(protocol::FRAME_BYTES);
+            for _ in 0..protocol::SAMPLES_PER_FRAME {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            bytes
+        };
+        let mut segment_ids = Vec::new();
+        let mut audio = Vec::new();
+        let audio_end = timeout(Duration::from_secs(3), async {
+            loop {
+                let message = socket
+                    .next()
+                    .await
+                    .expect("session closed before job audio_end")
+                    .unwrap();
+                match message {
+                    Message::Binary(bytes) => audio.push(bytes.to_vec()),
+                    Message::Text(text) => {
+                        if let Some(id) = protocol::parse_segment_end(&text) {
+                            segment_ids.push(id);
+                        }
+                        if let Some(id) = protocol::parse_audio_end(&text) {
+                            break id;
+                        }
+                    }
+                    Message::Close(_) => panic!("session closed before job audio_end"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for active Job answer");
+        assert_eq!(segment_ids, [1, 2]);
+        assert_eq!(audio, [pcm(0x4444), pcm(0x5555)]);
+
+        socket
+            .send(Message::Text(protocol::played_text(segment_ids[0]).into()))
+            .await
+            .unwrap();
+        socket.send(Message::Ping(vec![7].into())).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    socket
+                        .next()
+                        .await
+                        .expect("session closed before active Job progress")
+                        .unwrap(),
+                    Message::Pong(payload) if payload == vec![7]
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for played confirmation barrier");
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(owed["deliveries"][0]["remaining"], "保留尾句。");
+        let memory: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        assert_eq!(memory["sources"][0]["reply"], "确认首句。");
+        assert_eq!(memory["sources"][0]["segments"][0]["jobs"], json!([job]));
+
+        socket
+            .send(Message::Text(protocol::played_text(audio_end).into()))
+            .await
+            .unwrap();
+        bound.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_active_played_pending_retries_before_releasing_exact_tail() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::time::{Duration, timeout};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-active-pending-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let seeded = JobStore::open(
+            &dir,
+            Arc::clone(&clock),
+            super::execution::ExecutionSlots::new(),
+        )
+        .unwrap();
+        let job = seeded.start_for_test("查询结果")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        seeded.finish_for_test(&job, "已听句。未听尾段。");
+        drop(seeded);
+
+        let doubles = super::SessionDoubles {
+            transcribe: super::sync1(|pcm: Arc<[i16]>| {
+                if pcm.iter().any(|sample| *sample == 8_000) {
+                    Ok("追问".to_string())
+                } else {
+                    Ok(String::new())
+                }
+            }),
+            complete: Arc::new(|_, _| {
+                Box::pin(futures::stream::iter(std::iter::once(Ok("新轮回答。"
+                    .to_string()
+                    .into())))) as super::CompletionStream
+            }),
+            synthesize: super::sync3(|text: String, _: String, _: u64| {
+                let sample = match text.as_str() {
+                    "已听句。" => 0x1111,
+                    "未听尾段。" => 0x2222,
+                    "新轮回答。" => 0x3333,
+                    other => panic!("unexpected synthesized text: {other}"),
+                };
+                Ok(vec![sample; protocol::SAMPLES_PER_FRAME])
+            }),
+            summarize: super::sync4(|_, _, _, _| {
+                Ok(
+                    serde_json::json!({"observations":[],"profile":null,"reflection":""})
+                        .to_string(),
+                )
+            }),
+        };
+        let bound = super::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", bound.local_addr);
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let frame = |sample: i16| {
+            let mut bytes = Vec::with_capacity(protocol::FRAME_BYTES);
+            for _ in 0..protocol::SAMPLES_PER_FRAME {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            bytes
+        };
+        let mut pcm = Vec::new();
+        let mut segment_ids = Vec::new();
+        let initial_audio_end = timeout(Duration::from_secs(3), async {
+            loop {
+                let message = socket
+                    .next()
+                    .await
+                    .expect("session closed before initial job delivery")
+                    .unwrap();
+                match message {
+                    Message::Binary(bytes) => pcm.push(bytes.to_vec()),
+                    Message::Text(text) => {
+                        if let Some(id) = protocol::parse_segment_end(&text) {
+                            segment_ids.push(id);
+                        }
+                        if let Some(id) = protocol::parse_audio_end(&text) {
+                            break id;
+                        }
+                    }
+                    Message::Close(_) => panic!("session closed before initial audio_end"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial job audio_end");
+        let expected_frame = |sample: i16| {
+            let mut bytes = Vec::with_capacity(protocol::FRAME_BYTES);
+            for _ in 0..protocol::SAMPLES_PER_FRAME {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            bytes
+        };
+        assert_eq!(segment_ids, [1, 2]);
+        assert_eq!(initial_audio_end, 3);
+        assert_eq!(pcm, [expected_frame(0x1111), expected_frame(0x2222)]);
+        let mut audio_end_ids = vec![initial_audio_end];
+
+        let blocked = dir.join("jobs.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let progress_attempts_before = bound.job_store.delivery_progress_attempts();
+        socket
+            .send(Message::Text(protocol::played_text(segment_ids[0]).into()))
+            .await
+            .unwrap();
+        socket.send(Message::Ping(vec![9].into())).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    socket
+                        .next()
+                        .await
+                        .expect("session closed before played barrier")
+                        .unwrap(),
+                    Message::Pong(payload) if payload == vec![9]
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for first played barrier");
+        timeout(Duration::from_secs(1), async {
+            while bound.job_store.delivery_progress_attempts() < progress_attempts_before + 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the failed active played is pending before its delayed retry");
+        let failed_memory = std::fs::read_to_string(dir.join("memory.json")).unwrap();
+        let failed_jobs = std::fs::read_to_string(dir.join("jobs.json")).unwrap();
+        assert!(
+            !failed_memory.contains("已听句。"),
+            "the failed Job progress write retracts the first memory append: memory={failed_memory} jobs={failed_jobs}"
+        );
+        socket
+            .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let message = socket
+                    .next()
+                    .await
+                    .expect("session closed before clear")
+                    .unwrap();
+                if let Message::Text(text) = &message
+                    && let Some(id) = protocol::parse_audio_end(text)
+                {
+                    audio_end_ids.push(id);
+                }
+                if matches!(&message, Message::Text(text) if text.as_str() == protocol::clear_text()) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for interrupt clear");
+        std::fs::remove_dir(&blocked).unwrap();
+        socket
+            .send(Message::Text(protocol::played_text(segment_ids[0]).into()))
+            .await
+            .unwrap();
+
+        for _ in 0..20 {
+            socket
+                .send(Message::Binary(frame(8_000).into()))
+                .await
+                .unwrap();
+        }
+        socket.send(Message::Binary(frame(0).into())).await.unwrap();
+        socket
+            .send(Message::Text(protocol::FINISH_TEXT.into()))
+            .await
+            .unwrap();
+        let (followup_audio_end, followup_pcm) = timeout(Duration::from_secs(3), async {
+            let mut audio = Vec::new();
+            loop {
+                let message = socket
+                    .next()
+                    .await
+                    .expect("session closed before follow-up audio_end")
+                    .unwrap();
+                match message {
+                    Message::Binary(bytes) => audio.push(bytes.to_vec()),
+                    Message::Text(text) => {
+                        if let Some(id) = protocol::parse_audio_end(&text) {
+                            break (id, audio);
+                        }
+                    }
+                    Message::Close(_) => panic!("session closed before follow-up audio_end"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for follow-up audio_end");
+        assert_eq!(followup_pcm, [expected_frame(0x3333)]);
+        audio_end_ids.push(followup_audio_end);
+        socket
+            .send(Message::Text(
+                protocol::played_text(followup_audio_end).into(),
+            ))
+            .await
+            .unwrap();
+        socket.send(Message::Ping(vec![2].into())).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    socket
+                        .next()
+                        .await
+                        .expect("session closed before follow-up played barrier")
+                        .unwrap(),
+                    Message::Pong(payload) if payload == vec![2]
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for follow-up played barrier");
+        timeout(Duration::from_secs(2), async {
+            while !bound.job_store.delivery_writable()
+                || bound.job_store.delivery_withheld_job(&job)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("retry must clear the pending confirmation and withheld Job");
+
+        let (tail_segment_id, tail_audio_end_id, heard_tail) =
+            timeout(Duration::from_secs(3), async {
+                let mut heard_tail = false;
+                let mut segment = None;
+                loop {
+                    let message = socket
+                        .next()
+                        .await
+                        .expect("session closed before owed tail delivery")
+                        .unwrap();
+                    match message {
+                        Message::Binary(bytes) => {
+                            let bytes = bytes.to_vec();
+                            assert_ne!(
+                                bytes,
+                                expected_frame(0x1111),
+                                "the already-heard prefix was released again"
+                            );
+                            heard_tail |= bytes == expected_frame(0x2222);
+                        }
+                        Message::Text(text) => {
+                            if let Some(id) = protocol::parse_segment_end(&text) {
+                                segment = Some(id);
+                            }
+                            if let Some(id) = protocol::parse_audio_end(&text) {
+                                break (
+                                    segment.expect("tail segment_end precedes audio_end"),
+                                    id,
+                                    heard_tail,
+                                );
+                            }
+                        }
+                        Message::Close(_) => panic!("session closed before owed tail delivery"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("pending old played must retry and release the exact tail");
+        assert!(heard_tail, "the owed tail was actually played");
+        assert!(tail_segment_id > followup_audio_end);
+        let persisted_jobs: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(persisted_jobs["deliveries"][0]["remaining"], "未听尾段。");
+
+        let persisted_memory: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        let first_source = persisted_memory["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["id"] == "source-1")
+            .expect("the original delivery source remains");
+        let first_segments = first_source["segments"].as_array().unwrap();
+        assert_eq!(first_segments.len(), 1, "the prefix is persisted only once");
+        assert_eq!(first_segments[0]["text"], "已听句。");
+        assert_eq!(first_segments[0]["jobs"], serde_json::json!([job]));
+
+        audio_end_ids.push(tail_audio_end_id);
+        audio_end_ids.sort_unstable();
+        assert!(audio_end_ids.windows(2).all(|pair| pair[0] < pair[1]));
+        socket
+            .send(Message::Text(
+                protocol::played_text(tail_audio_end_id).into(),
+            ))
+            .await
+            .unwrap();
+        socket.send(Message::Ping(vec![1].into())).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match socket
+                    .next()
+                    .await
+                    .expect("session closed before ping response")
+                    .unwrap()
+                {
+                    Message::Pong(_) => break,
+                    Message::Text(text) => assert!(
+                        protocol::parse_audio_end(&text).is_none(),
+                        "audio_end must not be emitted twice: {text}"
+                    ),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for ping response");
+        let finished_jobs: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert!(finished_jobs["deliveries"].as_array().unwrap().is_empty());
+
+        socket.close(None).await.unwrap();
+        bound.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 }
