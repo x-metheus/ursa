@@ -1022,15 +1022,28 @@ impl JobStore {
         self.state.lock().expect("jobs").withheld.contains(job)
     }
 
-    /// The owed text is already the tail after `heard`, so this withheld answer
-    /// agrees with the sentence 记忆 kept. Release it. The stop lifts only when
-    /// no other answer is still withheld. False when `heard` is not the head of
-    /// this answer, or the disk still owes more than that tail.
-    pub(crate) fn release_withheld_if_heard(&self, job: &str, heard: &str) -> bool {
-        let mut state = self.state.lock().expect("jobs");
-        if !state.withheld.contains(job) {
+    /// The owed text is already the tail after `heard`, and a 记忆 source that
+    /// still names this job kept that sentence. Release it. The stop lifts only
+    /// when no other answer is still withheld. Comparing the stored result with
+    /// the owed text is not enough: a job whose source was overwritten has no
+    /// evidence the sentence was heard.
+    pub(crate) async fn release_withheld_if_heard(
+        &self,
+        memory: &MemoryStore,
+        job: &str,
+        heard: &str,
+    ) -> bool {
+        if !self.delivery_withheld_job(job) {
             return false;
         }
+        let Some(reply) = memory.job_reply(job).await else {
+            return false;
+        };
+        if !crate::processors::delivery_sentences(&reply).iter().any(|sentence| sentence == heard)
+        {
+            return false;
+        }
+        let mut state = self.state.lock().expect("jobs");
         let remaining = state
             .doc
             .deliveries

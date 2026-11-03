@@ -49,11 +49,49 @@ pub struct MemorySource {
     pub state: SourceState,
     pub segments: Vec<MemorySegment>,
     /// The 独立任务 this 应答 reports, so the answer is attributed to the work
-    /// rather than to words the user never said.
+    /// rather than to words the user never said. One field cannot name every
+    /// job a single confirmed sentence accounted for; `jobs` keeps each of
+    /// them. Old files have only `job`, which still counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
+    /// Every 独立任务 whose own sentence this source confirmed. Empty on files
+    /// written before a source could name more than one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
 }
 impl MemorySource {
+    fn reports(&self, job: &str) -> bool {
+        self.job.as_deref() == Some(job) || self.jobs.iter().any(|id| id == job)
+    }
+
+    /// Remember `job` without dropping one this source already reports.
+    fn note_job(&mut self, job: &str) -> bool {
+        if self.reports(job) && self.jobs.iter().any(|id| id == job) {
+            return false;
+        }
+        if let Some(existing) = &self.job {
+            if !self.jobs.iter().any(|id| id == existing) {
+                self.jobs.push(existing.clone());
+            }
+        }
+        if !self.jobs.iter().any(|id| id == job) {
+            self.jobs.push(job.to_owned());
+        }
+        self.job = Some(job.to_owned());
+        true
+    }
+
+    fn forget_job(&mut self, job: &str) -> bool {
+        if !self.reports(job) {
+            return false;
+        }
+        self.jobs.retain(|id| id != job);
+        if self.job.as_deref() == Some(job) {
+            self.job = self.jobs.last().cloned();
+        }
+        true
+    }
+
     fn turn(&self) -> FinishedTurn {
         FinishedTurn {
             heard: self.heard.clone(),
@@ -630,6 +668,7 @@ impl MemoryStore {
             state: SourceState::InProgress,
             segments: Vec::new(),
             job: None,
+            jobs: Vec::new(),
         });
         let bytes = serde_json::to_vec_pretty(&next).map_err(invalid)?;
         let tmp = self.path.with_extension("tmp");
@@ -670,6 +709,7 @@ impl MemoryStore {
             state: SourceState::InProgress,
             segments: Vec::new(),
             job: Some(job.to_owned()),
+            jobs: vec![job.to_owned()],
         });
         save(&self.path, &next)?;
         *doc = next;
@@ -684,7 +724,7 @@ impl MemoryStore {
         doc.sources
             .iter()
             .rev()
-            .find(|source| source.job.as_deref() == Some(job))
+            .find(|source| source.reports(job))
             .map(|source| source.reply.clone())
     }
 
@@ -706,10 +746,9 @@ impl MemoryStore {
         let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
             return Ok(());
         };
-        if source.job.as_deref() == Some(job) {
+        if !source.note_job(job) {
             return Ok(());
         }
-        source.job = Some(job.to_owned());
         save(&self.path, &next)?;
         *doc = next;
         drop(doc);
@@ -732,10 +771,9 @@ impl MemoryStore {
         let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
             return Ok(());
         };
-        if source.job.as_deref() != Some(job) {
+        if !source.forget_job(job) {
             return Ok(());
         }
-        source.job = None;
         save(&self.path, &next)?;
         *doc = next;
         drop(doc);
@@ -1262,6 +1300,9 @@ fn source_value(source: &MemorySource, offset: usize, limit: usize) -> Value {
     let mut value = json!({"id":source.id,"at_ms":source.at_ms,"heard":heard,"reply":reply,"segments":segments,"state":source.state,"revision":source.revision,"offset":offset,"heard_chars":heard_chars,"reply_chars":reply_chars,"truncated":heard_chars>offset.saturating_add(limit)||reply_chars>offset.saturating_add(limit)});
     if let Some(job) = &source.job {
         value["job"] = json!(job);
+    }
+    if !source.jobs.is_empty() {
+        value["jobs"] = json!(source.jobs);
     }
     value
 }

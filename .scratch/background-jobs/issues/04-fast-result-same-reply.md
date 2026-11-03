@@ -28,3 +28,5 @@
 
 - `a_partial_rollback_keeps_the_heard_sentence_for_every_withheld_job`：job-1 的进度已落盘、job-2 与回滚都因 `jobs.json.tmp` 失败时，两个 Job 都被 withhold，已听句留在记忆里。200 ms 重试只把 job-2 收到尾段，不停写、不撤回句子。重启后 `reconcile_deliveries` 把 job-1 缩到未听尾段，不重说已听句。两边尾段都已与来源一致后，再重试才解除 withhold 与停写。
 - `a_withheld_jobs_own_write_does_not_release_another_withheld_answer`：一个 withheld Job 自己写入成功不会解除另一个 withheld Job 的停写；只有磁盘仍欠文本已经等于这次要保留的文本，且它是最后一个 withhold 时才放行。失败写入不改仍欠文本，也不清停写。无关 Job 在 `state.error` 且未被 withhold 时写不进去，不作为解除停写的证据。
+- `a_heard_sentence_names_every_job_it_accounted_for_after_restart`：同一次确认先给 job-1、job-2 记上来源，再把「查到了。」写入记忆；进程在任何进度写入之前退出。重启后两个 Job 的来源都还在，`reconcile_deliveries` 只留下各自未听尾段，不重说已确认句。
+- `an_old_memory_file_with_one_job_still_narrows_that_answer`：只有旧 `job` 字段、没有 `jobs` 的 memory.json 仍能打开，并按该字段把对应 delivery 缩到尾段。

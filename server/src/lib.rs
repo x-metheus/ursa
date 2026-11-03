@@ -1027,7 +1027,9 @@ async fn account_result_segments(
             // Not this answer's next owed clause. If the disk already owes only
             // the tail after this sentence, the withheld answer has caught up.
             // A sentence that is not that answer does not keep this fragment.
-            let _ = jobs.release_withheld_if_heard(&job, &segment.text);
+            let _ = jobs
+                .release_withheld_if_heard(memory, &job, &segment.text)
+                .await;
             continue;
         };
         if let Err(error) = memory
@@ -1088,7 +1090,9 @@ async fn record_heard_result_segment(
             // Already narrowed to the tail after this sentence: the withheld
             // answer agrees with 记忆. A sentence that is not this answer's
             // head does not release it.
-            let _ = jobs.release_withheld_if_heard(&job, &segment.text);
+            let _ = jobs
+                .release_withheld_if_heard(memory, &job, &segment.text)
+                .await;
             continue;
         };
         if let Err(error) = memory
@@ -2440,6 +2444,235 @@ mod delivery_stop_tests {
             "settling does not retract the heard sentence: {recorded}"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Both jobs are attached, then the heard sentence is saved, and the process
+    /// exits before either owed text is narrowed. The sentence is already
+    /// durable, so a restart must not say it again for either job. A source that
+    /// only kept the last job cannot narrow the one it overwrote.
+    #[tokio::test]
+    async fn a_heard_sentence_names_every_job_it_accounted_for_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-source-jobs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| noop_summary()),
+                Arc::clone(&clock),
+            )
+            .unwrap(),
+        );
+        let doc = json!({
+            "next_id": 2,
+            "jobs": [
+                {
+                    "id": "job-1",
+                    "goal": "查甲",
+                    "status": "succeeded",
+                    "created_at": 1,
+                    "started_at": 1,
+                    "finished_at": 2,
+                    "result": "查到了。甲的后半还在。",
+                    "error": null,
+                    "replaces": null,
+                    "replaced_by": null
+                },
+                {
+                    "id": "job-2",
+                    "goal": "查乙",
+                    "status": "succeeded",
+                    "created_at": 1,
+                    "started_at": 1,
+                    "finished_at": 2,
+                    "result": "查到了。乙的后半还在。",
+                    "error": null,
+                    "replaces": null,
+                    "replaced_by": null
+                }
+            ],
+            "deliveries": [
+                {"job": "job-1", "remaining": "查到了。甲的后半还在。"},
+                {"job": "job-2", "remaining": "查到了。乙的后半还在。"}
+            ]
+        });
+        std::fs::write(dir.join("jobs.json"), serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let jobs = JobStore::open(&dir, Arc::clone(&clock)).unwrap();
+        let gate = super::turn::TurnGate::new();
+        let source = memory
+            .record_input("帮我查一下", &gate, gate.generation())
+            .await
+            .unwrap()
+            .unwrap();
+        memory
+            .finish_source(&source, super::memory::SourceState::Interrupted)
+            .await
+            .unwrap();
+        let turns = super::TurnSlot::new();
+        turns.begin(
+            1,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        assert!(turns.claim_delivery(1, "job-1"));
+        assert!(turns.claim_delivery(1, "job-2"));
+        turns.set_source(1, source.clone());
+        let segment = super::UnackedSegment {
+            id: 1,
+            generation: 1,
+            source_id: Some(source),
+            memory_epoch: memory.epoch(),
+            text: "查到了。".into(),
+            failure_notice: false,
+        };
+        let memory_path = dir.join("memory.json");
+        let path_for_hook = memory_path.clone();
+        super::set_after_memory_save(Some(Arc::new(move || {
+            let saved = std::fs::read_to_string(&path_for_hook).unwrap_or_default();
+            if saved.contains("查到了。") {
+                panic!("exit after the heard sentence is durable and before job progress");
+            }
+        })));
+        let recorded = tokio::spawn(async move {
+            super::record_heard_result_segment(&memory, &jobs, &turns, &segment).await
+        })
+        .await;
+        super::set_after_memory_save(None);
+        assert!(
+            recorded.is_err(),
+            "the process exits after the sentence is saved and before either progress write"
+        );
+        let durable = std::fs::read_to_string(&memory_path).unwrap();
+        assert!(
+            durable.contains("查到了。"),
+            "the heard sentence is durable before the progress writes: {durable}"
+        );
+        let owed = std::fs::read_to_string(dir.join("jobs.json")).unwrap();
+        assert!(
+            owed.matches("查到了。").count() >= 2,
+            "neither owed text was narrowed before the exit: {owed}"
+        );
+
+        let memory = MemoryStore::open(
+            &dir,
+            Arc::new(|_, _, _, _| noop_summary()),
+            Arc::clone(&clock),
+        )
+        .unwrap();
+        let jobs = JobStore::open(&dir, clock).unwrap();
+        assert!(
+            memory
+                .job_reply("job-1")
+                .await
+                .unwrap_or_default()
+                .contains("查到了。"),
+            "the restarted source still attributes the heard sentence to job-1"
+        );
+        assert!(
+            memory
+                .job_reply("job-2")
+                .await
+                .unwrap_or_default()
+                .contains("查到了。")
+        );
+        jobs.reconcile_deliveries(&memory).await.unwrap();
+        let owed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("jobs.json")).unwrap()).unwrap();
+        for delivery in owed["deliveries"].as_array().unwrap() {
+            let remaining = delivery["remaining"].as_str().unwrap();
+            assert!(
+                !remaining.contains("查到了。"),
+                "restart owes only the unheard tail for {}: {remaining}",
+                delivery["job"]
+            );
+        }
+        while let Some(claim) = jobs.claim_delivery() {
+            assert!(
+                !claim.remaining.contains("查到了。"),
+                "a restarted delivery does not say the heard sentence: {}",
+                claim.remaining
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A memory file written before a source could name more than one job still
+    /// opens, and the single `job` field is still enough to narrow that answer.
+    #[tokio::test]
+    async fn an_old_memory_file_with_one_job_still_narrows_that_answer() {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-old-memory-job-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let memory = json!({
+            "schema_version": 3,
+            "next_id": 2,
+            "generation": 0,
+            "sources": [{
+                "id": "source-1",
+                "at_ms": 1,
+                "heard": "",
+                "reply": "查到了。",
+                "revision": 2,
+                "state": "interrupted",
+                "segments": [{"text": "查到了。", "at_ms": 1}],
+                "job": "job-1"
+            }],
+            "observed": [],
+            "observations": [],
+            "reflection": "",
+            "profile_sources": [],
+            "profile_commit": null
+        });
+        std::fs::write(
+            dir.join("memory.json"),
+            serde_json::to_vec_pretty(&memory).unwrap(),
+        )
+        .unwrap();
+        let jobs = json!({
+            "next_id": 1,
+            "jobs": [{
+                "id": "job-1",
+                "goal": "查甲",
+                "status": "succeeded",
+                "created_at": 1,
+                "started_at": 1,
+                "finished_at": 2,
+                "result": "查到了。甲的后半还在。",
+                "error": null,
+                "replaces": null,
+                "replaced_by": null
+            }],
+            "deliveries": [{"job": "job-1", "remaining": "查到了。甲的后半还在。"}]
+        });
+        std::fs::write(dir.join("jobs.json"), serde_json::to_vec_pretty(&jobs).unwrap()).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let memory = MemoryStore::open(&dir, Arc::new(|_, _, _, _| noop_summary()), Arc::clone(&clock))
+            .expect("an old memory file with only job opens");
+        let jobs = JobStore::open(&dir, clock).unwrap();
+        assert!(
+            memory.job_reply("job-1").await.unwrap_or_default().contains("查到了。")
+        );
+        jobs.reconcile_deliveries(&memory).await.unwrap();
+        let owed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(owed["deliveries"][0]["remaining"], "甲的后半还在。");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
