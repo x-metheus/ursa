@@ -3907,6 +3907,19 @@ mod tests {
             .expect("clear timed out")
         }
 
+        /// Wait until the server session has accepted the socket, so a
+        /// just-opened 连接 is registered before the test lets a result arrive.
+        async fn online(socket: &mut Socket) {
+            socket.send(Message::Ping(Vec::new().into())).await.unwrap();
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Pong(_) => return,
+                    Message::Text(_) | Message::Binary(_) => {}
+                    other => panic!("unexpected message while connecting: {other:?}"),
+                }
+            }
+        }
+
         /// One message's text, whether the provider sent a string or parts.
         fn content(message: &Value) -> String {
             match &message["content"] {
@@ -8150,6 +8163,326 @@ mod tests {
                 "an answer saved as heard is not said again: {}",
                 harness.spoken()
             );
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_finished_result_is_said_once_on_the_newest_connection() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness =
+                Harness::new(&["帮我查一下明天的航班", "现在几点了"]).await;
+            let mut older = harness.open().await;
+            say(&mut older).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut older).await;
+            played(&mut older, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // The older 连接 is in the middle of an ordinary turn. A newer client
+            // opens and has never finished a turn of its own; the result belongs
+            // to that newest 连接 and the older busy one does not block it.
+            say(&mut older).await;
+            let busy = harness.next(false).await;
+            let mut newest = harness.open().await;
+            online(&mut newest).await;
+
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text(&format!("{FIRST}{REST}"));
+
+            hear_delivery(&mut newest).await;
+            quiet(&mut older).await;
+            quiet(&mut newest).await;
+
+            // The older turn finishes normally and did not say the result too.
+            busy.text("现在是下午两点。");
+            let playback = audio_end(&mut older).await;
+            played(&mut older, playback).await;
+            quiet(&mut older).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "the newest 连接 says the result once: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                1,
+                "the result is not said on two 连接: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn speaking_on_another_connection_stops_the_result_and_the_new_turn_finishes_it() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&[
+                "帮我查一下明天的航班",
+                "等一下，现在几点了",
+                "刚才那个航班呢",
+            ])
+            .await;
+            let mut speaking = harness.open().await;
+            say(&mut speaking).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut speaking).await;
+            played(&mut speaking, playback).await;
+
+            // The result starts on the first client; only its first 应答片段 is
+            // confirmed before the user opens another client and speaks.
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let first = segment_end(&mut speaking).await;
+            played(&mut speaking, first).await;
+
+            let mut asking = harness.open().await;
+            online(&mut asking).await;
+            say(&mut asking).await;
+
+            // The other client's speech stops that answer; the job is untouched.
+            wait_clear(&mut speaking).await;
+            let question = harness.next(false).await;
+            assert!(
+                replays_goal(&question.body, "等一下，现在几点了"),
+                "the user's new words reach the model: {}",
+                question.body
+            );
+            question.text("现在是下午两点。");
+            let playback = audio_end(&mut asking).await;
+            played(&mut asking, playback).await;
+
+            // The new turn ends, and the part nobody heard is said on the newest
+            // 连接 rather than resuming on the interrupted one.
+            hear_delivery(&mut asking).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "the confirmed sentence is not said again: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the unheard rest is said after the new turn: {}",
+                harness.spoken()
+            );
+            quiet(&mut speaking).await;
+            quiet(&mut asking).await;
+
+            // 记忆 keeps the interrupted answer with only its heard sentence and
+            // the later delivery with the rest, both attributed to the job.
+            let memory = wait_memory(&harness.data_dir(), |memory| {
+                let sources = job_sources(memory, "job-1");
+                sources.len() >= 2
+                    && sources
+                        .iter()
+                        .any(|source| source["state"] == "interrupted")
+                    && sources.iter().any(|source| {
+                        source["state"] == "completed"
+                            && source["reply"].as_str().unwrap_or_default().contains(REST)
+                    })
+            })
+            .await;
+            let sources = job_sources(&memory, "job-1");
+            let interrupted = sources
+                .iter()
+                .find(|source| source["state"] == "interrupted")
+                .expect("the interrupted answer keeps its confirmed fragment");
+            assert_eq!(interrupted["reply"], FIRST);
+            assert!(
+                !sources.iter().any(|source| source["reply"]
+                    .as_str()
+                    .is_some_and(|reply| reply.contains(GOAL))),
+                "the job goal never becomes the user's 听写: {memory}"
+            );
+
+            // The result is still answerable, and confirming it again says nothing.
+            say(&mut asking).await;
+            let query = harness.next(false).await;
+            query.tool("jobs", json!({"action":"get","id":"job-1"}));
+            let answered = harness.next(false).await;
+            let result = answered.tool_result().to_string();
+            assert!(result.contains("succeeded"), "{result}");
+            assert!(result.contains("CA1234"), "{result}");
+            answered.text("结果还在，明天上午那班。");
+            let playback = audio_end(&mut asking).await;
+            played(&mut asking, playback).await;
+            quiet(&mut asking).await;
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "a confirmed result is not said a third time: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_disconnected_newest_connection_does_not_keep_a_result_from_the_older_one() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut older = harness.open().await;
+            say(&mut older).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut older).await;
+            played(&mut older, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // The newest client goes away before the result is ready. The older
+            // still-open 连接 owns the next answer instead of the result waiting
+            // for a 连接 that no longer exists.
+            let mut briefly = harness.open().await;
+            online(&mut briefly).await;
+            briefly.close(None).await.unwrap();
+
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text(REST);
+
+            hear_delivery(&mut older).await;
+            quiet(&mut older).await;
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                1,
+                "the remaining 连接 says the result once: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_press_on_another_connection_stops_the_result_and_moves_its_rest() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut speaking = harness.open().await;
+            say(&mut speaking).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut speaking).await;
+            played(&mut speaking, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let first = segment_end(&mut speaking).await;
+            played(&mut speaking, first).await;
+
+            // The user presses on another client and releases without speaking.
+            // The press alone is user priority, and the empty utterance leaves
+            // that client idle so the unheard rest can be said there.
+            let mut pressing = harness.open().await;
+            online(&mut pressing).await;
+            pressing
+                .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+                .await
+                .unwrap();
+            wait_clear(&mut speaking).await;
+            pressing
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+
+            hear_delivery(&mut pressing).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "the confirmed sentence is not said again: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the unheard rest is said after the press: {}",
+                harness.spoken()
+            );
+            quiet(&mut speaking).await;
+            quiet(&mut pressing).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
     }

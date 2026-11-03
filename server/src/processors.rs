@@ -286,6 +286,10 @@ pub(crate) fn utterance_press(control: UtteranceControl) -> Frame {
 
 struct UtteranceGate {
     gate: Arc<TurnGate>,
+    /// Tells the socket task that the user started a turn here, so another
+    /// 连接 saying a result can stop and this 连接 becomes the newest place to
+    /// say the next one.
+    user: mpsc::UnboundedSender<()>,
     speaking: bool,
     /// The turn this utterance belongs to, taken at onset or button press.
     generation: u64,
@@ -298,10 +302,11 @@ struct UtteranceGate {
 }
 
 impl UtteranceGate {
-    fn new(gate: Arc<TurnGate>) -> Self {
+    fn new(gate: Arc<TurnGate>, user: mpsc::UnboundedSender<()>) -> Self {
         let generation = gate.generation();
         Self {
             gate,
+            user,
             speaking: false,
             generation,
             turn_open: false,
@@ -359,6 +364,7 @@ impl UtteranceGate {
                 self.pcm.clear();
                 self.generation = self.gate.begin_turn();
                 self.turn_open = true;
+                self.user_present();
             }
             UtteranceControl::Finish => {
                 self.turn_open = false;
@@ -377,6 +383,11 @@ impl UtteranceGate {
         // This utterance is a new turn, with its own number.
         self.generation = self.gate.begin_turn();
         self.turn_open = true;
+        self.user_present();
+    }
+
+    fn user_present(&self) {
+        let _ = self.user.send(());
     }
 }
 
@@ -440,6 +451,7 @@ impl FrameProcessor for UtteranceGate {
                             self.pcm.clear();
                             self.generation = self.gate.begin_turn();
                             self.turn_open = true;
+                            self.user_present();
                         }
                         UtteranceControl::Finish => {
                             self.turn_open = false;
@@ -1199,8 +1211,11 @@ impl FrameProcessor for Downlink {
     }
 }
 
-pub(crate) fn utterance_gate(gate: Arc<TurnGate>) -> Box<dyn FrameProcessor> {
-    Box::new(UtteranceGate::new(gate))
+pub(crate) fn utterance_gate(
+    gate: Arc<TurnGate>,
+    user: mpsc::UnboundedSender<()>,
+) -> Box<dyn FrameProcessor> {
+    Box::new(UtteranceGate::new(gate, user))
 }
 
 pub(crate) fn listen(
