@@ -57,6 +57,10 @@ const INTERRUPTED: &str = "server stopped before this job finished; external act
 /// itself may have happened before any external call.
 const FAILED: &str = "external actions may have taken effect; this job will not be retried";
 
+/// Local work stopped because the user forgot. The phrase names no goal: the
+/// old text is already gone, and an external effect is not claimed undone.
+const FORGOTTEN: &str = "已遗忘，旧任务已停止；已经发生的外部效果不能撤回";
+
 /// Job lifecycle. `queued` is real waiting, `running` a started execution;
 /// neither is spoken as the other. `cancelled` is terminal: the local work will
 /// not run to a result, but an external effect that already happened stands.
@@ -176,6 +180,84 @@ struct Job {
     /// The job that took over this goal, so both identities stay linked.
     #[serde(default)]
     replaced_by: Option<String>,
+    /// Set when an explicit 遗忘 invalidated this job. The goal, result and
+    /// anything still owed are already gone; a later finish or playback cannot
+    /// put them back. Absent on a job accepted after that 遗忘.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invalid_at: Option<u64>,
+}
+
+/// What `get` and `list` may show. A forgotten job keeps its identity and
+/// status, but not the goal, result, error or the detail it was waiting on.
+#[derive(Serialize)]
+struct PublicJob<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    goal: &'a str,
+    status: Status,
+    created_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    /// Why a `needs_input` job stopped. Absent once an explicit 遗忘 removed
+    /// that reason; a later query then has only the status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    needed: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaces: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced_by: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
+    forgotten: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl Job {
+    fn public(&self) -> PublicJob<'_> {
+        let forgotten = self.invalid_at.is_some();
+        PublicJob {
+            id: &self.id,
+            goal: if forgotten { "" } else { &self.goal },
+            status: self.status,
+            created_at: self.created_at,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            result: if forgotten {
+                None
+            } else {
+                self.result.as_deref()
+            },
+            error: if forgotten {
+                None
+            } else {
+                self.error.as_deref()
+            },
+            needed: if forgotten {
+                None
+            } else {
+                self.needed.as_deref()
+            },
+            replaces: if forgotten {
+                None
+            } else {
+                self.replaces.as_deref()
+            },
+            replaced_by: if forgotten {
+                None
+            } else {
+                self.replaced_by.as_deref()
+            },
+            forgotten,
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -250,7 +332,11 @@ impl JobStore {
         let now = clock();
         let mut ids = HashSet::new();
         for job in &mut doc.jobs {
-            if job.goal.trim().is_empty() || !ids.insert(job.id.clone()) {
+            // A forgotten job keeps its identity with the goal already removed.
+            // Any other empty goal is still a damaged file.
+            if (job.goal.trim().is_empty() && job.invalid_at.is_none())
+                || !ids.insert(job.id.clone())
+            {
                 return Err(std::io::Error::other("invalid persisted job"));
             }
             let number = job
@@ -261,7 +347,23 @@ impl JobStore {
             if number == 0 || number > doc.next_id {
                 return Err(std::io::Error::other("inconsistent persisted job state"));
             }
-            if job.status == Status::Running {
+            if job.invalid_at.is_some() {
+                // 遗忘 already removed the goal and anything owed. A restart must
+                // not turn a still-queued forgotten job back into work, nor keep
+                // a forgotten result, the detail a stopped job asked for, or a
+                // failure reason that a crash wrote after the invalidation. A
+                // job accepted afterwards has no invalid_at.
+                job.goal.clear();
+                job.result = None;
+                job.needed = None;
+                if matches!(job.status, Status::Queued | Status::Running) {
+                    job.status = Status::Cancelled;
+                    job.finished_at = Some(now);
+                    job.error = Some(FORGOTTEN.into());
+                } else {
+                    job.error = None;
+                }
+            } else if job.status == Status::Running {
                 // A started external action may already have taken effect. Claiming
                 // a retry could repeat it, so the execution ends as interrupted.
                 job.status = Status::Interrupted;
@@ -269,6 +371,7 @@ impl JobStore {
                 job.error = Some(INTERRUPTED.into());
             }
             if job.status == Status::NeedsInput
+                && job.invalid_at.is_none()
                 && job
                     .needed
                     .as_deref()
@@ -279,6 +382,14 @@ impl JobStore {
                 ));
             }
         }
+        let forgotten: HashSet<String> = doc
+            .jobs
+            .iter()
+            .filter(|job| job.invalid_at.is_some())
+            .map(|job| job.id.clone())
+            .collect();
+        doc.deliveries
+            .retain(|delivery| !forgotten.contains(&delivery.job));
         let mut owed = HashSet::new();
         for delivery in &doc.deliveries {
             // Only an answer the job still owes, its result or its question, can
@@ -417,6 +528,7 @@ impl JobStore {
             needed: None,
             replaces: replaces.map(str::to_string),
             replaced_by: None,
+            invalid_at: None,
         });
         Ok(id)
     }
@@ -456,7 +568,7 @@ impl JobStore {
             .ok_or_else(|| format!("job {id} not found"))?
             .clone();
         if !matches!(current.status, Status::Queued | Status::Running) {
-            return serde_json::to_value(&current).map_err(|error| error.to_string());
+            return serde_json::to_value(current.public()).map_err(|error| error.to_string());
         }
         let mut doc = state.doc.clone();
         let job = doc.jobs.iter_mut().find(|job| job.id == id).expect("job");
@@ -479,7 +591,75 @@ impl JobStore {
             running.stop.cancel();
         }
         self.changed.notify_one();
-        serde_json::to_value(&cancelled).map_err(|error| error.to_string())
+        serde_json::to_value(cancelled.public()).map_err(|error| error.to_string())
+    }
+
+    /// Invalidate every job that predates an explicit 遗忘, then let the caller
+    /// delete the old 记忆 text. The invalidation is persisted before this
+    /// returns: a failure leaves every job and its owed text unchanged, and a
+    /// success stops local work before a late result or a restart can restore
+    /// it. The cleared jobs are named without their goals, so the 应答 can say
+    /// which work has to be asked for again without repeating what was forgotten.
+    pub(crate) fn invalidate_for_forget(&self) -> Result<Value, String> {
+        let mut state = self.state.lock().expect("jobs");
+        if let Some(error) = &state.error {
+            return Err(format!("job storage error: {error}"));
+        }
+        let now = (self.clock)();
+        let mut doc = state.doc.clone();
+        let mut cleared = Vec::new();
+        for job in &mut doc.jobs {
+            if job.invalid_at.is_some() {
+                continue;
+            }
+            let active = matches!(job.status, Status::Queued | Status::Running);
+            job.invalid_at = Some(now);
+            job.goal.clear();
+            job.result = None;
+            job.needed = None;
+            job.replaces = None;
+            job.replaced_by = None;
+            // A finished failure reason is part of the old text. Active work is
+            // rewritten to the goal-free stop notice instead.
+            job.error = if active { Some(FORGOTTEN.into()) } else { None };
+            if active {
+                job.status = Status::Cancelled;
+                job.finished_at = Some(now);
+            }
+            cleared.push(json!({"id": job.id, "status": job.status}));
+        }
+        doc.deliveries.clear();
+        self.save(&doc).map_err(|error| {
+            format!(
+                "job persistence failed: {error}; nothing was forgotten and every job is unchanged"
+            )
+        })?;
+        state.doc = doc;
+        state.progress.clear();
+        state.speaking_progress.clear();
+        let running: Vec<_> = state.running.drain().map(|(_, running)| running).collect();
+        drop(state);
+        for running in running {
+            running.stop.cancel();
+        }
+        self.deliverable.send_modify(|version| *version += 1);
+        self.changed.notify_one();
+        Ok(json!({
+            "cleared": cleared,
+            "external_effects": "已经发生的外部效果不能撤回",
+        }))
+    }
+
+    /// Whether `id` was invalidated by an explicit 遗忘. A 应答 source and a
+    /// playback confirmation for that job must not put its text back.
+    pub(crate) fn is_invalid(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("jobs")
+            .doc
+            .jobs
+            .iter()
+            .any(|job| job.id == id && job.invalid_at.is_some())
     }
 
     /// Accept the new goal first, then invalidate the old execution. A refused or
@@ -517,7 +697,7 @@ impl JobStore {
                     )
                 })?;
             if successor.goal.trim() == goal.trim() {
-                return serde_json::to_value(successor).map_err(|error| error.to_string());
+                return serde_json::to_value(successor.public()).map_err(|error| error.to_string());
             }
             return Err(format!(
                 "job {old} was already replaced by {new} for \"{}\"; this goal was not accepted and nothing changed; use start to dispatch it",
@@ -567,7 +747,7 @@ impl JobStore {
             running.stop.cancel();
         }
         self.changed.notify_one();
-        serde_json::to_value(&accepted).map_err(|error| error.to_string())
+        serde_json::to_value(accepted.public()).map_err(|error| error.to_string())
     }
 
     /// The `ask_user` tool: the execution found the goal needs something only the
@@ -640,7 +820,7 @@ impl JobStore {
         drop(state);
         self.changed.notify_one();
         self.deliverable.send_modify(|version| *version += 1);
-        serde_json::to_value(&asked).map_err(|error| error.to_string())
+        serde_json::to_value(asked.public()).map_err(|error| error.to_string())
     }
 
     /// The `jobs` tool. A goal this completion already started, cancelled or
@@ -687,7 +867,8 @@ impl JobStore {
                 if let Some(error) = &state.error {
                     return Err(format!("job storage error: {error}"));
                 }
-                serde_json::to_value(&state.doc.jobs).map_err(|error| error.to_string())
+                let jobs: Vec<_> = state.doc.jobs.iter().map(Job::public).collect();
+                serde_json::to_value(&jobs).map_err(|error| error.to_string())
             }
             "cancel" => {
                 let id = field("id")?;
@@ -741,7 +922,7 @@ impl JobStore {
             .iter()
             .find(|job| job.id == id)
             .ok_or_else(|| format!("job {id} not found"))?;
-        serde_json::to_value(job).map_err(|error| error.to_string())
+        serde_json::to_value(job.public()).map_err(|error| error.to_string())
     }
 
     /// Claim the next queued job for execution, if the shared background
@@ -756,7 +937,7 @@ impl JobStore {
             .doc
             .jobs
             .iter()
-            .find(|job| job.status == Status::Queued)
+            .find(|job| job.status == Status::Queued && job.invalid_at.is_none())
             .cloned()
         else {
             return Ok(None);
@@ -811,11 +992,17 @@ impl JobStore {
     ) {
         let mut state = self.state.lock().expect("jobs");
         state.running.remove(id);
-        if !state
+        let forgotten = state
             .doc
             .jobs
             .iter()
-            .any(|job| job.id == id && job.status == Status::Running)
+            .any(|job| job.id == id && job.invalid_at.is_some());
+        if forgotten
+            || !state
+                .doc
+                .jobs
+                .iter()
+                .any(|job| job.id == id && job.status == Status::Running)
         {
             drop(state);
             self.changed.notify_one();
@@ -889,15 +1076,12 @@ impl JobStore {
         if let Some(error) = &state.error {
             return Err(format!("job storage error: {error}"));
         }
-        let running = state
-            .doc
-            .jobs
-            .iter()
-            .any(|job| job.id == id && job.status == Status::Running);
+        let running =
+            state.doc.jobs.iter().any(|job| {
+                job.id == id && job.status == Status::Running && job.invalid_at.is_none()
+            });
         if !running {
-            return Err(format!(
-                "job {id} is not running; no progress was reported"
-            ));
+            return Err(format!("job {id} is not running; no progress was reported"));
         }
         state.progress.insert(id.to_string(), facts.to_string());
         drop(state);
@@ -918,6 +1102,20 @@ impl JobStore {
         let mut state = self.state.lock().expect("jobs");
         if state.error.is_some() {
             return None;
+        }
+        // A 遗忘 already cleared what was owed. Drop a claim that was still
+        // being said, so the next idle moment cannot resume the old text.
+        let invalidated: Vec<String> = state
+            .doc
+            .jobs
+            .iter()
+            .filter(|job| job.invalid_at.is_some())
+            .map(|job| job.id.clone())
+            .collect();
+        for id in &invalidated {
+            state.speaking.remove(id);
+            state.speaking_progress.remove(id);
+            state.progress.remove(id);
         }
         if let Some(claim) = state
             .doc
@@ -979,6 +1177,18 @@ impl JobStore {
         if release {
             state.speaking.remove(job);
         }
+        // 遗忘 already removed this answer. A later played ack or a disconnect
+        // must not write its text back into the deliveries a restart would say.
+        if state
+            .doc
+            .jobs
+            .iter()
+            .any(|record| record.id == job && record.invalid_at.is_some())
+        {
+            state.speaking_progress.remove(job);
+            state.progress.remove(job);
+            return;
+        }
         // A claimed progress keeps its own in-flight text even when the job's
         // final result is already waiting in `deliveries`.
         if !state.speaking_progress.contains_key(job)
@@ -989,8 +1199,7 @@ impl JobStore {
                 .position(|delivery| delivery.job == job)
         {
             let remaining = remaining.map(str::trim);
-            if remaining
-                .is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining)
+            if remaining.is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining)
             {
                 return;
             }
@@ -1044,6 +1253,39 @@ impl JobStore {
                 state.speaking_progress.remove(job);
             }
         }
+    }
+
+    /// Accept one goal without a model turn. Tests use this to stage the
+    /// files a crash would reopen.
+    #[cfg(test)]
+    pub(crate) fn start_for_test(&self, goal: &str) -> Value {
+        self.start(goal).expect("job accepted")
+    }
+
+    /// What `list` would show the model. Tests assert through this rather than
+    /// the private document.
+    #[cfg(test)]
+    pub(crate) fn list_for_test(&self) -> Value {
+        self.call(&mut HashMap::new(), json!({"action":"list"}))
+            .expect("jobs listed")
+    }
+
+    /// Record a finished answer as owed, the way a successful execution would.
+    /// Tests use this to reach the crash window without running a model.
+    #[cfg(test)]
+    pub(crate) fn finish_for_test(&self, id: &str, result: &str) {
+        let mut state = self.state.lock().expect("jobs");
+        let mut doc = state.doc.clone();
+        let job = doc.jobs.iter_mut().find(|job| job.id == id).expect("job");
+        job.status = Status::Succeeded;
+        job.finished_at = Some((self.clock)());
+        job.result = Some(result.to_string());
+        doc.deliveries.push(Delivery {
+            job: id.to_string(),
+            remaining: result.to_string(),
+        });
+        self.save(&doc).expect("job result saved");
+        state.doc = doc;
     }
 
     /// Give one completion's model a `jobs` handle. The handle remembers the
@@ -1132,6 +1374,11 @@ async fn execute(
     let _lease = Lease(turns.clone());
     let execution = async {
         let mut view: PromptView = memory.view(&job.goal).await;
+        // A failed 档案 recovery still has the old file. Do not hand that
+        // view to the model, and do not record the run as a success.
+        if let Some(error) = view.error.clone() {
+            return Err(error);
+        }
         view.background = Some(BackgroundRun::Job);
         let view = store.attach_ask(&job.id, view);
         let view = crate::processors::install_writer(
@@ -1183,5 +1430,236 @@ async fn execute(
         // A job that stopped to ask the user also lands here: `finish` finds it is
         // no longer running and drops the rest of the run.
         result = execution => store.finish(&job.id, result, &memory, &tasks),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryStore;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    fn clock_at(now: u64) -> Clock {
+        let now = Arc::new(AtomicU64::new(now));
+        Arc::new(move || now.load(Ordering::SeqCst))
+    }
+
+    fn open_dir(name: &str) -> (std::path::PathBuf, Arc<JobStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-job-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(JobStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap());
+        (dir, store)
+    }
+
+    fn list_text(store: &JobStore) -> String {
+        store
+            .call(&mut HashMap::new(), json!({"action":"list"}))
+            .unwrap()
+            .to_string()
+    }
+
+    /// Record a finished failure the way an execution would, without running one.
+    fn fail(store: &JobStore, id: &str, reason: &str) {
+        let mut state = store.state.lock().expect("jobs");
+        let mut doc = state.doc.clone();
+        let job = doc.jobs.iter_mut().find(|job| job.id == id).unwrap();
+        job.status = Status::Failed;
+        job.finished_at = Some((store.clock)());
+        job.error = Some(reason.to_string());
+        store.save(&doc).unwrap();
+        state.doc = doc;
+    }
+
+    /// A finished job's failure reason is part of its text. After an explicit
+    /// 遗忘 it must not be readable, while a job accepted afterwards keeps the
+    /// reason of a later failure.
+    #[test]
+    fn forget_clears_a_finished_jobs_error_and_a_later_job_keeps_its_own() {
+        let (dir, store) = open_dir("forget-error");
+        store.start("查明天上海到北京的航班").unwrap();
+        fail(&store, "job-1", "查询失败：航班接口超时");
+        store.invalidate_for_forget().unwrap();
+        let forgotten = list_text(&store);
+        assert!(
+            !forgotten.contains("查询失败") && !forgotten.contains("航班接口超时"),
+            "a forgotten failure reason must not stay readable: {forgotten}"
+        );
+        assert!(!forgotten.contains("上海到北京"), "{forgotten}");
+
+        store.start("查下周一深圳到杭州的航班").unwrap();
+        fail(&store, "job-2", "新查询失败：目的地不存在");
+        let later = list_text(&store);
+        assert!(
+            later.contains("新查询失败：目的地不存在"),
+            "a job accepted after the forget keeps its own error: {later}"
+        );
+        assert!(!later.contains("航班接口超时"), "{later}");
+
+        let reopened = JobStore::open(&dir, clock_at(7_000), ExecutionSlots::new()).unwrap();
+        let listed = list_text(&reopened);
+        assert!(!listed.contains("航班接口超时"), "{listed}");
+        assert!(listed.contains("新查询失败：目的地不存在"), "{listed}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The deletion intent is durable and the memory save of that deletion
+    /// landed, but replacing 档案 failed. A job accepted after the forget must
+    /// not hand the still-on-disk profile to the model or finish as a success.
+    #[tokio::test]
+    async fn a_job_accepted_after_a_failed_profile_replacement_does_not_read_the_old_profile() {
+        const OLD_FACT: &str = "旧档案事实-护照号E39281047";
+        const REPLACEMENT: &str = "已移除护照号。";
+        let (dir, memory) = profile_failure_memory("job-profile-read", OLD_FACT);
+        let failed = forget_profile(&dir, &memory, OLD_FACT, REPLACEMENT).await;
+        assert!(
+            !failed.contains("forgotten"),
+            "the forget must report failure, not success: {failed}"
+        );
+        let stored = fs::read_to_string(dir.join("memory.json")).unwrap();
+        assert!(
+            !stored.contains("pending_forget") && stored.contains("profile_commit"),
+            "the deletion save landed and the profile replacement is still pending: {stored}"
+        );
+        let on_disk = fs::read_to_string(dir.join("档案")).unwrap();
+        assert_eq!(on_disk, OLD_FACT, "the failed replacement leaves the old 档案");
+        assert!(
+            dir.join("档案.tmp").is_dir(),
+            "the replacement file is the failed write"
+        );
+
+        let slots = ExecutionSlots::new();
+        let jobs = Arc::new(JobStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
+        memory.attach_jobs(Arc::clone(&jobs));
+        jobs.start("查明天上海到北京的航班").unwrap();
+        let tasks = Arc::new(
+            TaskStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap(),
+        );
+        let (doubles, completed) = refusing_complete(OLD_FACT);
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(run(
+            Arc::clone(&jobs),
+            tasks,
+            Arc::clone(&memory),
+            doubles,
+            cancel.clone(),
+        ));
+        let listed = wait_for_terminal(&jobs, "job-1").await;
+        cancel.cancel();
+        running.await.unwrap();
+
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "complete must not run while the old 档案 is still unrecovered"
+        );
+        assert!(listed.contains("failed"), "the job closes as failed: {listed}");
+        assert!(!listed.contains("succeeded"), "{listed}");
+        let prompt = memory.view("还记得护照号吗").await;
+        assert!(prompt.error.is_some(), "the prompt keeps the recovery error");
+        assert!(
+            !prompt.profile.contains(OLD_FACT),
+            "the prompt profile must hide the old fact: {}",
+            prompt.profile
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn profile_failure_memory(name: &str, fact: &str) -> (PathBuf, Arc<MemoryStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-profile-fail-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("档案"), fact).unwrap();
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| {
+                    Box::pin(async {
+                        Ok(r#"{"observations":[],"profile":null,"reflection":""}"#.into())
+                    })
+                }),
+                clock_at(9_000),
+            )
+            .unwrap(),
+        );
+        let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+        memory.attach_jobs(jobs);
+        (dir, memory)
+    }
+
+    async fn forget_profile(
+        dir: &std::path::Path,
+        memory: &Arc<MemoryStore>,
+        fact: &str,
+        replacement: &str,
+    ) -> String {
+        let source = memory
+            .record_input("帮我记下护照号", &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .expect("source");
+        fs::create_dir(dir.join("档案.tmp")).unwrap();
+        memory
+            .view("")
+            .await
+            .memory
+            .call(json!({
+                "action": "forget",
+                "source_ids": [source],
+                "expected_profile": fact,
+                "profile": replacement
+            }))
+            .await
+            .expect_err("the blocked profile replacement is not a successful forget")
+    }
+
+    fn refusing_complete(old_fact: &'static str) -> (crate::SessionDoubles, Arc<AtomicBool>) {
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed);
+        let complete = Arc::new(move |goal: String, view: PromptView| {
+            flag.store(true, Ordering::SeqCst);
+            let leaked = view.profile.contains(old_fact);
+            let _ = (goal, leaked);
+            Box::pin(futures::stream::iter(std::iter::empty())) as crate::CompletionStream
+        });
+        let idle = Arc::new(|_: Arc<[i16]>| crate::ready(Ok(String::new())));
+        let speak = Arc::new(|_: String, _: String, _: u64| crate::ready(Ok(Vec::new())));
+        let summarize = Arc::new(|_: Option<String>, _: Vec<crate::FinishedTurn>, _: String, _: String| {
+            crate::ready(Ok(String::new()))
+        });
+        (
+            crate::SessionDoubles {
+                transcribe: idle,
+                complete,
+                synthesize: speak,
+                summarize,
+            },
+            completed,
+        )
+    }
+
+    async fn wait_for_terminal(jobs: &JobStore, id: &str) -> String {
+        for _ in 0..50 {
+            let listed = jobs.list_for_test().to_string();
+            if listed.contains(id) && !listed.contains("\"running\"") && !listed.contains("\"queued\"")
+            {
+                return listed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        jobs.list_for_test().to_string()
     }
 }

@@ -83,6 +83,21 @@ struct TextCommit {
     body: String,
 }
 
+/// A 遗忘 whose 独立任务 invalidation already landed, but whose text deletion
+/// has not. The two files cannot commit together, so this intent is written
+/// and fsynced in memory.json before any source is removed. A restart that
+/// finds it finishes the same deletion before recall or the next prompt can
+/// read the old text. Absent means no deletion was authorized.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingForget {
+    source_ids: Vec<String>,
+    /// `Some` replaces 档案 once the sources are gone. `None` leaves it.
+    profile: Option<String>,
+    /// The 档案 bytes the replacement was checked against.
+    expected_profile: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -95,6 +110,9 @@ struct Document {
     reflection: String,
     profile_sources: HashSet<String>,
     profile_commit: Option<TextCommit>,
+    /// Set only after every old 独立任务 was invalidated. Open finishes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_forget: Option<PendingForget>,
 }
 impl Default for Document {
     fn default() -> Self {
@@ -108,6 +126,7 @@ impl Default for Document {
             reflection: String::new(),
             profile_sources: HashSet::new(),
             profile_commit: None,
+            pending_forget: None,
         }
     }
 }
@@ -167,6 +186,12 @@ pub(crate) struct MemoryStore {
     maintenance: Mutex<()>,
     folding: StdMutex<MaintenanceJob>,
     text_commit: StdMutex<()>,
+    /// The 独立任务 store this session forgets through. Empty until bind.
+    jobs: StdMutex<Option<Arc<crate::jobs::JobStore>>>,
+    /// Test hook: after the pending deletion is durable, stop before the text
+    /// is removed. This is the crash between the two memory writes.
+    #[cfg(test)]
+    pause_after_forget_intent: AtomicU64,
 }
 impl MemoryStore {
     pub(crate) fn open(
@@ -224,6 +249,12 @@ impl MemoryStore {
                         loaded.observed.remove(&source.id);
                     }
                 }
+                // A crash after the job invalidation left the deletion unfinished.
+                // Finish it before anything can recall or prompt with the old text.
+                // A failed write keeps the intent, so the next open tries again.
+                if loaded.pending_forget.is_some() {
+                    apply_pending_forget(&path, &mut loaded)?;
+                }
                 save(&path, &loaded)?;
                 loaded
             }
@@ -241,10 +272,34 @@ impl MemoryStore {
             maintenance: Mutex::new(()),
             folding: StdMutex::new(MaintenanceJob::default()),
             text_commit: StdMutex::new(()),
+            jobs: StdMutex::new(None),
+            #[cfg(test)]
+            pause_after_forget_intent: AtomicU64::new(0),
         })
+    }
+
+    /// Stop `forget` once the deletion intent is durable and before sources go.
+    #[cfg(test)]
+    pub(crate) fn pause_after_forget_intent(&self) {
+        self.pause_after_forget_intent.store(1, Ordering::SeqCst);
+    }
+
+    /// Forget uses this store to invalidate every old 独立任务 before deleting
+    /// text. The two files cannot commit together, so the job write is first
+    /// and a failure there leaves the 记忆 text untouched.
+    pub(crate) fn attach_jobs(&self, jobs: Arc<crate::jobs::JobStore>) {
+        *self.jobs.lock().expect("jobs") = Some(jobs);
     }
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    fn job_invalid(&self, id: &str) -> bool {
+        self.jobs
+            .lock()
+            .expect("jobs")
+            .as_ref()
+            .is_some_and(|jobs| jobs.is_invalid(id))
     }
     fn recent_budget(&self) -> usize {
         self.budget.app_input_tokens / 3
@@ -278,30 +333,54 @@ impl MemoryStore {
         let mut doc = self.doc.lock().await;
         {
             let _guard = self.text_commit.lock().expect("memory text");
+            // A deletion whose job invalidation landed is not readable, even in
+            // this process, while its final write is still unfinished. The
+            // document stays as stored: clearing it here would drop the intent.
+            if doc.pending_forget.is_some() {
+                match apply_pending_forget(&self.path, &mut doc) {
+                    Ok(()) => self.epoch.store(doc.generation, Ordering::Release),
+                    Err(message) => error = Some(message.to_string()),
+                }
+            }
             if let Err(message) = recover_profile(&self.path, &mut doc) {
                 error = Some(message.to_string());
             }
         }
-        let recent_sources = select_recent(&doc, self.recent_budget())
+        // While the intent is still unfinished, answer as if the old text were
+        // already gone. The stored document keeps the intent for the next try.
+        let readable = if doc.pending_forget.is_some() {
+            let mut hidden = doc.clone();
+            hidden.sources.clear();
+            hidden.observations.clear();
+            hidden.reflection.clear();
+            hidden.observed.clear();
+            hidden
+        } else {
+            doc.clone()
+        };
+        let recent_sources = select_recent(&readable, self.recent_budget())
             .into_iter()
             .filter(|source| Some(source.id.as_str()) != current_source_id)
             .collect::<Vec<_>>();
         let unobserved_source_ids = recent_sources
             .iter()
-            .filter(|s| !doc.observed.contains(&s.id))
+            .filter(|s| !readable.observed.contains(&s.id))
             .map(|s| s.id.clone())
             .collect();
         let mut excluded: HashSet<_> = recent_sources.iter().map(|s| s.id.as_str()).collect();
         excluded.extend(current_source_id);
-        let retrieved = search_sources(&doc, heard, &excluded, MAX_RECALLED)
+        let retrieved = search_sources(&readable, heard, &excluded, MAX_RECALLED)
             .into_iter()
             .map(|s| source_value(s, 0, 1000))
             .map(|v| v.to_string())
             .collect();
-        let summary = if doc.observations.is_empty() && doc.reflection.is_empty() {
+        let summary = if readable.observations.is_empty() && readable.reflection.is_empty() {
             None
         } else {
-            Some(json!({"reflection":doc.reflection,"observations":doc.observations}).to_string())
+            Some(
+                json!({"reflection":readable.reflection,"observations":readable.observations})
+                    .to_string(),
+            )
         };
         let mut text = |target| match read_text(&self.text_path(target)) {
             Ok(value) => value,
@@ -311,8 +390,16 @@ impl MemoryStore {
             }
         };
         let persona = text(TextTarget::Persona);
-        let profile = text(TextTarget::Profile);
-        let epoch = doc.generation;
+        // profile_commit means the authorized replacement has not landed. The
+        // file may still be the old 档案, so a prompt must not read it. The
+        // recovery error above stays, and an unfinished pending_forget is the
+        // same window before that commit is stored.
+        let profile = if doc.profile_commit.is_some() || doc.pending_forget.is_some() {
+            String::new()
+        } else {
+            text(TextTarget::Profile)
+        };
+        let epoch = readable.generation;
         drop(doc);
         let memory = Arc::clone(self);
         let tools = MemoryTools::from_handler(move |args| {
@@ -382,6 +469,14 @@ impl MemoryStore {
             let mut doc = self.doc.lock().await;
             {
                 let _guard = self.text_commit.lock().expect("memory text");
+                if doc.pending_forget.is_some() {
+                    apply_pending_forget(&self.path, &mut doc).map_err(|error| {
+                        format!(
+                            "a deletion is still pending and could not be finished: {error}; maintenance did not read the old text"
+                        )
+                    })?;
+                    self.epoch.store(doc.generation, Ordering::Release);
+                }
                 recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
             }
             let reflecting = self.needs_reflection(&doc);
@@ -652,8 +747,14 @@ impl MemoryStore {
     }
 
     /// A 应答 that reports one finished 独立任务. It has no 听写: the source is
-    /// attributed to the job instead, and only confirmed segments join it.
+    /// attributed to the job instead, and only confirmed segments join it. A job
+    /// an explicit 遗忘 already invalidated does not get a new source.
     pub(crate) async fn record_delivery(&self, job: &str) -> std::io::Result<String> {
+        if self.job_invalid(job) {
+            return Err(std::io::Error::other(
+                "this 独立任务 was forgotten; its result is not recorded",
+            ));
+        }
         let mut doc = self.doc.lock().await;
         let mut next = doc.clone();
         let id = format!("source-{}", next.next_id);
@@ -769,6 +870,13 @@ impl MemoryStore {
         let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
             return Ok(());
         };
+        if source
+            .job
+            .as_deref()
+            .is_some_and(|job| self.job_invalid(job))
+        {
+            return Ok(());
+        }
         if !states.contains(&source.state) {
             return Ok(());
         }
@@ -910,7 +1018,16 @@ impl MemoryStore {
         )?;
         loop {
             let pending = {
-                let doc = self.doc.lock().await;
+                let mut doc = self.doc.lock().await;
+                if doc.pending_forget.is_some() {
+                    let _guard = self.text_commit.lock().expect("memory text");
+                    apply_pending_forget(&self.path, &mut doc).map_err(|error| {
+                        format!(
+                            "a deletion is still pending and could not be finished: {error}; the old text is not available"
+                        )
+                    })?;
+                    self.epoch.store(doc.generation, Ordering::Release);
+                }
                 self.pending(&doc, true)
             };
             if !pending {
@@ -919,6 +1036,9 @@ impl MemoryStore {
             self.maintain(true).await?;
         }
         let doc = self.doc.lock().await;
+        if doc.pending_forget.is_some() {
+            return Err("a deletion is still pending; the old text is not available".into());
+        }
         let current_source_id = args.get("current_source_id").and_then(Value::as_str);
         let recent_sources = select_recent(&doc, budget)
             .into_iter()
@@ -947,7 +1067,16 @@ impl MemoryStore {
         if ids.is_empty() && query.trim().is_empty() {
             return Err("recall requires query or source_ids".into());
         }
-        let doc = self.doc.lock().await;
+        let mut doc = self.doc.lock().await;
+        if doc.pending_forget.is_some() {
+            let _guard = self.text_commit.lock().expect("memory text");
+            apply_pending_forget(&self.path, &mut doc).map_err(|error| {
+                format!(
+                    "a deletion is still pending and could not be finished: {error}; the old text is not available"
+                )
+            })?;
+            self.epoch.store(doc.generation, Ordering::Release);
+        }
         let sources = if ids.is_empty() {
             search_sources(&doc, query, &HashSet::new(), usize::MAX)
         } else {
@@ -1036,6 +1165,39 @@ impl MemoryStore {
         {
             return Err("forget requires source IDs or removal from an existing profile".into());
         }
+        // Every old 独立任务 loses its result, progress and owed text before any
+        // source text is deleted. The job file commits first, so a failed write
+        // cannot be reported as a successful 遗忘 and the text stays as it was.
+        let cleared = {
+            let jobs = self.jobs.lock().expect("jobs").clone();
+            match jobs {
+                Some(jobs) => Some(jobs.invalidate_for_forget()?),
+                None => None,
+            }
+        };
+        // The job invalidation is already on disk and is not rolled back. Record
+        // the deletion and fsync it before removing any source, so a crash here
+        // still finishes the same deletion on the next open. A failed intent
+        // write leaves the old text in place and is not reported as forgotten.
+        let mut intent = doc.clone();
+        intent.pending_forget = Some(PendingForget {
+            source_ids: ids.clone(),
+            profile: replacement.clone(),
+            expected_profile: current.clone(),
+        });
+        save(&self.path, &intent).map_err(|error| {
+            format!(
+                "memory persistence failed: {error}; the old text was not deleted and the forget did not succeed. Old jobs were already invalidated and that is not undone; already happened external effects stand"
+            )
+        })?;
+        *doc = intent;
+        #[cfg(test)]
+        if self.pause_after_forget_intent.load(Ordering::SeqCst) == 1 {
+            return Err(
+                "forget paused after the deletion intent was saved; the old text is still on disk and the forget did not succeed"
+                    .into(),
+            );
+        }
         let mut next = doc.clone();
         next.sources.retain(|s| !ids.contains(&s.id));
         next.observations.retain(|observation| {
@@ -1059,12 +1221,33 @@ impl MemoryStore {
             origin: current,
             body,
         });
-        save(&self.path, &next).map_err(|e| e.to_string())?;
+        next.pending_forget = None;
+        if let Err(error) = save(&self.path, &next) {
+            // The intent is already durable. Finish it before returning, so this
+            // process cannot recall the old text either. The intent stays in
+            // memory until that write lands; the tool still says the forget
+            // did not succeed.
+            return Err(match apply_pending_forget(&self.path, &mut doc) {
+                Ok(()) => {
+                    self.epoch.store(doc.generation, Ordering::Release);
+                    format!(
+                        "memory persistence failed: {error}; the deletion was retried. The forget did not succeed, and already happened external effects stand"
+                    )
+                }
+                Err(retry) => format!(
+                    "memory persistence failed: {error}; a retry also failed: {retry}; the deletion is still pending and will finish before the old text can be read again. The forget did not succeed, and already happened external effects stand"
+                ),
+            });
+        }
         self.epoch.store(next.generation, Ordering::Release);
         *doc = next;
         self.abort_maintenance();
         recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
-        Ok(json!({"forgotten":ids}))
+        let mut result = json!({"forgotten":ids});
+        if let Some(cleared) = cleared {
+            result["jobs"] = cleared;
+        }
+        Ok(result)
     }
     pub(crate) fn abort_maintenance(&self) {
         let mut job = self.folding.lock().expect("memory maintenance");
@@ -1084,6 +1267,165 @@ impl MemoryStore {
                 task.abort();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::ExecutionSlots;
+    use crate::jobs::JobStore;
+    use std::sync::atomic::AtomicU64;
+
+    fn clock_at(now: u64) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        let now = Arc::new(AtomicU64::new(now));
+        Arc::new(move || now.load(Ordering::SeqCst))
+    }
+
+    fn summarize() -> Summarize {
+        Arc::new(|_, _, _, _| {
+            Box::pin(async {
+                Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+            })
+        })
+    }
+
+    fn open_pair(name: &str) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-memory-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let memory =
+            Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9_000)).expect("memory opens"));
+        let jobs = Arc::new(
+            JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).expect("jobs open"),
+        );
+        memory.attach_jobs(Arc::clone(&jobs));
+        (dir, memory, jobs)
+    }
+
+    /// Jobs already invalidated, memory text not yet deleted: the crash window
+    /// between the two files. Opening again must not hand the old 听写, 应答 or
+    /// job goal back through recall, the next prompt, or a job query.
+    #[tokio::test]
+    async fn restart_after_persisted_job_invalidation_does_not_recall_undeleted_text() {
+        const HEARD: &str = "帮我查明天上海到北京的航班";
+        const REPLY: &str = "记下了，明天上午十点有一班 CA1234。";
+        const GOAL: &str = "查询明天上海到北京的航班";
+        const RESULT: &str = "明天上午十点有一班 CA1234。";
+
+        let (dir, memory, jobs) = open_pair("forget-crash");
+        let source = memory
+            .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .expect("the source is recorded");
+        memory
+            .append_segment(memory.epoch(), &source, REPLY)
+            .await
+            .unwrap();
+        jobs.start_for_test(GOAL);
+        jobs.finish_for_test("job-1", RESULT);
+
+        // Jobs invalidate, then the deletion intent lands, then the process
+        // stops before the sources are removed. The tool itself fails.
+        memory.pause_after_forget_intent();
+        let failed = memory
+            .call(json!({"action":"forget","source_ids":[source]}))
+            .await
+            .expect_err("the crash is not a successful forget");
+        assert!(
+            failed.contains("did not succeed"),
+            "the user must hear that the forget failed: {failed}"
+        );
+        drop(memory);
+        drop(jobs);
+
+        let jobs = Arc::new(JobStore::open(&dir, clock_at(10_000), ExecutionSlots::new()).unwrap());
+        let memory = Arc::new(
+            MemoryStore::open(&dir, summarize(), clock_at(10_000)).expect("restart opens"),
+        );
+        memory.attach_jobs(Arc::clone(&jobs));
+
+        let recalled = memory
+            .call(json!({"action":"recall","query":"上海北京"}))
+            .await
+            .unwrap_or_else(|error| json!({"error":error}))
+            .to_string();
+        assert!(
+            !recalled.contains(HEARD) && !recalled.contains("CA1234") && !recalled.contains(REPLY),
+            "recall must not return text whose deletion was already authorized: {recalled}"
+        );
+
+        let view = memory.view("还记得上海到北京吗").await;
+        let context = format!(
+            "{:?} {} {}",
+            view.recent,
+            view.retrieved.join(" "),
+            view.summary.unwrap_or_default()
+        );
+        assert!(
+            !context.contains(HEARD)
+                && !context.contains("CA1234")
+                && !context.contains("上海到北京"),
+            "the next prompt must not carry the undeleted text: {context}"
+        );
+
+        let listed = jobs.list_for_test().to_string();
+        assert!(
+            !listed.contains(GOAL) && !listed.contains(RESULT) && !listed.contains("CA1234"),
+            "a job query must not restore the forgotten goal or result: {listed}"
+        );
+        assert!(
+            jobs.claim_delivery().is_none(),
+            "the owed answer must not be said"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The job invalidation is the first write. If it cannot land, the 记忆 text
+    /// stays and the tool says the forget failed.
+    #[tokio::test]
+    async fn a_failed_job_write_leaves_memory_unchanged_and_reports_failure() {
+        const HEARD: &str = "帮我查明天上海到北京的航班";
+        let (dir, memory, jobs) = open_pair("forget-job-write");
+        let source = memory
+            .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .expect("source");
+        jobs.start_for_test("查询明天上海到北京的航班");
+        let blocked = dir.join("jobs.json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        let failed = memory
+            .call(json!({"action":"forget","source_ids":[source]}))
+            .await
+            .expect_err("a blocked job write is not a successful forget");
+        assert!(
+            failed.contains("nothing was forgotten") || failed.contains("unchanged"),
+            "the user must hear the failure: {failed}"
+        );
+        fs::remove_dir(&blocked).unwrap();
+
+        let recalled = memory
+            .call(json!({"action":"recall","query":"上海北京"}))
+            .await
+            .unwrap()
+            .to_string();
+        assert!(recalled.contains(HEARD), "the text stays: {recalled}");
+        let listed = jobs.list_for_test().to_string();
+        assert!(
+            listed.contains("查询明天上海到北京的航班"),
+            "the job stays when its write failed: {listed}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -1277,6 +1619,43 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
     }
     Ok(())
 }
+/// Finish a 遗忘 whose jobs were already invalidated. The intent names the
+/// sources and the 档案 replacement that were confirmed before the crash, so
+/// the deletion is the same one the user authorized. The intent stays until
+/// this write lands; it is not cleared while the old text is still readable.
+fn apply_pending_forget(path: &Path, doc: &mut Document) -> std::io::Result<()> {
+    let Some(pending) = doc.pending_forget.clone() else {
+        return Ok(());
+    };
+    let ids = pending.source_ids;
+    let mut next = doc.clone();
+    next.sources.retain(|source| !ids.contains(&source.id));
+    next.observations.retain(|observation| {
+        let removed = observation.source_ids.iter().any(|id| ids.contains(id));
+        if removed {
+            for id in &observation.source_ids {
+                next.observed.remove(id);
+            }
+        }
+        !removed
+    });
+    next.observed.retain(|id| !ids.contains(id));
+    next.profile_sources.retain(|id| !ids.contains(id));
+    next.reflection.clear();
+    next.generation = next
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| invalid("memory generation exhausted"))?;
+    next.profile_commit = pending.profile.map(|body| TextCommit {
+        origin: pending.expected_profile,
+        body,
+    });
+    next.pending_forget = None;
+    save(path, &next)?;
+    *doc = next;
+    recover_profile(path, doc)
+}
+
 fn recover_profile(path: &Path, doc: &mut Document) -> std::io::Result<()> {
     let Some(commit) = doc.profile_commit.clone() else {
         return Ok(());

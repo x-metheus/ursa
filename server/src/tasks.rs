@@ -620,6 +620,11 @@ pub(crate) async fn run(
                         let _lease = Lease(turns.clone());
                         let execution = async {
                             let mut view: PromptView = memory.view(&task.prompt).await;
+                            // A failed 档案 recovery still has the old file. Do not hand that
+                            // view to the model, and do not record the run as a success.
+                            if let Some(error) = view.error.clone() {
+                                return Err(error);
+                            }
                             view.background = Some(BackgroundRun::Scheduled);
                             let view = crate::processors::install_writer(0, view, turns.clone(), memory.clone(), store.clone());
                             let mut chunks = complete(task.prompt, view);
@@ -665,7 +670,8 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::memory::MemoryStore;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     /// A restart must not turn a trigger that was waiting for the shared
     /// background resource into a missed one, even after the user changed the
@@ -724,5 +730,147 @@ mod tests {
         assert_eq!(starts[0].id, "task-1");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The deletion intent is durable and the memory save of that deletion
+    /// landed, but replacing 档案 failed. A scheduled task that comes due after
+    /// the forget must not hand the still-on-disk profile to the model or
+    /// finish as a success.
+    #[tokio::test]
+    async fn a_due_task_after_a_failed_profile_replacement_does_not_read_the_old_profile() {
+        const OLD_FACT: &str = "旧档案事实-护照号E39281047";
+        const REPLACEMENT: &str = "已移除护照号。";
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-task-profile-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("档案"), OLD_FACT).unwrap();
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let clock: Clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| {
+                    Box::pin(async {
+                        Ok(r#"{"observations":[],"profile":null,"reflection":""}"#.into())
+                    })
+                }),
+                Arc::clone(&clock),
+            )
+            .unwrap(),
+        );
+        let jobs = Arc::new(
+            crate::jobs::JobStore::open(&dir, Arc::clone(&clock), ExecutionSlots::new()).unwrap(),
+        );
+        memory.attach_jobs(jobs);
+        let source = memory
+            .record_input("帮我记下护照号", &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .expect("source");
+        fs::create_dir(dir.join("档案.tmp")).unwrap();
+        let failed = memory
+            .view("")
+            .await
+            .memory
+            .call(json!({
+                "action": "forget",
+                "source_ids": [source],
+                "expected_profile": OLD_FACT,
+                "profile": REPLACEMENT
+            }))
+            .await
+            .expect_err("the blocked profile replacement is not a successful forget");
+        assert!(
+            !failed.contains("forgotten"),
+            "the forget must report failure, not success: {failed}"
+        );
+
+        let slots = ExecutionSlots::new();
+        let tasks = Arc::new(TaskStore::open(&dir, Arc::clone(&clock), slots).unwrap());
+        let mut staged = tasks.snapshot();
+        tasks
+            .call(
+                &mut staged,
+                json!({"action":"create","schedule":"in 1s","prompt":"MORNING_PROFILE_CHECK"}),
+            )
+            .unwrap();
+        tasks.commit(staged).unwrap();
+        now.fetch_add(1_000, Ordering::SeqCst);
+
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed);
+        let complete = Arc::new(move |prompt: String, view: PromptView| {
+            flag.store(true, Ordering::SeqCst);
+            assert!(
+                !view.profile.contains(OLD_FACT),
+                "the scheduled prompt must hide the old fact: {}",
+                view.profile
+            );
+            let _ = prompt;
+            Box::pin(futures::stream::iter(std::iter::empty())) as crate::CompletionStream
+        });
+        let doubles = crate::SessionDoubles {
+            transcribe: Arc::new(|_: Arc<[i16]>| crate::ready(Ok(String::new()))),
+            complete,
+            synthesize: Arc::new(|_: String, _: String, _: u64| crate::ready(Ok(Vec::new()))),
+            summarize: Arc::new(
+                |_: Option<String>, _: Vec<crate::FinishedTurn>, _: String, _: String| {
+                    crate::ready(Ok(String::new()))
+                },
+            ),
+        };
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(run(
+            Arc::clone(&tasks),
+            Arc::clone(&memory),
+            doubles,
+            cancel.clone(),
+        ));
+        let listed = wait_for_task(&tasks, "task-1").await;
+        cancel.cancel();
+        running.await.unwrap();
+
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "complete must not run while the old 档案 is still unrecovered"
+        );
+        assert!(listed.contains("failed"), "the task closes as failed: {listed}");
+        assert!(!listed.contains("succeeded"), "{listed}");
+        let prompt = memory.view("还记得护照号吗").await;
+        assert!(prompt.error.is_some(), "the prompt keeps the recovery error");
+        assert!(
+            !prompt.profile.contains(OLD_FACT),
+            "the prompt profile must hide the old fact: {}",
+            prompt.profile
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    async fn wait_for_task(tasks: &TaskStore, id: &str) -> String {
+        for _ in 0..50 {
+            let listed = tasks
+                .call(&mut tasks.snapshot(), json!({"action":"list"}))
+                .unwrap()
+                .to_string();
+            if listed.contains(id) && listed.contains("finished_at") && !listed.contains("\"running\"")
+            {
+                return listed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tasks
+            .call(&mut tasks.snapshot(), json!({"action":"list"}))
+            .unwrap()
+            .to_string()
     }
 }
