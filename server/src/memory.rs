@@ -2341,11 +2341,25 @@ mod tests {
             still_blocked.contains("did not complete"),
             "{still_blocked}"
         );
-        fs::remove_file(&profile).unwrap();
         memory
-            .forget(&json!({"source_ids":[source]}))
+            .forget(&json!({
+                "source_ids":[source],
+                "expected_profile":"前台档案更新",
+                "profile":"前台档案更新"
+            }))
             .await
-            .expect("retrying the original deletion clears the persistent latch");
+            .expect("a no-op profile retry completes the same source deletion");
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "前台档案更新");
+        assert!(
+            !memory
+                .doc
+                .lock()
+                .await
+                .sources
+                .iter()
+                .any(|saved| saved.heard == HEARD),
+            "source A was deleted while preserving the unrelated profile"
+        );
         let accepted = next_completion
             .call(json!({"action":"start","goal":GOAL}))
             .await
@@ -2711,13 +2725,16 @@ fn forget_fingerprint(
     for id in ids {
         hash_forget_part(&mut hasher, id.as_bytes());
     }
-    hash_forget_part(&mut hasher, expected_profile.as_bytes());
-    match replacement {
+    let profile_change = replacement.filter(|body| *body != expected_profile);
+    match profile_change {
         Some(body) => {
             hasher.update(&[1]);
+            hash_forget_part(&mut hasher, expected_profile.as_bytes());
             hash_forget_part(&mut hasher, body.as_bytes());
         }
         None => {
+            // A source-only forget may be retried while preserving a profile
+            // that changed independently after the original intent-save failure.
             hasher.update(&[0]);
         }
     }
