@@ -92,6 +92,22 @@ pub type CorrectTranscript = Arc<dyn Fn(String) -> BoxFuture<String> + Send + Sy
 pub struct SessionOptions {
     pub correct: Option<CorrectTranscript>,
     pub voice_samples: Option<Arc<voice_samples::VoiceSamples>>,
+    /// Holds a queued job before its running face is published. Production
+    /// leaves it unset.
+    pub before_job_start: Option<Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>,
+}
+
+impl SessionOptions {
+    pub fn before_job_start(
+        mut self,
+    ) -> (Self, Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>) {
+        let pause = Arc::new((
+            tokio::sync::Notify::new(),
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        self.before_job_start = Some(Arc::clone(&pause));
+        (self, pause)
+    }
 }
 
 /// Ordered model text and execution facts; only text is spoken or remembered.
@@ -679,9 +695,41 @@ pub struct BoundSession {
     memory: Arc<memory::MemoryStore>,
     tasks_job: Option<JoinHandle<()>>,
     jobs_job: Option<JoinHandle<()>>,
+    /// The live connection's turn gate, so a test can hold its next idle
+    /// presentation and start a foreground turn inside that window.
+    gates: Arc<std::sync::Mutex<Vec<std::sync::Weak<TurnGate>>>>,
 }
 
 impl BoundSession {
+    /// Hold the open connection's next idle job presentation, after it has
+    /// seen an idle gate and before that face is sent.
+    pub fn hold_next_idle_present(
+        &self,
+    ) -> Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)> {
+        let pause = Arc::new((
+            tokio::sync::Notify::new(),
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        let gates = self.gates.lock().expect("gates");
+        let gate = gates
+            .iter()
+            .find_map(std::sync::Weak::upgrade)
+            .expect("an open connection");
+        gate.arm_before_idle_present(pause.clone());
+        pause
+    }
+
+    /// Start a foreground turn on the open connection. Used only to enter the
+    /// window an idle job edge is already holding.
+    pub fn begin_foreground_turn(&self) -> u64 {
+        let gates = self.gates.lock().expect("gates");
+        let gate = gates
+            .iter()
+            .find_map(std::sync::Weak::upgrade)
+            .expect("an open connection");
+        gate.begin_turn()
+    }
+
     /// Stop accepting connections and close open sessions, then wait for the
     /// 摘要 and index work an ack already started.
     pub async fn shutdown(mut self) {
@@ -774,7 +822,12 @@ async fn bind_configured(
     // 遗忘 invalidates every old 独立任务 in this store before it deletes the
     // source text. The handle is installed before any 连接 can call memory.
     memory.attach_jobs(Arc::clone(&jobs));
+    if let Some(pause) = options.before_job_start.clone() {
+        jobs.arm_before_start(pause);
+    }
     let connections = Arc::new(Connections::new());
+    let gates = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session_gates = Arc::clone(&gates);
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -811,8 +864,9 @@ async fn bind_configured(
                     let stores = stores.clone();
                     let cancel = cancel_loop.clone();
                     let options = options.clone();
+                    let gates = session_gates.clone();
                     sessions.spawn(async move {
-                        session(socket, doubles, stores, cancel, options).await;
+                        session(socket, doubles, stores, cancel, options, gates).await;
                     });
                 }
             }
@@ -826,6 +880,7 @@ async fn bind_configured(
         memory: bound_memory,
         tasks_job: Some(tasks_job),
         jobs_job: Some(jobs_job),
+        gates,
     })
 }
 
@@ -1074,14 +1129,30 @@ fn played_already_read(
 async fn send_presentation(
     write: &mut futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, Message>,
     gate: &TurnGate,
-    presentation: &mut tokio::sync::watch::Receiver<(u64, protocol::BusinessState, bool)>,
-    sent: &mut Option<(u64, protocol::BusinessState, bool)>,
+    presentation: &mut tokio::sync::mpsc::UnboundedReceiver<turn::Presentation>,
+    first: Option<turn::Presentation>,
+    sent: &mut Option<turn::Presentation>,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    let current = *presentation.borrow_and_update();
-    if current.0 == gate.generation() && *sent != Some(current) {
+    let queued = std::iter::from_fn(|| presentation.try_recv().ok());
+    for current in first.into_iter().chain(queued) {
+        if current.generation != gate.generation() || *sent == Some(current) {
+            continue;
+        }
+        // An Error is a temporary face over the idle baseline. Send that
+        // baseline first so the client can fall back to the state that is true
+        // now, not to an old Thinking.
+        if let (protocol::BusinessState::Error, false, Some(baseline)) =
+            (current.state, current.active, current.error_baseline)
+        {
+            write
+                .send(Message::Text(
+                    protocol::state_text(current.generation, baseline, false).into(),
+                ))
+                .await?;
+        }
         write
             .send(Message::Text(
-                protocol::state_text(current.0, current.1, current.2).into(),
+                protocol::state_text(current.generation, current.state, current.active).into(),
             ))
             .await?;
         *sent = Some(current);
@@ -1095,6 +1166,7 @@ async fn session(
     stores: Stores,
     cancel: CancellationToken,
     options: SessionOptions,
+    gates: Arc<std::sync::Mutex<Vec<std::sync::Weak<TurnGate>>>>,
 ) {
     let memory = Arc::clone(&stores.memory);
     let peer = socket.peer_addr().ok();
@@ -1118,6 +1190,9 @@ async fn session(
         }
     }
     let _connection_guard = ConnectionGuard(Arc::clone(&stores.connections), connection);
+    gates.lock().expect("gates").push(Arc::downgrade(&gate));
+    let mut execution_rx = stores.jobs.execution();
+    gate.set_background(stores.jobs.is_executing()).await;
     let turns = Arc::new(TurnSlot::new());
     let pipeline = build_pipeline(
         doubles,
@@ -1153,7 +1228,7 @@ async fn session(
     > = std::collections::VecDeque::new();
     let mut cancel_rx = gate.cancelled();
     let mut presentation_rx = gate.presentation();
-    let mut sent_presentation = None;
+    let mut sent_presentation: Option<turn::Presentation> = None;
     let mut bot_playback = false;
     let mut hearing = false;
     let mut next_id = 0u64;
@@ -1321,6 +1396,9 @@ async fn session(
                 }
             }
         }
+        // A test holds user-speech onset before the turn is marked. Apply a
+        // job edge that is already waiting before that turn can own the gate,
+        // instead of leaving the edge behind a full audio select arm.
         tokio::select! {
             _ = cancel.cancelled() => break,
             changed = finished_jobs.changed() => {
@@ -1368,9 +1446,14 @@ async fn session(
                     if write.send(Message::Text(protocol::segment_end_text(next_id).into())).await.is_err() { break; }
                 }
             }
-            changed = presentation_rx.changed() => {
+            incoming = presentation_rx.recv() => {
+                let Some(current) = incoming else { break; };
+                if send_presentation(&mut write, &gate, &mut presentation_rx, Some(current), &mut sent_presentation).await.is_err() { break; }
+            }
+            changed = execution_rx.changed() => {
                 if changed.is_err() { break; }
-                if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                let executing = *execution_rx.borrow_and_update();
+                gate.set_background(executing).await;
             }
             changed = cancel_rx.changed() => {
                 if changed.is_err() {
@@ -1429,7 +1512,7 @@ async fn session(
                     break;
                 }
                 sent_presentation = None;
-                if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
             }
             incoming = next_incoming(&mut held, &mut read) => {
                 match incoming {
@@ -1619,7 +1702,7 @@ async fn session(
                             sent_presentation = None;
                         }
                         cleared = generation;
-                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         if !bot_playback {
                             bot_playback = true;
                             tracing::info!(?peer, "开始播放");
@@ -1636,7 +1719,7 @@ async fn session(
                     }
                     Some(processors::DownlinkMessage::SegmentEnded { generation, text }) => {
                         if generation != gate.generation() { continue; }
-                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         let Some(source_id) = turns.source(generation) else { continue; };
                         next_id += 1;
                         let Some(memory_epoch) = turns.source_epoch(generation) else { continue; };
@@ -1669,7 +1752,7 @@ async fn session(
                             sent_presentation = None;
                         }
                         if generation != gate.generation() { continue; }
-                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         bot_playback = true;
                         if queue.send(Frame::BotStartedSpeaking).is_err() { break; }
                         failure_playback = Some(FailurePlayback {
@@ -1682,7 +1765,7 @@ async fn session(
                         if generation != gate.generation() {
                             continue;
                         }
-                        if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
+                        if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         next_id += 1;
                         let id = next_id;
                         tracing::info!(?peer, id, "应答已交付，等播放确认");

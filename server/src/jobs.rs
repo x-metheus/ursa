@@ -312,9 +312,17 @@ pub(crate) struct JobStore {
     changed: Notify,
     /// Bumped when a finished answer starts waiting, so an idle 连接 speaks it.
     deliverable: watch::Sender<u64>,
+    /// Whether any job execution is running. A 连接 presents its idle state as
+    /// Working without making it active, so background work never wakes the
+    /// screen or covers a foreground turn.
+    executing: watch::Sender<bool>,
     clock: Clock,
     /// Shared with 定时执行; neither starts while the other holds it.
     slots: Arc<ExecutionSlots>,
+    /// Test-only hold before a queued job's running face is published. The job
+    /// is already marked running and holds its share. Production leaves it unset,
+    /// so acceptance still publishes the face immediately.
+    before_start: Mutex<Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>>,
 }
 
 impl JobStore {
@@ -416,14 +424,39 @@ impl JobStore {
             }),
             changed: Notify::new(),
             deliverable: watch::channel(0).0,
+            executing: watch::channel(false).0,
             clock,
             slots,
+            before_start: Mutex::new(None),
         };
         {
             let state = store.state.lock().expect("jobs");
             store.save(&state.doc)?;
         }
         Ok(store)
+    }
+
+    /// Publish whether a background execution is running. Called with the
+    /// state lock held, so the last writer of `running` also publishes the truth.
+    fn publish_execution(&self, state: &State) {
+        let executing = !state.running.is_empty();
+        self.executing.send_if_modified(|current| {
+            if *current == executing {
+                false
+            } else {
+                *current = executing;
+                true
+            }
+        });
+    }
+
+    /// A 连接 watches this to keep its idle presentation on the real baseline.
+    pub(crate) fn execution(&self) -> watch::Receiver<bool> {
+        self.executing.subscribe()
+    }
+
+    pub(crate) fn is_executing(&self) -> bool {
+        !self.state.lock().expect("jobs").running.is_empty()
     }
 
     fn save(&self, doc: &Document) -> std::io::Result<()> {
@@ -586,6 +619,7 @@ impl JobStore {
         state.doc = doc;
         state.progress.remove(id);
         let running = state.running.remove(id);
+        self.publish_execution(&state);
         drop(state);
         if let Some(running) = running {
             running.stop.cancel();
@@ -638,6 +672,7 @@ impl JobStore {
         state.progress.clear();
         state.speaking_progress.clear();
         let running: Vec<_> = state.running.drain().map(|(_, running)| running).collect();
+        self.publish_execution(&state);
         drop(state);
         for running in running {
             running.stop.cancel();
@@ -742,6 +777,7 @@ impl JobStore {
         state.doc = doc;
         state.progress.remove(old);
         let running = state.running.remove(old);
+        self.publish_execution(&state);
         drop(state);
         if let Some(running) = running {
             running.stop.cancel();
@@ -817,6 +853,7 @@ impl JobStore {
         state.doc = doc;
         state.progress.remove(id);
         state.running.remove(id);
+        self.publish_execution(&state);
         drop(state);
         self.changed.notify_one();
         self.deliverable.send_modify(|version| *version += 1);
@@ -925,10 +962,26 @@ impl JobStore {
         serde_json::to_value(job.public()).map_err(|error| error.to_string())
     }
 
+    /// Hold the next queued job after it is marked running and before its
+    /// Working face is published. The runner sets the flag and waits; a test
+    /// releases it once the connection is idle. Production leaves it unset.
+    pub(crate) fn arm_before_start(
+        &self,
+        pause: std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>,
+    ) {
+        *self.before_start.lock().expect("jobs") = Some(pause);
+    }
+
+    fn start_pause(
+        &self,
+    ) -> Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>> {
+        self.before_start.lock().expect("jobs").clone()
+    }
+
     /// Claim the next queued job for execution, if the shared background
     /// resource is free. The token stops this execution when the job is
-    /// cancelled or replaced.
-    fn take_next(&self) -> Result<Option<(Job, CancellationToken)>, String> {
+    /// cancelled, replaced, or invalidated by 遗忘. A forgotten job is not work.
+    fn queued_for_start(&self) -> Result<Option<(Job, CancellationToken)>, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
             return Err(error.clone());
@@ -955,10 +1008,10 @@ impl JobStore {
             .expect("queued job");
         job.status = Status::Running;
         job.started_at = Some(started_at);
-        self.save(&doc).map_err(|error| {
+        if let Err(error) = self.save(&doc) {
             state.error = Some(error.to_string());
-            error.to_string()
-        })?;
+            return Err(error.to_string());
+        }
         state.doc = doc;
         let token = CancellationToken::new();
         state.running.insert(
@@ -978,6 +1031,31 @@ impl JobStore {
         )))
     }
 
+    /// Publish the running face only while this job is still the execution.
+    /// A cancel, replacement, question, or 遗忘 during the test hold already
+    /// removed it, and that path published the baseline that is true now.
+    fn publish_running(&self, id: &str) {
+        let state = self.state.lock().expect("jobs");
+        if state.running.contains_key(id) {
+            self.publish_execution(&state);
+        }
+    }
+
+    async fn take_next(&self) -> Result<Option<(Job, CancellationToken)>, String> {
+        let Some((job, token)) = self.queued_for_start()? else {
+            return Ok(None);
+        };
+        let pause = self.start_pause();
+        if let Some(pause) = pause {
+            pause.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            pause.0.notified().await;
+            pause.1.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.before_start.lock().expect("jobs").take();
+        }
+        self.publish_running(&job.id);
+        Ok(Some((job, token)))
+    }
+
     /// Record one execution's outcome, committing its staged 人格, 档案 and 定时
     /// changes only if the job is still the running one. A cancel, a replacement
     /// or the same run's own question that reached the store first wins here under
@@ -992,6 +1070,7 @@ impl JobStore {
     ) {
         let mut state = self.state.lock().expect("jobs");
         state.running.remove(id);
+        self.publish_execution(&state);
         let forgotten = state
             .doc
             .jobs
@@ -1323,7 +1402,7 @@ pub(crate) async fn run(
         }
         let notified = store.changed.notified();
         loop {
-            match store.take_next() {
+            match store.take_next().await {
                 Ok(Some((job, token))) => {
                     jobs.spawn(execute(
                         store.clone(),

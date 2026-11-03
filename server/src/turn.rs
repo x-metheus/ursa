@@ -17,12 +17,23 @@
 //! Dropping the local future cancels our wait and our output; it does not tell
 //! the provider to stop (these HTTP APIs have no remote cancellation).
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 /// `active` when no turn is being worked on.
 const IDLE: u64 = u64::MAX;
+
+/// One state the client should present, tagged with the turn it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Presentation {
+    pub(crate) generation: u64,
+    pub(crate) state: protocol::BusinessState,
+    pub(crate) active: bool,
+    /// The empty baseline the client falls back to when an Error is dismissed.
+    pub(crate) error_baseline: Option<protocol::BusinessState>,
+}
 
 pub(crate) struct TurnGate {
     generation: watch::Sender<u64>,
@@ -34,22 +45,49 @@ pub(crate) struct TurnGate {
     /// is the same utterance still being captured, not 打断.
     replying: AtomicBool,
     working: AtomicBool,
-    presentation: watch::Sender<(u64, protocol::BusinessState, bool)>,
+    /// A 独立任务 is executing. It never owns the foreground; it only supplies
+    /// the idle baseline and never keeps the screen awake.
+    background: AtomicBool,
+    presentation: mpsc::UnboundedSender<Presentation>,
+    presentation_rx: Mutex<Option<mpsc::UnboundedReceiver<Presentation>>>,
+    shown: Mutex<protocol::BusinessState>,
+    /// Orders an idle baseline decision with a foreground turn starting or ending.
+    /// The idle check and the present that follows it hold this lock, so a turn
+    /// cannot begin in between and then be covered by that stale decision.
+    decision: Mutex<()>,
+    /// Pauses after an idle job edge is accepted and before it is presented.
+    /// Production leaves it unset. The flag is set for the whole wait.
+    before_idle_present:
+        Mutex<Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>>,
 }
 
 impl TurnGate {
     pub(crate) fn new() -> Self {
         let (generation, _) = watch::channel(0);
         let (cancel_epoch, _) = watch::channel(0);
-        let (presentation, _) = watch::channel((0, protocol::BusinessState::Listening, false));
+        let (presentation, presentation_rx) = mpsc::unbounded_channel();
         Self {
             generation,
             cancel_epoch,
             active: AtomicU64::new(IDLE),
             replying: AtomicBool::new(false),
             working: AtomicBool::new(false),
+            background: AtomicBool::new(false),
             presentation,
+            presentation_rx: Mutex::new(Some(presentation_rx)),
+            shown: Mutex::new(protocol::BusinessState::Listening),
+            decision: Mutex::new(()),
+            before_idle_present: Mutex::new(None),
         }
+    }
+
+    /// Hold the next idle job presentation. The session task sets the flag,
+    /// then waits; a test starts a foreground turn before releasing it.
+    pub(crate) fn arm_before_idle_present(
+        &self,
+        pause: std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>,
+    ) {
+        *self.before_idle_present.lock().expect("presentation") = Some(pause);
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -75,13 +113,74 @@ impl TurnGate {
     }
 
     pub(crate) fn present(&self, generation: u64, state: protocol::BusinessState, active: bool) {
-        if generation == self.generation() {
-            self.presentation.send_replace((generation, state, active));
+        if generation != self.generation() {
+            return;
+        }
+        *self.shown.lock().expect("presentation") = state;
+        let error_baseline =
+            (state == protocol::BusinessState::Error && !active).then(|| self.idle_state());
+        let _ = self.presentation.send(Presentation {
+            generation,
+            state,
+            active,
+            error_baseline,
+        });
+    }
+
+    /// The presentation messages this 连接 should send, oldest first.
+    pub(crate) fn presentation(&self) -> mpsc::UnboundedReceiver<Presentation> {
+        self.presentation_rx
+            .lock()
+            .expect("presentation")
+            .take()
+            .expect("presentation receiver is taken once")
+    }
+
+    /// Background execution supplies the idle baseline. It never overwrites a
+    /// turn that owns the foreground, and it never asks the screen to stay
+    /// awake: both background states are `active=false`.
+    pub(crate) async fn set_background(&self, executing: bool) {
+        if self.background.load(Ordering::SeqCst) == executing {
+            return;
+        }
+        // A test may open the idle window here. The decision lock below is what
+        // closes it: a foreground turn taken during the wait is visible, and
+        // this edge then only updates the baseline.
+        if self.is_idle() {
+            let pause = self.before_idle_present.lock().expect("presentation").clone();
+            if let Some(pause) = pause {
+                pause.1.store(true, Ordering::SeqCst);
+                pause.0.notified().await;
+                pause.1.store(false, Ordering::SeqCst);
+                self.before_idle_present.lock().expect("presentation").take();
+            }
+        }
+        let _decision = self.decision.lock().expect("presentation");
+        if self.background.swap(executing, Ordering::SeqCst) == executing {
+            return;
+        }
+        // The idle decision is stale once a foreground turn owns the gate. Keep
+        // the baseline for when that turn ends, and do not present over it.
+        if !self.is_idle() {
+            return;
+        }
+        let shown = *self.shown.lock().expect("presentation");
+        let generation = self.generation();
+        if shown == protocol::BusinessState::Error {
+            // Keep the Error on screen, but update the baseline it falls back to
+            // when the client's error display ends.
+            self.present(generation, protocol::BusinessState::Error, false);
+        } else {
+            self.present(generation, self.idle_state(), false);
         }
     }
 
-    pub(crate) fn presentation(&self) -> watch::Receiver<(u64, protocol::BusinessState, bool)> {
-        self.presentation.subscribe()
+    fn idle_state(&self) -> protocol::BusinessState {
+        if self.background.load(Ordering::SeqCst) {
+            protocol::BusinessState::Working
+        } else {
+            protocol::BusinessState::Listening
+        }
     }
 
     pub(crate) fn set_working(&self, generation: u64, working: bool) {
@@ -103,13 +202,14 @@ impl TurnGate {
     /// 打断. Returns false when no turn was in progress, so the caller does not
     /// send a second `clear` for the same onset.
     pub(crate) fn cancel(&self) -> bool {
+        let _decision = self.decision.lock().expect("presentation");
         self.replying.store(false, Ordering::SeqCst);
         if self.active.swap(IDLE, Ordering::SeqCst) == IDLE {
             return false;
         }
         self.generation.send_modify(|live| *live += 1);
         self.cancel_epoch.send_modify(|epoch| *epoch += 1);
-        self.present(self.generation(), protocol::BusinessState::Listening, false);
+        self.present(self.generation(), self.idle_state(), false);
         true
     }
 
@@ -143,6 +243,7 @@ impl TurnGate {
 
     /// Start a new turn and return its number.
     pub(crate) fn begin_turn(&self) -> u64 {
+        let _decision = self.decision.lock().expect("presentation");
         self.replying.store(false, Ordering::SeqCst);
         self.working.store(false, Ordering::SeqCst);
         self.generation.send_modify(|live| *live += 1);
@@ -169,12 +270,13 @@ impl TurnGate {
     /// That turn is over: played and confirmed, empty, or failed. A newer turn
     /// keeps its own mark.
     pub(crate) fn end_turn(&self, generation: u64) {
+        let _decision = self.decision.lock().expect("presentation");
         if self
             .active
             .compare_exchange(generation, IDLE, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            self.present(generation, protocol::BusinessState::Listening, false);
+            self.present(generation, self.idle_state(), false);
         }
     }
 

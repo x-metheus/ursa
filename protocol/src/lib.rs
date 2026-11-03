@@ -625,6 +625,65 @@ pub fn state_text(turn: u64, state: BusinessState, active: bool) -> String {
     )
 }
 
+/// The face a connection is showing, apart from local capture and playback.
+///
+/// An Error stays up for about three seconds. While it is up, an inactive
+/// Working or Listening only updates the face it falls back to. It does not
+/// replace the Error or start its timer again. A new foreground turn does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorFace {
+    pub turn: u64,
+    pub state: BusinessState,
+    pub baseline: BusinessState,
+    pub active: bool,
+    /// `Some` while Error is showing. The value is the timer the client already
+    /// started; this logic only keeps or clears it, it does not read a clock.
+    pub error_since: Option<u64>,
+}
+
+impl Default for ErrorFace {
+    fn default() -> Self {
+        Self {
+            turn: 0,
+            state: BusinessState::Listening,
+            baseline: BusinessState::Listening,
+            active: false,
+            error_since: None,
+        }
+    }
+}
+
+impl ErrorFace {
+    /// Apply one presentation frame.
+    ///
+    /// Returns whether the visible face changed. A baseline-only update returns
+    /// false and leaves `error_since` untouched.
+    pub fn receive(&mut self, turn: u64, remote: BusinessState, active: bool) -> bool {
+        if turn < self.turn {
+            return false;
+        }
+        if self.error_since.is_some() && !active && remote != BusinessState::Error {
+            self.turn = turn;
+            self.baseline = remote;
+            return false;
+        }
+        self.turn = turn;
+        self.state = remote;
+        self.active = active;
+        if remote == BusinessState::Error {
+            if self.error_since.is_none() {
+                self.error_since = Some(0);
+            }
+        } else {
+            self.error_since = None;
+            if !active {
+                self.baseline = remote;
+            }
+        }
+        true
+    }
+}
+
 pub fn parse_state(text: &str) -> Option<(u64, BusinessState, bool)> {
     let body = text.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
     let mut fields = body.split(',');
@@ -742,6 +801,35 @@ impl Default for TalkPhase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inactive_baseline_does_not_cover_error_or_restart_its_timer() {
+        let mut face = ErrorFace::default();
+        assert!(face.receive(4, BusinessState::Error, false));
+        face.error_since = Some(1200);
+
+        assert!(!face.receive(4, BusinessState::Working, false));
+        assert_eq!(face.state, BusinessState::Error);
+        assert_eq!(face.baseline, BusinessState::Working);
+        assert_eq!(face.error_since, Some(1200));
+
+        assert!(!face.receive(4, BusinessState::Listening, false));
+        assert_eq!(face.state, BusinessState::Error);
+        assert_eq!(face.baseline, BusinessState::Listening);
+        assert_eq!(face.error_since, Some(1200));
+    }
+
+    #[test]
+    fn a_foreground_turn_clears_error() {
+        let mut face = ErrorFace::default();
+        face.receive(4, BusinessState::Error, false);
+        face.error_since = Some(1200);
+
+        assert!(face.receive(5, BusinessState::Listening, true));
+        assert_eq!(face.state, BusinessState::Listening);
+        assert_eq!(face.error_since, None);
+        assert!(face.active);
+    }
 
     #[test]
     fn frame_is_20ms_little_endian_pcm() {
