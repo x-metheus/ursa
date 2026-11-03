@@ -1092,6 +1092,16 @@ struct PendingHeard {
     /// Set when 打断 had already cleared playback, so the sentence belongs in
     /// the interrupted 应答 rather than the live one.
     after_clear: bool,
+    /// A successful memory retraction requires the next attempt to save the
+    /// sentence again before narrowing any Job result.
+    memory_kept: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeardProgress {
+    Settled,
+    Pending,
+    Retracted,
 }
 
 struct FailurePlayback {
@@ -1133,10 +1143,11 @@ async fn account_result_segments(
     jobs: &jobs::JobStore,
     turns: &TurnSlot,
     segment: &UnackedSegment,
-) -> bool {
+) -> HeardProgress {
     let Some(source_id) = segment.source_id.as_deref() else {
-        return true;
+        return HeardProgress::Settled;
     };
+    let mut retracted = false;
     let mut durable = true;
     // Jobs this fragment accounted for. Another withheld answer must not
     // keep an unrelated fragment pending.
@@ -1176,14 +1187,21 @@ async fn account_result_segments(
             {
                 tracing::error!(%error, "未入账的应答片段撤回失败");
                 jobs.withhold_delivery(&job);
-            } else if let Err(error) = memory
-                .detach_source_job(segment.memory_epoch, source_id, &job)
-                .await
-            {
-                tracing::error!(%error, %job, "未入账的应答来源撤回失败");
+            } else {
+                retracted = true;
+                // Keep the claim until a retry has saved the sentence again
+                // and narrowed the owed text. The stopped store permits only
+                // withheld confirmations to make this recovery write.
+                jobs.withhold_delivery(&job);
+                if let Err(error) = memory
+                    .detach_source_job(segment.memory_epoch, source_id, &job)
+                    .await
+                {
+                    tracing::error!(%error, %job, "未入账的应答来源撤回失败");
+                }
             }
             durable = false;
-            continue;
+            break;
         }
         restore_result_prefixes(jobs, &narrowed, &segment.text);
         for affected in turns.deliveries_of(segment.generation) {
@@ -1200,7 +1218,13 @@ async fn account_result_segments(
     // does not lift the stop, and the fragment stays pending until a later
     // pass finds that owed text already matching. An unrelated withheld answer
     // does not hold this fragment.
-    durable && !accounted.iter().any(|job| jobs.delivery_withheld_job(job))
+    if retracted {
+        HeardProgress::Retracted
+    } else if durable && !accounted.iter().any(|job| jobs.delivery_withheld_job(job)) {
+        HeardProgress::Settled
+    } else {
+        HeardProgress::Pending
+    }
 }
 
 fn restore_result_prefixes(jobs: &jobs::JobStore, narrowed: &[String], text: &str) -> Vec<String> {
@@ -1551,6 +1575,191 @@ async fn send_presentation(
     Ok(())
 }
 
+struct PlayedSegments {
+    saved: bool,
+    notice_played: bool,
+    owed_unresolved: bool,
+}
+
+/// Apply a `played` to the live segment queue, retaining a confirmed sentence
+/// until its result progress can be reconciled with 记忆.
+async fn record_played_segments(
+    memory: &Arc<memory::MemoryStore>,
+    jobs: &jobs::JobStore,
+    turns: &TurnSlot,
+    segments: &mut std::collections::VecDeque<UnackedSegment>,
+    pending_heard: &mut Vec<PendingHeard>,
+    delivery: &mut Option<ActiveDelivery>,
+    id: u64,
+    current: u64,
+) -> PlayedSegments {
+    let mut saved = true;
+    let mut notice_played = false;
+    let mut confirmed = 0usize;
+    let mut owed_unresolved = false;
+    while segments
+        .front()
+        .is_some_and(|segment| segment.id <= id && segment.generation == current)
+    {
+        let segment = segments.front().expect("片段");
+        if pending_heard.iter().any(|pending| {
+            pending.segment.id == segment.id && pending.segment.generation == segment.generation
+        }) {
+            // Only the pending confirmation's retry may reconcile its memory
+            // record with the owed answers. A second played is not a new
+            // sentence and must not re-append or retract it.
+            owed_unresolved = true;
+            break;
+        }
+        let result_matches: Vec<(String, String)> = if segment.failure_notice {
+            Vec::new()
+        } else {
+            let mut matches: Vec<(String, String)> = turns
+                .deliveries_of(segment.generation)
+                .into_iter()
+                .filter_map(|job| {
+                    jobs.preview_heard_prefix(&job, &segment.text)
+                        .map(|prefix| (job, prefix))
+                })
+                .collect();
+            if let Some(active) = delivery.as_ref()
+                && active.generation == segment.generation
+                && active
+                    .sentences
+                    .get(active.played + confirmed)
+                    .is_some_and(|sentence| sentence == &segment.text)
+                && !matches.iter().any(|(job, _)| job == &active.job)
+            {
+                matches.push((active.job.clone(), segment.text.clone()));
+            }
+            matches
+        };
+        let (result_jobs, result_prefixes): (Vec<_>, Vec<_>) = result_matches.into_iter().unzip();
+        let result = match segment.source_id.as_deref() {
+            Some(source_id) if segment.failure_notice => {
+                memory
+                    .append_failure_notice(segment.memory_epoch, source_id, &segment.text)
+                    .await
+            }
+            Some(source_id) if !result_jobs.is_empty() => {
+                memory
+                    .append_result_segment(
+                        segment.memory_epoch,
+                        source_id,
+                        &segment.text,
+                        &result_jobs,
+                        &result_prefixes,
+                    )
+                    .await
+            }
+            Some(source_id) => {
+                memory
+                    .append_segment(segment.memory_epoch, source_id, &segment.text)
+                    .await
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = result {
+            tracing::error!(%error, "片段记录保存失败");
+            saved = false;
+            break;
+        }
+        notice_played |= segment.failure_notice;
+        let progress = account_result_segments(memory, jobs, turns, segment).await;
+        if progress != HeardProgress::Settled {
+            // The queued sentence remains unconfirmed until its
+            // memory record and all owed results agree.
+            pending_heard.retain(|pending| {
+                pending.segment.id != segment.id || pending.segment.generation != segment.generation
+            });
+            pending_heard.push(PendingHeard {
+                segment: segment.clone(),
+                after_clear: false,
+                memory_kept: progress == HeardProgress::Pending,
+            });
+            owed_unresolved = true;
+            break;
+        }
+        pending_heard.retain(|pending| {
+            pending.segment.id != segment.id || pending.segment.generation != segment.generation
+        });
+        segments.pop_front();
+        confirmed += 1;
+    }
+    if let Some(active) = delivery.as_mut()
+        && active.generation == current
+        && !jobs.is_invalid(&active.job)
+    {
+        active.played += confirmed;
+    }
+    PlayedSegments {
+        saved,
+        notice_played,
+        owed_unresolved,
+    }
+}
+
+async fn retry_heard_segments(
+    memory: &Arc<memory::MemoryStore>,
+    jobs: &jobs::JobStore,
+    turns: &TurnSlot,
+    pending_heard: &mut Vec<PendingHeard>,
+    segments: &mut std::collections::VecDeque<UnackedSegment>,
+    delivery: &mut Option<ActiveDelivery>,
+) {
+    let retrying = std::mem::take(pending_heard);
+    for mut pending in retrying {
+        if pending.after_clear {
+            if matches!(
+                record_heard_result_segment(memory, jobs, turns, &pending.segment).await,
+                HeardRecord::Kept
+            ) {
+                pending_heard.push(pending);
+            }
+            continue;
+        }
+        let at_front = segments.front().is_some_and(|segment| {
+            segment.id == pending.segment.id && segment.generation == pending.segment.generation
+        });
+        if !pending.memory_kept {
+            // A successful retraction left no sentence to account for. Replay
+            // the normal confirmation (including its memory write) only while
+            // this exact announced segment still belongs to the live queue.
+            if at_front {
+                record_played_segments(
+                    memory,
+                    jobs,
+                    turns,
+                    segments,
+                    pending_heard,
+                    delivery,
+                    pending.segment.id,
+                    pending.segment.generation,
+                )
+                .await;
+            }
+            continue;
+        }
+        match account_result_segments(memory, jobs, turns, &pending.segment).await {
+            HeardProgress::Pending => pending_heard.push(pending),
+            HeardProgress::Retracted => {
+                pending.memory_kept = false;
+                pending_heard.push(pending);
+            }
+            HeardProgress::Settled if at_front => {
+                segments.pop_front();
+                if let Some(active) = delivery.as_mut()
+                    && active.generation == pending.segment.generation
+                    && !jobs.is_invalid(&active.job)
+                {
+                    active.played += 1;
+                }
+            }
+            HeardProgress::Settled => {}
+        }
+    }
+}
+
 async fn session(
     socket: TcpStream,
     doubles: SessionDoubles,
@@ -1650,26 +1859,15 @@ async fn session(
             && stores.jobs.confirmation_retry_ready()
             && heard_retry_at.is_none_or(|at| tokio::time::Instant::now() >= at)
         {
-            let retrying = std::mem::take(&mut pending_heard);
-            for pending in retrying {
-                let durable = if pending.after_clear {
-                    !matches!(
-                        record_heard_result_segment(
-                            &memory,
-                            &stores.jobs,
-                            &turns,
-                            &pending.segment,
-                        )
-                        .await,
-                        HeardRecord::Kept,
-                    )
-                } else {
-                    account_result_segments(&memory, &stores.jobs, &turns, &pending.segment).await
-                };
-                if !durable {
-                    pending_heard.push(pending);
-                }
-            }
+            retry_heard_segments(
+                &memory,
+                &stores.jobs,
+                &turns,
+                &mut pending_heard,
+                &mut segments,
+                &mut delivery,
+            )
+            .await;
             if !pending_heard.is_empty() {
                 // The confirmation did not settle. Wait for the next wake
                 // instead of applying it again on every poll, including while
@@ -2057,6 +2255,7 @@ async fn session(
                                             pending_heard.push(PendingHeard {
                                                 segment: segment.clone(),
                                                 after_clear: true,
+                                                memory_kept: true,
                                             });
                                         }
                                         HeardRecord::Unrelated => {}
@@ -2098,60 +2297,10 @@ async fn session(
                                 tracing::info!(?peer, id, "忽略过期或重复的播放确认");
                                 continue;
                             }
-                            let mut saved = true;
-                            let mut notice_played = false;
-                            let mut confirmed = 0usize;
-                            let mut owed_unresolved = false;
-                            while segments.front().is_some_and(|segment| segment.id <= id && segment.generation == current) {
-                                let segment = segments.front().expect("片段");
-                                let result_matches: Vec<(String, String)> = if segment.failure_notice {
-                                    Vec::new()
-                                } else {
-                                    let mut matches: Vec<(String, String)> = turns.deliveries_of(segment.generation).into_iter()
-                                        .filter_map(|job| stores.jobs.preview_heard_prefix(&job, &segment.text).map(|prefix| (job, prefix)))
-                                        .collect();
-                                    if let Some(active) = delivery.as_ref()
-                                        && active.generation == segment.generation
-                                        && active.sentences.get(active.played + confirmed)
-                                            .is_some_and(|sentence| sentence == &segment.text)
-                                        && !matches.iter().any(|(job, _)| job == &active.job)
-                                    {
-                                        matches.push((active.job.clone(), segment.text.clone()));
-                                    }
-                                    matches
-                                };
-                                let (result_jobs, result_prefixes): (Vec<_>, Vec<_>) = result_matches.into_iter().unzip();
-                                let result = match segment.source_id.as_deref() {
-                                    Some(source_id) if segment.failure_notice => memory.append_failure_notice(segment.memory_epoch, source_id, &segment.text).await,
-                                    Some(source_id) if !result_jobs.is_empty() => memory.append_result_segment(segment.memory_epoch, source_id, &segment.text, &result_jobs, &result_prefixes).await,
-                                    Some(source_id) => memory.append_segment(segment.memory_epoch, source_id, &segment.text).await,
-                                    None => Ok(()),
-                                };
-                                if let Err(error) = result {
-                                    tracing::error!(%error, "片段记录保存失败");
-                                    saved = false;
-                                    break;
-                                }
-                                notice_played |= segment.failure_notice;
-                                if !account_result_segments(&memory, &stores.jobs, &turns, segment).await {
-                                    // The sentence is in 记忆 and the full answer is
-                                    // still on disk. Keep this confirmation and do
-                                    // not treat the 应答片段 as settled.
-                                    pending_heard.push(PendingHeard {
-                                        segment: segment.clone(),
-                                        after_clear: false,
-                                    });
-                                    owed_unresolved = true;
-                                    break;
-                                }
-                                segments.pop_front();
-                                confirmed += 1;
-                            }
-                            if let Some(active) = &mut delivery
-                                && active.generation == current
-                                && !stores.jobs.is_invalid(&active.job) {
-                                active.played += confirmed;
-                            }
+                            let PlayedSegments { saved, notice_played, owed_unresolved } = record_played_segments(
+                                &memory, &stores.jobs, &turns, &mut segments, &mut pending_heard,
+                                &mut delivery, id, current,
+                            ).await;
                             if owed_unresolved {
                                 // The 应答 is still speaking this result. Settling
                                 // it here would both finish the turn and leave
@@ -2994,6 +3143,309 @@ mod delivery_stop_tests {
     }
 
     #[tokio::test]
+    async fn retracted_played_sentence_is_saved_again_before_retry_settles() {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-retracted-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let jobs = JobStore::open(
+            &dir,
+            Arc::clone(&clock),
+            super::execution::ExecutionSlots::new(),
+        )
+        .unwrap();
+        let job = jobs.start_for_test("查甲")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        jobs.finish_for_test(&job, "查到了。甲还没说。");
+        let memory = Arc::new(
+            MemoryStore::open(&dir, Arc::new(|_, _, _, _| noop_summary()), clock).unwrap(),
+        );
+        let source = memory.record_delivery(&job).await.unwrap();
+        let turns = super::TurnSlot::new();
+        turns.begin(
+            1,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        assert!(turns.claim_delivery(1, &job));
+        turns.set_source(1, source.clone());
+        let mut segments = std::collections::VecDeque::from([super::UnackedSegment {
+            id: 1,
+            generation: 1,
+            source_id: Some(source),
+            memory_epoch: memory.epoch(),
+            text: "查到了。".into(),
+            failure_notice: false,
+        }]);
+        let mut pending = Vec::new();
+        let mut delivery = None;
+        let blocked = dir.join("jobs.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(
+            super::record_played_segments(
+                &memory,
+                &jobs,
+                &turns,
+                &mut segments,
+                &mut pending,
+                &mut delivery,
+                1,
+                1
+            )
+            .await
+            .owed_unresolved
+        );
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].memory_kept);
+        let before: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        assert_eq!(before["sources"][0]["reply"], "");
+        // If 打断 clears the old queue, its retracted confirmation cannot
+        // write a sentence back into the interrupted source.
+        let mut cleared = std::collections::VecDeque::new();
+        let mut stale = vec![super::PendingHeard {
+            segment: pending[0].segment.clone(),
+            after_clear: false,
+            memory_kept: false,
+        }];
+        super::retry_heard_segments(
+            &memory,
+            &jobs,
+            &turns,
+            &mut stale,
+            &mut cleared,
+            &mut delivery,
+        )
+        .await;
+        assert!(stale.is_empty());
+        assert_eq!(memory.confirmed_result_for_job(&job).await, None);
+        std::fs::remove_dir(&blocked).unwrap();
+        for _ in 0..3 {
+            assert!(jobs.confirmation_retry_ready());
+            super::retry_heard_segments(
+                &memory,
+                &jobs,
+                &turns,
+                &mut pending,
+                &mut segments,
+                &mut delivery,
+            )
+            .await;
+            if pending.is_empty() {
+                break;
+            }
+        }
+        assert!(pending.is_empty());
+        assert!(segments.is_empty());
+        assert_eq!(
+            memory.confirmed_result_for_job(&job).await.as_deref(),
+            Some("查到了。")
+        );
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        assert_eq!(after["sources"][0]["reply"], "查到了。");
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(owed["deliveries"][0]["remaining"], "甲还没说。");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn retried_played_sentence_leaves_live_queue_before_next_played() {
+        let _hook_guard = JOB_HOOK_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-played-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let jobs = JobStore::open(
+            &dir,
+            Arc::clone(&clock),
+            super::execution::ExecutionSlots::new(),
+        )
+        .unwrap();
+        let job1 = jobs.start_for_test("查甲")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let job2 = jobs.start_for_test("查乙")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        jobs.finish_for_test(&job1, "查到了。甲还没说。");
+        jobs.finish_for_test(&job2, "查到了。乙还没说。");
+        let memory = Arc::new(
+            MemoryStore::open(&dir, Arc::new(|_, _, _, _| noop_summary()), clock).unwrap(),
+        );
+        let source = memory.record_delivery(&job1).await.unwrap();
+        let turns = super::TurnSlot::new();
+        turns.begin(
+            1,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        assert!(turns.claim_delivery(1, &job1));
+        assert!(turns.claim_delivery(1, &job2));
+        turns.set_source(1, source.clone());
+        let mut segments = std::collections::VecDeque::from([
+            super::UnackedSegment {
+                id: 1,
+                generation: 1,
+                source_id: Some(source.clone()),
+                memory_epoch: memory.epoch(),
+                text: "查到了。".into(),
+                failure_notice: false,
+            },
+            super::UnackedSegment {
+                id: 2,
+                generation: 1,
+                source_id: Some(source.clone()),
+                memory_epoch: memory.epoch(),
+                text: "甲还没说。".into(),
+                failure_notice: false,
+            },
+        ]);
+        let mut delivery = Some(super::ActiveDelivery {
+            generation: 1,
+            job: job1.clone(),
+            sentences: vec!["查到了。".into(), "甲还没说。".into()],
+            announced: vec![1, 2],
+            played: 0,
+            source_id: source.clone(),
+            memory_epoch: memory.epoch(),
+            interrupted: false,
+            interrupted_generation: 0,
+            new_turn_seen: false,
+        });
+        let mut pending = Vec::new();
+        let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saves_for_hook = Arc::clone(&saves);
+        let jobs_path = dir.join("jobs.json");
+        super::jobs::set_after_job_save(Some(Arc::new(move |path| {
+            if path == jobs_path
+                && saves_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            }
+        })));
+        let first = super::record_played_segments(
+            &memory,
+            &jobs,
+            &turns,
+            &mut segments,
+            &mut pending,
+            &mut delivery,
+            1,
+            1,
+        )
+        .await;
+        super::jobs::set_after_job_save(None);
+        assert!(first.owed_unresolved);
+        assert_eq!(segments.front().unwrap().id, 1);
+        assert_eq!(pending.len(), 1);
+        assert!(jobs.claim_delivery().is_none());
+        let repeated = super::record_played_segments(
+            &memory,
+            &jobs,
+            &turns,
+            &mut segments,
+            &mut pending,
+            &mut delivery,
+            1,
+            1,
+        )
+        .await;
+        assert!(repeated.owed_unresolved);
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        assert_eq!(
+            recorded["sources"][0]["segments"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(pending.len(), 1);
+        std::fs::remove_dir(dir.join("jobs.json.tmp")).unwrap();
+        // The background pass makes both owed answers agree with the recorded
+        // first sentence while the announced segment still heads the queue.
+        for _ in 0..3 {
+            super::retry_heard_segments(
+                &memory,
+                &jobs,
+                &turns,
+                &mut pending,
+                &mut segments,
+                &mut delivery,
+            )
+            .await;
+            if pending.is_empty() {
+                break;
+            }
+        }
+        assert!(pending.is_empty());
+        assert_eq!(segments.front().map(|segment| segment.id), Some(2));
+        assert_eq!(delivery.as_ref().unwrap().played, 1);
+        let first_tail = jobs.claim_delivery().unwrap();
+        let second_tail = jobs.claim_delivery().unwrap();
+        assert_eq!(
+            (first_tail.job.as_str(), first_tail.remaining.as_str()),
+            (job1.as_str(), "甲还没说。")
+        );
+        assert_eq!(
+            (second_tail.job.as_str(), second_tail.remaining.as_str()),
+            (job2.as_str(), "乙还没说。")
+        );
+        assert!(jobs.claim_delivery().is_none());
+        let next = super::record_played_segments(
+            &memory,
+            &jobs,
+            &turns,
+            &mut segments,
+            &mut pending,
+            &mut delivery,
+            2,
+            1,
+        )
+        .await;
+        assert!(next.saved && !next.owed_unresolved);
+        assert!(segments.is_empty());
+        assert_eq!(delivery.as_ref().unwrap().played, 2);
+        // The final audio_end can now commit the reply; neither Job ran again
+        // and the other Job still owes only its unheard tail.
+        memory
+            .commit_playback_at(memory.epoch(), Some(source), None, Default::default())
+            .await
+            .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        let reply = persisted["sources"][0]["reply"].as_str().unwrap();
+        assert_eq!(reply.matches("查到了。").count(), 1, "{persisted}");
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(owed["deliveries"][0]["job"], job2);
+        assert_eq!(owed["deliveries"][0]["remaining"], "乙还没说。");
+        let status = jobs.list_for_test();
+        assert_eq!(status[0]["status"], "succeeded");
+        assert_eq!(status[1]["status"], "succeeded");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn normal_played_keeps_two_jobs_heard_when_second_progress_and_undo_fail() {
         let _hook_guard = JOB_HOOK_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
@@ -3069,7 +3521,11 @@ mod delivery_stop_tests {
         })));
         let settled = super::account_result_segments(&memory, &jobs, &turns, &segment).await;
         super::jobs::set_after_job_save(None);
-        assert!(!settled, "the confirmation must remain pending");
+        assert_eq!(
+            settled,
+            super::HeardProgress::Pending,
+            "the confirmation must remain pending"
+        );
         assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!jobs.delivery_writable());
         assert!(jobs.delivery_withheld_job(&job1));
@@ -3132,13 +3588,19 @@ mod delivery_stop_tests {
         );
         assert!(!jobs.delivery_writable());
         assert!(jobs.claim_delivery().is_none());
-        assert!(!super::account_result_segments(&memory, &jobs, &turns, &segment).await);
+        assert_eq!(
+            super::account_result_segments(&memory, &jobs, &turns, &segment).await,
+            super::HeardProgress::Pending
+        );
         assert!(jobs.claim_delivery().is_none());
         assert_eq!(
             memory.confirmed_result_for_job(&job1).await.as_deref(),
             Some("查到了。")
         );
-        assert!(super::account_result_segments(&memory, &jobs, &turns, &segment).await);
+        assert_eq!(
+            super::account_result_segments(&memory, &jobs, &turns, &segment).await,
+            super::HeardProgress::Settled
+        );
         assert!(jobs.delivery_writable());
         let owed: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
