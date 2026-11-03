@@ -982,7 +982,7 @@ impl JobStore {
     /// The `jobs` tool. A goal this completion already started is answered with
     /// that job's current state, including a committed terminal result, so a
     /// completed external action cannot be dispatched twice in one completion.
-    /// Explicit cancellation, replacement, or 遗忘 releases the old goal.
+    /// A successful cancellation, replacement, or 遗忘 releases the old goal.
     async fn call(
         &self,
         started: &mut HashMap<String, String>,
@@ -1012,11 +1012,19 @@ impl JobStore {
             "start" => {
                 let goal = field("goal")?;
                 if let Some(id) = started.get(goal.trim()) {
-                    let previous = self.status(id)?;
+                    let mut previous = self.status(id)?;
                     if previous["status"] != "cancelled"
                         && previous["forgotten"] != true
                         && previous["replaced_by"].is_null()
                     {
+                        if previous["status"] == "succeeded"
+                            && let Some(turn) = turn
+                            && !self.claim_result(&previous, id, turn)
+                        {
+                            // The status is real, but another 应答 owns
+                            // the result's pending speech.
+                            previous["result"] = Value::Null;
+                        }
                         return Ok(previous);
                     }
                 }
@@ -1124,20 +1132,27 @@ impl JobStore {
         }
     }
 
-    /// The result this 应答 is about to report is claimed as the same single
-    /// delivery event an idle 连接 uses. A turn that already ended, or an answer
-    /// another 应答 owns, says nothing, so the claim is not kept.
-    fn claim_result(&self, job: &Value, id: &str, turn: &TurnClaim) {
+    /// Claim the result for this 应答 when it can speak it. If another 应答
+    /// already owns its pending delivery, its caller must not present the result
+    /// as this turn's own speech. An already played result remains queryable.
+    fn claim_result(&self, job: &Value, id: &str, turn: &TurnClaim) -> bool {
         if job["status"] != "succeeded"
             || job["result"]
                 .as_str()
                 .is_none_or(|result| result.trim().is_empty())
         {
-            return;
+            return true;
         }
-        if self.claim_delivery_of(id) && !turn.turns.claim_delivery(turn.generation, id) {
+        if self.claim_delivery_of(id) {
+            if turn.turns.claim_delivery(turn.generation, id) {
+                return true;
+            }
             self.unclaim_delivery(id);
+            return false;
         }
+        let owns_result = turn.turns.owns_delivery(turn.generation, id);
+        let state = self.state.lock().expect("jobs");
+        owns_result || !state.speaking.contains(id)
     }
 
     /// Claim one job's finished answer for the 应答 that is about to say it.
@@ -1966,6 +1981,68 @@ mod tests {
         job.error = Some(reason.to_string());
         store.save(&doc).unwrap();
         state.doc = doc;
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_does_not_report_a_result_another_turn_claimed() {
+        let (dir, store) = open_dir("repeat-other-claim");
+        let goal = "查明天上海到北京的航班";
+        let mut started = HashMap::new();
+        store
+            .call(&mut started, None, json!({"action":"start","goal":goal}))
+            .await
+            .unwrap();
+        {
+            let mut state = store.state.lock().expect("jobs");
+            let mut doc = state.doc.clone();
+            doc.jobs[0].status = Status::Succeeded;
+            doc.jobs[0].result = Some("查到了 CA1234。".into());
+            doc.deliveries.push(Delivery {
+                job: "job-1".into(),
+                remaining: "查到了 CA1234。".into(),
+            });
+            store.save(&doc).unwrap();
+            state.doc = doc;
+        }
+        let other = Arc::new(TurnSlot::new());
+        other.begin_delivery(1, 0);
+        let other_turn = TurnClaim {
+            generation: 1,
+            turns: other,
+        };
+        let claimed = store.read("job-1", Some(&other_turn)).await.unwrap();
+        assert_eq!(claimed["status"], "succeeded");
+        let same_turn = store
+            .call(
+                &mut started,
+                Some(&other_turn),
+                json!({"action":"start","goal":goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_turn["result"], "查到了 CA1234。");
+        let current = Arc::new(TurnSlot::new());
+        current.begin_delivery(2, 0);
+        let current_turn = TurnClaim {
+            generation: 2,
+            turns: current,
+        };
+        let reused = store
+            .call(
+                &mut started,
+                Some(&current_turn),
+                json!({"action":"start","goal":goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused["id"], "job-1");
+        assert_eq!(reused["status"], "succeeded");
+        assert!(
+            reused["result"].is_null(),
+            "another turn owns the result: {reused}"
+        );
+        assert_eq!(store.status("job-1").unwrap()["result"], "查到了 CA1234。");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -542,6 +542,16 @@ impl TurnSlot {
         true
     }
 
+    /// Whether this live 应答 already claimed the result of `job`.
+    pub(crate) fn owns_delivery(&self, generation: u64, job: &str) -> bool {
+        let inner = self.inner.lock().expect("记忆");
+        inner.owner == Some(generation)
+            && inner
+                .deliveries
+                .iter()
+                .any(|(claimed, claimed_job)| *claimed == generation && claimed_job == job)
+    }
+
     /// The reply was played in full: the finished results it reported are not
     /// owed again.
     pub(crate) fn take_deliveries(&self, generation: u64) -> Vec<String> {

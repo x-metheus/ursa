@@ -5461,7 +5461,20 @@ mod tests {
             repeated.text("查到了 CA1234。");
             let playback = audio_end(&mut socket).await;
             played(&mut socket, playback).await;
-            hear_delivery(&mut socket).await;
+            let memory = wait_memory(&harness.data_dir(), |memory| {
+                job_sources(memory, "job-1")
+                    .iter()
+                    .any(|source| source["state"] == "completed")
+            })
+            .await;
+            assert_eq!(job_sources(&memory, "job-1").len(), 1, "{memory}");
+            quiet(&mut socket).await;
+            assert_eq!(
+                harness.spoken().matches("CA1234").count(),
+                1,
+                "the completed result must be spoken only once: {}",
+                harness.spoken()
+            );
 
             // A later explicit user request has its own completion and may
             // accept the same goal as new work.
@@ -5477,6 +5490,119 @@ mod tests {
             later.text("这次也接下了。");
             let playback = audio_end(&mut socket).await;
             played(&mut socket, playback).await;
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn interrupting_a_reused_finished_dispatch_leaves_its_unheard_result_owed() {
+            const GOAL: &str = "查询明天上海到北京的航班";
+            let mut harness = Harness::new(&["帮我查一下航班", "现在几点了"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start-1",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let first = harness.next(false).await;
+            assert_eq!(job(&first)["id"], "job-1");
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text("查到了 CA1234。");
+            wait_job_finished(&harness.data_dir(), "job-1").await;
+            first.action_tool("", "start-2", "jobs", json!({"action":"start","goal":GOAL}));
+            let repeated = harness.next(false).await;
+            assert_eq!(job(&repeated)["id"], "job-1");
+            assert_eq!(job(&repeated)["status"], "succeeded");
+            repeated.text("查到了 CA1234。");
+            let _unconfirmed = audio_end(&mut socket).await;
+
+            socket
+                .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+                .await
+                .unwrap();
+            say(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            harness.next(false).await.text("现在是下午两点。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            hear_delivery(&mut socket).await;
+            assert_eq!(
+                harness.spoken().matches("CA1234").count(),
+                2,
+                "unconfirmed speech must still be delivered: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn repeating_a_failed_dispatch_in_one_completion_reuses_its_committed_error() {
+            const GOAL: &str = "查询明天上海到北京的航班";
+            const REASON: &str = "航班服务的登录凭据已失效";
+            let mut harness = Harness::refusing(&["帮我查一下航班"], |_| {
+                Some(ToolExecutionError::permission_denied(REASON))
+            })
+            .await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start-1",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let first = harness.next(false).await;
+            assert_eq!(job(&first)["id"], "job-1");
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+
+            // Persist the failure before repeating start in the still-open
+            // foreground completion, so the original external action cannot run twice.
+            let jobs_file = harness.data_dir().join("jobs.json");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let saved: Value = serde_json::from_slice(&std::fs::read(&jobs_file).unwrap())
+                        .expect("persisted jobs");
+                    if saved["jobs"][0]["status"] == "failed" {
+                        assert!(
+                            saved["jobs"][0]["error"]
+                                .as_str()
+                                .is_some_and(|error| error.contains(REASON))
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the failure was not committed");
+            first.action_tool("", "start-2", "jobs", json!({"action":"start","goal":GOAL}));
+            let repeated = harness.next(false).await;
+            let state = job(&repeated);
+            assert_eq!(state["id"], "job-1", "{state}");
+            assert_eq!(state["status"], "failed", "{state}");
+            assert!(
+                state["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(REASON)),
+                "{state}"
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            repeated.text("这次没查成，航班服务的登录凭据已失效。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(harness.spoken().contains(REASON));
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
 
@@ -5985,9 +6111,21 @@ mod tests {
                     .contains("CA1234"),
                 "{state}"
             );
+            // A late cancel did not undo the completed work. A start for the
+            // same goal in this completion still reports that committed outcome.
+            late.action_tool(
+                "",
+                "start-again",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let reused = harness.next(false).await;
+            let state = job(&reused);
+            assert_eq!(state["id"], "job-1", "{state}");
+            assert_eq!(state["status"], "succeeded", "{state}");
             // Changing the goal now is not a replacement: the finished job keeps its
             // result and the new goal is accepted as separate work.
-            late.action_tool(
+            reused.action_tool(
                 "",
                 "replace",
                 "jobs",
