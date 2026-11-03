@@ -215,6 +215,26 @@ type Summarize = Arc<
         + Send
         + Sync,
 >;
+
+/// Revoke the in-process repeated-dispatch release unless the full memory forget
+/// completes. The already-persisted job invalidation is intentionally untouched.
+struct ForgetReleaseGuard(Option<Arc<crate::jobs::JobStore>>);
+impl ForgetReleaseGuard {
+    fn new(jobs: Option<Arc<crate::jobs::JobStore>>) -> Self {
+        Self(jobs)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for ForgetReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(jobs) = self.0.take() {
+            jobs.revoke_durable_forget_releases();
+        }
+    }
+}
 #[derive(Default)]
 struct MaintenanceJob {
     task: Option<JoinHandle<()>>,
@@ -1399,13 +1419,14 @@ impl MemoryStore {
         // Every old 独立任务 loses its result, progress and owed text before any
         // source text is deleted. The job file commits first, so a failed write
         // cannot be reported as a successful 遗忘 and the text stays as it was.
-        let cleared = {
-            let jobs = self.jobs.lock().expect("jobs").clone();
-            match jobs {
-                Some(jobs) => Some(jobs.invalidate_for_forget()?),
-                None => None,
-            }
+        let jobs = self.jobs.lock().expect("jobs").clone();
+        let cleared = match &jobs {
+            Some(jobs) => Some(jobs.invalidate_for_forget()?),
+            None => None,
         };
+        // Invalidation alone is not enough to release a repeated start: the
+        // source deletion intent and final memory state must also succeed.
+        let mut forget_release = ForgetReleaseGuard::new(jobs);
         // The job invalidation is already on disk and is not rolled back. Record
         // the deletion and fsync it before removing any source, so a crash here
         // still finishes the same deletion on the next open. A failed intent
@@ -1478,6 +1499,7 @@ impl MemoryStore {
         if let Some(cleared) = cleared {
             result["jobs"] = cleared;
         }
+        forget_release.disarm();
         Ok(result)
     }
     pub(crate) fn abort_maintenance(&self) {
@@ -1618,6 +1640,72 @@ mod tests {
             "the owed answer must not be said"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The job invalidation is durable before the memory intent is written. If
+    /// that second write fails, this process must not treat the old dispatch as
+    /// released while its source text remains.
+    #[tokio::test]
+    async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
+        const HEARD: &str = "帮我查明天上海到北京的航班";
+        const GOAL: &str = "查询明天上海到北京的航班";
+        let (dir, memory, jobs) = open_pair("forget-memory-intent-write");
+        let source = memory
+            .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .expect("source");
+        let job_tools = jobs
+            .attach(
+                crate::PromptView::default(),
+                crate::jobs::TurnClaim {
+                    generation: 0,
+                    turns: Arc::new(crate::TurnSlot::new()),
+                },
+            )
+            .jobs();
+        let accepted = job_tools
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .unwrap();
+        assert_eq!(accepted["id"], "job-1");
+
+        // Only the memory intent write fails. Job invalidation can still commit.
+        let blocked = dir.join("memory.tmp");
+        fs::create_dir(&blocked).unwrap();
+        let failed = memory
+            .forget(&json!({"source_ids":[source]}))
+            .await
+            .expect_err("a blocked memory intent is not a successful forget");
+        assert!(failed.contains("old text was not deleted"), "{failed}");
+        assert!(
+            memory
+                .doc
+                .lock()
+                .await
+                .sources
+                .iter()
+                .any(|s| s.heard == HEARD)
+        );
+
+        let repeated = job_tools
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .unwrap();
+        assert_eq!(repeated["id"], "job-1", "{repeated}");
+        assert_eq!(repeated["forgotten"], true, "{repeated}");
+
+        fs::remove_dir(&blocked).unwrap();
+        memory
+            .forget(&json!({"source_ids":[source]}))
+            .await
+            .expect("a complete memory forget releases the repeated dispatch");
+        let released = job_tools
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .unwrap();
+        assert_eq!(released["id"], "job-2", "{released}");
         let _ = fs::remove_dir_all(&dir);
     }
 

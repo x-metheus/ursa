@@ -88,6 +88,12 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// Final 听写 selection; dropping the future cancels the local correction wait.
 pub type CorrectTranscript = Arc<dyn Fn(String) -> BoxFuture<String> + Send + Sync>;
 
+/// Test seam called after a job document has been saved.
+pub type JobAfterSaveHook = Arc<dyn Fn(&std::path::Path) + Send + Sync>;
+
+/// Test seam called before syncing the directory containing the job document.
+pub type JobDirectorySyncHook = Arc<dyn Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync>;
+
 /// Startup-only optional processing. Existing session callers stay disabled.
 #[derive(Clone, Default)]
 pub struct SessionOptions {
@@ -96,6 +102,9 @@ pub struct SessionOptions {
     /// Holds a queued job before its running face is published. Production
     /// leaves it unset.
     pub before_job_start: Option<Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>,
+    /// Scoped storage fault seam for WebSocket tests; unset in production.
+    pub after_job_save: Option<JobAfterSaveHook>,
+    pub before_job_dir_sync: Option<JobDirectorySyncHook>,
 }
 
 impl SessionOptions {
@@ -937,7 +946,10 @@ async fn bind_configured(
         Arc::clone(&clock),
         Arc::clone(&executions),
     )?);
-    let jobs = Arc::new(jobs::JobStore::open(memory_dir, clock, executions)?);
+    let mut jobs = jobs::JobStore::open(memory_dir, clock, executions)?;
+    jobs.set_after_save(options.after_job_save.clone());
+    jobs.set_before_dir_sync(options.before_job_dir_sync.clone());
+    let jobs = Arc::new(jobs);
     // A stopped server may have saved a confirmed 应答片段 without narrowing the
     // result still owed for it; settle that before a 连接 can say it again.
     jobs.reconcile_deliveries(&memory).await?;

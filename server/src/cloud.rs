@@ -3808,9 +3808,14 @@ mod tests {
                             .await
                             .unwrap()
                         }
-                        None => server::bind(self.doubles.clone(), &self.dir.0, "127.0.0.1:0")
-                            .await
-                            .unwrap(),
+                        None => server::bind_with_options(
+                            self.doubles.clone(),
+                            &self.dir.0,
+                            "127.0.0.1:0",
+                            options.clone(),
+                        )
+                        .await
+                        .unwrap(),
                     };
                 }
                 assert!(
@@ -5771,6 +5776,169 @@ mod tests {
             assert!(harness.spoken().contains("没法再接"));
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn local_commit_terminal_save_failures_are_queryable_without_repeating_external_work()
+        {
+            const GOAL: &str = "查询航班并记住靠窗偏好";
+            const STAGED: &str = "喜欢靠窗座位";
+            for after_rename in [false, true] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let queries = Arc::new(Mutex::new(Vec::new()));
+                let gate = Arc::new(Semaphore::new(0));
+                let mut options = server::SessionOptions::default();
+                if after_rename {
+                    options.before_job_dir_sync = Some(Arc::new(|path| {
+                        let doc: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                        if doc["jobs"][0]["status"] == "succeeded" {
+                            return Err(std::io::Error::other(
+                                "injected terminal directory sync failure",
+                            ));
+                        }
+                        Ok(())
+                    }));
+                } else {
+                    options.after_job_save = Some(Arc::new(|path| {
+                        let doc: Value =
+                            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                        if doc["jobs"][0]["local_commit"].is_array() {
+                            std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+                        }
+                    }));
+                }
+                let mut harness = Harness::with_options(
+                    &["帮我查航班", "刚才查到了吗", "重启后查到了吗"],
+                    LookupFlights {
+                        calls: Arc::clone(&calls),
+                        queries: Arc::clone(&queries),
+                        gate: Arc::clone(&gate),
+                    },
+                    calls,
+                    queries,
+                    gate,
+                    None,
+                    |_| Ok(vec![4000; 320]),
+                    options,
+                )
+                .await;
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                harness.next(false).await.action_tool(
+                    "",
+                    "start",
+                    "jobs",
+                    json!({"action":"start","goal":GOAL}),
+                );
+                let accepted = harness.next(false).await;
+                assert_eq!(job(&accepted)["id"], "job-1");
+                accepted.text("已经接下了。");
+                let playback = audio_end(&mut socket).await;
+                played(&mut socket, playback).await;
+                let execution = harness.next(true).await;
+                execution.tool("write_text", json!({"target":"档案", "text":STAGED}));
+                let staged = harness.next(true).await;
+                assert!(staged.tool_result().to_string().contains("true"));
+                staged.tool("lookup_flights", json!({"destination":"上海"}));
+                harness.wait_calls(1).await;
+                harness.gate.add_permits(1);
+                let finished = harness.next(true).await;
+                finished.text("查到了 CA1234。");
+                let jobs_file = harness.data_dir().join("jobs.json");
+                timeout(Duration::from_secs(3), async {
+                    loop {
+                        let doc: Value =
+                            serde_json::from_slice(&std::fs::read(&jobs_file).unwrap()).unwrap();
+                        if (after_rename && doc["jobs"][0]["status"] == "succeeded")
+                            || (!after_rename
+                                && harness.data_dir().join("jobs.json.tmp").is_dir())
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "terminal write fault not reached after_rename={after_rename}: {} tmp_dir={}",
+                        std::fs::read_to_string(&jobs_file).unwrap(),
+                        harness.data_dir().join("jobs.json.tmp").is_dir()
+                    )
+                });
+                quiet(&mut socket).await;
+                assert!(
+                    std::fs::read_to_string(harness.data_dir().join("档案"))
+                        .unwrap()
+                        .contains(STAGED)
+                );
+                say(&mut socket).await;
+                harness.next(false).await.action_tool(
+                    "",
+                    "get",
+                    "jobs",
+                    json!({"action":"get","id":"job-1"}),
+                );
+                let queried = harness.next(false).await;
+                let error = queried.tool_result().to_string();
+                assert!(
+                    error.contains("job-1") && error.contains("档案") && error.contains("当前"),
+                    "{error}"
+                );
+                if after_rename {
+                    assert!(error.contains("uncertain"), "{error}");
+                }
+                queried.action_tool("", "list", "jobs", json!({"action":"list"}));
+                let listed = harness.next(false).await;
+                assert!(listed.tool_result().to_string().contains("job-1"));
+                listed.text("本机档案可能已生效，请核对当前现值。外部查询不会自动重做。");
+                let playback = audio_end(&mut socket).await;
+                played(&mut socket, playback).await;
+                assert!(harness.spoken().contains("核对当前现值"));
+                assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+                if !after_rename {
+                    std::fs::remove_dir(harness.data_dir().join("jobs.json.tmp")).unwrap();
+                }
+                drop(socket);
+                harness.restart().await;
+                let mut socket = harness.open().await;
+                if after_rename {
+                    hear_delivery(&mut socket).await;
+                    wait_owed(&harness.data_dir(), |deliveries| deliveries.is_empty()).await;
+                    assert_eq!(harness.spoken().matches("CA1234").count(), 1);
+                } else {
+                    quiet(&mut socket).await;
+                }
+                say(&mut socket).await;
+                harness.next(false).await.action_tool(
+                    "",
+                    "get-after-restart",
+                    "jobs",
+                    json!({"action":"get","id":"job-1"}),
+                );
+                let reopened = harness.next(false).await;
+                let status = job(&reopened);
+                assert_eq!(
+                    status["status"],
+                    if after_rename {
+                        "succeeded"
+                    } else {
+                        "interrupted"
+                    },
+                    "{status}"
+                );
+                if !after_rename {
+                    assert!(
+                        status["error"].as_str().unwrap().contains("当前"),
+                        "{status}"
+                    );
+                }
+                reopened.text("我会核对这项工作的现值。");
+                let playback = audio_end(&mut socket).await;
+                played(&mut socket, playback).await;
+                assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+                harness.shutdown().await;
+            }
         }
 
         #[tokio::test]
