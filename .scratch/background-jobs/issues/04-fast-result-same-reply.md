@@ -23,3 +23,8 @@
 - `a_confirmation_after_the_interrupt_clear_keeps_the_result_sentence`：played 与按键/上行打断竞争、确认落在 clear 之后时，用户听到的结果句仍记入对应已中断记忆来源并带上它报出的 Job，同一 Job 只留未确认尾段待说；已听句不重说，外部调用 1 次。
 - `an_old_claim_is_not_settled_by_a_later_turn`：上一轮 `jobs get` 领取的结果不会被下一轮与结果无关的 played 结清或归属，结果仍作为普通应答说出一次。
 - `a_reply_that_only_echoes_the_answer_sentence_still_owes_it`：把结果句嵌在别的句子里说（分句边界不成立）不算说过，结果仍待说；已播证据只认整句在分句边界上出现。
+
+多 Job 同一次确认的部分进度回滚，在本 worktree 用 JobStore 与 `record_heard_result_segment` 验证，尚未并入集成分支：
+
+- `a_partial_rollback_keeps_the_heard_sentence_for_every_withheld_job`：job-1 的进度已落盘、job-2 与回滚都因 `jobs.json.tmp` 失败时，两个 Job 都被 withhold，已听句留在记忆里。200 ms 重试只把 job-2 收到尾段，不停写、不撤回句子。重启后 `reconcile_deliveries` 把 job-1 缩到未听尾段，不重说已听句。两边尾段都已与来源一致后，再重试才解除 withhold 与停写。
+- `a_withheld_jobs_own_write_does_not_release_another_withheld_answer`：一个 withheld Job 自己写入成功不会解除另一个 withheld Job 的停写；只有磁盘仍欠文本已经等于这次要保留的文本，且它是最后一个 withhold 时才放行。失败写入不改仍欠文本，也不清停写。无关 Job 在 `state.error` 且未被 withhold 时写不进去，不作为解除停写的证据。

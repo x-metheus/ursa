@@ -330,7 +330,15 @@ impl JobStore {
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(tmp, &self.path)?;
-        fs::File::open(self.path.parent().expect("job directory"))?.sync_all()
+        fs::File::open(self.path.parent().expect("job directory"))?.sync_all()?;
+        // A test may break the next write only after this one has committed, so
+        // one confirmation can save the first job's progress and then fail to
+        // save the next job and to put the first prefix back. Production never
+        // installs the hook.
+        if let Some(hook) = AFTER_JOB_SAVE.lock().expect("job save hook").clone() {
+            hook(&self.path);
+        }
+        Ok(())
     }
 
     /// Narrow the text still owed for each finished result to what 记忆 has not
@@ -962,11 +970,16 @@ impl JobStore {
         let mut restored = heard.to_string();
         restored.push_str(&current);
         let mut doc = state.doc.clone();
-        if let Some(delivery) = doc.deliveries.iter_mut().find(|delivery| delivery.job == job) {
+        if let Some(delivery) = doc
+            .deliveries
+            .iter_mut()
+            .find(|delivery| delivery.job == job)
+        {
             delivery.remaining = restored;
         }
         // Ignore the stopped-store flag: this write is the undo of a progress
         // update that already passed it, and must be attempted on its own.
+        // A failed undo is itself why the store stays stopped.
         let saved = self.save(&doc);
         match saved {
             Ok(()) => {
@@ -975,6 +988,7 @@ impl JobStore {
             }
             Err(error) => {
                 tracing::error!(%error, job, "已缩减的结果进度回滚失败");
+                state.error = Some(error.to_string());
                 false
             }
         }
@@ -992,6 +1006,54 @@ impl JobStore {
     /// so a confirmation kept for retry waits until this is true.
     pub(crate) fn delivery_writable(&self) -> bool {
         self.state.lock().expect("jobs").error.is_none()
+    }
+
+    /// A kept confirmation may be applied again. A stopped store still retries
+    /// while an answer is withheld: that answer is the write the stop allows,
+    /// and the stop lifts only after the last such answer's owed text matches.
+    /// A stop with nothing withheld is not retried.
+    pub(crate) fn confirmation_retry_ready(&self) -> bool {
+        let state = self.state.lock().expect("jobs");
+        state.error.is_none() || !state.withheld.is_empty()
+    }
+
+    /// This answer is still withheld. Other withheld answers do not count.
+    pub(crate) fn delivery_withheld_job(&self, job: &str) -> bool {
+        self.state.lock().expect("jobs").withheld.contains(job)
+    }
+
+    /// The owed text is already the tail after `heard`, so this withheld answer
+    /// agrees with the sentence 记忆 kept. Release it. The stop lifts only when
+    /// no other answer is still withheld. False when `heard` is not the head of
+    /// this answer, or the disk still owes more than that tail.
+    pub(crate) fn release_withheld_if_heard(&self, job: &str, heard: &str) -> bool {
+        let mut state = self.state.lock().expect("jobs");
+        if !state.withheld.contains(job) {
+            return false;
+        }
+        let remaining = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)
+            .map(|delivery| delivery.remaining.clone());
+        let result = state
+            .doc
+            .jobs
+            .iter()
+            .find(|stored| stored.id == job)
+            .and_then(|stored| stored.result.clone());
+        let (Some(remaining), Some(result)) = (remaining, result) else {
+            return false;
+        };
+        let Some(tail) = unseen_tail(&result, heard) else {
+            return false;
+        };
+        if remaining != tail {
+            return false;
+        }
+        release_withheld(&mut state, job);
+        true
     }
 
     fn settle_delivery(&self, job: &str, remaining: Option<&str>) {
@@ -1019,10 +1081,16 @@ impl JobStore {
             return true;
         };
         let remaining = remaining.map(str::trim);
-        if remaining.is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining) {
+        // The owed text already is what this caller is keeping: this withheld
+        // answer has caught up with the sentence 记忆 holds. Drop it from the
+        // withheld set. The stop lifts only when that was the last one.
+        let agrees =
+            remaining.is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining);
+        if agrees {
             if release {
                 state.speaking.remove(job);
             }
+            release_withheld(&mut state, job);
             return true;
         }
         let mut doc = state.doc.clone();
@@ -1037,13 +1105,14 @@ impl JobStore {
         match self.save(&doc) {
             Ok(()) => {
                 state.doc = doc;
-                state.withheld.remove(job);
                 if release {
                     state.speaking.remove(job);
                 }
-                // The owed text and the heard sentence agree again, so a later
-                // write may proceed even though an earlier one had stopped.
-                state.error = None;
+                // Changing the owed text, or retiring the answer, is not the
+                // agreement that lifts the stop. A withheld answer stays
+                // withheld until a later write finds the disk text already
+                // matching what 记忆 kept. The stop therefore survives this
+                // success while any withheld answer remains.
                 true
             }
             Err(error) => {
@@ -1069,6 +1138,18 @@ impl JobStore {
                 store.call(&mut started, Some(&turn), args).await
             })
         }))
+    }
+}
+
+fn release_withheld(state: &mut State, job: &str) {
+    if !state.withheld.remove(job) {
+        return;
+    }
+    // The stop records that some withheld answer still disagrees with 记忆.
+    // It lifts only once every withheld answer has been released, which the
+    // caller does only when that answer's owed text already matches.
+    if state.withheld.is_empty() {
+        state.error = None;
     }
 }
 
@@ -1161,4 +1242,15 @@ async fn execute(
         _ = stop.cancelled() => {},
         result = execution => store.finish(&job.id, result, &memory, &tasks),
     }
+}
+
+static AFTER_JOB_SAVE: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>> = Mutex::new(None);
+
+/// Run after every successful job-file save. Tests use this to make a later
+/// write fail only once an earlier progress write in the same confirmation has
+/// committed. The hook stays installed until cleared, and production never
+/// sets one. The path is the committed jobs file, so a test can block its temp
+/// sibling without the store naming that seam.
+pub(crate) fn set_after_job_save(hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
+    *AFTER_JOB_SAVE.lock().expect("job save hook") = hook;
 }
