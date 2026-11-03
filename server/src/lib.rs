@@ -918,7 +918,7 @@ async fn bind_configured(
     }
     let connections = Arc::new(Connections::new());
     let gates = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let session_gates = Arc::clone(&gates);
+    let connection_gates = Arc::clone(&gates);
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -955,7 +955,7 @@ async fn bind_configured(
                     let stores = stores.clone();
                     let cancel = cancel_loop.clone();
                     let options = options.clone();
-                    let gates = session_gates.clone();
+                    let gates = connection_gates.clone();
                     sessions.spawn(async move {
                         session(socket, doubles, stores, cancel, options, gates).await;
                     });
@@ -1141,9 +1141,11 @@ async fn account_result_segments(
     // Jobs this fragment accounted for. Another withheld answer must not
     // keep an unrelated fragment pending.
     let mut accounted = Vec::new();
+    let mut narrowed = Vec::new();
     for job in turns.deliveries_of(segment.generation) {
-        // The owed text shrinks only after the 记忆 names this sentence. A
-        // failed write of either file leaves the previous answer owed.
+        // The owed text shrinks only after 记忆 names this sentence. If a
+        // later write fails, restore any earlier narrowed Job or withhold it
+        // until the two files can be reconciled.
         let Some(tail) = jobs.preview_heard_tail(&job, &segment.text) else {
             // Not this answer's next owed clause. If the disk already owes only
             // the tail after this sentence, the withheld answer has caught up.
@@ -1155,33 +1157,58 @@ async fn account_result_segments(
         };
         accounted.push(job.clone());
         if jobs.update_delivery_remaining(&job, &tail) {
+            narrowed.push(job);
             continue;
         }
-        // The sentence is already in 记忆 and the owed text on disk did not
-        // shrink. Take the sentence back, the same way a confirmation after
-        // 打断 does. When that also fails, the sentence and its job stay, and
-        // the full answer is not handed out again from the old text. Either
-        // way the 应答片段 stays unconfirmed until the progress can be saved.
+        // The sentence was confirmed in 记忆 before either progress write.
+        // Restore every earlier Job's prefix before this confirmation can be
+        // handed out again. If an undo fails, 记忆 still proves it was heard;
+        // withholding all affected answers lets retry or restart reconcile
+        // their disk text without repeating the sentence.
         tracing::error!(%job, "已听结果进度保存失败");
-        if let Err(error) = memory
-            .retract_heard_segment(segment.memory_epoch, source_id, &segment.text)
-            .await
-        {
-            tracing::error!(%error, "未入账的应答片段撤回失败");
-            jobs.withhold_delivery(&job);
-        } else if let Err(error) = memory
-            .detach_source_job(segment.memory_epoch, source_id, &job)
-            .await
-        {
-            tracing::error!(%error, %job, "未入账的应答来源撤回失败");
+        if narrowed.is_empty() {
+            // No earlier Job was narrowed, so the old single-Job rule still
+            // applies: undo this unaccounted sentence. If that write fails,
+            // keep the sentence and withhold its full answer.
+            if let Err(error) = memory
+                .retract_heard_segment(segment.memory_epoch, source_id, &segment.text)
+                .await
+            {
+                tracing::error!(%error, "未入账的应答片段撤回失败");
+                jobs.withhold_delivery(&job);
+            } else if let Err(error) = memory
+                .detach_source_job(segment.memory_epoch, source_id, &job)
+                .await
+            {
+                tracing::error!(%error, %job, "未入账的应答来源撤回失败");
+            }
+            durable = false;
+            continue;
+        }
+        restore_result_prefixes(jobs, &narrowed, &segment.text);
+        for affected in turns.deliveries_of(segment.generation) {
+            if jobs.preview_heard_tail(&affected, &segment.text).is_some()
+                || narrowed.contains(&affected)
+            {
+                jobs.withhold_delivery(&affected);
+            }
         }
         durable = false;
+        break;
     }
     // A job this fragment accounted for may still be withheld: saving its tail
     // does not lift the stop, and the fragment stays pending until a later
     // pass finds that owed text already matching. An unrelated withheld answer
     // does not hold this fragment.
     durable && !accounted.iter().any(|job| jobs.delivery_withheld_job(job))
+}
+
+fn restore_result_prefixes(jobs: &jobs::JobStore, narrowed: &[String], text: &str) -> Vec<String> {
+    narrowed
+        .iter()
+        .filter(|job| !jobs.restore_heard_prefix(job, text))
+        .cloned()
+        .collect()
 }
 
 /// The client confirmed, after 打断 cleared playback, one 应答片段 of the turn
@@ -1248,12 +1275,12 @@ async fn record_heard_result_segment(
                 // One failed progress write stops the store, so every job
                 // already narrowed in this confirmation goes back to the text
                 // it owed before the sentence was recorded.
-                let mut undone = Vec::new();
-                for (saved, _) in pending.iter().take_while(|(saved, _)| saved != job) {
-                    if !jobs.restore_heard_prefix(saved, &segment.text) {
-                        undone.push(saved.clone());
-                    }
-                }
+                let narrowed: Vec<String> = pending
+                    .iter()
+                    .take_while(|(saved, _)| saved != job)
+                    .map(|(saved, _)| saved.clone())
+                    .collect();
+                let undone = restore_result_prefixes(jobs, &narrowed, &segment.text);
                 if !undone.is_empty() {
                     kept_sentence = true;
                     durable = false;
@@ -2373,6 +2400,7 @@ async fn session(
 #[cfg(test)]
 mod delivery_stop_tests {
     static MEMORY_HOOK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static JOB_HOOK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use std::sync::Arc;
 
     use serde_json::json;
@@ -2569,6 +2597,7 @@ mod delivery_stop_tests {
     /// first job can no longer be restored.
     #[tokio::test]
     async fn a_partial_rollback_keeps_the_heard_sentence_for_every_withheld_job() {
+        let _hook_guard = JOB_HOOK_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "ursa-partial-rollback-{}-{}",
             std::process::id(),
@@ -2962,6 +2991,198 @@ mod delivery_stop_tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn normal_played_keeps_two_jobs_heard_when_second_progress_and_undo_fail() {
+        let _hook_guard = JOB_HOOK_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-normal-partial-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let jobs = JobStore::open(
+            &dir,
+            Arc::clone(&clock),
+            super::execution::ExecutionSlots::new(),
+        )
+        .unwrap();
+        let job1 = jobs.start_for_test("查甲")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let job2 = jobs.start_for_test("查乙")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        jobs.finish_for_test(&job1, "查到了。甲还没说。");
+        jobs.finish_for_test(&job2, "查到了。乙还没说。");
+        let memory = Arc::new(
+            MemoryStore::open(&dir, Arc::new(|_, _, _, _| noop_summary()), clock).unwrap(),
+        );
+        let source = memory.record_delivery(&job1).await.unwrap();
+        let turns = super::TurnSlot::new();
+        turns.begin(
+            1,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        assert!(turns.claim_delivery(1, &job1));
+        assert!(turns.claim_delivery(1, &job2));
+        turns.set_source(1, source.clone());
+        let segment = super::UnackedSegment {
+            id: 1,
+            generation: 1,
+            source_id: Some(source),
+            memory_epoch: memory.epoch(),
+            text: "查到了。".into(),
+            failure_notice: false,
+        };
+        memory
+            .append_result_segment(
+                segment.memory_epoch,
+                segment.source_id.as_deref().unwrap(),
+                &segment.text,
+                &[job1.clone(), job2.clone()],
+                &[segment.text.clone(), segment.text.clone()],
+            )
+            .await
+            .unwrap();
+
+        let blocked = dir.join("jobs.json.tmp");
+        let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saves_for_hook = Arc::clone(&saves);
+        let jobs_path = dir.join("jobs.json");
+        super::jobs::set_after_job_save(Some(Arc::new(move |path| {
+            if path == jobs_path
+                && saves_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            }
+        })));
+        let settled = super::account_result_segments(&memory, &jobs, &turns, &segment).await;
+        super::jobs::set_after_job_save(None);
+        assert!(!settled, "the confirmation must remain pending");
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!jobs.delivery_writable());
+        assert!(jobs.delivery_withheld_job(&job1));
+        assert!(jobs.delivery_withheld_job(&job2));
+        assert!(jobs.claim_delivery().is_none());
+        for job in [&job1, &job2] {
+            assert_eq!(
+                memory.confirmed_result_for_job(job).await.as_deref(),
+                Some("查到了。")
+            );
+        }
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(owed["deliveries"][0]["remaining"], "甲还没说。");
+        assert_eq!(owed["deliveries"][1]["remaining"], "查到了。乙还没说。");
+
+        std::fs::remove_dir(&blocked).unwrap();
+        // A crash at the failure boundary reloads the same durable memory and
+        // both Job results. Reconciliation must retire the heard clause once
+        // for each Job, without executing either one again.
+        let recovered_memory = MemoryStore::open(
+            &dir,
+            Arc::new(|_, _, _, _| noop_summary()),
+            Arc::new(system_now),
+        )
+        .unwrap();
+        let recovered = JobStore::open(
+            &dir,
+            Arc::new(system_now),
+            super::execution::ExecutionSlots::new(),
+        )
+        .unwrap();
+        recovered
+            .reconcile_deliveries(&recovered_memory)
+            .await
+            .unwrap();
+        let restarted_jobs = recovered.list_for_test();
+        assert_eq!(restarted_jobs[0]["status"], "succeeded");
+        assert_eq!(restarted_jobs[1]["status"], "succeeded");
+        let first = recovered.claim_delivery().unwrap();
+        let second = recovered.claim_delivery().unwrap();
+        assert_eq!(
+            (first.job.as_str(), first.remaining.as_str()),
+            (job1.as_str(), "甲还没说。")
+        );
+        assert_eq!(
+            (second.job.as_str(), second.remaining.as_str()),
+            (job2.as_str(), "乙还没说。")
+        );
+        assert!(recovered.claim_delivery().is_none());
+        drop(recovered);
+
+        // Once the file is writable again, a successful undo must not erase
+        // the sentence the client already confirmed. It remains withheld until
+        // the original confirmation has narrowed both answers again.
+        assert!(jobs.restore_heard_prefix(&job1, &segment.text));
+        assert_eq!(
+            memory.confirmed_result_for_job(&job1).await.as_deref(),
+            Some("查到了。")
+        );
+        assert!(!jobs.delivery_writable());
+        assert!(jobs.claim_delivery().is_none());
+        assert!(!super::account_result_segments(&memory, &jobs, &turns, &segment).await);
+        assert!(jobs.claim_delivery().is_none());
+        assert_eq!(
+            memory.confirmed_result_for_job(&job1).await.as_deref(),
+            Some("查到了。")
+        );
+        assert!(super::account_result_segments(&memory, &jobs, &turns, &segment).await);
+        assert!(jobs.delivery_writable());
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(owed["deliveries"][0]["remaining"], "甲还没说。");
+        assert_eq!(owed["deliveries"][1]["remaining"], "乙还没说。");
+
+        drop(jobs);
+        let reopened_memory = MemoryStore::open(
+            &dir,
+            Arc::new(|_, _, _, _| noop_summary()),
+            Arc::new(system_now),
+        )
+        .unwrap();
+        let reopened = JobStore::open(
+            &dir,
+            Arc::new(system_now),
+            super::execution::ExecutionSlots::new(),
+        )
+        .unwrap();
+        reopened
+            .reconcile_deliveries(&reopened_memory)
+            .await
+            .unwrap();
+        for job in [&job1, &job2] {
+            assert_eq!(
+                reopened_memory
+                    .confirmed_result_for_job(job)
+                    .await
+                    .as_deref(),
+                Some("查到了。")
+            );
+        }
+        let first = reopened.claim_delivery().unwrap();
+        let second = reopened.claim_delivery().unwrap();
+        assert_eq!(
+            (first.job.as_str(), first.remaining.as_str()),
+            (job1.as_str(), "甲还没说。")
+        );
+        assert_eq!(
+            (second.job.as_str(), second.remaining.as_str()),
+            (job2.as_str(), "乙还没说。")
+        );
+        assert!(reopened.claim_delivery().is_none());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
