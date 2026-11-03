@@ -3907,6 +3907,18 @@ mod tests {
             .expect("clear timed out")
         }
 
+        /// Read until the pong. The server sends it and then returns to its
+        /// wait, and this runtime lets that happen before the read resolves.
+        async fn pong(socket: &mut Socket) {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Pong(_))) => return,
+                    Some(Ok(_)) => {}
+                    other => panic!("the ping was not answered: {other:?}"),
+                }
+            }
+        }
+
         /// Wait until the server session has accepted the socket, so a
         /// just-opened 连接 is registered before the test lets a result arrive.
         async fn online(socket: &mut Socket) {
@@ -8482,6 +8494,220 @@ mod tests {
             );
             quiet(&mut speaking).await;
             quiet(&mut pressing).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// Connection A has already sent `played` for a finished 应答片段. Connection
+        /// B then observes the user, so A's answer is stopped from the other
+        /// 连接. That confirmation is already on the wire when the remote cancel
+        /// runs; the sentence it names stays heard, and only the tail is said again.
+        /// A `played` that never left the client is a different case: ADR-0019 lets
+        /// a local clear drop it, and that sentence may be said again.
+        #[tokio::test]
+        async fn a_played_already_sent_when_another_connection_speaks_is_not_said_again() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&[
+                "帮我查一下明天的航班",
+                "等一下，现在几点了",
+            ])
+            .await;
+            let mut speaking = harness.open().await;
+            say(&mut speaking).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut speaking).await;
+            played(&mut speaking, playback).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let first = segment_end(&mut speaking).await;
+
+            // A has put `played` on the socket before B speaks. The server reads
+            // a confirmation that is already buffered when the remote cancel
+            // runs; one that is still only on the network, or never left the
+            // client, is not claimed to be impossible to repeat.
+            speaking
+                .send(Message::Text(protocol::played_text(first).into()))
+                .await
+                .unwrap();
+            let mut asking = harness.open().await;
+            online(&mut asking).await;
+            say(&mut asking).await;
+            wait_clear(&mut speaking).await;
+
+            let question = harness.next(false).await;
+            assert!(
+                replays_goal(&question.body, "等一下，现在几点了"),
+                "the user's new words reach the model: {}",
+                question.body
+            );
+            question.text("现在是下午两点。");
+            let playback = audio_end(&mut asking).await;
+            played(&mut asking, playback).await;
+
+            hear_delivery(&mut asking).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "a played already sent on A is not said again after B speaks: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "only the unconfirmed tail is said after the other connection speaks: {}",
+                harness.spoken()
+            );
+
+            let memory = wait_memory(&harness.data_dir(), |memory| {
+                let sources = job_sources(memory, "job-1");
+                sources.iter().any(|source| source["state"] == "interrupted")
+                    && sources.iter().any(|source| {
+                        source["state"] == "completed"
+                            && source["reply"].as_str().unwrap_or_default().contains(REST)
+                    })
+            })
+            .await;
+            let interrupted = job_sources(&memory, "job-1")
+                .into_iter()
+                .find(|source| source["state"] == "interrupted")
+                .expect("the interrupted answer keeps its source");
+            assert_eq!(
+                interrupted["reply"], FIRST,
+                "the sentence A already confirmed stays on the old source: {interrupted}"
+            );
+            assert!(
+                !interrupted["reply"].as_str().unwrap_or_default().contains(REST),
+                "the unheard tail is not recorded as heard: {interrupted}"
+            );
+            quiet(&mut speaking).await;
+            quiet(&mut asking).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// Three 连接 are idle and a finished result is already owed. The newest
+        /// one never takes the delivery: it goes away, and the 连接 that is now
+        /// newest has to wake and say the result. Waking only one sleeper can
+        /// pick a 连接 that is no longer allowed to speak, and then nobody says it.
+        ///
+        /// `current_thread` keeps the server's turn running through its next wait
+        /// before this task sees the pong, so the two older waits are registered
+        /// in the order of the pings.
+        #[tokio::test(flavor = "current_thread")]
+        async fn disconnecting_the_newest_idle_connection_wakes_the_connection_that_may_speak()
+        {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const ANSWER: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            let mut oldest = harness.open().await;
+            say(&mut oldest).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut oldest).await;
+            played(&mut oldest, playback).await;
+
+            // Two newer clients come online before the result exists. Each ping
+            // is answered only after that 连接 is registered, so a later close is
+            // a change of ownership and not the registration itself.
+            let mut middle = harness.open().await;
+            online(&mut middle).await;
+            let mut newest = harness.open().await;
+            online(&mut newest).await;
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            // The result is ready, but 记忆 cannot name its source yet, so no
+            // 连接 starts saying it. While that write is blocked the three idle
+            // 连接 each observe the owed result and go back to sleep: the newest
+            // one keeps it, and the two older ones are refused.
+            let blocked = harness.data_dir().join("memory.tmp");
+            std::fs::create_dir(&blocked).expect("block the 记忆 write");
+            finished.text(ANSWER);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(quiet(&mut oldest), quiet(&mut middle), quiet(&mut newest));
+            })
+            .await
+            .expect("the three idle 连接 did not settle");
+            assert!(
+                owed(&harness.data_dir())
+                    .iter()
+                    .any(|delivery| delivery["remaining"] == ANSWER),
+                "the finished answer is owed before anyone says it"
+            );
+
+            // Both older 连接 go back to waiting, the one that must not speak
+            // first. Under this runtime its turn runs through the pong and into
+            // the next wait before this task continues, so one wake reaches that
+            // earlier waiter. It is not allowed to speak, and the suitable 连接
+            // is not told again.
+            oldest
+                .send(Message::Ping(Vec::new().into()))
+                .await
+                .unwrap();
+            pong(&mut oldest).await;
+            middle
+                .send(Message::Ping(Vec::new().into()))
+                .await
+                .unwrap();
+            pong(&mut middle).await;
+
+            // The newest 连接 leaves without ever holding the delivery. Whoever
+            // is now newest has to be told; waking the earlier waiter and
+            // stopping there leaves the answer unsaid.
+            newest.close(None).await.unwrap();
+            std::fs::remove_dir(&blocked).expect("unblock the 记忆 write");
+
+            let heard = tokio::time::timeout(Duration::from_secs(2), audio_end(&mut middle)).await;
+            let id = heard.expect("the suitable 连接 was not woken");
+            played(&mut middle, id).await;
+            quiet(&mut oldest).await;
+            quiet(&mut middle).await;
+            assert_eq!(
+                harness.spoken().matches(ANSWER).count(),
+                1,
+                "the 连接 that may now speak says the result once: {}",
+                harness.spoken()
+            );
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }

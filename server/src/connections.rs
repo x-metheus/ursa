@@ -76,7 +76,11 @@ impl Connections {
 
     pub(crate) fn unregister(&self, id: ConnectionId) {
         self.state.lock().expect("连接").entries.remove(&id.0);
-        self.changed.notify_one();
+        // Every waiting 连接 hears that the newest one changed. Waking one of
+        // them can pick a 连接 that is no longer allowed to speak, and the one
+        // that is would stay asleep. The claim itself still happens under the
+        // lock, so only one of them takes the result.
+        self.changed.notify_waiters();
     }
 
     /// The user is present on this 连接: speech onset or a button press. It
@@ -95,7 +99,9 @@ impl Connections {
             }
         }
         drop(state);
-        self.changed.notify_one();
+        // Same as a disconnect: every idle 连接 looks again, and the lock lets
+        // only the newest idle one take what is owed.
+        self.changed.notify_waiters();
     }
 
     /// Claim the right to say the next finished result. Only the newest 连接 may
@@ -139,7 +145,8 @@ impl Connections {
             .is_some_and(|entry| std::mem::take(&mut entry.remote_cancel))
     }
 
-    /// Wakes a 连接 when the newest 连接 or the delivery ownership changes.
+    /// Wakes every 连接 when the newest 连接 or the delivery ownership changes.
+    /// One of them takes the result; the others look and wait again.
     pub(crate) async fn changed(&self) {
         self.changed.notified().await;
     }

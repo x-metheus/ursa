@@ -970,6 +970,93 @@ impl ActiveDelivery {
     }
 }
 
+/// A `played` this 连接 has already read. Saving it keeps the old 应答's source
+/// and drops that sentence from what is still owed.
+async fn keep_heard(
+    memory: &Arc<memory::MemoryStore>,
+    jobs: &jobs::JobStore,
+    active: &mut ActiveDelivery,
+    index: usize,
+) -> bool {
+    let heard = active.sentences[active.played..=index].to_vec();
+    for text in &heard {
+        if let Err(error) = memory
+            .append_heard_segment(active.memory_epoch, &active.source_id, text)
+            .await
+        {
+            tracing::error!(%error, job = %active.job, "打断后的应答片段保存失败");
+            return false;
+        }
+    }
+    active.played = index + 1;
+    // The user heard it; keep it out of the tail even if this 连接 drops
+    // before the interrupted 应答 settles.
+    jobs.update_delivery_remaining(&active.job, &active.remaining());
+    true
+}
+
+/// The next socket message. One put back by a confirmation scan comes first,
+/// still in the order it arrived; otherwise the socket itself is read.
+async fn next_incoming(
+    held: &mut std::collections::VecDeque<
+        Result<Message, tokio_tungstenite::tungstenite::Error>,
+    >,
+    read: &mut futures::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<TcpStream>,
+    >,
+) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+    if let Some(message) = held.pop_front() {
+        return Some(message);
+    }
+    read.next().await
+}
+
+/// `played` messages already sitting in this socket's read buffer. Anything
+/// still on the network, or still inside the client, is not here: a later read
+/// can keep it only while this 应答 is still claimed. The whole prefix is put
+/// back when it is not confirmations all the way through, so a binary frame or
+/// another text keeps its place ahead of those confirmations.
+fn played_already_read(
+    held: &mut std::collections::VecDeque<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    read: &mut futures::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<TcpStream>,
+    >,
+) -> Vec<u64> {
+    let waker = futures::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut taken = Vec::new();
+    let mut played = Vec::new();
+    let mut clean = true;
+    loop {
+        match std::pin::Pin::new(&mut *read).poll_next(&mut context) {
+            std::task::Poll::Ready(Some(Ok(Message::Text(text)))) => {
+                if let Some(id) = protocol::parse_played(text.trim()) {
+                    played.push(id);
+                } else {
+                    clean = false;
+                }
+                taken.push(Ok(Message::Text(text)));
+                if !clean {
+                    break;
+                }
+            }
+            std::task::Poll::Ready(Some(other)) => {
+                taken.push(other);
+                clean = false;
+                break;
+            }
+            std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
+        }
+    }
+    if !clean {
+        for message in taken.into_iter().rev() {
+            held.push_front(message);
+        }
+        return Vec::new();
+    }
+    played
+}
+
 async fn send_presentation(
     write: &mut futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, Message>,
     gate: &TurnGate,
@@ -1045,6 +1132,11 @@ async fn session(
     let _pipeline_guard = PipelineGuard(pipe.abort_handle());
 
     let (mut write, mut read) = ws.split();
+    // Messages a cancel scan put back. They are read before the socket, in the
+    // order they arrived, so a confirmation scan cannot drop a later frame.
+    let mut held: std::collections::VecDeque<
+        Result<Message, tokio_tungstenite::tungstenite::Error>,
+    > = std::collections::VecDeque::new();
     let mut cancel_rx = gate.cancelled();
     let mut presentation_rx = gate.presentation();
     let mut sent_presentation = None;
@@ -1247,8 +1339,18 @@ async fn session(
                 // 打断. Nothing from the old 应答 may commit or keep playing.
                 tracing::info!(?peer, "清空播放");
                 // The user may have shown up on another 连接. There is no local
-                // turn to wait for here, so the interrupted answer settles now.
+                // turn to wait for here. A `played` already in the read buffer
+                // still names a sentence of this 应答, so it is kept before the
+                // tail is given back. A confirmation that has not reached the
+                // buffer yet is a different arrival: keeping this 应答 claimed
+                // until the next read is its chance, and one that never arrives
+                // cannot hold the tail forever.
                 let remote_cancel = stores.connections.take_remote_cancel(connection);
+                let already_read = if remote_cancel && delivery.is_some() {
+                    played_already_read(&mut held, &mut read)
+                } else {
+                    Vec::new()
+                };
                 cleared = gate.generation();
                 unacked = None;
                 segments.clear();
@@ -1262,6 +1364,13 @@ async fn session(
                     active.interrupted = true;
                     active.interrupted_generation = gate.generation();
                     active.new_turn_seen = remote_cancel || !gate.is_idle();
+                    for id in already_read {
+                        if let Some(index) = active.newly_heard(id)
+                            && keep_heard(&memory, &stores.jobs, active, index).await
+                        {
+                            tracing::info!(?peer, id, "远端打断时已读到的播放确认仍算已听到");
+                        }
+                    }
                 }
                 turns.cancel_older_than(cleared);
                 if let Some(id) = turns.take_source_older_than(cleared)
@@ -1282,7 +1391,7 @@ async fn session(
                 sent_presentation = None;
                 if send_presentation(&mut write, &gate, &mut presentation_rx, &mut sent_presentation).await.is_err() { break; }
             }
-            incoming = read.next() => {
+            incoming = next_incoming(&mut held, &mut read) => {
                 match incoming {
                     Some(Ok(Message::Binary(payload))) => {
                         let Some(pcm) = decode_frame(&payload) else {
@@ -1342,23 +1451,7 @@ async fn session(
                                     && current != active.generation
                                     && let Some(index) = active.newly_heard(id)
                                 {
-                                    let heard = active.sentences[active.played..=index].to_vec();
-                                    let mut saved = true;
-                                    for text in &heard {
-                                        if let Err(error) = memory
-                                            .append_heard_segment(active.memory_epoch, &active.source_id, text)
-                                            .await
-                                        {
-                                            tracing::error!(%error, job = %active.job, "打断后的应答片段保存失败");
-                                            saved = false;
-                                            break;
-                                        }
-                                    }
-                                    if saved {
-                                        active.played = index + 1;
-                                        // The user heard it; keep it out of the tail even
-                                        // if this 连接 drops before it settles.
-                                        stores.jobs.update_delivery_remaining(&active.job, &active.remaining());
+                                    if keep_heard(&memory, &stores.jobs, active, index).await {
                                         tracing::info!(?peer, id, "打断前后的播放确认仍算已听到");
                                     }
                                     // The stale copy can never be counted by the
