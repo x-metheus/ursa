@@ -705,6 +705,32 @@ impl MemoryStore {
         Ok(())
     }
 
+    /// Drop a job attribution that was saved before the confirmed sentence
+    /// itself could be. The source stays; only the unfinished attribution goes.
+    pub(crate) async fn detach_source_job(
+        &self,
+        epoch: u64,
+        id: &str,
+        job: &str,
+    ) -> std::io::Result<()> {
+        let mut doc = self.doc.lock().await;
+        if doc.generation != epoch {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
+            return Ok(());
+        };
+        if source.job.as_deref() != Some(job) {
+            return Ok(());
+        }
+        source.job = None;
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        Ok(())
+    }
+
     pub(crate) async fn finish_source(
         self: &Arc<Self>,
         id: &str,
@@ -767,6 +793,39 @@ impl MemoryStore {
             &[SourceState::InProgress, SourceState::Interrupted],
         )
         .await
+    }
+
+    /// Remove the sentence just recorded when the job's owed text could not be
+    /// saved with it. Only that exact trailing sentence is removed.
+    pub(crate) async fn retract_heard_segment(
+        self: &Arc<Self>,
+        epoch: u64,
+        id: &str,
+        text: &str,
+    ) -> std::io::Result<()> {
+        let mut doc = self.doc.lock().await;
+        if doc.generation != epoch {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
+            return Ok(());
+        };
+        if source.segments.last().is_none_or(|segment| segment.text != text)
+            || !source.reply.ends_with(text)
+        {
+            return Ok(());
+        }
+        source.segments.pop();
+        source.reply.truncate(source.reply.len() - text.len());
+        source.revision = source
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("source revision exhausted"))?;
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        Ok(())
     }
 
     async fn append_source_segment(

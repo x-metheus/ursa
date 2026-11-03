@@ -3405,44 +3405,8 @@ mod tests {
                 let fixture = Fixture::new(&[]).await;
                 let calls = Arc::new(AtomicUsize::new(0));
                 let gate = Arc::new(Semaphore::new(0));
-                let session = Arc::new(
-                    super::super::agent_session(&fixture.config())
-                        .await
-                        .unwrap(),
-                );
-                session.tools.add_tool(LookupFlights {
-                    calls: Arc::clone(&calls),
-                    gate: Arc::clone(&gate),
-                });
                 let spoken = Arc::new(Mutex::new(Vec::new()));
-                let voice = Arc::clone(&spoken);
-                let queue = Arc::new(Mutex::new(
-                    transcripts
-                        .iter()
-                        .map(|text| text.to_string())
-                        .collect::<VecDeque<_>>(),
-                ));
-                let heard = Arc::clone(&queue);
-                let last = Arc::new(Mutex::new(String::new()));
-                let repeat = Arc::clone(&last);
-                let doubles = SessionDoubles {
-                    transcribe: sync1(move |_: Arc<[i16]>| {
-                        let mut queue = heard.lock().unwrap();
-                        let mut last = repeat.lock().unwrap();
-                        if let Some(text) = queue.pop_front() {
-                            *last = text;
-                        }
-                        Ok(last.clone())
-                    }),
-                    complete: super::super::complete(session),
-                    synthesize: sync3(move |text: String, _: String, _: u64| {
-                        voice.lock().unwrap().push(text.clone());
-                        Ok(vec![4000; 320])
-                    }),
-                    summarize: sync4(|_, _, _, _| {
-                        Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
-                    }),
-                };
+                let doubles = session_doubles(&fixture, &calls, &gate, &spoken, transcripts).await;
                 let dir = DataDir::new();
                 let bound = server::bind(doubles, &dir.0, "127.0.0.1:0").await.unwrap();
                 Self {
@@ -3545,6 +3509,80 @@ mod tests {
 
             async fn shutdown(self) {
                 self.bound.shutdown().await;
+            }
+
+            /// Stop this process and open the same data directory again. A storage
+            /// error stops the old process; it does not retry the failed write.
+            async fn restart(mut self) -> Self {
+                let dir = std::mem::replace(&mut self.dir, DataDir(std::path::PathBuf::new()));
+                let calls = Arc::clone(&self.calls);
+                let gate = Arc::clone(&self.gate);
+                let spoken = Arc::clone(&self.spoken);
+                let fixture = std::mem::replace(
+                    &mut self.fixture,
+                    Fixture::new(&[]).await,
+                );
+                self.bound.shutdown().await;
+                let doubles = session_doubles(&fixture, &calls, &gate, &spoken, &[]).await;
+                let bound = server::bind(doubles, &dir.0, "127.0.0.1:0")
+                    .await
+                    .unwrap();
+                Self {
+                    fixture,
+                    bound,
+                    dir,
+                    foreground: VecDeque::new(),
+                    background: VecDeque::new(),
+                    calls,
+                    gate,
+                    spoken,
+                }
+            }
+        }
+
+        async fn session_doubles(
+            fixture: &Fixture,
+            calls: &Arc<AtomicUsize>,
+            gate: &Arc<Semaphore>,
+            spoken: &Arc<Mutex<Vec<String>>>,
+            transcripts: &[&str],
+        ) -> SessionDoubles {
+            let session = Arc::new(
+                super::super::agent_session(&fixture.config())
+                    .await
+                    .unwrap(),
+            );
+            session.tools.add_tool(LookupFlights {
+                calls: Arc::clone(calls),
+                gate: Arc::clone(gate),
+            });
+            let voice = Arc::clone(spoken);
+            let queue = Arc::new(Mutex::new(
+                transcripts
+                    .iter()
+                    .map(|text| text.to_string())
+                    .collect::<VecDeque<_>>(),
+            ));
+            let heard = Arc::clone(&queue);
+            let last = Arc::new(Mutex::new(String::new()));
+            let repeat = Arc::clone(&last);
+            SessionDoubles {
+                transcribe: sync1(move |_: Arc<[i16]>| {
+                    let mut queue = heard.lock().unwrap();
+                    let mut last = repeat.lock().unwrap();
+                    if let Some(text) = queue.pop_front() {
+                        *last = text;
+                    }
+                    Ok(last.clone())
+                }),
+                complete: super::super::complete(session),
+                synthesize: sync3(move |text: String, _: String, _: u64| {
+                    voice.lock().unwrap().push(text.clone());
+                    Ok(vec![4000; 320])
+                }),
+                summarize: sync4(|_, _, _, _| {
+                    Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+                }),
             }
         }
 
@@ -6852,6 +6890,247 @@ mod tests {
                 harness.spoken()
             );
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// The first sentence of a same-reply result is confirmed after `clear`,
+        /// while the job store cannot persist that progress. The sentence is not
+        /// treated as heard, and the tail is still said once the store can write.
+        #[tokio::test]
+        async fn a_confirmed_sentence_is_not_retired_when_the_job_store_cannot_save_it() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness =
+                Harness::new(&["帮我查一下明天的航班", "现在几点了"]).await;
+            harness.gate.add_permits(1);
+            let mut socket = harness.open().await;
+
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.action_tool(
+                "已经接下了。",
+                "job-check",
+                "jobs",
+                json!({"action":"get","id":"job-1"}),
+            );
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text(&format!("{FIRST}{REST}"));
+            let read = harness.next(false).await;
+            assert_eq!(job(&read)["status"], "succeeded", "{}", read.tool_result());
+            read.text(&format!("{FIRST}{REST}"));
+
+            let _confirmation = segment_end(&mut socket).await;
+            let first_sentence = segment_end(&mut socket).await;
+            let _tail = segment_end(&mut socket).await;
+            // The interrupted 应答 must be durable before the progress write is blocked.
+            socket
+                .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+                .await
+                .unwrap();
+            wait_clear(&mut socket).await;
+            // The interrupted 应答 is durable before the progress write is blocked.
+            // Its confirmed 应答片段 are not in 记忆 yet: only the later `played`
+            // records them.
+            wait_memory(&harness.data_dir(), |memory| {
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["heard"] == "帮我查一下明天的航班" && source["state"] == "interrupted"
+                })
+            })
+            .await;
+
+            // Fault injection only: the job store's own temp file is occupied, so
+            // shrinking the owed answer cannot commit. The 记忆 file is left alone.
+            let blocked = harness.data_dir().join("jobs.json.tmp");
+            std::fs::create_dir(&blocked).expect("block the job progress write");
+            played(&mut socket, first_sentence).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            let memory = memory(&harness.data_dir());
+            assert!(
+                !job_sources(&memory, "job-1").iter().any(|source| {
+                    source["reply"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(FIRST)
+                }),
+                "a sentence the job store could not confirm stays out of 记忆: {memory}"
+            );
+            let persisted =
+                std::fs::read_to_string(harness.data_dir().join("jobs.json")).unwrap();
+            assert!(
+                persisted.contains(FIRST) && persisted.contains(REST),
+                "the unconfirmed answer stays owed in full: {persisted}"
+            );
+            // The same open 连接 cannot say it: a failed job write stops this
+            // process instead of retrying. Nothing more is spoken while it stands.
+            quiet(&mut socket).await;
+            drop(socket);
+
+            // A later process opens the same directory after the disk is writable.
+            // The sentence was never persisted as heard, so the whole answer is
+            // said once and not again.
+            std::fs::remove_dir(&blocked).expect("unblock the job progress write");
+            let harness = harness.restart().await;
+            let mut socket = harness.open().await;
+            hear_delivery(&mut socket).await;
+            quiet(&mut socket).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                2,
+                "an unpersisted confirmation is said again once: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the unconfirmed tail is still said once: {}",
+                harness.spoken()
+            );
+            let memory = wait_memory(&harness.data_dir(), |memory| {
+                job_sources(memory, "job-1").iter().any(|source| {
+                    source["state"] == "completed"
+                        && source["reply"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains(REST)
+                })
+            })
+            .await;
+            assert!(
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["heard"] == "帮我查一下明天的航班"
+                        && source["state"] == "interrupted"
+                        && !source["reply"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains(FIRST)
+                }),
+                "the interrupted 应答 does not keep a sentence that was never persisted: {memory}"
+            );
+            assert_eq!(
+                job_sources(&memory, "job-1").len(),
+                1,
+                "only the later delivery reports the result: {memory}"
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1, "the job ran once");
+            harness.shutdown().await;
+        }
+
+        /// The same confirmation cannot be saved to 记忆. The owed answer is not
+        /// shortened ahead of that sentence, and a later process says it once.
+        #[tokio::test]
+        async fn a_confirmed_sentence_is_not_retired_when_memory_cannot_save_it() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let mut harness =
+                Harness::new(&["帮我查一下明天的航班", "现在几点了"]).await;
+            harness.gate.add_permits(1);
+            let mut socket = harness.open().await;
+
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            accepted.action_tool(
+                "已经接下了。",
+                "job-check",
+                "jobs",
+                json!({"action":"get","id":"job-1"}),
+            );
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let read = harness.next(false).await;
+            read.text(&format!("{FIRST}{REST}"));
+
+            let _confirmation = segment_end(&mut socket).await;
+            let first_sentence = segment_end(&mut socket).await;
+            let _tail = segment_end(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+                .await
+                .unwrap();
+            wait_clear(&mut socket).await;
+            wait_memory(&harness.data_dir(), |memory| {
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["heard"] == "帮我查一下明天的航班" && source["state"] == "interrupted"
+                })
+            })
+            .await;
+
+            // Fault injection only: 记忆's own temp file is occupied. The job file
+            // is left writable, so a premature progress write would be visible.
+            let blocked = harness.data_dir().join("memory.tmp");
+            std::fs::create_dir(&blocked).expect("block the 记忆 write");
+            played(&mut socket, first_sentence).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            let memory = memory(&harness.data_dir());
+            assert!(
+                !memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["reply"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(FIRST)
+                }),
+                "a sentence 记忆 could not save stays out: {memory}"
+            );
+            let persisted =
+                std::fs::read_to_string(harness.data_dir().join("jobs.json")).unwrap();
+            assert!(
+                persisted.contains(FIRST) && persisted.contains(REST),
+                "the answer is not shortened before 记忆 keeps the sentence: {persisted}"
+            );
+            quiet(&mut socket).await;
+            drop(socket);
+
+            std::fs::remove_dir(&blocked).expect("unblock the 记忆 write");
+            let harness = harness.restart().await;
+            let mut socket = harness.open().await;
+            hear_delivery(&mut socket).await;
+            quiet(&mut socket).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                2,
+                "the unsaved sentence is said again once: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "the tail is still said once: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1, "the job ran once");
             harness.shutdown().await;
         }
     }

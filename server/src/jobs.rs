@@ -680,29 +680,17 @@ impl JobStore {
         state.speaking.remove(job);
     }
 
-    /// A 应答片段 the client confirmed played in the 应答 that claimed `job`. Only
-    /// the answer's own next sentence, spoken verbatim inside that fragment,
-    /// counts as heard: it leaves what is still owed and persists it, so a later
-    /// 打断 cannot put a sentence the user heard back in the queue. A fragment
-    /// that does not say it changes nothing. Returns whether anything was heard.
-    pub(crate) fn account_heard_segment(&self, job: &str, spoken: &str) -> bool {
-        let tail = {
-            let state = self.state.lock().expect("jobs");
-            let Some(delivery) = state
-                .doc
-                .deliveries
-                .iter()
-                .find(|delivery| delivery.job == job)
-            else {
-                return false;
-            };
-            unseen_tail(&delivery.remaining, spoken)
-        };
-        let Some(tail) = tail else {
-            return false;
-        };
-        self.update_delivery_remaining(job, &tail);
-        true
+    /// What this answer would still owe after `spoken`, without writing it.
+    /// `None` when the fragment does not say the answer's next sentence, so the
+    /// caller can record 记忆 before anything is retired.
+    pub(crate) fn preview_heard_tail(&self, job: &str, spoken: &str) -> Option<String> {
+        let state = self.state.lock().expect("jobs");
+        let delivery = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)?;
+        unseen_tail(&delivery.remaining, spoken)
     }
 
     /// The 应答 that claimed this answer finished playing. Only an answer every
@@ -889,19 +877,24 @@ impl JobStore {
 
     /// A confirmation that arrived after 打断 narrowed the text still owed while
     /// this 连接 keeps the claim. Persist it now, so a disconnect before the
-    /// next deliverable moment cannot put a heard sentence back.
-    pub(crate) fn update_delivery_remaining(&self, job: &str, remaining: &str) {
-        self.write_delivery(job, Some(remaining), false);
+    /// next deliverable moment cannot put a heard sentence back. False when the
+    /// write fails: the previous text stays owed, and the store stops.
+    pub(crate) fn update_delivery_remaining(&self, job: &str, remaining: &str) -> bool {
+        self.write_delivery(job, Some(remaining), false)
     }
 
     fn settle_delivery(&self, job: &str, remaining: Option<&str>) {
         self.write_delivery(job, remaining, true);
     }
 
-    fn write_delivery(&self, job: &str, remaining: Option<&str>, release: bool) {
+    /// Persist one answer's owed text. The in-memory queue changes only after
+    /// the file write succeeds, so a failed write is not reported as accounted.
+    /// The claim is released only on success; a stopped store keeps it so the
+    /// same sentence is not handed to another 应答 while this error stands.
+    fn write_delivery(&self, job: &str, remaining: Option<&str>, release: bool) -> bool {
         let mut state = self.state.lock().expect("jobs");
-        if release {
-            state.speaking.remove(job);
+        if state.error.is_some() {
+            return false;
         }
         let Some(index) = state
             .doc
@@ -909,11 +902,17 @@ impl JobStore {
             .iter()
             .position(|delivery| delivery.job == job)
         else {
-            return;
+            if release {
+                state.speaking.remove(job);
+            }
+            return true;
         };
         let remaining = remaining.map(str::trim);
         if remaining.is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining) {
-            return;
+            if release {
+                state.speaking.remove(job);
+            }
+            return true;
         }
         let mut doc = state.doc.clone();
         match remaining {
@@ -925,10 +924,17 @@ impl JobStore {
             }
         }
         match self.save(&doc) {
-            Ok(()) => state.doc = doc,
+            Ok(()) => {
+                state.doc = doc;
+                if release {
+                    state.speaking.remove(job);
+                }
+                true
+            }
             Err(error) => {
                 tracing::error!(%error, job, "job answer progress persistence failed");
                 state.error = Some(error.to_string());
+                false
             }
         }
     }

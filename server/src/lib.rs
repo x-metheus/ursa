@@ -987,12 +987,20 @@ async fn account_result_segments(
         return;
     };
     for job in turns.deliveries_of(segment.generation) {
-        if jobs.account_heard_segment(&job, &segment.text)
-            && let Err(error) = memory
-                .attach_source_job(segment.memory_epoch, source_id, &job)
-                .await
+        // The owed text shrinks only after the 记忆 names this sentence. A
+        // failed write of either file leaves the previous answer owed.
+        let Some(tail) = jobs.preview_heard_tail(&job, &segment.text) else {
+            continue;
+        };
+        if let Err(error) = memory
+            .attach_source_job(segment.memory_epoch, source_id, &job)
+            .await
         {
             tracing::error!(%error, %job, "应答来源保存失败");
+            continue;
+        }
+        if !jobs.update_delivery_remaining(&job, &tail) {
+            tracing::error!(%job, "已听结果进度保存失败");
         }
     }
 }
@@ -1012,24 +1020,58 @@ async fn record_heard_result_segment(
         return false;
     };
     let mut heard = false;
+    let mut pending = Vec::new();
     for job in turns.deliveries_of(segment.generation) {
-        if !jobs.account_heard_segment(&job, &segment.text) {
+        let Some(tail) = jobs.preview_heard_tail(&job, &segment.text) else {
             continue;
-        }
-        heard = true;
+        };
         if let Err(error) = memory
             .attach_source_job(segment.memory_epoch, source_id, &job)
             .await
         {
             tracing::error!(%error, %job, "应答来源保存失败");
+            continue;
         }
+        pending.push((job, tail));
     }
-    if heard
-        && let Err(error) = memory
+    if !pending.is_empty() {
+        match memory
             .append_heard_segment(segment.memory_epoch, source_id, &segment.text)
             .await
-    {
-        tracing::error!(%error, "打断后的应答片段保存失败");
+        {
+            Ok(()) => {
+                for (job, tail) in &pending {
+                    if jobs.update_delivery_remaining(job, tail) {
+                        heard = true;
+                    } else {
+                        tracing::error!(%job, "已听结果进度保存失败");
+                        if let Err(error) = memory
+                            .retract_heard_segment(segment.memory_epoch, source_id, &segment.text)
+                            .await
+                        {
+                            tracing::error!(%error, "未入账的应答片段撤回失败");
+                        }
+                        if let Err(error) = memory
+                            .detach_source_job(segment.memory_epoch, source_id, job)
+                            .await
+                        {
+                            tracing::error!(%error, %job, "未入账的应答来源撤回失败");
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "打断后的应答片段保存失败");
+                for (job, _) in &pending {
+                    if let Err(detach) = memory
+                        .detach_source_job(segment.memory_epoch, source_id, job)
+                        .await
+                    {
+                        tracing::error!(%detach, %job, "未入账的应答来源撤回失败");
+                    }
+                }
+            }
+        }
     }
     heard
 }
@@ -1476,11 +1518,34 @@ async fn session(
                                         }
                                     }
                                     if saved {
+                                        let played_before = active.played;
                                         active.played = index + 1;
                                         // The user heard it; keep it out of the tail even
-                                        // if this 连接 drops before it settles.
-                                        stores.jobs.update_delivery_remaining(&active.job, &active.remaining());
-                                        tracing::info!(?peer, id, "打断前后的播放确认仍算已听到");
+                                        // if this 连接 drops before it settles. A failed
+                                        // write leaves the sentence owed and replayable,
+                                        // and takes the uncommitted sentence back out of 记忆.
+                                        if stores
+                                            .jobs
+                                            .update_delivery_remaining(&active.job, &active.remaining())
+                                        {
+                                            tracing::info!(?peer, id, "打断前后的播放确认仍算已听到");
+                                        } else {
+                                            active.played = played_before;
+                                            tracing::error!(job = %active.job, "已听结果进度保存失败");
+                                            for text in heard.iter().rev() {
+                                                if let Err(error) = memory
+                                                    .retract_heard_segment(
+                                                        active.memory_epoch,
+                                                        &active.source_id,
+                                                        text,
+                                                    )
+                                                    .await
+                                                {
+                                                    tracing::error!(%error, "未入账的应答片段撤回失败");
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
                                     // The stale copy can never be counted by the
                                     // live path; drop it so it does not stand in
