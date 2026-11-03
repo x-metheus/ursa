@@ -1418,6 +1418,24 @@ fn heard_interrupted(interrupted: &mut Vec<UnackedSegment>, id: u64) -> Vec<Unac
     heard
 }
 
+/// A stale `played` has no generation on the wire. Segment ids are monotonic
+/// within this connection, so a pending old-generation segment with this id is
+/// the confirmation already owned by `retry_heard_segments`.
+fn take_interrupted_confirmation(
+    interrupted: &mut Vec<UnackedSegment>,
+    pending_heard: &[PendingHeard],
+    id: u64,
+    current_generation: u64,
+) -> Option<Vec<UnackedSegment>> {
+    if pending_heard
+        .iter()
+        .any(|pending| pending.segment.id == id && pending.segment.generation != current_generation)
+    {
+        return None;
+    }
+    Some(heard_interrupted(interrupted, id))
+}
+
 /// A finished 独立任务's result this 连接 is saying as an ordinary 应答.
 struct ActiveDelivery {
     generation: u64,
@@ -1721,6 +1739,14 @@ async fn retry_heard_segments(
 ) {
     let retrying = std::mem::take(pending_heard);
     for mut pending in retrying {
+        if pending.segment.memory_epoch != memory.epoch()
+            || !turns
+                .deliveries_of(pending.segment.generation)
+                .iter()
+                .any(|job| !jobs.is_invalid(job))
+        {
+            continue;
+        }
         let at_front = segments.front().is_some_and(|segment| {
             segment.id == pending.segment.id && segment.generation == pending.segment.generation
         });
@@ -2439,7 +2465,15 @@ async fn session(
                                 // playback still names what the user heard in the
                                 // interrupted 应答: record those 应答片段 and account
                                 // the finished result they report.
-                                let heard = heard_interrupted(&mut interrupted, id);
+                                let Some(heard) = take_interrupted_confirmation(
+                                    &mut interrupted,
+                                    &pending_heard,
+                                    id,
+                                    current,
+                                ) else {
+                                    tracing::info!(?peer, id, "忽略已等待重试的播放确认");
+                                    continue;
+                                };
                                 let mut said_result = false;
                                 let mut kept_confirmation = false;
                                 for segment in &heard {
@@ -3146,6 +3180,238 @@ mod delivery_stop_tests {
                 .contains("查到了。"),
             "settling does not retract the heard sentence: {recorded}"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn repeated_interrupted_played_leaves_partial_two_job_confirmation_to_retry() {
+        let _hook_guard = JOB_HOOK_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-interrupted-repeat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let jobs = Arc::new(
+            JobStore::open(
+                &dir,
+                Arc::clone(&clock),
+                super::execution::ExecutionSlots::new(),
+            )
+            .unwrap(),
+        );
+        let job1 = jobs.start_for_test("查甲")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let job2 = jobs.start_for_test("查乙")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        jobs.finish_for_test(&job1, "查到了。甲的后半还在。");
+        jobs.finish_for_test(&job2, "查到了。乙的后半还在。");
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| noop_summary()),
+                Arc::clone(&clock),
+            )
+            .unwrap(),
+        );
+        let source = memory.record_delivery(&job1).await.unwrap();
+        memory
+            .finish_source(&source, super::memory::SourceState::Interrupted)
+            .await
+            .unwrap();
+        let turns = super::TurnSlot::new();
+        turns.begin(
+            1,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        assert!(turns.claim_delivery(1, &job1));
+        assert!(turns.claim_delivery(1, &job2));
+        turns.set_source(1, source.clone());
+
+        let segment = super::UnackedSegment {
+            id: 1,
+            generation: 1,
+            source_id: Some(source.clone()),
+            memory_epoch: memory.epoch(),
+            text: "查到了。".into(),
+            failure_notice: false,
+        };
+        let mut interrupted = vec![segment.clone()];
+        let mut pending_heard = Vec::new();
+        let blocked = dir.join("jobs.json.tmp");
+        let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saves_for_hook = Arc::clone(&saves);
+        let jobs_path = dir.join("jobs.json");
+        super::jobs::set_after_job_save(Some(Arc::new(move |path: &std::path::Path| {
+            if path == jobs_path
+                && saves_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                let _ = std::fs::create_dir(path.with_extension("json.tmp"));
+            }
+        })));
+
+        let heard =
+            super::take_interrupted_confirmation(&mut interrupted, &pending_heard, segment.id, 2)
+                .expect("the first played is new");
+        assert_eq!(heard.len(), 1);
+        let mut kept_confirmation = false;
+        for heard_segment in &heard {
+            if matches!(
+                super::record_heard_result_segment(&memory, &jobs, &turns, heard_segment).await,
+                super::HeardRecord::Kept
+            ) {
+                kept_confirmation = true;
+                pending_heard.push(super::PendingHeard {
+                    segment: heard_segment.clone(),
+                    after_clear: true,
+                    memory_kept: true,
+                });
+            }
+        }
+        if kept_confirmation {
+            for heard_segment in heard.into_iter().filter(|heard_segment| {
+                !pending_heard.iter().any(|pending| {
+                    pending.segment.id == heard_segment.id
+                        && pending.segment.generation == heard_segment.generation
+                })
+            }) {
+                interrupted.push(heard_segment);
+            }
+        }
+        super::jobs::set_after_job_save(None);
+
+        assert_eq!(saves.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(interrupted.is_empty());
+        assert_eq!(pending_heard.len(), 1);
+        assert_eq!(pending_heard[0].segment.id, segment.id);
+        assert_eq!(pending_heard[0].segment.generation, segment.generation);
+        assert_eq!(
+            pending_heard[0].segment.source_id.as_deref(),
+            Some(source.as_str())
+        );
+        assert!(pending_heard[0].after_clear);
+        assert!(pending_heard[0].memory_kept);
+        assert_eq!(turns.deliveries_of(1), vec![job1.clone(), job2.clone()]);
+        assert!(!jobs.delivery_writable());
+        let memory_before_duplicate = std::fs::read(dir.join("memory.json")).unwrap();
+        let jobs_before_duplicate = std::fs::read(dir.join("jobs.json")).unwrap();
+
+        assert!(
+            super::take_interrupted_confirmation(&mut interrupted, &pending_heard, segment.id, 2,)
+                .is_none(),
+            "the repeated old-generation (generation, id) is already owned by retry"
+        );
+        assert!(interrupted.is_empty());
+        assert_eq!(pending_heard.len(), 1);
+        assert_eq!(
+            std::fs::read(dir.join("memory.json")).unwrap(),
+            memory_before_duplicate
+        );
+        assert_eq!(
+            std::fs::read(dir.join("jobs.json")).unwrap(),
+            jobs_before_duplicate
+        );
+
+        std::fs::remove_dir(&blocked).unwrap();
+        let mut segments = std::collections::VecDeque::new();
+        let mut delivery = None;
+        super::retry_heard_segments(
+            &memory,
+            &jobs,
+            &turns,
+            &mut pending_heard,
+            &mut segments,
+            &mut delivery,
+        )
+        .await;
+        assert!(pending_heard.is_empty());
+        assert!(jobs.delivery_writable());
+        assert_eq!(
+            std::fs::read(dir.join("memory.json")).unwrap(),
+            memory_before_duplicate,
+            "the grouped retry reconciles both jobs without appending the segment again"
+        );
+
+        drop(jobs);
+        drop(memory);
+        let recovered_memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| noop_summary()),
+                Arc::new(system_now),
+            )
+            .unwrap(),
+        );
+        let recovered_jobs = Arc::new(
+            JobStore::open(
+                &dir,
+                Arc::new(system_now),
+                super::execution::ExecutionSlots::new(),
+            )
+            .unwrap(),
+        );
+        recovered_jobs
+            .reconcile_deliveries(&recovered_memory)
+            .await
+            .unwrap();
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        let heard_segments = recorded["sources"][0]["segments"].as_array().unwrap();
+        assert_eq!(heard_segments.len(), 1);
+        assert_eq!(heard_segments[0]["text"], "查到了。");
+        assert_eq!(heard_segments[0]["jobs"], json!([job1, job2]));
+        assert_eq!(
+            heard_segments[0]["result_prefixes"],
+            json!(["查到了。", "查到了。"])
+        );
+        assert_eq!(recorded["sources"][0]["state"], "interrupted");
+        assert_eq!(recorded["sources"][0]["reply"], "查到了。");
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(owed["deliveries"][0]["remaining"], "甲的后半还在。");
+        assert_eq!(owed["deliveries"][1]["remaining"], "乙的后半还在。");
+        assert_eq!(owed["jobs"][0]["status"], "succeeded");
+        assert_eq!(owed["jobs"][1]["status"], "succeeded");
+
+        recovered_memory.attach_jobs(Arc::clone(&recovered_jobs));
+        let tools = recovered_memory.view("").await.memory();
+        tools
+            .call(json!({"action":"forget","source_ids":[source]}))
+            .await
+            .unwrap();
+        let mut forgotten = vec![super::PendingHeard {
+            segment,
+            after_clear: true,
+            memory_kept: true,
+        }];
+        super::retry_heard_segments(
+            &recovered_memory,
+            &recovered_jobs,
+            &turns,
+            &mut forgotten,
+            &mut segments,
+            &mut delivery,
+        )
+        .await;
+        assert!(
+            forgotten.is_empty(),
+            "forget drops the old-epoch confirmation"
+        );
+        let forgotten_memory: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        assert!(forgotten_memory["sources"].as_array().unwrap().is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }
