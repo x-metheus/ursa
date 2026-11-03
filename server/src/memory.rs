@@ -159,6 +159,12 @@ struct Document {
     /// Set only after every old 独立任务 was invalidated. Open finishes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_forget: Option<PendingForget>,
+    /// Links a completed in-memory deletion to the explicit forget that authorized it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    forget_recovery_marker: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 impl Default for Document {
     fn default() -> Self {
@@ -173,6 +179,7 @@ impl Default for Document {
             profile_sources: HashSet::new(),
             profile_commit: None,
             pending_forget: None,
+            forget_recovery_marker: false,
         }
     }
 }
@@ -1416,6 +1423,17 @@ impl MemoryStore {
             json!({"sources":values,"observations":observations,"total_matches":total_matches,"next_page_offset":next_page_offset}),
         )
     }
+    fn clear_forget_recovery_marker(&self, doc: &mut Document) -> std::io::Result<()> {
+        if !doc.forget_recovery_marker {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        next.forget_recovery_marker = false;
+        save(&self.path, &next)?;
+        *doc = next;
+        Ok(())
+    }
+
     async fn forget(&self, args: &Value) -> Result<Value, String> {
         let ids = ids_arg(args, true)?;
         let jobs = { self.jobs.lock().expect("jobs").clone() };
@@ -1434,6 +1452,11 @@ impl MemoryStore {
                 )
             })?;
             self.epoch.store(doc.generation, Ordering::Release);
+            self.clear_forget_recovery_marker(&mut doc).map_err(|error| {
+                format!(
+                    "the previous memory forget was recovered but its recovery marker could not be saved: {error}; dispatch remains paused"
+                )
+            })?;
             if let Some(jobs) = &jobs {
                 jobs.complete_forget_recovery();
             }
@@ -1441,10 +1464,17 @@ impl MemoryStore {
                 "the previous memory forget was recovered; this request was not applied, recall the current sources before retrying".into(),
             );
         }
-        let recovering_profile = doc.profile_commit.is_some();
+        let recovering_forget = doc.forget_recovery_marker;
         recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
-        if recovering_profile && let Some(jobs) = &jobs {
-            jobs.complete_forget_recovery();
+        if recovering_forget {
+            self.clear_forget_recovery_marker(&mut doc).map_err(|error| {
+                format!(
+                    "the previous forget was recovered but its recovery marker could not be saved: {error}; dispatch remains paused"
+                )
+            })?;
+            if let Some(jobs) = &jobs {
+                jobs.complete_forget_recovery();
+            }
         }
         for id in &ids {
             if !doc.sources.iter().any(|s| &s.id == id) {
@@ -1534,6 +1564,7 @@ impl MemoryStore {
             .generation
             .checked_add(1)
             .ok_or("memory generation exhausted")?;
+        next.forget_recovery_marker = true;
         next.profile_commit = replacement.map(|body| TextCommit {
             origin: current,
             body,
@@ -1547,9 +1578,17 @@ impl MemoryStore {
             return Err(match apply_pending_forget(&self.path, &mut doc) {
                 Ok(()) => {
                     self.epoch.store(doc.generation, Ordering::Release);
-                    format!(
-                        "memory persistence failed: {error}; the deletion was retried. The forget did not succeed, and already happened external effects stand"
-                    )
+                    match self.clear_forget_recovery_marker(&mut doc) {
+                        Ok(()) => {
+                            forget_release.commit();
+                            format!(
+                                "memory persistence failed: {error}; the authorized deletion was completed by recovery. Already happened external effects stand"
+                            )
+                        }
+                        Err(marker_error) => format!(
+                            "memory persistence failed: {error}; the deletion was retried but its recovery marker could not be saved: {marker_error}; dispatch remains paused"
+                        ),
+                    }
                 }
                 Err(retry) => format!(
                     "memory persistence failed: {error}; a retry also failed: {retry}; the deletion is still pending and will finish before the old text can be read again. The forget did not succeed, and already happened external effects stand"
@@ -1560,6 +1599,11 @@ impl MemoryStore {
         *doc = next;
         self.abort_maintenance();
         recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
+        self.clear_forget_recovery_marker(&mut doc).map_err(|error| {
+            format!(
+                "the forget was recovered but its recovery marker could not be saved: {error}; dispatch remains paused"
+            )
+        })?;
         let mut result = json!({"forgotten":ids});
         if let Some(cleared) = cleared {
             result["jobs"] = cleared;
@@ -1882,6 +1926,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
+        let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+        const HEARD: &str = "帮我查明天上海到北京的航班";
+        const GOAL: &str = "查询明天上海到北京的航班";
+        let (dir, memory, jobs) = open_pair("forget-unrelated-profile-recovery");
+        let source = memory
+            .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .expect("source");
+        let previous_completion = jobs
+            .attach(
+                crate::PromptView::default(),
+                crate::jobs::TurnClaim {
+                    generation: 0,
+                    turns: Arc::new(crate::TurnSlot::new()),
+                },
+            )
+            .jobs();
+        previous_completion
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .unwrap();
+        let next_completion = jobs
+            .attach(
+                crate::PromptView::default(),
+                crate::jobs::TurnClaim {
+                    generation: 1,
+                    turns: Arc::new(crate::TurnSlot::new()),
+                },
+            )
+            .jobs();
+
+        let blocked = dir.join("memory.tmp");
+        fs::create_dir(&blocked).unwrap();
+        let failed = memory
+            .forget(&json!({"source_ids":[source]}))
+            .await
+            .expect_err("intent save failure must leave the source and dispatch hold");
+        assert!(failed.contains("old text was not deleted"), "{failed}");
+        fs::remove_dir(&blocked).unwrap();
+
+        // A normal foreground profile write can leave its own unrelated marker
+        // if recovery conflicts. Resolving it must not count as forget recovery.
+        let turns = crate::TurnSlot::new();
+        turns.begin(
+            2,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        turns.stage_text(2, crate::TextTarget::Profile, "前台档案更新".into());
+        let pending = turns.take(2).expect("foreground staged profile");
+        let profile = dir.join("档案");
+        let profile_for_hook = profile.clone();
+        let memory_path = dir.join("memory.json");
+        set_after_memory_save_for_path(Some(Arc::new(move |path| {
+            if path == memory_path {
+                fs::write(&profile_for_hook, "冲突的外部档案").unwrap();
+            }
+        })));
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                set_after_memory_save(None);
+            }
+        }
+        let _reset = ResetHook;
+        let failed_profile_commit = memory
+            .commit_playback_at(memory.epoch(), None, pending.turn, pending.texts)
+            .await
+            .expect_err("the ordinary foreground profile marker conflicts on recovery");
+        assert!(
+            failed_profile_commit
+                .to_string()
+                .contains("pending memory profile update conflicts"),
+            "{failed_profile_commit}"
+        );
+        set_after_memory_save_for_path(None);
+        fs::remove_file(&profile).unwrap();
+
+        let failed_retry = memory
+            .forget(&json!({
+                "source_ids":[source],
+                "expected_profile":"not the foreground profile",
+                "profile":"replacement"
+            }))
+            .await
+            .expect_err("the unrelated recovery is followed by a parameter-validation failure");
+        assert!(
+            failed_retry.contains("forget requires profile"),
+            "{failed_retry}"
+        );
+        assert!(
+            memory
+                .doc
+                .lock()
+                .await
+                .sources
+                .iter()
+                .any(|saved| saved.heard == HEARD),
+            "the failed forget did not remove the source"
+        );
+        let blocked_start = next_completion
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .expect_err("unrelated profile recovery must not release the old goal");
+        assert!(
+            blocked_start.contains("did not complete"),
+            "{blocked_start}"
+        );
+        assert_eq!(jobs.list_for_test().as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
         let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
         const HEARD: &str = "帮我查明天上海到北京的航班";
@@ -1967,14 +2128,24 @@ mod tests {
 
         fs::remove_dir(&memory_tmp).unwrap();
         set_after_memory_save_for_path(None);
+        let recovered_view = memory.view("上海到北京").await;
+        assert!(
+            !format!("{:?} {:?}", recovered_view.recent, recovered_view.retrieved).contains(HEARD),
+            "recovered deletion must not restore old text"
+        );
+        let still_blocked = next_completion
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .expect_err("view recovery alone does not publish the paired Job release");
+        assert!(
+            still_blocked.contains("did not complete"),
+            "{still_blocked}"
+        );
         let recovered = memory
             .forget(&json!({"source_ids":[source]}))
             .await
-            .expect_err("recovery completes the previous forget, not this stale request");
-        assert!(
-            recovered.contains("previous memory forget was recovered"),
-            "{recovered}"
-        );
+            .expect_err("the retry confirms recovery before rejecting the stale source ID");
+        assert!(recovered.contains("unknown source ID"), "{recovered}");
         let accepted = next_completion
             .call(json!({"action":"start","goal":GOAL}))
             .await
@@ -2066,6 +2237,29 @@ mod tests {
             "no goal is staged in memory: {memory_file}"
         );
         assert!(!jobs_file.contains("job-2"), "{jobs_file}");
+
+        set_after_memory_save_for_path(None);
+        fs::write(&profile, "原档案").unwrap();
+        let recovery = memory
+            .forget(&json!({
+                "source_ids":[source],
+                "expected_profile":"原档案",
+                "profile":"已移除旧资料"
+            }))
+            .await
+            .expect_err(
+                "profile recovery completes the prior forget but this stale source is gone",
+            );
+        assert!(recovery.contains("unknown source ID"), "{recovery}");
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "已移除旧资料");
+        let accepted_after_recovery = next_completion
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted_after_recovery["id"], "job-2",
+            "{accepted_after_recovery}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2339,6 +2533,7 @@ fn apply_pending_forget(path: &Path, doc: &mut Document) -> std::io::Result<()> 
         .generation
         .checked_add(1)
         .ok_or_else(|| invalid("memory generation exhausted"))?;
+    next.forget_recovery_marker = true;
     next.profile_commit = pending.profile.map(|body| TextCommit {
         origin: pending.expected_profile,
         body,

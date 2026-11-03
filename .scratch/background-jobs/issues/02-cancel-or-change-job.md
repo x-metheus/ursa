@@ -11,4 +11,4 @@
 - [x] 取消、替换与完成同时发生时有可观察的唯一顺序：先取消或替换则旧结果与未提交变更无效，先完成则如实报告已经完成，不声称撤销成功。
 - [x] 同轮重复控制、旧执行迟到完成和后续查询不会恢复已取消或替换的目标；取消／替换持久化结果不确定时，当前 completion 保留旧 Job 身份并如实返回终态或不确定性，不释放旧目标；只有确定成功才允许用户明确再次要求后重派。后续用户仍可正常交谈。
 - [x] 经运行中服务端的语音连接、本地模型协议和受控外部工具验证目标切换、效果次数及竞争顺序，含资源不足的替换失败；现有服务端测试继续通过。
-- [x] `jobs::tests::uncertain_cancel_does_not_release_the_goal_in_the_same_completion` 与 `jobs::tests::uncertain_replace_keeps_the_previous_goal_in_the_new_completion` 从先前 completion 建立旧 Job，再在新 completion 注入目录同步故障；重复旧目标只返回旧身份和取消终态，替换 successor `job-2` 仍可查询。确定成功的取消／替换另由对应回归验证释放。
+- [x] `jobs::tests::uncertain_cancel_does_not_release_the_goal_in_the_same_completion` 与 `jobs::tests::uncertain_replace_keeps_the_previous_goal_in_the_new_completion` 从先前 completion 建立旧 Job，再在新 completion 注入目录同步故障；再次执行同一 cancel/replace 仍报告 uncertainty，随后 start 旧目标只返回旧身份，不接受新 Job。替换 successor `job-2` 仍可查询。确定成功的取消／替换另由对应回归验证释放。

@@ -19,11 +19,9 @@
 
 默认监听 `0.0.0.0:8080`，可通过 `URSA_BIND_ADDR` 修改监听地址。记忆写在工作目录的 `data/`，人格、定时任务与独立任务也使用此目录。Ctrl-C 结束。开发者提示词、预算环境变量、记忆工具和旧数据无备份切换的操作范围见[长期记忆规格的 Runtime Contract 与 Cutover and Reset](../.scratch/durable-memory/spec.md#runtime-contract)。新记忆不需要 embedding 配置。
 
-## Job 与记忆提交边界
+## 后台任务参考
 
-Job 的同轮 started map 不是跨轮去重存储。取消或替换的持久化结果不确定时，当前 completion 必须保留旧 Job 身份、如实报告状态并拒绝重派；只有确定成功的控制操作才释放目标。MemoryStore 遗忘已失效 Job 后若任一配对记忆提交失败，JobStore 在进程内 fail-closed 阻止新的派发，直到完整重试成功或服务重启并可靠恢复；不要仅依据 `forgotten` 状态授权，不得用目标明文暂存副本。
-
-Job finish 的获准本机提交与 MemoryStore::forget 使用同一个串行提交门。保持锁序：先取提交门，再由 finish 取 `jobs.state`，或由 forget 取 memory doc/text 锁并失效 Job；不能让 memory locks 与 `jobs.state` 的反序持有并发发生。涉及此边界的测试应调用实际 `MemoryStore::forget`，并用 barrier 验证 finish/forget 竞争。
+涉及 Job 控制、显式遗忘或后台本机变更提交时，查阅[背景任务规格](../.scratch/background-jobs/spec.md)及[02 控制](../.scratch/background-jobs/issues/02-cancel-or-change-job.md)、[09 遗忘](../.scratch/background-jobs/issues/09-forget-invalidates-old-jobs.md)、[11 提交](../.scratch/background-jobs/issues/11-commit-allowed-background-changes.md)工单中的适用约定与验收证据。
 
 ## 测试
 

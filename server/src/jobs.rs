@@ -243,6 +243,14 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn uncertain_control_response(mut status: Value, id: &str) -> Value {
+    status["durability"] = json!("uncertain");
+    status["warning"] = json!(format!(
+        "job {id} has a visible control change whose directory sync failed; query this Job and any replacement after reopening before dispatching its former goal again"
+    ));
+    status
+}
+
 impl Job {
     fn public(&self) -> PublicJob<'_> {
         let forgotten = self.invalid_at.is_some();
@@ -395,6 +403,8 @@ struct State {
     forget_release_pending: bool,
     /// Keep dispatch closed after a failed paired memory forget until retry or reopen.
     forget_release_failed: bool,
+    /// Control writes visible after a failed directory sync stay uncertain until reopen.
+    uncertain_controls: HashSet<String>,
     error: Option<String>,
     /// An unverified post-rename write forbids even recovery writes until reopen.
     frozen: bool,
@@ -548,6 +558,7 @@ impl JobStore {
                 durably_forgotten: HashSet::new(),
                 forget_release_pending: false,
                 forget_release_failed: false,
+                uncertain_controls: HashSet::new(),
                 error: None,
                 frozen: false,
             }),
@@ -822,6 +833,13 @@ impl JobStore {
         if let Some(error) = &state.error {
             return Err(format!("job storage error: {error}"));
         }
+        if let Some(uncertain) = state.doc.jobs.iter().find(|job| {
+            job.goal.trim() == goal.trim() && state.uncertain_controls.contains(&job.id)
+        }) {
+            let status =
+                serde_json::to_value(uncertain.public()).map_err(|error| error.to_string())?;
+            return Ok(uncertain_control_response(status, &uncertain.id));
+        }
         let mut doc = state.doc.clone();
         let id = self.accept(&mut doc, goal, None)?;
         let visible_unsynced = self.persist(&mut state, &doc).map_err(|error| {
@@ -864,7 +882,13 @@ impl JobStore {
             .ok_or_else(|| format!("job {id} not found"))?
             .clone();
         if !matches!(current.status, Status::Queued | Status::Running) {
-            return serde_json::to_value(current.public()).map_err(|error| error.to_string());
+            let status =
+                serde_json::to_value(current.public()).map_err(|error| error.to_string())?;
+            return Ok(if state.uncertain_controls.contains(id) {
+                uncertain_control_response(status, id)
+            } else {
+                status
+            });
         }
         let mut doc = state.doc.clone();
         let job = doc.jobs.iter_mut().find(|job| job.id == id).expect("job");
@@ -884,6 +908,9 @@ impl JobStore {
             .expect("cancelled job")
             .clone();
         state.doc = doc;
+        if visible_unsynced {
+            state.uncertain_controls.insert(id.to_string());
+        }
         state.progress.remove(id);
         let running = state.running.remove(id);
         self.publish_execution(&state);
@@ -1029,7 +1056,13 @@ impl JobStore {
                     )
                 })?;
             if successor.goal.trim() == goal.trim() {
-                return serde_json::to_value(successor.public()).map_err(|error| error.to_string());
+                let status =
+                    serde_json::to_value(successor.public()).map_err(|error| error.to_string())?;
+                return Ok(if state.uncertain_controls.contains(old) {
+                    uncertain_control_response(status, old)
+                } else {
+                    status
+                });
             }
             return Err(format!(
                 "job {old} was already replaced by {new} for \"{}\"; this goal was not accepted and nothing changed; use start to dispatch it",
@@ -1074,6 +1107,9 @@ impl JobStore {
             .expect("accepted job")
             .clone();
         state.doc = doc;
+        if visible_unsynced {
+            state.uncertain_controls.insert(old.to_string());
+        }
         state.progress.remove(old);
         let running = state.running.remove(old);
         self.publish_execution(&state);
@@ -1269,7 +1305,8 @@ impl JobStore {
                         goal.to_string(),
                         StartedJob {
                             id: id.to_string(),
-                            released: cancelled["status"] == "cancelled",
+                            released: cancelled["status"] == "cancelled"
+                                && cancelled["durability"] != "uncertain",
                         },
                     );
                 }
@@ -1335,7 +1372,12 @@ impl JobStore {
             .iter()
             .find(|job| job.id == id)
             .ok_or_else(|| format!("job {id} not found"))?;
-        serde_json::to_value(job.public()).map_err(|error| error.to_string())
+        let status = serde_json::to_value(job.public()).map_err(|error| error.to_string())?;
+        Ok(if state.uncertain_controls.contains(id) {
+            uncertain_control_response(status, id)
+        } else {
+            status
+        })
     }
 
     fn was_durably_forgotten(&self, id: &str) -> bool {
@@ -1374,14 +1416,17 @@ impl JobStore {
 
     fn publish_recovered_forget_releases(&self) {
         let mut state = self.state.lock().expect("jobs");
-        let forgotten: Vec<_> = state
+        let forgotten: HashSet<_> = state
             .doc
             .jobs
             .iter()
             .filter(|job| job.invalid_at.is_some())
             .map(|job| job.id.clone())
             .collect();
-        state.durably_forgotten.extend(forgotten);
+        state.durably_forgotten.extend(forgotten.iter().cloned());
+        state
+            .uncertain_controls
+            .retain(|job| !forgotten.contains(job));
         state.forget_release_pending = false;
         state.forget_release_failed = false;
     }
@@ -2520,13 +2565,45 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("uncertain"), "{error}");
         assert_eq!(store.status("job-1").unwrap()["status"], "cancelled");
+        let repeated_cancel = store
+            .call(&mut started, None, json!({"action":"cancel", "id":"job-1"}))
+            .await
+            .unwrap();
+        assert_eq!(repeated_cancel["status"], "cancelled", "{repeated_cancel}");
+        assert_eq!(
+            repeated_cancel["durability"], "uncertain",
+            "{repeated_cancel}"
+        );
         let repeated = store
             .call(&mut started, None, json!({"action":"start", "goal":goal}))
             .await
             .unwrap();
         assert_eq!(repeated["id"], "job-1", "{repeated}");
         assert_eq!(repeated["status"], "cancelled", "{repeated}");
+        assert_eq!(repeated["durability"], "uncertain", "{repeated}");
+        let later_completion = store
+            .call(
+                &mut HashMap::new(),
+                None,
+                json!({"action":"start", "goal":goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(later_completion["id"], "job-1", "{later_completion}");
+        assert_eq!(
+            later_completion["durability"], "uncertain",
+            "{later_completion}"
+        );
         assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 1);
+
+        drop(previous_completion);
+        drop(store);
+        let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
+        let accepted_after_reopen = reopened.start(goal).unwrap();
+        assert_eq!(
+            accepted_after_reopen["id"], "job-2",
+            "{accepted_after_reopen}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2571,6 +2648,19 @@ mod tests {
             .unwrap();
         assert_eq!(replacement["id"], "job-2", "{replacement}");
         assert_eq!(replacement["durability"], "uncertain", "{replacement}");
+        let repeated_replace = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"replace", "id":"job-1", "goal":new_goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated_replace["id"], "job-2", "{repeated_replace}");
+        assert_eq!(
+            repeated_replace["durability"], "uncertain",
+            "{repeated_replace}"
+        );
 
         let repeated_old = store
             .call(
@@ -2583,6 +2673,20 @@ mod tests {
         assert_eq!(repeated_old["id"], "job-1", "{repeated_old}");
         assert_eq!(repeated_old["status"], "cancelled", "{repeated_old}");
         assert_eq!(repeated_old["replaced_by"], "job-2", "{repeated_old}");
+        assert_eq!(repeated_old["durability"], "uncertain", "{repeated_old}");
+        let later_completion = store
+            .call(
+                &mut HashMap::new(),
+                None,
+                json!({"action":"start", "goal":old_goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(later_completion["id"], "job-1", "{later_completion}");
+        assert_eq!(
+            later_completion["durability"], "uncertain",
+            "{later_completion}"
+        );
         assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 2);
 
         let repeated_successor = store
