@@ -453,6 +453,14 @@ impl StagedTexts {
     pub(crate) fn is_empty(&self) -> bool {
         self.slots.iter().all(Option::is_none)
     }
+
+    pub(crate) fn targets(&self) -> Vec<&'static str> {
+        [TextTarget::Persona, TextTarget::Profile]
+            .into_iter()
+            .filter(|target| self.slots[target.index()].is_some())
+            .map(TextTarget::name)
+            .collect()
+    }
 }
 
 pub(crate) struct StagedText {
@@ -470,6 +478,19 @@ pub(crate) struct PendingPlayback {
 }
 
 impl PendingPlayback {
+    pub(crate) fn local_commit_types(&self) -> Vec<String> {
+        let mut types: Vec<String> = self
+            .texts
+            .targets()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if !self.tasks.is_empty() {
+            types.push("定时任务".into());
+        }
+        types
+    }
+
     /// Commit the 人格, 档案 and 定时 changes a 独立任务 or 定时执行 staged, once
     /// that run has succeeded outside the 语音轮. A file or task that changed
     /// since the run began keeps what it has now. A failure names the changes
@@ -2569,6 +2590,7 @@ mod delivery_stop_tests {
     /// first job can no longer be restored.
     #[tokio::test]
     async fn a_partial_rollback_keeps_the_heard_sentence_for_every_withheld_job() {
+        let _hook_guard = super::jobs::JOB_SAVE_HOOK_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "ursa-partial-rollback-{}-{}",
             std::process::id(),

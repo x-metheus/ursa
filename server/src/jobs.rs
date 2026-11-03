@@ -204,6 +204,9 @@ struct Job {
     /// put them back. Absent on a job accepted after that 遗忘.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     invalid_at: Option<u64>,
+    /// Durable intent written before applying any staged local change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_commit: Option<Vec<String>>,
 }
 
 /// What `get` and `list` may show. A forgotten job keeps its identity and
@@ -381,6 +384,8 @@ struct State {
     /// text once the file can be written.
     withheld: HashSet<String>,
     error: Option<String>,
+    /// An unverified post-rename write forbids even recovery writes until reopen.
+    frozen: bool,
 }
 
 /// One running job's stop handle and its share of the bounded background
@@ -411,6 +416,12 @@ pub(crate) struct JobStore {
     /// so acceptance still publishes the face immediately.
     before_start:
         Mutex<Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>>,
+}
+
+#[derive(Debug)]
+enum SavePhase {
+    BeforeRename,
+    AfterRename,
 }
 
 impl JobStore {
@@ -450,6 +461,7 @@ impl JobStore {
                 // failure reason that a crash wrote after the invalidation. A
                 // job accepted afterwards has no invalid_at.
                 job.goal.clear();
+                job.local_commit = None;
                 job.result = None;
                 job.needed = None;
                 if matches!(job.status, Status::Queued | Status::Running) {
@@ -464,7 +476,14 @@ impl JobStore {
                 // a retry could repeat it, so the execution ends as interrupted.
                 job.status = Status::Interrupted;
                 job.finished_at = Some(now);
-                job.error = Some(INTERRUPTED.into());
+                job.error = Some(match &job.local_commit {
+                    Some(types) if !types.is_empty() => format!(
+                        "{INTERRUPTED}; 本机 {} 变更可能已经提交，不能声称回滚；请查询当前 {}，核对实际现值与此 Job 的目标",
+                        types.join("/"),
+                        types.join("/")
+                    ),
+                    _ => INTERRUPTED.into(),
+                });
             }
             if job.status == Status::NeedsInput
                 && job.invalid_at.is_none()
@@ -510,6 +529,7 @@ impl JobStore {
                 speaking_progress: HashMap::new(),
                 withheld: HashSet::new(),
                 error: None,
+                frozen: false,
             }),
             changed: Notify::new(),
             deliverable: watch::channel(0).0,
@@ -521,7 +541,7 @@ impl JobStore {
         };
         {
             let state = store.state.lock().expect("jobs");
-            store.save(&state.doc)?;
+            store.save(&state.doc).map_err(|(_, error)| error)?;
         }
         Ok(store)
     }
@@ -549,23 +569,87 @@ impl JobStore {
         !self.state.lock().expect("jobs").running.is_empty()
     }
 
-    fn save(&self, doc: &Document) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut file = fs::File::create(&tmp)?;
-        use std::io::Write;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(tmp, &self.path)?;
-        fs::File::open(self.path.parent().expect("job directory"))?.sync_all()?;
-        // A test may break the next write only after this one has committed, so
-        // one confirmation can save the first job's progress and then fail to
-        // save the next job and to put the first prefix back. Production never
-        // installs the hook.
+    /// The rename is the point at which another reader can see the candidate.
+    /// A directory sync failure after it leaves durability unknown.
+    fn save(&self, doc: &Document) -> Result<(), (SavePhase, std::io::Error)> {
+        let write = || -> std::io::Result<()> {
+            let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
+            let tmp = self.path.with_extension("json.tmp");
+            let mut file = fs::File::create(&tmp)?;
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(tmp, &self.path)?;
+            Ok(())
+        };
+        write().map_err(|error| (SavePhase::BeforeRename, error))?;
+        let sync = || -> std::io::Result<()> {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_JOB_DIR_SYNC.lock().expect("job sync hook").clone() {
+                hook(&self.path)?;
+            }
+            fs::File::open(self.path.parent().expect("job directory"))?.sync_all()
+        };
+        sync().map_err(|error| (SavePhase::AfterRename, error))?;
         if let Some(hook) = AFTER_JOB_SAVE.lock().expect("job save hook").clone() {
             hook(&self.path);
         }
         Ok(())
+    }
+
+    /// Called under the state lock. Even an unsynced rename must become the
+    /// in-memory truth before any worker or later write can touch this file.
+    fn persist(&self, state: &mut State, doc: &Document) -> std::io::Result<bool> {
+        if state.frozen {
+            return Err(std::io::Error::other(
+                "job writes stopped after an unverified rename; reopen and inspect jobs.json",
+            ));
+        }
+        match self.save(doc) {
+            Ok(()) => Ok(false),
+            Err((SavePhase::BeforeRename, error)) => Err(error),
+            Err((SavePhase::AfterRename, error)) => {
+                let expected = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
+                match fs::read(&self.path) {
+                    Ok(actual) if actual == expected => {
+                        state.doc = doc.clone();
+                        let obsolete: Vec<_> = state
+                            .running
+                            .keys()
+                            .filter(|id| {
+                                !doc.jobs
+                                    .iter()
+                                    .any(|job| &job.id == *id && job.status == Status::Running)
+                            })
+                            .cloned()
+                            .collect();
+                        for id in obsolete {
+                            if let Some(running) = state.running.remove(&id) {
+                                running.stop.cancel();
+                            }
+                            state.progress.remove(&id);
+                        }
+                        self.publish_execution(state);
+                        self.changed.notify_one();
+                        tracing::warn!(%error, "job file visible but directory sync failed");
+                        Ok(true)
+                    }
+                    _ => {
+                        let reason = format!(
+                            "job persistence durability uncertain after rename: {error}; visible document could not be verified; job writes stopped"
+                        );
+                        state.error = Some(reason.clone());
+                        state.frozen = true;
+                        for (_, running) in state.running.drain() {
+                            running.stop.cancel();
+                        }
+                        state.progress.clear();
+                        self.publish_execution(state);
+                        Err(std::io::Error::other(reason))
+                    }
+                }
+            }
+        }
     }
 
     /// Narrow the text still owed for each finished result to what 记忆 has not
@@ -633,7 +717,7 @@ impl JobStore {
                 doc.deliveries[index].remaining = remaining;
             }
         }
-        self.save(&doc)?;
+        self.persist(&mut state, &doc)?;
         state.doc = doc;
         Ok(())
     }
@@ -679,6 +763,7 @@ impl JobStore {
             replaces: replaces.map(str::to_string),
             replaced_by: None,
             invalid_at: None,
+            local_commit: None,
         });
         Ok(id)
     }
@@ -692,12 +777,26 @@ impl JobStore {
         }
         let mut doc = state.doc.clone();
         let id = self.accept(&mut doc, goal, None)?;
-        self.save(&doc).map_err(|error| {
-            format!("job persistence failed: {error}; the job was not accepted")
+        let visible_unsynced = self.persist(&mut state, &doc).map_err(|error| {
+            if state.frozen {
+                format!(
+                    "job persistence durability uncertain: {error}; query jobs.json after reopening"
+                )
+            } else {
+                format!("job persistence failed: {error}; the job was not accepted")
+            }
         })?;
         state.doc = doc;
         drop(state);
         self.changed.notify_one();
+        if visible_unsynced {
+            return Ok(json!({
+                "id": id,
+                "status": Status::Queued,
+                "durability": "uncertain",
+                "warning": "job is visible and accepted, but directory sync failed; query this job before dispatching again"
+            }));
+        }
         Ok(json!({"id": id, "status": Status::Queued}))
     }
 
@@ -724,8 +823,12 @@ impl JobStore {
         let job = doc.jobs.iter_mut().find(|job| job.id == id).expect("job");
         job.status = Status::Cancelled;
         job.finished_at = Some((self.clock)());
-        self.save(&doc).map_err(|error| {
-            format!("job persistence failed: {error}; the job was not cancelled")
+        let visible_unsynced = self.persist(&mut state, &doc).map_err(|error| {
+            if state.frozen {
+                format!("job cancellation durability uncertain: {error}; inspect jobs.json after reopening")
+            } else {
+                format!("job persistence failed: {error}; the job was not cancelled")
+            }
         })?;
         let cancelled = doc
             .jobs
@@ -743,6 +846,11 @@ impl JobStore {
         }
         self.changed.notify_one();
         self.settled.send_modify(|version| *version += 1);
+        if visible_unsynced {
+            return Err(format!(
+                "job {id} is visibly cancelled; directory sync failed, so durability is uncertain; query this job after reopening"
+            ));
+        }
         serde_json::to_value(cancelled.public()).map_err(|error| error.to_string())
     }
 
@@ -766,6 +874,7 @@ impl JobStore {
             }
             let active = matches!(job.status, Status::Queued | Status::Running);
             job.invalid_at = Some(now);
+            job.local_commit = None;
             job.goal.clear();
             job.result = None;
             job.needed = None;
@@ -781,10 +890,12 @@ impl JobStore {
             cleared.push(json!({"id": job.id, "status": job.status}));
         }
         doc.deliveries.clear();
-        self.save(&doc).map_err(|error| {
-            format!(
-                "job persistence failed: {error}; nothing was forgotten and every job is unchanged"
-            )
+        let visible_unsynced = self.persist(&mut state, &doc).map_err(|error| {
+            if state.frozen {
+                format!("job forget durability uncertain: {error}; inspect jobs.json after reopening")
+            } else {
+                format!("job persistence failed: {error}; nothing was forgotten and every job is unchanged")
+            }
         })?;
         state.doc = doc;
         state.progress.clear();
@@ -797,6 +908,9 @@ impl JobStore {
         }
         self.deliverable.send_modify(|version| *version += 1);
         self.changed.notify_one();
+        if visible_unsynced {
+            return Err("job invalidation is visible but directory sync failed; durability is uncertain; inspect jobs.json after reopening before retrying 遗忘".into());
+        }
         Ok(json!({
             "cleared": cleared,
             "external_effects": "已经发生的外部效果不能撤回",
@@ -881,10 +995,12 @@ impl JobStore {
             old_job.finished_at = Some((self.clock)());
         }
         old_job.replaced_by = Some(new_id.clone());
-        self.save(&doc).map_err(|error| {
-            format!(
-                "job persistence failed: {error}; the replacement was not accepted and job {old} is unchanged"
-            )
+        let visible_unsynced = self.persist(&mut state, &doc).map_err(|error| {
+            if state.frozen {
+                format!("job replacement durability uncertain: {error}; inspect jobs.json after reopening")
+            } else {
+                format!("job persistence failed: {error}; the replacement was not accepted and job {old} is unchanged")
+            }
         })?;
         let accepted = doc
             .jobs
@@ -901,6 +1017,15 @@ impl JobStore {
             running.stop.cancel();
         }
         self.changed.notify_one();
+        if visible_unsynced {
+            let mut reported =
+                serde_json::to_value(accepted.public()).map_err(|error| error.to_string())?;
+            reported["durability"] = json!("uncertain");
+            reported["warning"] = json!(
+                "replacement is visible and the old job is cancelled, but directory sync failed; query both jobs before dispatching again"
+            );
+            return Ok(reported);
+        }
         serde_json::to_value(accepted.public()).map_err(|error| error.to_string())
     }
 
@@ -959,8 +1084,14 @@ impl JobStore {
             job: id.to_string(),
             remaining: question.to_string(),
         });
-        self.save(&doc).map_err(|error| {
-            format!("job persistence failed: {error}; the question was not recorded")
+        let visible_unsynced = self.persist(&mut state, &doc).map_err(|error| {
+            if state.frozen {
+                format!(
+                    "job question durability uncertain: {error}; inspect jobs.json after reopening"
+                )
+            } else {
+                format!("job persistence failed: {error}; the question was not recorded")
+            }
         })?;
         let asked = doc
             .jobs
@@ -976,6 +1107,11 @@ impl JobStore {
         self.changed.notify_one();
         self.deliverable.send_modify(|version| *version += 1);
         self.settled.send_modify(|version| *version += 1);
+        if visible_unsynced {
+            return Err(format!(
+                "job {id} visibly needs input; directory sync failed, so durability is uncertain; query this job after reopening"
+            ));
+        }
         serde_json::to_value(asked.public()).map_err(|error| error.to_string())
     }
 
@@ -1250,9 +1386,16 @@ impl JobStore {
             .expect("queued job");
         job.status = Status::Running;
         job.started_at = Some(started_at);
-        if let Err(error) = self.save(&doc) {
-            state.error = Some(error.to_string());
-            return Err(error.to_string());
+        match self.persist(&mut state, &doc) {
+            Ok(true) => {
+                state.error = Some("running job durability uncertain after directory sync failure; execution stopped before external effects".into());
+                return Err(state.error.clone().unwrap());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                state.error = Some(error.to_string());
+                return Err(error.to_string());
+            }
         }
         state.doc = doc;
         let token = CancellationToken::new();
@@ -1311,6 +1454,9 @@ impl JobStore {
         tasks: &TaskStore,
     ) {
         let mut state = self.state.lock().expect("jobs");
+        if state.frozen {
+            return;
+        }
         state.running.remove(id);
         self.publish_execution(&state);
         let forgotten = state
@@ -1331,10 +1477,28 @@ impl JobStore {
         }
         let pending = outcome.and_then(|(output, pending)| {
             if let Some(mut pending) = pending {
+                let types = pending.local_commit_types();
+                if !types.is_empty() {
+                    if pending.memory_epoch != memory.epoch() {
+                        return Err("memory changed during the run; staged changes discarded".into());
+                    }
+                    let mut marker = state.doc.clone();
+                    marker.jobs.iter_mut().find(|job| job.id == id).expect("running job").local_commit = Some(types);
+                    match self.persist(&mut state, &marker) {
+                        Ok(false) => state.doc = marker,
+                        Ok(true) => return Err("local commit marker is visible but directory sync failed; no local changes were applied; durability uncertain".into()),
+                        Err(error) => return Err(format!("local commit marker persistence failed: {error}; no local changes were applied")),
+                    }
+                }
                 pending.commit_background(memory, tasks)?;
             }
             Ok(output)
         });
+        if state.frozen {
+            drop(state);
+            self.changed.notify_one();
+            return;
+        }
         let finished_at = (self.clock)();
         // Completion replaces anything the job found but nobody heard yet. The
         // final result is owed on its own, and an in-flight progress finishes by
@@ -1348,6 +1512,7 @@ impl JobStore {
                 .find(|job| job.id == id)
                 .expect("running job");
             job.finished_at = Some(finished_at);
+            job.local_commit = None;
             match pending {
                 Ok(result) => {
                     job.status = Status::Succeeded;
@@ -1370,8 +1535,8 @@ impl JobStore {
                 remaining: remaining.clone(),
             });
         }
-        match self.save(&doc) {
-            Ok(()) => state.doc = doc,
+        match self.persist(&mut state, &doc) {
+            Ok(_) => state.doc = doc,
             Err(error) => {
                 tracing::error!(%error, id, "job result persistence failed");
                 state.error = Some(error.to_string());
@@ -1525,9 +1690,9 @@ impl JobStore {
         // Ignore the stopped-store flag: this write is the undo of a progress
         // update that already passed it, and must be attempted on its own.
         // A failed undo is itself why the store stays stopped.
-        let saved = self.save(&doc);
+        let saved = self.persist(&mut state, &doc);
         match saved {
-            Ok(()) => {
+            Ok(_) => {
                 state.doc = doc;
                 true
             }
@@ -1697,8 +1862,8 @@ impl JobStore {
                 doc.deliveries.remove(index);
             }
         }
-        match self.save(&doc) {
-            Ok(()) => {
+        match self.persist(&mut state, &doc) {
+            Ok(_) => {
                 state.doc = doc;
                 if release {
                     state.speaking.remove(job);
@@ -1753,7 +1918,7 @@ impl JobStore {
             job: id.to_string(),
             remaining: result.to_string(),
         });
-        self.save(&doc).expect("job result saved");
+        self.persist(&mut state, &doc).expect("job result saved");
         state.doc = doc;
     }
 
@@ -1792,7 +1957,7 @@ fn release_withheld(state: &mut State, job: &str) {
     // The stop records that some withheld answer still disagrees with 记忆.
     // It lifts only once every withheld answer has been released, which the
     // caller does only when that answer's owed text already matches.
-    if state.withheld.is_empty() {
+    if state.withheld.is_empty() && !state.frozen {
         state.error = None;
     }
 }
@@ -1927,6 +2092,20 @@ async fn execute(
     }
 }
 
+#[cfg(test)]
+static BEFORE_JOB_DIR_SYNC: Mutex<Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_before_job_dir_sync(
+    hook: Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>,
+) {
+    *BEFORE_JOB_DIR_SYNC.lock().expect("job sync hook") = hook;
+}
+
+#[cfg(test)]
+pub(crate) static JOB_SAVE_HOOK_TEST: Mutex<()> = Mutex::new(());
+
 static AFTER_JOB_SAVE: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>> = Mutex::new(None);
 
 #[cfg(test)]
@@ -1938,7 +2117,296 @@ pub(crate) fn set_after_job_save(hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>)
 mod tests {
     use super::*;
     use crate::memory::MemoryStore;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    /// The file is visible after rename even if directory sync fails. The
+    /// current process and a reopened process must agree about the accepted job.
+    #[tokio::test]
+    async fn start_after_rename_sync_failure_keeps_the_visible_job() {
+        let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
+        let (dir, store) = open_dir("start-dir-sync");
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_before_job_dir_sync(None);
+            }
+        }
+        let _reset = Reset;
+        let target = dir.join("jobs.json");
+        let fail = Arc::new(AtomicBool::new(true));
+        set_before_job_dir_sync(Some(Arc::new(move |path| {
+            if path == target && fail.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            Ok(())
+        })));
+        let mut started = HashMap::new();
+        let answer = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"start", "goal":"查航班"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer["durability"], "uncertain", "{answer}");
+        assert_eq!(answer["id"], "job-1");
+        let repeated = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"start", "goal":"查航班"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated["id"], "job-1", "{repeated}");
+        assert_eq!(store.status("job-1").unwrap()["status"], "queued");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(dir.join("jobs.json")).unwrap()).unwrap()["jobs"]
+                [0]["id"],
+            "job-1"
+        );
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+                clock_at(5_000),
+            )
+            .unwrap(),
+        );
+        let tasks =
+            Arc::new(TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap());
+        let (mut doubles, _) = refusing_complete("unused");
+        let effects = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&effects);
+        doubles.complete = Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(futures::stream::iter(std::iter::empty())) as crate::CompletionStream
+        });
+        let cancel = CancellationToken::new();
+        let runner = tokio::spawn(run(
+            Arc::clone(&store),
+            tasks,
+            memory,
+            doubles,
+            cancel.clone(),
+        ));
+        let settled = wait_for_terminal(&store, "job-1").await;
+        assert!(settled.contains("succeeded"), "{settled}");
+        cancel.cancel();
+        runner.await.unwrap();
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
+        assert_eq!(reopened.status("job-1").unwrap()["status"], "succeeded");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn replacement_after_rename_sync_failure_fences_old_completion() {
+        let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
+        let (dir, store) = open_dir("replace-dir-sync");
+        store.start("旧航班").unwrap();
+        let (_job, token) = store.queued_for_start().unwrap().unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_before_job_dir_sync(None);
+            }
+        }
+        let _reset = Reset;
+        let target = dir.join("jobs.json");
+        let fail = Arc::new(AtomicBool::new(true));
+        set_before_job_dir_sync(Some(Arc::new(move |path| {
+            if path == target && fail.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            Ok(())
+        })));
+        let replacement = store.replace("job-1", "新航班").unwrap();
+        assert_eq!(replacement["durability"], "uncertain", "{replacement}");
+        assert_eq!(replacement["id"], "job-2");
+        assert!(token.is_cancelled());
+        assert_eq!(store.status("job-1").unwrap()["status"], "cancelled");
+        assert_eq!(store.status("job-2").unwrap()["status"], "queued");
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+                clock_at(5_000),
+            )
+            .unwrap(),
+        );
+        let tasks =
+            Arc::new(TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap());
+        store.finish("job-1", Ok(("旧结果".into(), None)), &memory, &tasks);
+        let (mut doubles, _) = refusing_complete("unused");
+        let effects = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&effects);
+        doubles.complete = Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(futures::stream::iter(std::iter::empty())) as crate::CompletionStream
+        });
+        let cancel = CancellationToken::new();
+        let runner = tokio::spawn(run(
+            Arc::clone(&store),
+            tasks,
+            memory,
+            doubles,
+            cancel.clone(),
+        ));
+        let settled = wait_for_terminal(&store, "job-2").await;
+        assert!(settled.contains("succeeded"), "{settled}");
+        cancel.cancel();
+        runner.await.unwrap();
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
+        assert_eq!(reopened.status("job-1").unwrap()["status"], "cancelled");
+        assert_eq!(reopened.status("job-2").unwrap()["status"], "succeeded");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unverified_rename_stops_all_job_writes_and_old_worker() {
+        let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
+        let (dir, store) = open_dir("unverified-dir-sync");
+        store.start("旧航班").unwrap();
+        let (_job, token) = store.queued_for_start().unwrap().unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_before_job_dir_sync(None);
+            }
+        }
+        let _reset = Reset;
+        let target = dir.join("jobs.json");
+        set_before_job_dir_sync(Some(Arc::new(move |path| {
+            if path == target {
+                fs::write(path, b"{unverifiable").unwrap();
+                return Err(std::io::Error::other("injected failure after rename"));
+            }
+            Ok(())
+        })));
+        let error = store.replace("job-1", "新航班").unwrap_err();
+        assert!(error.contains("uncertain"), "{error}");
+        assert!(!error.contains("unchanged"), "{error}");
+        assert!(token.is_cancelled());
+        let memory = MemoryStore::open(
+            &dir,
+            Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+            clock_at(5_000),
+        )
+        .unwrap();
+        let tasks = TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap();
+        store.finish("job-1", Ok(("旧结果".into(), None)), &memory, &tasks);
+        assert_eq!(fs::read(dir.join("jobs.json")).unwrap(), b"{unverifiable");
+        assert!(
+            store
+                .start("第三个航班")
+                .unwrap_err()
+                .contains("storage error")
+        );
+        assert!(!store.is_executing());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A finished external query staged a 档案 change. The marker save succeeds,
+    /// then the terminal write fails before rename. Recovery ties the visible
+    /// 档案 to this job without claiming the final answer was saved.
+    #[test]
+    fn restart_after_local_commit_and_failed_terminal_save_names_the_local_change() {
+        let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
+        let (dir, store) = open_dir("local-commit-terminal-failure");
+        store.start("查航班并记录座位偏好").unwrap();
+        let (_job, _) = store.queued_for_start().unwrap().unwrap();
+        let memory = MemoryStore::open(
+            &dir,
+            Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+            clock_at(5_000),
+        )
+        .unwrap();
+        let tasks = TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap();
+        let turns = crate::TurnSlot::new();
+        turns.begin(
+            1,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        turns.stage_text(1, crate::TextTarget::Profile, "靠窗座位".into());
+        let pending = turns.take(1).expect("staged change");
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_after_job_save(None);
+            }
+        }
+        let _reset = Reset;
+        let target = dir.join("jobs.json");
+        set_after_job_save(Some(Arc::new(move |path| {
+            if path == target {
+                let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                if file["jobs"][0]["local_commit"].is_array() {
+                    fs::create_dir(path.with_extension("json.tmp")).unwrap();
+                }
+            }
+        })));
+        store.finish(
+            "job-1",
+            Ok(("查到了航班".into(), Some(pending))),
+            &memory,
+            &tasks,
+        );
+        assert_eq!(fs::read_to_string(dir.join("档案")).unwrap(), "靠窗座位");
+        fs::remove_dir(dir.join("jobs.json.tmp")).unwrap();
+        set_after_job_save(None);
+        let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
+        let job = reopened.status("job-1").unwrap();
+        assert_eq!(job["status"], "interrupted");
+        assert!(job["error"].as_str().unwrap().contains("档案"), "{job}");
+        assert!(job["error"].as_str().unwrap().contains("当前"), "{job}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_local_commit_marker_never_applies_the_profile() {
+        let (dir, store) = open_dir("local-marker-failure");
+        store.start("查航班并记录偏好").unwrap();
+        store.queued_for_start().unwrap().unwrap();
+        let memory = MemoryStore::open(
+            &dir,
+            Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+            clock_at(5_000),
+        )
+        .unwrap();
+        let tasks = TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap();
+        let turns = crate::TurnSlot::new();
+        turns.begin(
+            1,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        turns.stage_text(1, crate::TextTarget::Profile, "靠窗座位".into());
+        fs::create_dir(dir.join("jobs.json.tmp")).unwrap();
+        store.finish(
+            "job-1",
+            Ok(("找到航班".into(), turns.take(1))),
+            &memory,
+            &tasks,
+        );
+        assert!(
+            !dir.join("档案").exists(),
+            "an unsaved marker forbids the local commit"
+        );
+        fs::remove_dir(dir.join("jobs.json.tmp")).unwrap();
+        let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
+        let job = reopened.status("job-1").unwrap();
+        assert_eq!(job["status"], "interrupted");
+        assert!(!job["error"].as_str().unwrap().contains("本机"));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     fn clock_at(now: u64) -> Clock {
         let now = Arc::new(AtomicU64::new(now));
@@ -1972,7 +2440,7 @@ mod tests {
         job.status = Status::Failed;
         job.finished_at = Some((store.clock)());
         job.error = Some(reason.to_string());
-        store.save(&doc).unwrap();
+        store.persist(&mut state, &doc).unwrap();
         state.doc = doc;
     }
 
