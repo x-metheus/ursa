@@ -11094,13 +11094,26 @@ mod tests {
                 json!(["job-1"]),
                 "the later source names the same Job: {completed}"
             );
-            assert!(
-                completed["segments"].as_array().is_some_and(|segments| {
-                    segments
-                        .iter()
-                        .all(|segment| segment["jobs"] == json!(["job-1"]))
-                }),
-                "every segment of the later source names the same Job: {completed}"
+            let rest_segments: Vec<_> = completed["segments"]
+                .as_array()
+                .expect("the later source keeps its confirmed segments")
+                .iter()
+                .filter(|segment| segment["text"] == REST)
+                .collect();
+            assert_eq!(
+                rest_segments.len(),
+                1,
+                "the unheard tail is its own confirmed segment: {completed}"
+            );
+            assert_eq!(
+                rest_segments[0]["jobs"],
+                json!(["job-1"]),
+                "that tail segment names the same Job: {completed}"
+            );
+            assert_eq!(
+                rest_segments[0]["result_prefixes"],
+                json!([REST]),
+                "the tail segment records the result prefix the user heard: {completed}"
             );
 
             // The Job itself was not cancelled. Asking still returns the result,
