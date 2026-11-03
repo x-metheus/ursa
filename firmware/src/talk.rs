@@ -254,20 +254,29 @@ fn receive_state(turn: u64, remote: BusinessState, active: bool) {
     if turn < state.minimum_turn || turn < state.turn {
         return;
     }
-    state.turn = turn;
-    state.state = remote;
-    state.active = active;
+    let mut face = protocol::ErrorFace {
+        turn: state.turn,
+        state: state.state,
+        baseline: state.baseline,
+        active: state.active,
+        error_since: state.error_since.map(|_| 1),
+    };
+    let visible = face.receive(turn, remote, active);
+    state.turn = face.turn;
+    state.baseline = face.baseline;
+    state.active = face.active;
+    if !visible {
+        return;
+    }
+    state.state = face.state;
     state.suppress = false;
     state.pending_input = false;
-    if remote == BusinessState::Error {
+    if face.state == BusinessState::Error {
         if state.error_since.is_none() {
             state.error_since = Some(Instant::now());
         }
     } else {
         state.error_since = None;
-        if !active {
-            state.baseline = remote;
-        }
     }
 }
 

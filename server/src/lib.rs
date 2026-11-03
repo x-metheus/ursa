@@ -88,6 +88,22 @@ pub type CorrectTranscript = Arc<dyn Fn(String) -> BoxFuture<String> + Send + Sy
 pub struct SessionOptions {
     pub correct: Option<CorrectTranscript>,
     pub voice_samples: Option<Arc<voice_samples::VoiceSamples>>,
+    /// Holds a queued job before its running face is published. Production
+    /// leaves it unset.
+    pub before_job_start: Option<Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>,
+}
+
+impl SessionOptions {
+    pub fn before_job_start(
+        mut self,
+    ) -> (Self, Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>) {
+        let pause = Arc::new((
+            tokio::sync::Notify::new(),
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        self.before_job_start = Some(Arc::clone(&pause));
+        (self, pause)
+    }
 }
 
 /// Ordered model text and execution facts; only text is spoken or remembered.
@@ -628,9 +644,41 @@ pub struct BoundSession {
     memory: Arc<memory::MemoryStore>,
     tasks_job: Option<JoinHandle<()>>,
     jobs_job: Option<JoinHandle<()>>,
+    /// The live connection's turn gate, so a test can hold its next idle
+    /// presentation and start a foreground turn inside that window.
+    gates: Arc<std::sync::Mutex<Vec<std::sync::Weak<TurnGate>>>>,
 }
 
 impl BoundSession {
+    /// Hold the open connection's next idle job presentation, after it has
+    /// seen an idle gate and before that face is sent.
+    pub fn hold_next_idle_present(
+        &self,
+    ) -> Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)> {
+        let pause = Arc::new((
+            tokio::sync::Notify::new(),
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        let gates = self.gates.lock().expect("gates");
+        let gate = gates
+            .iter()
+            .find_map(std::sync::Weak::upgrade)
+            .expect("an open connection");
+        gate.arm_before_idle_present(pause.clone());
+        pause
+    }
+
+    /// Start a foreground turn on the open connection. Used only to enter the
+    /// window an idle job edge is already holding.
+    pub fn begin_foreground_turn(&self) -> u64 {
+        let gates = self.gates.lock().expect("gates");
+        let gate = gates
+            .iter()
+            .find_map(std::sync::Weak::upgrade)
+            .expect("an open connection");
+        gate.begin_turn()
+    }
+
     /// Stop accepting connections and close open sessions, then wait for the
     /// 摘要 and index work an ack already started.
     pub async fn shutdown(mut self) {
@@ -712,6 +760,11 @@ async fn bind_configured(
     )?);
     let tasks = Arc::new(tasks::TaskStore::open(memory_dir, Arc::clone(&clock))?);
     let jobs = Arc::new(jobs::JobStore::open(memory_dir, clock)?);
+    if let Some(pause) = options.before_job_start.clone() {
+        jobs.arm_before_start(pause);
+    }
+    let gates = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let session_gates = Arc::clone(&gates);
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -747,8 +800,9 @@ async fn bind_configured(
                     let stores = stores.clone();
                     let cancel = cancel_loop.clone();
                     let options = options.clone();
+                    let gates = session_gates.clone();
                     sessions.spawn(async move {
-                        session(socket, doubles, stores, cancel, options).await;
+                        session(socket, doubles, stores, cancel, options, gates).await;
                     });
                 }
             }
@@ -762,6 +816,7 @@ async fn bind_configured(
         memory: bound_memory,
         tasks_job: Some(tasks_job),
         jobs_job: Some(jobs_job),
+        gates,
     })
 }
 
@@ -958,6 +1013,7 @@ async fn session(
     stores: Stores,
     cancel: CancellationToken,
     options: SessionOptions,
+    gates: Arc<std::sync::Mutex<Vec<std::sync::Weak<TurnGate>>>>,
 ) {
     let memory = Arc::clone(&stores.memory);
     let peer = socket.peer_addr().ok();
@@ -972,8 +1028,9 @@ async fn session(
     tracing::info!(?peer, "会话接入");
     let (down_tx, mut down_rx) = mpsc::unbounded_channel();
     let gate = Arc::new(TurnGate::new());
+    gates.lock().expect("gates").push(Arc::downgrade(&gate));
     let mut execution_rx = stores.jobs.execution();
-    gate.set_background(stores.jobs.is_executing());
+    gate.set_background(stores.jobs.is_executing()).await;
     let turns = Arc::new(TurnSlot::new());
     let pipeline = build_pipeline(
         doubles,
@@ -1106,6 +1163,9 @@ async fn session(
                 }
             }
         }
+        // A test holds user-speech onset before the turn is marked. Apply a
+        // job edge that is already waiting before that turn can own the gate,
+        // instead of leaving the edge behind a full audio select arm.
         tokio::select! {
             _ = cancel.cancelled() => break,
             changed = finished_jobs.changed() => {
@@ -1152,7 +1212,8 @@ async fn session(
             }
             changed = execution_rx.changed() => {
                 if changed.is_err() { break; }
-                gate.set_background(*execution_rx.borrow_and_update());
+                let executing = *execution_rx.borrow_and_update();
+                gate.set_background(executing).await;
             }
             changed = cancel_rx.changed() => {
                 if changed.is_err() {

@@ -180,6 +180,9 @@ pub(crate) struct JobStore {
     /// screen or covers a foreground turn.
     executing: watch::Sender<bool>,
     clock: Clock,
+    /// Test-only hold before a queued job is marked running. Production leaves
+    /// it unset, so acceptance still starts the job immediately.
+    before_start: Mutex<Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>>,
 }
 
 impl JobStore {
@@ -239,6 +242,7 @@ impl JobStore {
             deliverable: watch::channel(0).0,
             executing: watch::channel(false).0,
             clock,
+            before_start: Mutex::new(None),
         };
         {
             let state = store.state.lock().expect("jobs");
@@ -569,25 +573,41 @@ impl JobStore {
         serde_json::to_value(job).map_err(|error| error.to_string())
     }
 
+    /// Hold the next queued job before it is marked running. The runner sets
+    /// the flag and waits; a test releases it once the connection is idle.
+    pub(crate) fn arm_before_start(
+        &self,
+        pause: std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>,
+    ) {
+        *self.before_start.lock().expect("jobs") = Some(pause);
+    }
+
     /// Claim the next queued job for execution, if a slot is free. The token stops
     /// this execution when the job is cancelled or replaced.
-    fn take_next(&self) -> Result<Option<(Job, CancellationToken)>, String> {
-        let mut state = self.state.lock().expect("jobs");
+    fn start_pause(
+        &self,
+    ) -> Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>> {
+        self.before_start.lock().expect("jobs").clone()
+    }
+
+    fn queued_for_start(&self) -> Result<Option<Job>, String> {
+        let state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
             return Err(error.clone());
         }
         if state.running.len() >= EXECUTION_SLOTS {
             return Ok(None);
         }
-        let Some(next) = state
+        Ok(state
             .doc
             .jobs
             .iter()
             .find(|job| job.status == Status::Queued)
-            .cloned()
-        else {
-            return Ok(None);
-        };
+            .cloned())
+    }
+
+    fn mark_running(&self, next: &Job) -> Result<(u64, CancellationToken), String> {
+        let mut state = self.state.lock().expect("jobs");
         let started_at = (self.clock)();
         let mut doc = state.doc.clone();
         let job = doc
@@ -604,7 +624,27 @@ impl JobStore {
         state.doc = doc;
         let token = CancellationToken::new();
         state.running.insert(next.id.clone(), token.clone());
+        Ok((started_at, token))
+    }
+
+    fn publish_running(&self) {
+        let state = self.state.lock().expect("jobs");
         self.publish_execution(&state);
+    }
+
+    async fn take_next(&self) -> Result<Option<(Job, CancellationToken)>, String> {
+        let Some(next) = self.queued_for_start()? else {
+            return Ok(None);
+        };
+        let (started_at, token) = self.mark_running(&next)?;
+        let pause = self.start_pause();
+        if let Some(pause) = pause {
+            pause.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            pause.0.notified().await;
+            pause.1.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.before_start.lock().expect("jobs").take();
+        }
+        self.publish_running();
         Ok(Some((
             Job {
                 status: Status::Running,
@@ -895,7 +935,7 @@ pub(crate) async fn run(
         }
         let notified = store.changed.notified();
         loop {
-            match store.take_next() {
+            match store.take_next().await {
                 Ok(Some((job, token))) => {
                     jobs.spawn(execute(
                         store.clone(),

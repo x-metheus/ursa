@@ -3556,6 +3556,27 @@ mod tests {
                 gate: Arc<Semaphore>,
                 synth: impl Fn(String) -> Result<Vec<i16>, String> + Send + Sync + 'static,
             ) -> Self {
+                Self::with_options(
+                    transcripts,
+                    tool,
+                    calls,
+                    gate,
+                    synth,
+                    server::SessionOptions::default(),
+                )
+                .await
+            }
+
+            /// Same harness, with session options the test uses to hold one
+            /// presentation edge open on the running server.
+            async fn with_options(
+                transcripts: &[&str],
+                tool: impl Tool + Send + Sync + 'static,
+                calls: Arc<AtomicUsize>,
+                gate: Arc<Semaphore>,
+                synth: impl Fn(String) -> Result<Vec<i16>, String> + Send + Sync + 'static,
+                options: server::SessionOptions,
+            ) -> Self {
                 let fixture = Fixture::new(&[]).await;
                 let session = Arc::new(
                     super::super::agent_session(&fixture.config())
@@ -3594,7 +3615,9 @@ mod tests {
                     }),
                 };
                 let dir = DataDir::new();
-                let bound = server::bind(doubles, &dir.0, "127.0.0.1:0").await.unwrap();
+                let bound = server::bind_with_options(doubles, &dir.0, "127.0.0.1:0", options)
+                    .await
+                    .unwrap();
                 Self {
                     fixture,
                     bound,
@@ -4100,6 +4123,95 @@ mod tests {
             assert!(harness.spoken().contains("CA1234"));
             wait_state(&mut socket, protocol::BusinessState::Listening, false).await;
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// A job edge that has already seen an idle gate must not paint over a
+        /// foreground turn that begins before that idle decision is presented.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_job_edge_does_not_cover_a_turn_that_starts_before_it_presents() {
+            let tool_gate = Arc::new(Semaphore::new(0));
+            let (options, start) = server::SessionOptions::default().before_job_start();
+            let mut harness = Harness::with_options(
+                &["帮我查一下明天的航班", "现在几点了"],
+                LookupFlights {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    gate: Arc::clone(&tool_gate),
+                },
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&tool_gate),
+                |_| Ok(vec![4000; 320]),
+                options,
+            )
+            .await;
+            let mut socket = harness.open().await;
+
+            // Accept the job and let its result be said. The connection is idle
+            // again before the speech that races the job edge.
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":"查询明天上午上海到北京的航班"}),
+            );
+            let accepted = harness.next(false).await;
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            wait_state(&mut socket, protocol::BusinessState::Listening, false).await;
+            // The job is saved as running, but its idle face waits here until the
+            // connection is idle. Release it into that idle gate.
+            let release = harness.bound.hold_next_idle_present();
+            timeout(Duration::from_secs(5), async {
+                while !start.1.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the job did not stop before publishing its idle face");
+            start.0.notify_waiters();
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            timeout(Duration::from_secs(5), async {
+                while !release.1.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the idle job edge did not stop before presenting");
+            // The session task is inside the idle decision and cannot read speech.
+            // Start the foreground turn on that same gate, then let the decision present.
+            let listening = harness.bound.begin_foreground_turn();
+            release.0.notify_waiters();
+            let mut states = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+            while tokio::time::Instant::now() < deadline {
+                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match timeout(remain, socket.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        if let Some(state) = protocol::parse_state(&text) {
+                            states.push(state);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let foreground = states.iter().position(|(turn, state, active)| {
+                *turn == listening && *state == protocol::BusinessState::Listening && *active
+            });
+            assert!(
+                foreground.is_some(),
+                "the foreground Listening was not presented: {states:?}"
+            );
+            assert!(
+                foreground.is_some_and(|index| {
+                    !states[index + 1..].iter().any(|(turn, state, active)| {
+                        *turn == listening && !*active && *state != protocol::BusinessState::Error
+                    })
+                }),
+                "an idle job baseline covered the foreground turn: {states:?}"
+            );
             harness.shutdown().await;
         }
 
