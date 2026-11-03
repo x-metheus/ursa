@@ -1567,6 +1567,51 @@ impl JobStore {
         self.state.lock().expect("jobs").withheld.contains(job)
     }
 
+    async fn withheld_heard_tail(
+        &self,
+        memory: &MemoryStore,
+        job: &str,
+        heard: &str,
+    ) -> Option<(String, String)> {
+        if !self.delivery_withheld_job(job) {
+            return None;
+        }
+        let reply = memory.confirmed_result_for_job(job).await?;
+        if !crate::processors::delivery_sentences(&reply)
+            .iter()
+            .any(|sentence| sentence == heard)
+        {
+            return None;
+        }
+        let state = self.state.lock().expect("jobs");
+        let remaining = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)
+            .map(|delivery| delivery.remaining.clone())?;
+        let result = state
+            .doc
+            .jobs
+            .iter()
+            .find(|stored| stored.id == job)
+            .and_then(|stored| stored.result.clone())?;
+        let tail = unseen_tail(&result, heard)?;
+        (remaining == tail).then_some((result, tail))
+    }
+
+    /// A kept confirmation may find this answer already narrowed by an earlier
+    /// failed multi-Job write. This checks the same durable evidence as release,
+    /// without releasing the claim before the other affected Jobs are reconciled.
+    pub(crate) async fn withheld_delivery_matches_heard(
+        &self,
+        memory: &MemoryStore,
+        job: &str,
+        heard: &str,
+    ) -> bool {
+        self.withheld_heard_tail(memory, job, heard).await.is_some()
+    }
+
     /// The owed text is already the tail after `heard`, and a 记忆 source that
     /// still names this job kept that sentence. Release it. The stop lifts only
     /// when no other answer is still withheld. Comparing the stored result with
@@ -1578,38 +1623,25 @@ impl JobStore {
         job: &str,
         heard: &str,
     ) -> bool {
-        if !self.delivery_withheld_job(job) {
-            return false;
-        }
-        let Some(reply) = memory.confirmed_result_for_job(job).await else {
+        let Some((result, tail)) = self.withheld_heard_tail(memory, job, heard).await else {
             return false;
         };
-        if !crate::processors::delivery_sentences(&reply)
-            .iter()
-            .any(|sentence| sentence == heard)
-        {
-            return false;
-        }
         let mut state = self.state.lock().expect("jobs");
-        let remaining = state
-            .doc
-            .deliveries
-            .iter()
-            .find(|delivery| delivery.job == job)
-            .map(|delivery| delivery.remaining.clone());
-        let result = state
-            .doc
-            .jobs
-            .iter()
-            .find(|stored| stored.id == job)
-            .and_then(|stored| stored.result.clone());
-        let (Some(remaining), Some(result)) = (remaining, result) else {
-            return false;
-        };
-        let Some(tail) = unseen_tail(&result, heard) else {
-            return false;
-        };
-        if remaining != tail {
+        if !state.withheld.contains(job)
+            || state
+                .doc
+                .deliveries
+                .iter()
+                .find(|delivery| delivery.job == job)
+                .is_none_or(|delivery| delivery.remaining != tail)
+            || state
+                .doc
+                .jobs
+                .iter()
+                .find(|stored| stored.id == job)
+                .and_then(|stored| stored.result.as_ref())
+                != Some(&result)
+        {
             return false;
         }
         release_withheld(&mut state, job);
