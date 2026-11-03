@@ -7,9 +7,11 @@
 //! status and result stay on disk. A finished result is owed to the user until a
 //! 应答 says it and the client confirms playback; until then an idle 连接 may
 //! claim it, so the answer is said naturally after the turn that asked has ended
-//! and is never said twice. The goal is never written to 记忆 as 听写, and a job
-//! run's `jobs` call is skipped before it reaches this store, so an execution
-//! cannot dispatch or read another job.
+//! and is never said twice. A 应答 that can still speak may also read a result
+//! with `get`: a result that is nearly here finishes inside that same reply, and
+//! the same claim keeps it from being said again afterwards. The goal is never
+//! written to 记忆 as 听写, and a job run's `jobs` call is skipped before it
+//! reaches this store, so an execution cannot dispatch or read another job.
 //!
 //! The user's clear 取消 stops a queued or running job's local execution, and a
 //! changed goal becomes a new job linked to the old one; both are decided under
@@ -49,6 +51,13 @@ use crate::tasks::{Clock, TaskStore};
 /// Jobs that may wait or run before a new dispatch is refused. The refusal is
 /// reported to the model, so the 应答 never claims a rejected request started.
 const JOB_CAPACITY: usize = 4;
+
+/// How long a `get` waits for a result that is about to arrive, so a 应答 that can
+/// still speak says a fast result in the same reply instead of leaving the turn
+/// open until the work ends. This is a resource bound, not the result's lifetime:
+/// when it runs out the real status is returned and the result stays owed for a
+/// later ordinary 应答 or a query.
+const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A started job whose server stopped. Rerunning could repeat an external effect.
 const INTERRUPTED: &str = "server stopped before this job finished; external actions may have taken effect; this job will not be retried";
@@ -92,14 +101,24 @@ impl Status {
     }
 }
 
+/// The voice 应答 that may report a finished job in its own reply. Reading the
+/// result claims the same delivery an idle 连接 would speak, so the result is said
+/// once; the turn settles the claim when its reply is confirmed played, or hands
+/// it back when the turn stops speaking first.
+#[derive(Clone)]
+pub(crate) struct TurnClaim {
+    pub(crate) generation: u64,
+    pub(crate) turns: Arc<TurnSlot>,
+}
+
 /// Job dispatch and read access for one completion. Same shape as [`crate::TaskTools`]:
 /// a missing handle fails every call instead of pretending the job exists.
 #[derive(Clone)]
-pub struct JobTools(Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>);
+pub struct JobTools(Arc<dyn Fn(Value) -> crate::BoxFuture<Result<Value, String>> + Send + Sync>);
 impl Default for JobTools {
     fn default() -> Self {
         Self(Arc::new(|_| {
-            Err("jobs are unavailable in this context".into())
+            Box::pin(async { Err("jobs are unavailable in this context".into()) })
         }))
     }
 }
@@ -115,11 +134,11 @@ impl PartialEq for JobTools {
 }
 impl Eq for JobTools {}
 impl JobTools {
-    pub fn call(&self, args: Value) -> Result<Value, String> {
-        (self.0)(args)
+    pub async fn call(&self, args: Value) -> Result<Value, String> {
+        (self.0)(args).await
     }
     pub(crate) fn new(
-        call: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
+        call: impl Fn(Value) -> crate::BoxFuture<Result<Value, String>> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(call))
     }
@@ -280,6 +299,67 @@ pub(crate) struct Delivery {
     pub(crate) remaining: String,
 }
 
+/// What a stored answer still owes after one confirmed 应答片段. Only the
+/// answer's own next sentence, said as a whole clause inside that fragment,
+/// counts as heard; anything the fragment does not say stays owed, so a reply
+/// that paraphrases (or merely embeds the words in a longer sentence) repeats the
+/// answer later instead of dropping it.
+fn unseen_tail(remaining: &str, spoken: &str) -> Option<String> {
+    let sentences = crate::processors::delivery_sentences(remaining);
+    let spoken = crate::processors::delivery_sentences(spoken).join("");
+    let mut heard = 0;
+    while heard < sentences.len() {
+        if !says_whole_clause(&spoken, &sentences[heard]) {
+            break;
+        }
+        heard += 1;
+    }
+    (heard > 0).then(|| sentences[heard..].join(""))
+}
+
+/// `sentence` stands on its own inside `spoken`: it is not glued to other words on
+/// either side, so the fragment really said it rather than passing through it.
+/// The answer's own sentence keeps its closing punctuation, which is what makes
+/// this evidence the sentence was spoken instead of coincidence.
+fn says_whole_clause(spoken: &str, sentence: &str) -> bool {
+    if sentence.is_empty() || spoken.is_empty() {
+        return false;
+    }
+    let mut rest = spoken;
+    while let Some(at) = rest.find(sentence) {
+        let before = rest[..at].chars().next_back();
+        let after = rest[at + sentence.len()..].chars().next();
+        if before.is_none_or(clause_break) && after.is_none_or(clause_break) {
+            return true;
+        }
+        rest = &rest[at + sentence.len()..];
+    }
+    false
+}
+
+/// Characters that end a spoken clause or sentence. Quotes and hyphens are not
+/// breaks: words they join are part of the same phrase.
+fn clause_break(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '，' | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '…'
+                | '—'
+                | ','
+                | '.'
+                | '!'
+                | '?'
+                | ';'
+                | ':'
+        )
+}
+
 struct State {
     doc: Document,
     /// Executions in flight keyed by job id, so a cancel can stop local work and
@@ -296,6 +376,10 @@ struct State {
     progress: HashMap<String, String>,
     /// Progress a 连接 is speaking right now, with the text nobody confirmed yet.
     speaking_progress: HashMap<String, String>,
+    /// Answers whose heard sentence is in 记忆 while the full text is still on
+    /// disk. This process does not say them; the kept confirmation narrows the
+    /// text once the file can be written.
+    withheld: HashSet<String>,
     error: Option<String>,
 }
 
@@ -316,13 +400,17 @@ pub(crate) struct JobStore {
     /// Working without making it active, so background work never wakes the
     /// screen or covers a foreground turn.
     executing: watch::Sender<bool>,
+    /// Bumped when a job reaches a terminal state, so a `get` waiting for a fast
+    /// result reads the real status instead of sleeping out its bound.
+    settled: watch::Sender<u64>,
     clock: Clock,
     /// Shared with 定时执行; neither starts while the other holds it.
     slots: Arc<ExecutionSlots>,
     /// Test-only hold before a queued job's running face is published. The job
     /// is already marked running and holds its share. Production leaves it unset,
     /// so acceptance still publishes the face immediately.
-    before_start: Mutex<Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>>,
+    before_start:
+        Mutex<Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>>,
 }
 
 impl JobStore {
@@ -420,11 +508,13 @@ impl JobStore {
                 speaking: HashSet::new(),
                 progress: HashMap::new(),
                 speaking_progress: HashMap::new(),
+                withheld: HashSet::new(),
                 error: None,
             }),
             changed: Notify::new(),
             deliverable: watch::channel(0).0,
             executing: watch::channel(false).0,
+            settled: watch::channel(0).0,
             clock,
             slots,
             before_start: Mutex::new(None),
@@ -467,7 +557,15 @@ impl JobStore {
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(tmp, &self.path)?;
-        fs::File::open(self.path.parent().expect("job directory"))?.sync_all()
+        fs::File::open(self.path.parent().expect("job directory"))?.sync_all()?;
+        // A test may break the next write only after this one has committed, so
+        // one confirmation can save the first job's progress and then fail to
+        // save the next job and to put the first prefix back. Production never
+        // installs the hook.
+        if let Some(hook) = AFTER_JOB_SAVE.lock().expect("job save hook").clone() {
+            hook(&self.path);
+        }
+        Ok(())
     }
 
     /// Narrow the text still owed for each finished result to what 记忆 has not
@@ -625,6 +723,7 @@ impl JobStore {
             running.stop.cancel();
         }
         self.changed.notify_one();
+        self.settled.send_modify(|version| *version += 1);
         serde_json::to_value(cancelled.public()).map_err(|error| error.to_string())
     }
 
@@ -857,6 +956,7 @@ impl JobStore {
         drop(state);
         self.changed.notify_one();
         self.deliverable.send_modify(|version| *version += 1);
+        self.settled.send_modify(|version| *version += 1);
         serde_json::to_value(asked.public()).map_err(|error| error.to_string())
     }
 
@@ -865,7 +965,12 @@ impl JobStore {
     /// running, so one turn does not run the same external work twice. A job that
     /// already ended is not restored by repeating its goal, so the goal is accepted
     /// as new work.
-    fn call(&self, started: &mut HashMap<String, String>, args: Value) -> Result<Value, String> {
+    async fn call(
+        &self,
+        started: &mut HashMap<String, String>,
+        turn: Option<&TurnClaim>,
+        args: Value,
+    ) -> Result<Value, String> {
         let field = |name: &str| {
             args[name]
                 .as_str()
@@ -898,7 +1003,7 @@ impl JobStore {
                 started.insert(goal.trim().to_string(), id.to_string());
                 Ok(accepted)
             }
-            "get" => self.status(field("id")?),
+            "get" => self.read(field("id")?, turn).await,
             "list" => {
                 let state = self.state.lock().expect("jobs");
                 if let Some(error) = &state.error {
@@ -981,6 +1086,105 @@ impl JobStore {
     /// Claim the next queued job for execution, if the shared background
     /// resource is free. The token stops this execution when the job is
     /// cancelled, replaced, or invalidated by 遗忘. A forgotten job is not work.
+    /// `get` once the work is done, and a bounded wait for a result that is about
+    /// to arrive. A 应答 that can still speak reads a fast result and says it in the
+    /// same reply; the read claims the delivery, so an idle 连接 does not say it
+    /// again. When the wait runs out the real status is the answer and the result
+    /// stays owed for a later 应答.
+    async fn read(&self, id: &str, turn: Option<&TurnClaim>) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now() + READ_WAIT;
+        let mut settled = self.settled.subscribe();
+        loop {
+            let job = self.status(id)?;
+            if !matches!(job["status"].as_str(), Some("queued" | "running"))
+                || tokio::time::Instant::now() >= deadline
+            {
+                // The result is here, or the wait ran out: either way this is the
+                // real status, and a result it reports belongs to this 应答.
+                if let Some(turn) = turn {
+                    self.claim_result(&job, id, turn);
+                }
+                return Ok(job);
+            }
+            tokio::select! {
+                _ = settled.changed() => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
+    /// The result this 应答 is about to report is claimed as the same single
+    /// delivery event an idle 连接 uses. A turn that already ended, or an answer
+    /// another 应答 owns, says nothing, so the claim is not kept.
+    fn claim_result(&self, job: &Value, id: &str, turn: &TurnClaim) {
+        if job["status"] != "succeeded"
+            || job["result"]
+                .as_str()
+                .is_none_or(|result| result.trim().is_empty())
+        {
+            return;
+        }
+        if self.claim_delivery_of(id) && !turn.turns.claim_delivery(turn.generation, id) {
+            self.unclaim_delivery(id);
+        }
+    }
+
+    /// Claim one job's finished answer for the 应答 that is about to say it.
+    /// False when it was already played, or another 应答 is saying it now.
+    fn claim_delivery_of(&self, job: &str) -> bool {
+        let mut state = self.state.lock().expect("jobs");
+        if state.error.is_some()
+            || !state
+                .doc
+                .deliveries
+                .iter()
+                .any(|delivery| delivery.job == job)
+        {
+            return false;
+        }
+        state.speaking.insert(job.to_string())
+    }
+
+    /// The 应答 that read this result ended without the client confirming it: the
+    /// answer is owed again and a later ordinary 应答 or query says it.
+    pub(crate) fn unclaim_delivery(&self, job: &str) {
+        let mut state = self.state.lock().expect("jobs");
+        state.speaking.remove(job);
+    }
+
+    /// What this answer would still owe after `spoken`, without writing it.
+    /// `None` when the fragment does not say the answer's next sentence, so the
+    /// caller can record 记忆 before anything is retired.
+    pub(crate) fn preview_heard_tail(&self, job: &str, spoken: &str) -> Option<String> {
+        let state = self.state.lock().expect("jobs");
+        let delivery = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)?;
+        unseen_tail(&delivery.remaining, spoken)
+    }
+
+    /// The 应答 that claimed this answer finished playing. Only an answer every
+    /// stored sentence of which a confirmed 应答片段 accounted for is retired;
+    /// the rest stays owed and a later ordinary 应答 says it.
+    pub(crate) fn settle_claimed_delivery(&self, job: &str) {
+        let heard = {
+            let state = self.state.lock().expect("jobs");
+            state
+                .doc
+                .deliveries
+                .iter()
+                .find(|delivery| delivery.job == job)
+                .is_none_or(|delivery| delivery.remaining.trim().is_empty())
+        };
+        if heard {
+            self.finish_delivery(job);
+        } else {
+            self.unclaim_delivery(job);
+        }
+    }
+
     fn queued_for_start(&self) -> Result<Option<(Job, CancellationToken)>, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
@@ -1137,6 +1341,7 @@ impl JobStore {
         }
         drop(state);
         self.changed.notify_one();
+        self.settled.send_modify(|version| *version += 1);
         if answer.is_some() {
             self.deliverable.send_modify(|version| *version += 1);
         }
@@ -1200,7 +1405,9 @@ impl JobStore {
             .doc
             .deliveries
             .iter()
-            .find(|delivery| !state.speaking.contains(&delivery.job))
+            .find(|delivery| {
+                !state.speaking.contains(&delivery.job) && !state.withheld.contains(&delivery.job)
+            })
             .cloned()
         {
             state.speaking.insert(claim.job.clone());
@@ -1211,6 +1418,7 @@ impl JobStore {
             .keys()
             .find(|job| {
                 !state.speaking.contains(*job)
+                    && !state.withheld.contains(*job)
                     && state
                         .doc
                         .jobs
@@ -1242,22 +1450,148 @@ impl JobStore {
 
     /// A confirmation that arrived after 打断 narrowed the text still owed while
     /// this 连接 keeps the claim. Persist it now, so a disconnect before the
-    /// next deliverable moment cannot put a heard sentence back.
-    pub(crate) fn update_delivery_remaining(&self, job: &str, remaining: &str) {
-        self.write_delivery(job, Some(remaining), false);
+    /// next deliverable moment cannot put a heard sentence back. False when the
+    /// write fails: the previous text stays owed, and the store stops.
+    pub(crate) fn update_delivery_remaining(&self, job: &str, remaining: &str) -> bool {
+        self.write_delivery(job, Some(remaining), false)
+    }
+
+    /// Put back a sentence whose progress was saved and then had to be undone
+    /// because a later job in the same confirmation could not be saved. The
+    /// store may already be stopped, so a failed write keeps the previous text
+    /// and reports that the prefix is still missing.
+    pub(crate) fn restore_heard_prefix(&self, job: &str, heard: &str) -> bool {
+        let mut state = self.state.lock().expect("jobs");
+        let Some(current) = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)
+            .map(|delivery| delivery.remaining.clone())
+        else {
+            return true;
+        };
+        if current.starts_with(heard) {
+            return true;
+        }
+        let mut restored = heard.to_string();
+        restored.push_str(&current);
+        let mut doc = state.doc.clone();
+        if let Some(delivery) = doc
+            .deliveries
+            .iter_mut()
+            .find(|delivery| delivery.job == job)
+        {
+            delivery.remaining = restored;
+        }
+        // Ignore the stopped-store flag: this write is the undo of a progress
+        // update that already passed it, and must be attempted on its own.
+        // A failed undo is itself why the store stays stopped.
+        let saved = self.save(&doc);
+        match saved {
+            Ok(()) => {
+                state.doc = doc;
+                true
+            }
+            Err(error) => {
+                tracing::error!(%error, job, "已缩减的结果进度回滚失败");
+                state.error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// This process must not hand out `job`'s full answer. The disk copy is left
+    /// as it is: a restart still sees it, and the caller keeps the confirmation
+    /// so a later attempt can narrow it once the file can be written.
+    pub(crate) fn withhold_delivery(&self, job: &str) {
+        let mut state = self.state.lock().expect("jobs");
+        state.withheld.insert(job.to_string());
+    }
+
+    /// Whether the job file can take another progress write.
+    #[cfg(test)]
+    pub(crate) fn delivery_writable(&self) -> bool {
+        self.state.lock().expect("jobs").error.is_none()
+    }
+
+    /// A kept confirmation may be applied again. A stopped store still retries
+    /// while an answer is withheld: that answer is the write the stop allows,
+    /// and the stop lifts only after the last such answer's owed text matches.
+    /// A stop with nothing withheld is not retried.
+    pub(crate) fn confirmation_retry_ready(&self) -> bool {
+        let state = self.state.lock().expect("jobs");
+        state.error.is_none() || !state.withheld.is_empty()
+    }
+
+    /// This answer is still withheld. Other withheld answers do not count.
+    pub(crate) fn delivery_withheld_job(&self, job: &str) -> bool {
+        self.state.lock().expect("jobs").withheld.contains(job)
+    }
+
+    /// The owed text is already the tail after `heard`, and a 记忆 source that
+    /// still names this job kept that sentence. Release it. The stop lifts only
+    /// when no other answer is still withheld. Comparing the stored result with
+    /// the owed text is not enough: a job whose source was overwritten has no
+    /// evidence the sentence was heard.
+    pub(crate) async fn release_withheld_if_heard(
+        &self,
+        memory: &MemoryStore,
+        job: &str,
+        heard: &str,
+    ) -> bool {
+        if !self.delivery_withheld_job(job) {
+            return false;
+        }
+        let Some(reply) = memory.job_reply(job).await else {
+            return false;
+        };
+        if !crate::processors::delivery_sentences(&reply)
+            .iter()
+            .any(|sentence| sentence == heard)
+        {
+            return false;
+        }
+        let mut state = self.state.lock().expect("jobs");
+        let remaining = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)
+            .map(|delivery| delivery.remaining.clone());
+        let result = state
+            .doc
+            .jobs
+            .iter()
+            .find(|stored| stored.id == job)
+            .and_then(|stored| stored.result.clone());
+        let (Some(remaining), Some(result)) = (remaining, result) else {
+            return false;
+        };
+        let Some(tail) = unseen_tail(&result, heard) else {
+            return false;
+        };
+        if remaining != tail {
+            return false;
+        }
+        release_withheld(&mut state, job);
+        true
     }
 
     fn settle_delivery(&self, job: &str, remaining: Option<&str>) {
         self.write_delivery(job, remaining, true);
     }
 
-    fn write_delivery(&self, job: &str, remaining: Option<&str>, release: bool) {
+    /// Persist one answer's owed text. The in-memory queue changes only after
+    /// the file write succeeds, so a failed write is not reported as accounted.
+    /// The claim is released only on success; a stopped store keeps it so the
+    /// same sentence is not handed to another 应答 while this error stands.
+    fn write_delivery(&self, job: &str, remaining: Option<&str>, release: bool) -> bool {
         let mut state = self.state.lock().expect("jobs");
-        if release {
-            state.speaking.remove(job);
+        if state.error.is_some() && !state.withheld.contains(job) {
+            return false;
         }
-        // 遗忘 already removed this answer. A later played ack or a disconnect
-        // must not write its text back into the deliveries a restart would say.
+        // A late confirmation cannot recreate the text an explicit 遗忘 removed.
         if state
             .doc
             .jobs
@@ -1266,70 +1600,79 @@ impl JobStore {
         {
             state.speaking_progress.remove(job);
             state.progress.remove(job);
-            return;
+            state.speaking.remove(job);
+            return true;
         }
-        // A claimed progress keeps its own in-flight text even when the job's
-        // final result is already waiting in `deliveries`.
-        if !state.speaking_progress.contains_key(job)
-            && let Some(index) = state
-                .doc
-                .deliveries
-                .iter()
-                .position(|delivery| delivery.job == job)
-        {
+        // Progress belongs to a running execution and never changes a finished
+        // answer, even if that execution finished while the fact was in flight.
+        if state.speaking_progress.contains_key(job) {
             let remaining = remaining.map(str::trim);
-            if remaining.is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining)
-            {
-                return;
-            }
-            let mut doc = state.doc.clone();
             match remaining {
-                Some(remaining) if !remaining.is_empty() => {
-                    doc.deliveries[index].remaining = remaining.to_string();
+                Some(text) if !text.is_empty() && release => {
+                    state.speaking_progress.remove(job);
+                    let running = state
+                        .doc
+                        .jobs
+                        .iter()
+                        .any(|record| record.id == job && record.status == Status::Running);
+                    if running && !state.progress.contains_key(job) {
+                        state.progress.insert(job.to_string(), text.to_string());
+                    }
+                }
+                Some(text) if !text.is_empty() => {
+                    state
+                        .speaking_progress
+                        .insert(job.to_string(), text.to_string());
                 }
                 _ => {
-                    doc.deliveries.remove(index);
+                    state.speaking_progress.remove(job);
                 }
             }
-            match self.save(&doc) {
-                Ok(()) => state.doc = doc,
-                Err(error) => {
-                    tracing::error!(%error, job, "job answer progress persistence failed");
-                    state.error = Some(error.to_string());
-                }
+            if release {
+                state.speaking.remove(job);
             }
-            return;
+            return true;
         }
-        // Progress was never written into `deliveries`: while it is in flight the
-        // claim sits in `speaking_progress`, and a newer report waits in
-        // `progress` instead of disturbing what is already being said.
-        if !state.speaking_progress.contains_key(job) {
-            return;
-        }
+        let Some(index) = state
+            .doc
+            .deliveries
+            .iter()
+            .position(|delivery| delivery.job == job)
+        else {
+            if release {
+                state.speaking.remove(job);
+            }
+            return true;
+        };
         let remaining = remaining.map(str::trim);
+        if remaining.is_some_and(|text| text == state.doc.deliveries[index].remaining) {
+            if release {
+                state.speaking.remove(job);
+            }
+            release_withheld(&mut state, job);
+            return true;
+        }
+        let mut doc = state.doc.clone();
         match remaining {
-            Some(remaining) if !remaining.is_empty() && release => {
-                state.speaking_progress.remove(job);
-                let still_running = state
-                    .doc
-                    .jobs
-                    .iter()
-                    .any(|record| record.id == job && record.status == Status::Running);
-                // A newer fact already waiting replaces this unheard tail, and a
-                // finished job's old progress is never resumed after the result.
-                if still_running && !state.progress.contains_key(job) {
-                    state
-                        .progress
-                        .insert(job.to_string(), remaining.to_string());
-                }
-            }
-            Some(remaining) if !remaining.is_empty() => {
-                state
-                    .speaking_progress
-                    .insert(job.to_string(), remaining.to_string());
-            }
+            Some(text) if !text.is_empty() => doc.deliveries[index].remaining = text.to_string(),
             _ => {
-                state.speaking_progress.remove(job);
+                doc.deliveries.remove(index);
+            }
+        }
+        match self.save(&doc) {
+            Ok(()) => {
+                state.doc = doc;
+                if release {
+                    state.speaking.remove(job);
+                }
+                // A withheld answer is released after a later write confirms
+                // that both stores agree about every saved sentence.
+                true
+            }
+            Err(error) => {
+                tracing::error!(%error, job, "job answer progress persistence failed");
+                state.error = Some(error.to_string());
+                false
             }
         }
     }
@@ -1345,8 +1688,17 @@ impl JobStore {
     /// the private document.
     #[cfg(test)]
     pub(crate) fn list_for_test(&self) -> Value {
-        self.call(&mut HashMap::new(), json!({"action":"list"}))
-            .expect("jobs listed")
+        serde_json::to_value(
+            self.state
+                .lock()
+                .expect("jobs")
+                .doc
+                .jobs
+                .iter()
+                .map(Job::public)
+                .collect::<Vec<_>>(),
+        )
+        .expect("jobs listed")
     }
 
     /// Record a finished answer as owed, the way a successful execution would.
@@ -1369,11 +1721,20 @@ impl JobStore {
 
     /// Give one completion's model a `jobs` handle. The handle remembers the
     /// goals this completion already dispatched, cancelled or replaced.
-    pub(crate) fn attach(self: &Arc<Self>, view: PromptView) -> PromptView {
+    /// Give one 应答's model a `jobs` handle. The handle remembers the goals this
+    /// completion already dispatched, cancelled or replaced, and the turn it may
+    /// report a finished result in.
+    pub(crate) fn attach(self: &Arc<Self>, view: PromptView, turn: TurnClaim) -> PromptView {
         let store = Arc::clone(self);
-        let started = Arc::new(Mutex::new(HashMap::new()));
+        let started = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         view.with_jobs(JobTools::new(move |args| {
-            store.call(&mut started.lock().expect("jobs"), args)
+            let store = Arc::clone(&store);
+            let started = Arc::clone(&started);
+            let turn = turn.clone();
+            Box::pin(async move {
+                let mut started = started.lock().await;
+                store.call(&mut started, Some(&turn), args).await
+            })
         }))
     }
 
@@ -1383,6 +1744,18 @@ impl JobStore {
         let store = Arc::clone(self);
         let id = job.to_string();
         view.with_ask(AskUserTools::new(move |args| store.ask(&id, args)))
+    }
+}
+
+fn release_withheld(state: &mut State, job: &str) {
+    if !state.withheld.remove(job) {
+        return;
+    }
+    // The stop records that some withheld answer still disagrees with 记忆.
+    // It lifts only once every withheld answer has been released, which the
+    // caller does only when that answer's owed text already matches.
+    if state.withheld.is_empty() {
+        state.error = None;
     }
 }
 
@@ -1472,6 +1845,9 @@ async fn execute(
         let progress = Arc::clone(&store);
         let job_id = job.id.clone();
         let view = view.with_jobs(JobTools::new(move |args| {
+            let progress = Arc::clone(&progress);
+            let job_id = job_id.clone();
+            Box::pin(async move {
             let object = args.as_object().ok_or("job progress arguments must be an object")?;
             if object.get("action").and_then(Value::as_str) != Some("progress") {
                 return Err(format!(
@@ -1489,6 +1865,7 @@ async fn execute(
                 .and_then(Value::as_str)
                 .ok_or("facts must be a string")?;
             progress.report_progress(&job_id, facts)
+            })
         }));
         let mut chunks = (doubles.complete)(job.goal.clone(), view);
         let mut output = String::new();
@@ -1510,6 +1887,13 @@ async fn execute(
         // no longer running and drops the rest of the run.
         result = execution => store.finish(&job.id, result, &memory, &tasks),
     }
+}
+
+static AFTER_JOB_SAVE: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_after_job_save(hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
+    *AFTER_JOB_SAVE.lock().expect("job save hook") = hook;
 }
 
 #[cfg(test)]
@@ -1539,10 +1923,7 @@ mod tests {
     }
 
     fn list_text(store: &JobStore) -> String {
-        store
-            .call(&mut HashMap::new(), json!({"action":"list"}))
-            .unwrap()
-            .to_string()
+        store.list_for_test().to_string()
     }
 
     /// Record a finished failure the way an execution would, without running one.
@@ -1608,7 +1989,10 @@ mod tests {
             "the deletion save landed and the profile replacement is still pending: {stored}"
         );
         let on_disk = fs::read_to_string(dir.join("档案")).unwrap();
-        assert_eq!(on_disk, OLD_FACT, "the failed replacement leaves the old 档案");
+        assert_eq!(
+            on_disk, OLD_FACT,
+            "the failed replacement leaves the old 档案"
+        );
         assert!(
             dir.join("档案.tmp").is_dir(),
             "the replacement file is the failed write"
@@ -1618,9 +2002,7 @@ mod tests {
         let jobs = Arc::new(JobStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
         memory.attach_jobs(Arc::clone(&jobs));
         jobs.start("查明天上海到北京的航班").unwrap();
-        let tasks = Arc::new(
-            TaskStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap(),
-        );
+        let tasks = Arc::new(TaskStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
         let (doubles, completed) = refusing_complete(OLD_FACT);
         let cancel = CancellationToken::new();
         let running = tokio::spawn(run(
@@ -1638,10 +2020,16 @@ mod tests {
             !completed.load(Ordering::SeqCst),
             "complete must not run while the old 档案 is still unrecovered"
         );
-        assert!(listed.contains("failed"), "the job closes as failed: {listed}");
+        assert!(
+            listed.contains("failed"),
+            "the job closes as failed: {listed}"
+        );
         assert!(!listed.contains("succeeded"), "{listed}");
         let prompt = memory.view("还记得护照号吗").await;
-        assert!(prompt.error.is_some(), "the prompt keeps the recovery error");
+        assert!(
+            prompt.error.is_some(),
+            "the prompt keeps the recovery error"
+        );
         assert!(
             !prompt.profile.contains(OLD_FACT),
             "the prompt profile must hide the old fact: {}",
@@ -1716,9 +2104,11 @@ mod tests {
         });
         let idle = Arc::new(|_: Arc<[i16]>| crate::ready(Ok(String::new())));
         let speak = Arc::new(|_: String, _: String, _: u64| crate::ready(Ok(Vec::new())));
-        let summarize = Arc::new(|_: Option<String>, _: Vec<crate::FinishedTurn>, _: String, _: String| {
-            crate::ready(Ok(String::new()))
-        });
+        let summarize = Arc::new(
+            |_: Option<String>, _: Vec<crate::FinishedTurn>, _: String, _: String| {
+                crate::ready(Ok(String::new()))
+            },
+        );
         (
             crate::SessionDoubles {
                 transcribe: idle,
@@ -1733,7 +2123,9 @@ mod tests {
     async fn wait_for_terminal(jobs: &JobStore, id: &str) -> String {
         for _ in 0..50 {
             let listed = jobs.list_for_test().to_string();
-            if listed.contains(id) && !listed.contains("\"running\"") && !listed.contains("\"queued\"")
+            if listed.contains(id)
+                && !listed.contains("\"running\"")
+                && !listed.contains("\"queued\"")
             {
                 return listed;
             }

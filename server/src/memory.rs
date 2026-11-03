@@ -49,11 +49,49 @@ pub struct MemorySource {
     pub state: SourceState,
     pub segments: Vec<MemorySegment>,
     /// The 独立任务 this 应答 reports, so the answer is attributed to the work
-    /// rather than to words the user never said.
+    /// rather than to words the user never said. One field cannot name every
+    /// job a single confirmed sentence accounted for; `jobs` keeps each of
+    /// them. Old files have only `job`, which still counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
+    /// Every 独立任务 whose own sentence this source confirmed. Empty on files
+    /// written before a source could name more than one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
 }
 impl MemorySource {
+    fn reports(&self, job: &str) -> bool {
+        self.job.as_deref() == Some(job) || self.jobs.iter().any(|id| id == job)
+    }
+
+    /// Remember `job` without dropping one this source already reports.
+    fn note_job(&mut self, job: &str) -> bool {
+        if self.reports(job) && self.jobs.iter().any(|id| id == job) {
+            return false;
+        }
+        if let Some(existing) = &self.job {
+            if !self.jobs.iter().any(|id| id == existing) {
+                self.jobs.push(existing.clone());
+            }
+        }
+        if !self.jobs.iter().any(|id| id == job) {
+            self.jobs.push(job.to_owned());
+        }
+        self.job = Some(job.to_owned());
+        true
+    }
+
+    fn forget_job(&mut self, job: &str) -> bool {
+        if !self.reports(job) {
+            return false;
+        }
+        self.jobs.retain(|id| id != job);
+        if self.job.as_deref() == Some(job) {
+            self.job = self.jobs.last().cloned();
+        }
+        true
+    }
+
     fn turn(&self) -> FinishedTurn {
         FinishedTurn {
             heard: self.heard.clone(),
@@ -725,6 +763,7 @@ impl MemoryStore {
             state: SourceState::InProgress,
             segments: Vec::new(),
             job: None,
+            jobs: Vec::new(),
         });
         let bytes = serde_json::to_vec_pretty(&next).map_err(invalid)?;
         let tmp = self.path.with_extension("tmp");
@@ -771,6 +810,7 @@ impl MemoryStore {
             state: SourceState::InProgress,
             segments: Vec::new(),
             job: Some(job.to_owned()),
+            jobs: vec![job.to_owned()],
         });
         save(&self.path, &next)?;
         *doc = next;
@@ -787,8 +827,60 @@ impl MemoryStore {
         doc.sources
             .iter()
             .rev()
-            .find(|source| source.job.as_deref() == Some(job))
+            .find(|source| source.reports(job))
             .map(|source| source.reply.clone())
+    }
+
+    /// The 应答 source whose confirmed 应答片段 said a finished 独立任务's own
+    /// sentence keeps that job, so the answer is 记忆 as the work's result rather
+    /// than only as a chat turn. A reply that merely read the result is not
+    /// attributed to it.
+    pub(crate) async fn attach_source_job(
+        &self,
+        epoch: u64,
+        id: &str,
+        job: &str,
+    ) -> std::io::Result<()> {
+        let mut doc = self.doc.lock().await;
+        if doc.generation != epoch {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
+            return Ok(());
+        };
+        if !source.note_job(job) {
+            return Ok(());
+        }
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        Ok(())
+    }
+
+    /// Drop a job attribution that was saved before the confirmed sentence
+    /// itself could be. The source stays; only the unfinished attribution goes.
+    pub(crate) async fn detach_source_job(
+        &self,
+        epoch: u64,
+        id: &str,
+        job: &str,
+    ) -> std::io::Result<()> {
+        let mut doc = self.doc.lock().await;
+        if doc.generation != epoch {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
+            return Ok(());
+        };
+        if !source.forget_job(job) {
+            return Ok(());
+        }
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        Ok(())
     }
 
     pub(crate) async fn finish_source(
@@ -855,6 +947,42 @@ impl MemoryStore {
         .await
     }
 
+    /// Remove the sentence just recorded when the job's owed text could not be
+    /// saved with it. Only that exact trailing sentence is removed.
+    pub(crate) async fn retract_heard_segment(
+        self: &Arc<Self>,
+        epoch: u64,
+        id: &str,
+        text: &str,
+    ) -> std::io::Result<()> {
+        let mut doc = self.doc.lock().await;
+        if doc.generation != epoch {
+            return Ok(());
+        }
+        let mut next = doc.clone();
+        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
+            return Ok(());
+        };
+        if source
+            .segments
+            .last()
+            .is_none_or(|segment| segment.text != text)
+            || !source.reply.ends_with(text)
+        {
+            return Ok(());
+        }
+        source.segments.pop();
+        source.reply.truncate(source.reply.len() - text.len());
+        source.revision = source
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("source revision exhausted"))?;
+        save(&self.path, &next)?;
+        *doc = next;
+        drop(doc);
+        Ok(())
+    }
+
     async fn append_source_segment(
         self: &Arc<Self>,
         epoch: u64,
@@ -878,6 +1006,16 @@ impl MemoryStore {
             return Ok(());
         }
         if !states.contains(&source.state) {
+            return Ok(());
+        }
+        // A confirmation retried after its progress write failed already has
+        // this sentence. Recording it again would say it twice in 记忆.
+        if source
+            .segments
+            .last()
+            .is_some_and(|segment| segment.text == text)
+            && source.reply.ends_with(text)
+        {
             return Ok(());
         }
         source.segments.push(MemorySegment {
@@ -1517,6 +1655,9 @@ fn source_value(source: &MemorySource, offset: usize, limit: usize) -> Value {
     if let Some(job) = &source.job {
         value["job"] = json!(job);
     }
+    if !source.jobs.is_empty() {
+        value["jobs"] = json!(source.jobs);
+    }
     value
 }
 fn search_sources<'a>(
@@ -1686,7 +1827,30 @@ fn invalid(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
 }
 fn save(path: &Path, doc: &Document) -> std::io::Result<()> {
-    atomic_write(path, &serde_json::to_vec_pretty(doc).map_err(invalid)?)
+    let saved = atomic_write(path, &serde_json::to_vec_pretty(doc).map_err(invalid)?);
+    // A test may break the next write only after this one has committed, so a
+    // confirmation that records a sentence and then fails to take it back is
+    // reachable from the socket. Production never installs the hook.
+    if saved.is_ok() {
+        after_save_hook();
+    }
+    saved
+}
+
+fn after_save_hook() {
+    let hook = AFTER_SAVE.lock().expect("memory save hook").clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+static AFTER_SAVE: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>> = StdMutex::new(None);
+
+/// Run after every successful 记忆 save. Tests use this to make a later write
+/// fail only once the sentence it would remove is already durable. The hook
+/// stays installed until cleared, and production never sets one.
+pub fn set_after_memory_save(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *AFTER_SAVE.lock().expect("memory save hook") = hook;
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");

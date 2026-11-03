@@ -662,7 +662,15 @@ impl Answer {
             Arc::clone(&self.memory),
             Arc::clone(&self.tasks),
         );
-        let view = self.jobs.attach(view);
+        // A finished job this 应答 reads can be said in this same reply, and the
+        // turn settles or hands back the delivery the read claimed.
+        let view = self.jobs.attach(
+            view,
+            crate::jobs::TurnClaim {
+                generation,
+                turns: Arc::clone(&self.turns),
+            },
+        );
         let mut chunks = (self.complete)(heard.to_string(), view);
         let mut reply = String::new();
         let mut tools = HashSet::new();
