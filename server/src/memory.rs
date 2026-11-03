@@ -167,6 +167,8 @@ pub(crate) struct MemoryStore {
     maintenance: Mutex<()>,
     folding: StdMutex<MaintenanceJob>,
     text_commit: StdMutex<()>,
+    /// The 独立任务 store this session forgets through. Empty until bind.
+    jobs: StdMutex<Option<Arc<crate::jobs::JobStore>>>,
 }
 impl MemoryStore {
     pub(crate) fn open(
@@ -241,10 +243,26 @@ impl MemoryStore {
             maintenance: Mutex::new(()),
             folding: StdMutex::new(MaintenanceJob::default()),
             text_commit: StdMutex::new(()),
+            jobs: StdMutex::new(None),
         })
+    }
+
+    /// Forget uses this store to invalidate every old 独立任务 before deleting
+    /// text. The two files cannot commit together, so the job write is first
+    /// and a failure there leaves the 记忆 text untouched.
+    pub(crate) fn attach_jobs(&self, jobs: Arc<crate::jobs::JobStore>) {
+        *self.jobs.lock().expect("jobs") = Some(jobs);
     }
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    fn job_invalid(&self, id: &str) -> bool {
+        self.jobs
+            .lock()
+            .expect("jobs")
+            .as_ref()
+            .is_some_and(|jobs| jobs.is_invalid(id))
     }
     fn recent_budget(&self) -> usize {
         self.budget.app_input_tokens / 3
@@ -652,8 +670,14 @@ impl MemoryStore {
     }
 
     /// A 应答 that reports one finished 独立任务. It has no 听写: the source is
-    /// attributed to the job instead, and only confirmed segments join it.
+    /// attributed to the job instead, and only confirmed segments join it. A job
+    /// an explicit 遗忘 already invalidated does not get a new source.
     pub(crate) async fn record_delivery(&self, job: &str) -> std::io::Result<String> {
+        if self.job_invalid(job) {
+            return Err(std::io::Error::other(
+                "this 独立任务 was forgotten; its result is not recorded",
+            ));
+        }
         let mut doc = self.doc.lock().await;
         let mut next = doc.clone();
         let id = format!("source-{}", next.next_id);
@@ -769,6 +793,13 @@ impl MemoryStore {
         let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
             return Ok(());
         };
+        if source
+            .job
+            .as_deref()
+            .is_some_and(|job| self.job_invalid(job))
+        {
+            return Ok(());
+        }
         if !states.contains(&source.state) {
             return Ok(());
         }
@@ -1036,6 +1067,16 @@ impl MemoryStore {
         {
             return Err("forget requires source IDs or removal from an existing profile".into());
         }
+        // Every old 独立任务 loses its result, progress and owed text before any
+        // source text is deleted. The job file commits first, so a failed write
+        // cannot be reported as a successful 遗忘.
+        let cleared = {
+            let jobs = self.jobs.lock().expect("jobs").clone();
+            match jobs {
+                Some(jobs) => Some(jobs.invalidate_for_forget()?),
+                None => None,
+            }
+        };
         let mut next = doc.clone();
         next.sources.retain(|s| !ids.contains(&s.id));
         next.observations.retain(|observation| {
@@ -1064,7 +1105,11 @@ impl MemoryStore {
         *doc = next;
         self.abort_maintenance();
         recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
-        Ok(json!({"forgotten":ids}))
+        let mut result = json!({"forgotten":ids});
+        if let Some(cleared) = cleared {
+            result["jobs"] = cleared;
+        }
+        Ok(result)
     }
     pub(crate) fn abort_maintenance(&self) {
         let mut job = self.folding.lock().expect("memory maintenance");

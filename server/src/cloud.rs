@@ -8152,5 +8152,227 @@ mod tests {
             );
             harness.shutdown().await;
         }
+
+        /// An explicit forget drops every old job, including one the request did
+        /// not name. A result that was already running, a prepared reply, a played
+        /// ack from the old connection, and a restart must not bring that text back.
+        #[tokio::test]
+        async fn forgetting_drops_unrelated_old_jobs_and_a_late_result_cannot_return() {
+            const FORGOTTEN: &str = "查询明天上海到北京的航班";
+            const UNRELATED: &str = "查询下周五从广州到成都的火车";
+            const OLD_ANSWER: &str = "明天上午十点有一班 CA1234。";
+            const NEW_GOAL: &str = "查询下周一从深圳到杭州的航班";
+            const NEW_ANSWER: &str = "下周一上午九点有一班 ZH9102。";
+
+            let mut harness = Harness::new(&[
+                "帮我查一下明天去北京的航班",
+                "再帮我查一下下周五去成都的火车",
+                "把上海到北京那件事忘掉",
+                "那两件事还在吗",
+                "改查下周一深圳到杭州的航班",
+                "刚才那个新查询查到了吗",
+            ])
+            .await;
+            let mut socket = harness.open().await;
+
+            let flight = dispatch_job(&mut socket, &mut harness, FORGOTTEN).await;
+            assert_eq!(flight["id"], "job-1");
+            assert_eq!(flight["status"], "queued");
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"北京"}));
+            harness.wait_calls(1).await;
+
+            // The unrelated job stays queued behind the blocked flight lookup.
+            let train = dispatch_job(&mut socket, &mut harness, UNRELATED).await;
+            assert_eq!(train["id"], "job-2");
+            assert_eq!(train["status"], "queued");
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+
+            // The forget names only the flight. The tool still has to say that the
+            // conservative clear also drops the train, without promising that an
+            // external effect already in flight was undone.
+            say(&mut socket).await;
+            let request = harness.next(false).await;
+            request.tool(
+                "memory",
+                json!({"action":"recall","query":"上海北京","include_all_ids":true}),
+            );
+            let recalled = harness.next(false).await;
+            let recalled_text = recalled.tool_result().to_string();
+            assert!(recalled_text.contains("source-"), "{recalled_text}");
+            let ids: Vec<String> = recalled_text
+                .match_indices("source-")
+                .map(|(index, _)| {
+                    recalled_text[index..]
+                        .chars()
+                        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+                        .collect()
+                })
+                .collect();
+            assert!(!ids.is_empty(), "{recalled_text}");
+            recalled.tool(
+                "memory",
+                json!({"action":"forget","source_ids":ids}),
+            );
+            let forgotten = harness.next(false).await;
+            let forgotten_text = forgotten.tool_result().to_string();
+            assert!(
+                forgotten_text.contains("forgotten") || forgotten_text.contains("job-1"),
+                "an explicit forget must succeed before the agent says so: {forgotten_text}"
+            );
+            assert!(
+                forgotten_text.contains("job-2") || forgotten_text.contains(UNRELATED),
+                "the forget must name the unrelated job it also clears: {forgotten_text}"
+            );
+            assert!(
+                forgotten_text.contains("不能撤回")
+                    || forgotten_text.contains("外部效果")
+                    || forgotten_text.contains("不能撤销"),
+                "the forget must not promise to undo an external effect: {forgotten_text}"
+            );
+            forgotten.text("上海到北京那件忘掉了，广州到成都的火车也一起清掉了，需要的话再说一次。已经发出去的查询我没法撤回。");
+            let playback = audio_end(&mut socket).await;
+
+            // The blocked tool returns only after the forget. Its answer, and a
+            // played ack for the reply that was already being prepared, must not
+            // put the forgotten text back into what the user hears or can ask for.
+            harness.gate.add_permits(1);
+            let late = tokio::time::timeout(Duration::from_secs(3), harness.next(true)).await;
+            if let Ok(late) = late {
+                late.text(OLD_ANSWER);
+            }
+            played(&mut socket, playback).await;
+            quiet(&mut socket).await;
+            assert!(
+                !harness.spoken().contains(OLD_ANSWER),
+                "a late result must not be spoken after the forget: {}",
+                harness.spoken()
+            );
+
+            say(&mut socket).await;
+            let query = harness.next(false).await;
+            query.tool("jobs", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            let listed_text = listed.tool_result().to_string();
+            assert!(
+                !listed_text.contains(FORGOTTEN) && !listed_text.contains(UNRELATED),
+                "a query must not reveal a forgotten job's goal: {listed_text}"
+            );
+            assert!(
+                !listed_text.contains(OLD_ANSWER) && !listed_text.contains("CA1234"),
+                "a query must not reveal a forgotten result: {listed_text}"
+            );
+            listed.text("那两件旧事都不在了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            drop(socket);
+
+            // A restart reads the same invalidated jobs and still does not say them.
+            harness.restart().await;
+            let mut socket = harness.open().await;
+            quiet(&mut socket).await;
+            say(&mut socket).await;
+            let query = harness.next(false).await;
+            query.tool("jobs", json!({"action":"get","id":"job-1"}));
+            let answered = harness.next(false).await;
+            let result = answered.tool_result().to_string();
+            assert!(
+                !result.contains(FORGOTTEN) && !result.contains(OLD_ANSWER),
+                "a restarted query must not restore the forgotten goal or result: {result}"
+            );
+            answered.text("那件旧事已经不在了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            assert!(
+                !harness.spoken().contains(OLD_ANSWER),
+                "a restart must not speak the forgotten answer: {}",
+                harness.spoken()
+            );
+
+            // Work accepted after the forget is a new job and can finish normally.
+            let accepted = dispatch_job(&mut socket, &mut harness, NEW_GOAL).await;
+            assert_ne!(accepted["id"], "job-1");
+            assert_ne!(accepted["id"], "job-2");
+            assert_eq!(accepted["status"], "queued");
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"杭州"}));
+            harness.wait_calls(2).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text(NEW_ANSWER);
+            hear_delivery(&mut socket).await;
+            assert!(
+                harness.spoken().contains("ZH9102"),
+                "a job accepted after the forget must still be said: {}",
+                harness.spoken()
+            );
+            say(&mut socket).await;
+            let query = harness.next(false).await;
+            query.tool(
+                "jobs",
+                json!({"action":"get","id":accepted["id"].as_str().unwrap()}),
+            );
+            let answered = harness.next(false).await;
+            let result = answered.tool_result().to_string();
+            assert!(result.contains("succeeded"), "{result}");
+            assert!(result.contains("ZH9102"), "{result}");
+            assert!(!result.contains(FORGOTTEN), "{result}");
+            answered.text("下周一上午九点有一班 ZH9102。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+
+            // A job write that cannot land does not delete the new request, and
+            // the tool does not say the forget succeeded.
+            say(&mut socket).await;
+            let request = harness.next(false).await;
+            request.tool(
+                "memory",
+                json!({"action":"recall","query":"杭州","include_all_ids":true}),
+            );
+            let recalled = harness.next(false).await;
+            let recalled_text = recalled.tool_result().to_string();
+            let source = recalled_text
+                .match_indices("source-")
+                .map(|(index, _)| {
+                    recalled_text[index..]
+                        .chars()
+                        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+                        .collect::<String>()
+                })
+                .next()
+                .expect("the new answer has a source to forget");
+            let blocked = harness.data_dir().join("jobs.json.tmp");
+            std::fs::create_dir(&blocked).expect("block the job invalidation write");
+            recalled.tool(
+                "memory",
+                json!({"action":"forget","source_ids":[source]}),
+            );
+            // The failed memory tool ends the 应答 before another model turn, so
+            // the user hears the failure notice instead of a claim that the
+            // forget succeeded. The blocked write is what produced that failure.
+            let notice = segment_end(&mut socket).await;
+            let spoken = harness.spoken();
+            assert!(
+                spoken.contains("没能完成"),
+                "a failed job write must not report the forget as done: {spoken}"
+            );
+            assert!(!spoken.contains("已经忘掉"), "{spoken}");
+            std::fs::remove_dir(&blocked).expect("unblock the job invalidation write");
+            played(&mut socket, notice).await;
+            say(&mut socket).await;
+            let query = harness.next(false).await;
+            query.tool(
+                "jobs",
+                json!({"action":"get","id":accepted["id"].as_str().unwrap()}),
+            );
+            let answered = harness.next(false).await;
+            let result = answered.tool_result().to_string();
+            assert!(result.contains("succeeded"), "{result}");
+            assert!(result.contains("ZH9102"), "{result}");
+            answered.text("下周一的航班还在。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            harness.shutdown().await;
+        }
     }
 }

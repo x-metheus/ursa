@@ -710,7 +710,8 @@ impl FrameProcessor for Answer {
         if let Some(delivery) = custom.as_any().downcast_ref::<DeliveryText>() {
             // A finished job's answer is already written; it only has to be said.
             // Each sentence ends one 应答片段, so a played ack names what the user
-            // has heard and a later delivery says only the rest.
+            // has heard and a later delivery says only the rest. 遗忘 makes the
+            // turn stale before this frame is read, so it is not synthesized.
             let generation = delivery.generation;
             if generation != self.gate.generation() {
                 return Ok(());

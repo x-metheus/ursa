@@ -757,6 +757,9 @@ async fn bind_configured(
     // A stopped server may have saved a confirmed 应答片段 without narrowing the
     // result still owed for it; settle that before a 连接 can say it again.
     jobs.reconcile_deliveries(&memory).await?;
+    // 遗忘 invalidates every old 独立任务 in this store before it deletes the
+    // source text. The handle is installed before any 连接 can call memory.
+    memory.attach_jobs(Arc::clone(&jobs));
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -1070,6 +1073,30 @@ async fn session(
         if settle_interrupted && let Some(active) = delivery.take() {
             stores.jobs.release_delivery(&active.job, &active.remaining());
         }
+        // 遗忘 invalidates a result this 连接 was already saying. The turn is
+        // cancelled here, before another sentence can be synthesized, and a
+        // played ack for the dropped audio cannot put the text back.
+        if delivery
+            .as_ref()
+            .is_some_and(|active| stores.jobs.is_invalid(&active.job))
+        {
+            let active = delivery.take().expect("forgotten delivery");
+            gate.fail(active.generation);
+            unacked = None;
+            segments.clear();
+            failure_playback = None;
+            bot_playback = false;
+            stores.jobs.release_delivery(&active.job, "");
+            if write
+                .send(Message::Text(protocol::clear_text().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            cleared = gate.generation();
+            sent_presentation = None;
+        }
         // A finished job result is said as an ordinary 应答 once nothing else is
         // in flight, so it never talks over the user or joins an older reply.
         if delivery.is_none()
@@ -1082,7 +1109,7 @@ async fn session(
             && let Some(claim) = stores.jobs.claim_delivery()
         {
             let sentences = processors::delivery_sentences(&claim.remaining);
-            if sentences.is_empty() {
+            if sentences.is_empty() || stores.jobs.is_invalid(&claim.job) {
                 stores.jobs.finish_delivery(&claim.job);
             } else {
                 let generation = gate.begin_turn();
@@ -1274,6 +1301,7 @@ async fn session(
                                 // back, and the interrupted 应答 keeps it.
                                 if let Some(active) = delivery.as_mut()
                                     && current != active.generation
+                                    && !stores.jobs.is_invalid(&active.job)
                                     && let Some(index) = active.newly_heard(id)
                                 {
                                     let heard = active.sentences[active.played..=index].to_vec();
@@ -1324,7 +1352,8 @@ async fn session(
                                 confirmed += 1;
                             }
                             if let Some(active) = &mut delivery
-                                && active.generation == current {
+                                && active.generation == current
+                                && !stores.jobs.is_invalid(&active.job) {
                                 active.played += confirmed;
                             }
                             if !saved {
@@ -1360,7 +1389,7 @@ async fn session(
                                 }
                                 if delivery
                                     .as_ref()
-                                    .is_some_and(|active| active.generation == waiting.generation)
+                                    .is_some_and(|active| active.generation == waiting.generation && !stores.jobs.is_invalid(&active.job))
                                     && let Some(active) = delivery.take()
                                 {
                                     // The user heard the whole answer; it is not owed again.
