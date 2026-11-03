@@ -2844,6 +2844,7 @@ mod delivery_stop_tests {
     /// only kept the last job cannot narrow the one it overwrote.
     #[tokio::test]
     async fn a_heard_sentence_names_every_job_it_accounted_for_after_restart() {
+        let _save_hook_guard = super::memory::MEMORY_SAVE_HOOK_TEST.lock().unwrap();
         let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "ursa-source-jobs-{}-{}",
@@ -3010,6 +3011,7 @@ mod delivery_stop_tests {
 
     #[tokio::test]
     async fn normal_played_commits_result_attribution_with_the_confirmed_sentence() {
+        let _save_hook_guard = super::memory::MEMORY_SAVE_HOOK_TEST.lock().unwrap();
         let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "ursa-normal-result-{}-{}",

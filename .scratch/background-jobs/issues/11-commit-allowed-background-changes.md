@@ -14,6 +14,6 @@
 
 ## Comments
 
-后台执行（独立任务与定时执行）的提交边界现在共用 `PendingPlayback::commit_background`：先查记忆版本，再提交人格/档案，最后提交定时变更。档案被用户改过时错误沿用前台的说法并点名文件（`档案 changed since completion began; retained current version`），定时变更提交失败时补一句「本次已暂存的人格/档案已先提交」，这样部分失败可查而不冒充回滚。定时执行的旧回归因此只改了这一条断言的措辞。
+后台执行（独立任务与定时执行）的提交边界现在共用 `PendingPlayback::commit_background`：先查记忆版本，再提交人格/档案，最后提交定时变更。档案被用户改过时错误沿用前台的说法并点名文件（`档案 changed since completion began; retained current version`），定时变更提交失败时补一句「本次已暂存的人格/档案已先提交」，这样部分失败可查而不冒充回滚。Job finish 与 MemoryStore forget 还共用 `JobStore::memory_commit`：双方先取同一异步串行门，finish 再取 `jobs.state` 并提交本机变更，forget 再取 memory doc/text 锁并使 Job 失效；因此两条相反的内层锁次序不会并发，finish 或 forget 先取门即成为授权顺序。定时执行的旧回归因此只改了这一条断言的措辞。
 
 提交时机的行为本身在 01 建立 `JobStore` 时已经存在（完成即在存储里提交，不看播放确认）。本票补上运行中服务端 + WebSocket 边界的证明：成功任务的档案改动在结果还没被听见时已对下一轮可见，用户打断结果也不回滚；被替换的旧执行丢下档案与定时暂存；用户同时自己改档案时旧执行按版本冲突记录错误、保留用户版本。故意让文本提交不生效时这三条测试都会红，说明它们绑到的是提交行为本身。
