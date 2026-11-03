@@ -441,6 +441,8 @@ pub(crate) struct JobStore {
     before_dir_sync: Option<JobDirectorySyncHook>,
     /// Serializes a finishing job's local commit with an explicit memory forget.
     memory_commit: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    delivery_progress_attempts: std::sync::atomic::AtomicUsize,
     /// Test-only hold before a queued job's running face is published. The job
     /// is already marked running and holds its share. Production leaves it unset,
     /// so acceptance still publishes the face immediately.
@@ -575,6 +577,8 @@ impl JobStore {
             after_save: None,
             before_dir_sync: None,
             memory_commit: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            delivery_progress_attempts: std::sync::atomic::AtomicUsize::new(0),
             before_start: Mutex::new(None),
         };
         {
@@ -2021,6 +2025,12 @@ impl JobStore {
         self.state.lock().expect("jobs").error.is_none()
     }
 
+    #[cfg(test)]
+    pub(crate) fn delivery_progress_attempts(&self) -> usize {
+        self.delivery_progress_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// A kept confirmation may be applied again. A stopped store still retries
     /// while an answer is withheld: that answer is the write the stop allows,
     /// and the stop lifts only after the last such answer's owed text matches.
@@ -2035,6 +2045,51 @@ impl JobStore {
         self.state.lock().expect("jobs").withheld.contains(job)
     }
 
+    async fn withheld_heard_tail(
+        &self,
+        memory: &MemoryStore,
+        job: &str,
+        heard: &str,
+    ) -> Option<(String, String)> {
+        if !self.delivery_withheld_job(job) {
+            return None;
+        }
+        let reply = memory.confirmed_result_for_job(job).await?;
+        if !crate::processors::delivery_sentences(&reply)
+            .iter()
+            .any(|sentence| sentence == heard)
+        {
+            return None;
+        }
+        let state = self.state.lock().expect("jobs");
+        let remaining = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)
+            .map(|delivery| delivery.remaining.clone())?;
+        let result = state
+            .doc
+            .jobs
+            .iter()
+            .find(|stored| stored.id == job)
+            .and_then(|stored| stored.result.clone())?;
+        let tail = unseen_tail(&result, heard)?;
+        (remaining == tail).then_some((result, tail))
+    }
+
+    /// A kept confirmation may find this answer already narrowed by an earlier
+    /// failed multi-Job write. This checks the same durable evidence as release,
+    /// without releasing the claim before the other affected Jobs are reconciled.
+    pub(crate) async fn withheld_delivery_matches_heard(
+        &self,
+        memory: &MemoryStore,
+        job: &str,
+        heard: &str,
+    ) -> bool {
+        self.withheld_heard_tail(memory, job, heard).await.is_some()
+    }
+
     /// The owed text is already the tail after `heard`, and a 记忆 source that
     /// still names this job kept that sentence. Release it. The stop lifts only
     /// when no other answer is still withheld. Comparing the stored result with
@@ -2046,38 +2101,25 @@ impl JobStore {
         job: &str,
         heard: &str,
     ) -> bool {
-        if !self.delivery_withheld_job(job) {
-            return false;
-        }
-        let Some(reply) = memory.confirmed_result_for_job(job).await else {
+        let Some((result, tail)) = self.withheld_heard_tail(memory, job, heard).await else {
             return false;
         };
-        if !crate::processors::delivery_sentences(&reply)
-            .iter()
-            .any(|sentence| sentence == heard)
-        {
-            return false;
-        }
         let mut state = self.state.lock().expect("jobs");
-        let remaining = state
-            .doc
-            .deliveries
-            .iter()
-            .find(|delivery| delivery.job == job)
-            .map(|delivery| delivery.remaining.clone());
-        let result = state
-            .doc
-            .jobs
-            .iter()
-            .find(|stored| stored.id == job)
-            .and_then(|stored| stored.result.clone());
-        let (Some(remaining), Some(result)) = (remaining, result) else {
-            return false;
-        };
-        let Some(tail) = unseen_tail(&result, heard) else {
-            return false;
-        };
-        if remaining != tail {
+        if !state.withheld.contains(job)
+            || state
+                .doc
+                .deliveries
+                .iter()
+                .find(|delivery| delivery.job == job)
+                .is_none_or(|delivery| delivery.remaining != tail)
+            || state
+                .doc
+                .jobs
+                .iter()
+                .find(|stored| stored.id == job)
+                .and_then(|stored| stored.result.as_ref())
+                != Some(&result)
+        {
             return false;
         }
         release_withheld(&mut state, job);
@@ -2093,6 +2135,9 @@ impl JobStore {
     /// The claim is released only on success; a stopped store keeps it so the
     /// same sentence is not handed to another 应答 while this error stands.
     fn write_delivery(&self, job: &str, remaining: Option<&str>, release: bool) -> bool {
+        #[cfg(test)]
+        self.delivery_progress_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut state = self.state.lock().expect("jobs");
         if state.error.is_some() && !state.withheld.contains(job) {
             return false;

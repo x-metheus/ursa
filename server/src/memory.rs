@@ -2117,7 +2117,7 @@ mod tests {
         let memory_path = dir.join("memory.json");
         let block_release = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let block = Arc::clone(&block_release);
-        set_after_memory_save_for_path(Some(Arc::new(move |path| {
+        set_after_memory_save(Some(Arc::new(move |path| {
             if path == memory_path && block.swap(false, Ordering::SeqCst) {
                 fs::create_dir(&job_tmp_for_hook).unwrap();
             }
@@ -2163,7 +2163,7 @@ mod tests {
             blocked_start.contains("did not complete"),
             "{blocked_start}"
         );
-        set_after_memory_save_for_path(None);
+        set_after_memory_save(None);
         fs::remove_dir(&job_tmp).unwrap();
         drop(previous_completion);
         drop(next_completion);
@@ -2265,7 +2265,7 @@ mod tests {
         let profile = dir.join("档案");
         let profile_for_hook = profile.clone();
         let memory_path = dir.join("memory.json");
-        set_after_memory_save_for_path(Some(Arc::new(move |path| {
+        set_after_memory_save(Some(Arc::new(move |path| {
             if path == memory_path {
                 fs::write(&profile_for_hook, "冲突的外部档案").unwrap();
             }
@@ -2287,7 +2287,7 @@ mod tests {
                 .contains("pending memory profile update conflicts"),
             "{failed_profile_commit}"
         );
-        set_after_memory_save_for_path(None);
+        set_after_memory_save(None);
         fs::remove_file(&profile).unwrap();
 
         let failed_retry = memory
@@ -2412,7 +2412,7 @@ mod tests {
         let memory_path = dir.join("memory.json");
         let fail_after_intent = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let fail = Arc::clone(&fail_after_intent);
-        set_after_memory_save_for_path(Some(Arc::new(move |path| {
+        set_after_memory_save(Some(Arc::new(move |path| {
             if path == memory_path && fail.swap(false, Ordering::SeqCst) {
                 fs::create_dir(&memory_tmp_for_hook).unwrap();
             }
@@ -2453,7 +2453,7 @@ mod tests {
         );
 
         fs::remove_dir(&memory_tmp).unwrap();
-        set_after_memory_save_for_path(None);
+        set_after_memory_save(None);
         drop(previous_completion);
         drop(next_completion);
         drop(memory);
@@ -2546,7 +2546,7 @@ mod tests {
         let memory_path = dir.join("memory.json");
         let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&saves);
-        set_after_memory_save_for_path(Some(Arc::new(move |path| {
+        set_after_memory_save(Some(Arc::new(move |path| {
             if path == memory_path && count.fetch_add(1, Ordering::SeqCst) == 1 {
                 fs::write(&profile_for_hook, "并发档案编辑").unwrap();
             }
@@ -2588,7 +2588,7 @@ mod tests {
         );
         assert!(!jobs_file.contains("job-2"), "{jobs_file}");
 
-        set_after_memory_save_for_path(None);
+        set_after_memory_save(None);
         fs::write(&profile, "原档案").unwrap();
         drop(previous_completion);
         drop(next_completion);
@@ -3014,15 +3014,11 @@ static AFTER_SAVE: StdMutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>> = StdMutex
 pub(crate) static MEMORY_SAVE_HOOK_TEST: StdMutex<()> = StdMutex::new(());
 
 /// Run after every successful 记忆 save. Tests use this to make a later write
-/// fail only once the sentence it would remove is already durable. The hook
-/// stays installed until cleared, and production never sets one.
-pub fn set_after_memory_save(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-    *AFTER_SAVE.lock().expect("memory save hook") =
-        hook.map(|hook| Arc::new(move |_: &Path| hook()) as Arc<dyn Fn(&Path) + Send + Sync>);
-}
-
-#[cfg(test)]
-fn set_after_memory_save_for_path(hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
+/// fail only once the sentence it would remove is already durable. The saved
+/// path is the file that just committed, so a hook installed for one store
+/// ignores another test's save. The hook stays installed until cleared, and
+/// production never sets one.
+pub fn set_after_memory_save(hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
     *AFTER_SAVE.lock().expect("memory save hook") = hook;
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
