@@ -11453,10 +11453,10 @@ mod tests {
             harness.shutdown().await;
         }
         /// The first sentence of a same-reply result is confirmed after `clear`,
-        /// while the job store cannot persist that progress. The sentence is not
-        /// treated as heard, and the tail is still said once the store can write.
+        /// while the job store cannot persist progress. The durable memory fact
+        /// survives restart so only the unheard tail is delivered afterward.
         #[tokio::test]
-        async fn a_confirmed_sentence_is_not_retired_when_the_job_store_cannot_save_it() {
+        async fn a_confirmed_sentence_survives_job_write_failure_and_restart() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const FIRST: &str = "查到了。";
             const REST: &str = "明天上午十点有一班 CA1234。";
@@ -11525,12 +11525,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
 
             let memory = memory(&harness.data_dir());
-            assert!(
-                !job_sources(&memory, "job-1")
-                    .iter()
-                    .any(|source| { source["reply"].as_str().unwrap_or_default().contains(FIRST) }),
-                "a sentence the job store could not confirm stays out of 记忆: {memory}"
-            );
+            let interrupted = job_sources(&memory, "job-1")
+                .into_iter()
+                .find(|source| source["state"] == "interrupted")
+                .expect("the interrupted source retains the confirmed result sentence");
+            assert_eq!(interrupted["reply"], FIRST);
+            assert_eq!(interrupted["segments"].as_array().unwrap().len(), 1);
+            assert_eq!(interrupted["segments"][0]["jobs"], json!(["job-1"]));
             let persisted = std::fs::read_to_string(harness.data_dir().join("jobs.json")).unwrap();
             assert!(
                 persisted.contains(FIRST) && persisted.contains(REST),
@@ -11542,8 +11543,8 @@ mod tests {
             drop(socket);
 
             // A later process opens the same directory after the disk is writable.
-            // The sentence was never persisted as heard, so the whole answer is
-            // said once and not again.
+            // Startup reconciliation trusts the durable played fact and says
+            // only the still-unheard tail.
             std::fs::remove_dir(&blocked).expect("unblock the job progress write");
             harness.restart().await;
             let mut socket = harness.open().await;
@@ -11551,8 +11552,8 @@ mod tests {
             quiet(&mut socket).await;
             assert_eq!(
                 harness.spoken().matches(FIRST).count(),
-                2,
-                "an unpersisted confirmation is said again once: {}",
+                1,
+                "the persisted played sentence is not repeated: {}",
                 harness.spoken()
             );
             assert_eq!(
@@ -11568,18 +11569,28 @@ mod tests {
                 })
             })
             .await;
+            let recorded = job_sources(&memory, "job-1");
+            assert_eq!(
+                recorded.len(),
+                2,
+                "the original and tail sources remain: {memory}"
+            );
             assert!(
-                memory["sources"].as_array().unwrap().iter().any(|source| {
+                recorded.iter().any(|source| {
                     source["heard"] == "帮我查一下明天的航班"
                         && source["state"] == "interrupted"
-                        && !source["reply"].as_str().unwrap_or_default().contains(FIRST)
+                        && source["reply"] == FIRST
+                        && source["segments"][0]["jobs"] == json!(["job-1"])
                 }),
-                "the interrupted 应答 does not keep a sentence that was never persisted: {memory}"
+                "the interrupted answer retains its confirmed Job sentence: {memory}"
             );
-            assert_eq!(
-                job_sources(&memory, "job-1").len(),
-                1,
-                "only the later delivery reports the result: {memory}"
+            assert!(
+                recorded.iter().any(|source| {
+                    source["state"] == "completed"
+                        && source["reply"] == REST
+                        && source["segments"][0]["jobs"] == json!(["job-1"])
+                }),
+                "the later delivery contains only the unheard tail: {memory}"
             );
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1, "the job ran once");
             harness.shutdown().await;
@@ -11679,12 +11690,11 @@ mod tests {
             harness.shutdown().await;
         }
 
-        /// The first sentence of a same-reply result is confirmed before 打断, while
-        /// the job store cannot persist that progress. The sentence must not stay
-        /// in 记忆 against a full owed answer: a later process says it once, not twice.
+        /// The first sentence of a same-reply result is confirmed before 打断.
+        /// A failed Job progress write cannot erase its durable playback fact;
+        /// restart reconciles the full owed text to the unheard tail.
         #[tokio::test]
-        async fn a_played_sentence_before_interrupt_is_not_kept_when_the_job_store_cannot_save_it()
-        {
+        async fn a_played_sentence_before_interrupt_survives_job_write_failure_and_restart() {
             let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const FIRST: &str = "查到了。";
@@ -11747,17 +11757,25 @@ mod tests {
                 }
             }
 
-            let memory = memory(&harness.data_dir());
+            let before_restart = memory(&harness.data_dir());
             let persisted = std::fs::read_to_string(harness.data_dir().join("jobs.json")).unwrap();
             assert!(
                 persisted.contains(FIRST) && persisted.contains(REST),
                 "the unconfirmed answer stays owed in full: {persisted}"
             );
+            let recorded = job_sources(&before_restart, "job-1");
             assert!(
-                !job_sources(&memory, "job-1")
-                    .iter()
-                    .any(|source| { source["reply"].as_str().unwrap_or_default().contains(FIRST) }),
-                "a sentence the job store could not confirm does not stay in 记忆 against the full answer: {memory}"
+                recorded.iter().any(|source| {
+                    source["reply"].as_str().unwrap_or_default().contains(FIRST)
+                        && source["segments"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|segment| {
+                                segment["text"] == FIRST && segment["jobs"] == json!(["job-1"])
+                            })
+                }),
+                "the confirmed sentence and its Job attribution stay durable: {before_restart}"
             );
             drop(socket);
 
@@ -11768,15 +11786,24 @@ mod tests {
             quiet(&mut socket).await;
             assert_eq!(
                 harness.spoken().matches(FIRST).count(),
-                2,
-                "an unpersisted confirmation is said again once, not twice: {}",
+                1,
+                "the persisted played sentence is not repeated: {}",
                 harness.spoken()
             );
             assert_eq!(
                 harness.spoken().matches(REST).count(),
                 2,
-                "the unconfirmed tail is still said once: {}",
+                "the unheard tail is said once after restart: {}",
                 harness.spoken()
+            );
+            let recovered = memory(&harness.data_dir());
+            assert!(
+                job_sources(&recovered, "job-1").iter().any(|source| {
+                    source["state"] == "completed"
+                        && source["reply"] == REST
+                        && source["segments"][0]["jobs"] == json!(["job-1"])
+                }),
+                "the later delivery names only the unheard tail: {recovered}"
             );
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1, "the job ran once");
             harness.shutdown().await;
