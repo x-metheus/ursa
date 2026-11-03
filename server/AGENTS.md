@@ -19,6 +19,10 @@
 
 默认监听 `0.0.0.0:8080`，可通过 `URSA_BIND_ADDR` 修改监听地址。记忆写在工作目录的 `data/`，人格、定时任务与独立任务也使用此目录。Ctrl-C 结束。开发者提示词、预算环境变量、记忆工具和旧数据无备份切换的操作范围见[长期记忆规格的 Runtime Contract 与 Cutover and Reset](../.scratch/durable-memory/spec.md#runtime-contract)。新记忆不需要 embedding 配置。
 
+## 后台任务参考
+
+涉及 Job 控制、显式遗忘或后台本机变更提交时，查阅[背景任务规格](../.scratch/background-jobs/spec.md)及[02 控制](../.scratch/background-jobs/issues/02-cancel-or-change-job.md)、[09 遗忘](../.scratch/background-jobs/issues/09-forget-invalidates-old-jobs.md)、[11 提交](../.scratch/background-jobs/issues/11-commit-allowed-background-changes.md)工单中的适用约定与验收证据。
+
 ## 测试
 
 在仓库根目录：

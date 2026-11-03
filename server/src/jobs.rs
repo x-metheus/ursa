@@ -27,7 +27,8 @@
 //! to the stopped one; whatever the old run still had staged or would have said
 //! is dropped, because it no longer owns the goal.
 use crate::{
-    BackgroundRun, CompletionEvent, PendingPlayback, PromptView, SessionDoubles, TurnSlot,
+    BackgroundRun, CompletionEvent, JobAfterSaveHook, JobDirectorySyncHook, PendingPlayback,
+    PromptView, SessionDoubles, TurnSlot,
     execution::{ExecutionSlot, ExecutionSlots},
     memory::MemoryStore,
 };
@@ -242,6 +243,14 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn uncertain_control_response(mut status: Value, id: &str) -> Value {
+    status["durability"] = json!("uncertain");
+    status["warning"] = json!(format!(
+        "job {id} has a visible control change whose directory sync failed; query this Job and any replacement after reopening before dispatching its former goal again"
+    ));
+    status
+}
+
 impl Job {
     fn public(&self) -> PublicJob<'_> {
         let forgotten = self.invalid_at.is_some();
@@ -287,6 +296,9 @@ impl Job {
 struct Document {
     next_id: u64,
     jobs: Vec<Job>,
+    /// A paired memory forget has invalidated these jobs but is not yet complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forget_incomplete: Option<Vec<u8>>,
     /// Finished answers the user has not confirmed hearing yet.
     #[serde(default)]
     deliveries: Vec<Delivery>,
@@ -363,6 +375,11 @@ fn clause_break(ch: char) -> bool {
         )
 }
 
+struct StartedJob {
+    id: String,
+    released: bool,
+}
+
 struct State {
     doc: Document,
     /// Executions in flight keyed by job id, so a cancel can stop local work and
@@ -383,6 +400,14 @@ struct State {
     /// disk. This process does not say them; the kept confirmation narrows the
     /// text once the file can be written.
     withheld: HashSet<String>,
+    /// Job IDs whose forget invalidation completed with a directory sync in this process.
+    durably_forgotten: HashSet<String>,
+    /// Hide forget releases until the memory side of the same forget commits.
+    forget_release_pending: bool,
+    /// Keep dispatch closed after a failed paired memory forget until retry or reopen.
+    forget_release_failed: bool,
+    /// Control writes visible after a failed directory sync stay uncertain until reopen.
+    uncertain_controls: HashSet<String>,
     error: Option<String>,
     /// An unverified post-rename write forbids even recovery writes until reopen.
     frozen: bool,
@@ -411,6 +436,11 @@ pub(crate) struct JobStore {
     clock: Clock,
     /// Shared with 定时执行; neither starts while the other holds it.
     slots: Arc<ExecutionSlots>,
+    /// Session-scoped save fault hook used by the WebSocket integration harness.
+    after_save: Option<JobAfterSaveHook>,
+    before_dir_sync: Option<JobDirectorySyncHook>,
+    /// Serializes a finishing job's local commit with an explicit memory forget.
+    memory_commit: tokio::sync::Mutex<()>,
     /// Test-only hold before a queued job's running face is published. The job
     /// is already marked running and holds its share. Production leaves it unset,
     /// so acceptance still publishes the face immediately.
@@ -437,6 +467,7 @@ impl JobStore {
             Err(error) => return Err(error),
         };
         let now = clock();
+        let forget_release_failed = doc.forget_incomplete.is_some();
         let mut ids = HashSet::new();
         for job in &mut doc.jobs {
             // A forgotten job keeps its identity with the goal already removed.
@@ -528,6 +559,10 @@ impl JobStore {
                 progress: HashMap::new(),
                 speaking_progress: HashMap::new(),
                 withheld: HashSet::new(),
+                durably_forgotten: HashSet::new(),
+                forget_release_pending: false,
+                forget_release_failed,
+                uncertain_controls: HashSet::new(),
                 error: None,
                 frozen: false,
             }),
@@ -537,6 +572,9 @@ impl JobStore {
             settled: watch::channel(0).0,
             clock,
             slots,
+            after_save: None,
+            before_dir_sync: None,
+            memory_commit: tokio::sync::Mutex::new(()),
             before_start: Mutex::new(None),
         };
         {
@@ -544,6 +582,14 @@ impl JobStore {
             store.save(&state.doc).map_err(|(_, error)| error)?;
         }
         Ok(store)
+    }
+
+    pub(crate) fn set_after_save(&mut self, hook: Option<JobAfterSaveHook>) {
+        self.after_save = hook;
+    }
+
+    pub(crate) fn set_before_dir_sync(&mut self, hook: Option<JobDirectorySyncHook>) {
+        self.before_dir_sync = hook;
     }
 
     /// Publish whether a background execution is running. Called with the
@@ -584,6 +630,9 @@ impl JobStore {
         };
         write().map_err(|error| (SavePhase::BeforeRename, error))?;
         let sync = || -> std::io::Result<()> {
+            if let Some(hook) = &self.before_dir_sync {
+                hook(&self.path)?;
+            }
             #[cfg(test)]
             if let Some(hook) = BEFORE_JOB_DIR_SYNC.lock().expect("job sync hook").clone() {
                 hook(&self.path)?;
@@ -591,6 +640,9 @@ impl JobStore {
             fs::File::open(self.path.parent().expect("job directory"))?.sync_all()
         };
         sync().map_err(|error| (SavePhase::AfterRename, error))?;
+        if let Some(hook) = &self.after_save {
+            hook(&self.path);
+        }
         if let Some(hook) = AFTER_JOB_SAVE.lock().expect("job save hook").clone() {
             hook(&self.path);
         }
@@ -772,8 +824,25 @@ impl JobStore {
     /// names work that will keep running, and nothing external has happened yet.
     fn start(&self, goal: &str) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
+        if state.forget_release_pending {
+            return Err(
+                "job dispatch is paused while an explicit memory forget is completing".into(),
+            );
+        }
+        if state.forget_release_failed {
+            return Err(
+                "job dispatch is paused because an explicit memory forget did not complete; retry the forget or reopen after memory recovery before dispatching new work".into(),
+            );
+        }
         if let Some(error) = &state.error {
             return Err(format!("job storage error: {error}"));
+        }
+        if let Some(uncertain) = state.doc.jobs.iter().find(|job| {
+            job.goal.trim() == goal.trim() && state.uncertain_controls.contains(&job.id)
+        }) {
+            let status =
+                serde_json::to_value(uncertain.public()).map_err(|error| error.to_string())?;
+            return Ok(uncertain_control_response(status, &uncertain.id));
         }
         let mut doc = state.doc.clone();
         let id = self.accept(&mut doc, goal, None)?;
@@ -817,7 +886,13 @@ impl JobStore {
             .ok_or_else(|| format!("job {id} not found"))?
             .clone();
         if !matches!(current.status, Status::Queued | Status::Running) {
-            return serde_json::to_value(current.public()).map_err(|error| error.to_string());
+            let status =
+                serde_json::to_value(current.public()).map_err(|error| error.to_string())?;
+            return Ok(if state.uncertain_controls.contains(id) {
+                uncertain_control_response(status, id)
+            } else {
+                status
+            });
         }
         let mut doc = state.doc.clone();
         let job = doc.jobs.iter_mut().find(|job| job.id == id).expect("job");
@@ -837,6 +912,9 @@ impl JobStore {
             .expect("cancelled job")
             .clone();
         state.doc = doc;
+        if visible_unsynced {
+            state.uncertain_controls.insert(id.to_string());
+        }
         state.progress.remove(id);
         let running = state.running.remove(id);
         self.publish_execution(&state);
@@ -860,13 +938,17 @@ impl JobStore {
     /// success stops local work before a late result or a restart can restore
     /// it. The cleared jobs are named without their goals, so the 应答 can say
     /// which work has to be asked for again without repeating what was forgotten.
-    pub(crate) fn invalidate_for_forget(&self) -> Result<Value, String> {
+    pub(crate) fn invalidate_for_forget(
+        &self,
+        forget_fingerprint: Vec<u8>,
+    ) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
             return Err(format!("job storage error: {error}"));
         }
         let now = (self.clock)();
         let mut doc = state.doc.clone();
+        doc.forget_incomplete = Some(forget_fingerprint);
         let mut cleared = Vec::new();
         for job in &mut doc.jobs {
             if job.invalid_at.is_some() {
@@ -897,7 +979,16 @@ impl JobStore {
                 format!("job persistence failed: {error}; nothing was forgotten and every job is unchanged")
             }
         })?;
+        if !visible_unsynced {
+            state.durably_forgotten.extend(
+                doc.jobs
+                    .iter()
+                    .filter(|job| job.invalid_at.is_some())
+                    .map(|job| job.id.clone()),
+            );
+        }
         state.doc = doc;
+        state.forget_release_failed = true;
         state.progress.clear();
         state.speaking_progress.clear();
         let running: Vec<_> = state.running.drain().map(|(_, running)| running).collect();
@@ -942,6 +1033,16 @@ impl JobStore {
     /// afterwards, because it no longer owns a running job.
     fn replace(&self, old: &str, goal: &str) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
+        if state.forget_release_pending {
+            return Err(
+                "job dispatch is paused while an explicit memory forget is completing".into(),
+            );
+        }
+        if state.forget_release_failed {
+            return Err(
+                "job dispatch is paused because an explicit memory forget did not complete; retry the forget or reopen after memory recovery before dispatching new work".into(),
+            );
+        }
         if let Some(error) = &state.error {
             return Err(format!("job storage error: {error}"));
         }
@@ -964,7 +1065,13 @@ impl JobStore {
                     )
                 })?;
             if successor.goal.trim() == goal.trim() {
-                return serde_json::to_value(successor.public()).map_err(|error| error.to_string());
+                let status =
+                    serde_json::to_value(successor.public()).map_err(|error| error.to_string())?;
+                return Ok(if state.uncertain_controls.contains(old) {
+                    uncertain_control_response(status, old)
+                } else {
+                    status
+                });
             }
             return Err(format!(
                 "job {old} was already replaced by {new} for \"{}\"; this goal was not accepted and nothing changed; use start to dispatch it",
@@ -1009,6 +1116,9 @@ impl JobStore {
             .expect("accepted job")
             .clone();
         state.doc = doc;
+        if visible_unsynced {
+            state.uncertain_controls.insert(old.to_string());
+        }
         state.progress.remove(old);
         let running = state.running.remove(old);
         self.publish_execution(&state);
@@ -1121,7 +1231,7 @@ impl JobStore {
     /// A successful cancellation, replacement, or 遗忘 releases the old goal.
     async fn call(
         &self,
-        started: &mut HashMap<String, String>,
+        started: &mut HashMap<String, StartedJob>,
         turn: Option<&TurnClaim>,
         args: Value,
     ) -> Result<Value, String> {
@@ -1147,12 +1257,15 @@ impl JobStore {
         match action {
             "start" => {
                 let goal = field("goal")?;
-                if let Some(id) = started.get(goal.trim()) {
+                if let Some(previous_start) = started.get(goal.trim()) {
+                    let id = &previous_start.id;
                     let mut previous = self.status(id)?;
-                    if previous["status"] != "cancelled"
-                        && previous["forgotten"] != true
-                        && previous["replaced_by"].is_null()
-                    {
+                    let control_released = previous_start.released
+                        && (previous["status"] == "cancelled"
+                            || !previous["replaced_by"].is_null());
+                    let forget_released = previous["forgotten"] == true
+                        && self.was_durably_forgotten(id);
+                    if !control_released && !forget_released {
                         if previous["status"] == "succeeded"
                             && let Some(turn) = turn
                             && !self.claim_result(&previous, id, turn)
@@ -1166,7 +1279,7 @@ impl JobStore {
                 }
                 let accepted = self.start(goal)?;
                 let id = accepted["id"].as_str().expect("accepted job id");
-                started.insert(goal.trim().to_string(), id.to_string());
+                started.insert(goal.trim().to_string(), StartedJob { id: id.to_string(), released: false });
                 Ok(accepted)
             }
             "get" => self.read(field("id")?, turn).await,
@@ -1180,9 +1293,31 @@ impl JobStore {
             }
             "cancel" => {
                 let id = field("id")?;
-                let cancelled = self.cancel(id)?;
+                let current = self.status(id)?;
+                let cancelled = match self.cancel(id) {
+                    Ok(cancelled) => cancelled,
+                    Err(error) => {
+                        if let Some(goal) = current["goal"].as_str() {
+                            started.insert(
+                                goal.to_string(),
+                                StartedJob {
+                                    id: id.to_string(),
+                                    released: false,
+                                },
+                            );
+                        }
+                        return Err(error);
+                    }
+                };
                 if let Some(goal) = cancelled["goal"].as_str() {
-                    started.insert(goal.to_string(), id.to_string());
+                    started.insert(
+                        goal.to_string(),
+                        StartedJob {
+                            id: id.to_string(),
+                            released: cancelled["status"] == "cancelled"
+                                && cancelled["durability"] != "uncertain",
+                        },
+                    );
                 }
                 Ok(cancelled)
             }
@@ -1190,12 +1325,39 @@ impl JobStore {
                 let id = field("id")?;
                 let goal = field("goal")?;
                 let old = self.status(id)?;
-                let accepted = self.replace(id, goal)?;
+                let accepted = match self.replace(id, goal) {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        if let Some(old_goal) = old["goal"].as_str() {
+                            started.insert(
+                                old_goal.to_string(),
+                                StartedJob {
+                                    id: id.to_string(),
+                                    released: false,
+                                },
+                            );
+                        }
+                        return Err(error);
+                    }
+                };
+                let definitely_replaced = accepted["durability"] != "uncertain";
                 if let Some(old_goal) = old["goal"].as_str() {
-                    started.insert(old_goal.to_string(), id.to_string());
+                    started.insert(
+                        old_goal.to_string(),
+                        StartedJob {
+                            id: id.to_string(),
+                            released: definitely_replaced,
+                        },
+                    );
                 }
                 if let Some(new_id) = accepted["id"].as_str() {
-                    started.insert(goal.trim().to_string(), new_id.to_string());
+                    started.insert(
+                        goal.trim().to_string(),
+                        StartedJob {
+                            id: new_id.to_string(),
+                            released: false,
+                        },
+                    );
                 }
                 Ok(accepted)
             }
@@ -1219,7 +1381,120 @@ impl JobStore {
             .iter()
             .find(|job| job.id == id)
             .ok_or_else(|| format!("job {id} not found"))?;
-        serde_json::to_value(job.public()).map_err(|error| error.to_string())
+        let status = serde_json::to_value(job.public()).map_err(|error| error.to_string())?;
+        Ok(if state.uncertain_controls.contains(id) {
+            uncertain_control_response(status, id)
+        } else {
+            status
+        })
+    }
+
+    fn was_durably_forgotten(&self, id: &str) -> bool {
+        let state = self.state.lock().expect("jobs");
+        !state.forget_release_pending
+            && !state.forget_release_failed
+            && state.durably_forgotten.contains(id)
+    }
+
+    /// Serialize a finishing job's authorized local commit with memory forget.
+    pub(crate) async fn lock_memory_commit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.memory_commit.lock().await
+    }
+
+    /// Hide newly durable forget releases until the related memory transaction
+    /// commits. This is process-local and never rolls back the job invalidation.
+    pub(crate) fn begin_forget_release_hold(&self) -> Result<HashSet<String>, String> {
+        let mut state = self.state.lock().expect("jobs");
+        if state.forget_release_pending {
+            return Err("a memory forget is already in progress".into());
+        }
+        state.forget_release_pending = true;
+        Ok(state.durably_forgotten.clone())
+    }
+
+    /// An intent-save failure can be retried after reopen only for the same
+    /// source/profile deletion represented by its opaque fingerprint.
+    pub(crate) fn check_forget_retry(&self, fingerprint: &[u8]) -> Result<(), String> {
+        let state = self.state.lock().expect("jobs");
+        if state
+            .doc
+            .forget_incomplete
+            .as_deref()
+            .is_some_and(|expected| expected != fingerprint)
+        {
+            return Err(
+                "a previous explicit memory forget is incomplete; retry the same recalled sources and profile change before dispatching new work".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Publish releases once the paired memory forget has fully committed.
+    pub(crate) fn commit_forget_release_hold(&self) -> Result<(), String> {
+        self.publish_recovered_forget_releases()
+    }
+
+    /// Publish release hints after memory recovery finishes a previously failed
+    /// forget while this process still owns the shared commit gate.
+    pub(crate) fn complete_forget_recovery(&self) -> Result<(), String> {
+        self.publish_recovered_forget_releases()
+    }
+
+    fn publish_recovered_forget_releases(&self) -> Result<(), String> {
+        let mut state = self.state.lock().expect("jobs");
+        if state.doc.forget_incomplete.is_some() {
+            let previous = state.doc.clone();
+            let mut doc = previous.clone();
+            doc.forget_incomplete = None;
+            match self.persist(&mut state, &doc) {
+                Ok(false) => {
+                    state.doc = doc;
+                    state.forget_release_failed = false;
+                }
+                Ok(true) => {
+                    // Keep this process closed and retryable even though the
+                    // cleared marker is visibly present; its directory sync failed.
+                    state.doc = previous;
+                    state.forget_release_failed = true;
+                    return Err(
+                        "job forget completion marker is visible but its directory sync failed; dispatch remains paused until retry or reopen".into(),
+                    );
+                }
+                Err(error) => {
+                    state.forget_release_failed = true;
+                    return Err(format!(
+                        "job forget completion marker could not be cleared: {error}; dispatch remains paused until retry or reopen"
+                    ));
+                }
+            }
+        } else if state.forget_release_failed {
+            return Err(
+                "job forget completion marker is missing; dispatch remains paused until retry or reopen".into(),
+            );
+        }
+        let forgotten: HashSet<_> = state
+            .doc
+            .jobs
+            .iter()
+            .filter(|job| job.invalid_at.is_some())
+            .map(|job| job.id.clone())
+            .collect();
+        state.durably_forgotten.extend(forgotten.iter().cloned());
+        state
+            .uncertain_controls
+            .retain(|job| !forgotten.contains(job));
+        state.forget_release_pending = false;
+        state.forget_release_failed = false;
+        Ok(())
+    }
+
+    /// Restore only release hints that predated this forget. Keep dispatch
+    /// closed: invalidated jobs cannot authorize a retry until memory also commits.
+    pub(crate) fn rollback_forget_release_hold(&self, previous: HashSet<String>) {
+        let mut state = self.state.lock().expect("jobs");
+        state.durably_forgotten = previous;
+        state.forget_release_pending = false;
+        state.forget_release_failed = true;
     }
 
     /// Hold the next queued job after it is marked running and before its
@@ -1453,13 +1728,17 @@ impl JobStore {
     /// or the same run's own question that reached the store first wins here under
     /// the same lock, so the late result and its staged changes are dropped
     /// instead of coming back.
-    fn finish(
+    pub(crate) async fn finish(
         &self,
         id: &str,
         outcome: Result<(String, Option<PendingPlayback>), String>,
         memory: &MemoryStore,
         tasks: &TaskStore,
     ) {
+        // Forget takes this gate before either memory lock; finish takes it
+        // before jobs.state. The gate makes those otherwise opposite lock orders
+        // mutually exclusive while preserving a single winner for local commits.
+        let _memory_commit = self.memory_commit.lock().await;
         let mut state = self.state.lock().expect("jobs");
         if state.frozen {
             return;
@@ -1542,11 +1821,28 @@ impl JobStore {
                 remaining: remaining.clone(),
             });
         }
+        let marker_warning = local_commit_warning(
+            state
+                .doc
+                .jobs
+                .iter()
+                .find(|job| job.id == id)
+                .expect("running job"),
+        );
         match self.persist(&mut state, &doc) {
-            Ok(_) => state.doc = doc,
+            Ok(false) => state.doc = doc,
+            Ok(true) => {
+                state.doc = doc;
+                state.error = Some(format!(
+                    "job {id} terminal persistence durability uncertain after directory sync failure; reopen to inspect the recovered job state; do not repeat external actions{marker_warning}"
+                ));
+                state.frozen = true;
+            }
             Err(error) => {
                 tracing::error!(%error, id, "job result persistence failed");
-                state.error = Some(error.to_string());
+                state.error = Some(format!(
+                    "{error}; job {id} terminal save failed; external actions may have taken effect; do not retry{marker_warning}"
+                ));
             }
         }
         drop(state);
@@ -1894,6 +2190,14 @@ impl JobStore {
         self.start(goal).expect("job accepted")
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_running_for_test(&self, goal: &str) {
+        self.start(goal).expect("job accepted");
+        self.queued_for_start()
+            .expect("job starts")
+            .expect("job is queued");
+    }
+
     /// What `list` would show the model. Tests assert through this rather than
     /// the private document.
     #[cfg(test)]
@@ -1954,6 +2258,17 @@ impl JobStore {
         let store = Arc::clone(self);
         let id = job.to_string();
         view.with_ask(AskUserTools::new(move |args| store.ask(&id, args)))
+    }
+}
+
+fn local_commit_warning(job: &Job) -> String {
+    match &job.local_commit {
+        Some(types) if !types.is_empty() => format!(
+            "; 本机 {} 变更可能已经提交；请查询当前 {}，核对实际现值与此 Job 的目标",
+            types.join("/"),
+            types.join("/")
+        ),
+        _ => String::new(),
     }
 }
 
@@ -2095,28 +2410,25 @@ async fn execute(
         _ = stop.cancelled() => {},
         // A job that stopped to ask the user also lands here: `finish` finds it is
         // no longer running and drops the rest of the run.
-        result = execution => store.finish(&job.id, result, &memory, &tasks),
+        result = execution => store.finish(&job.id, result, &memory, &tasks).await,
     }
 }
 
 #[cfg(test)]
-static BEFORE_JOB_DIR_SYNC: Mutex<Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>> =
-    Mutex::new(None);
+static BEFORE_JOB_DIR_SYNC: Mutex<Option<JobDirectorySyncHook>> = Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn set_before_job_dir_sync(
-    hook: Option<Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>>,
-) {
+pub(crate) fn set_before_job_dir_sync(hook: Option<JobDirectorySyncHook>) {
     *BEFORE_JOB_DIR_SYNC.lock().expect("job sync hook") = hook;
 }
 
 #[cfg(test)]
 pub(crate) static JOB_SAVE_HOOK_TEST: Mutex<()> = Mutex::new(());
 
-static AFTER_JOB_SAVE: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>> = Mutex::new(None);
+static AFTER_JOB_SAVE: Mutex<Option<JobAfterSaveHook>> = Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn set_after_job_save(hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
+pub(crate) fn set_after_job_save(hook: Option<JobAfterSaveHook>) {
     *AFTER_JOB_SAVE.lock().expect("job save hook") = hook;
 }
 
@@ -2245,7 +2557,9 @@ mod tests {
         );
         let tasks =
             Arc::new(TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap());
-        store.finish("job-1", Ok(("旧结果".into(), None)), &memory, &tasks);
+        store
+            .finish("job-1", Ok(("旧结果".into(), None)), &memory, &tasks)
+            .await;
         let (mut doubles, _) = refusing_complete("unused");
         let effects = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&effects);
@@ -2272,8 +2586,355 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn unverified_rename_stops_all_job_writes_and_old_worker() {
+    #[tokio::test]
+    async fn uncertain_cancel_does_not_release_the_goal_in_the_same_completion() {
+        let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
+        let (dir, store) = open_dir("cancel-unsynced-repeat");
+        let goal = "查航班";
+        let mut previous_completion = HashMap::new();
+        store
+            .call(
+                &mut previous_completion,
+                None,
+                json!({"action":"start", "goal":goal}),
+            )
+            .await
+            .unwrap();
+        let mut started = HashMap::new();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_before_job_dir_sync(None);
+            }
+        }
+        let _reset = Reset;
+        let target = dir.join("jobs.json");
+        let fail = Arc::new(AtomicBool::new(true));
+        set_before_job_dir_sync(Some(Arc::new(move |path| {
+            if path == target && fail.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            Ok(())
+        })));
+        let error = store
+            .call(&mut started, None, json!({"action":"cancel", "id":"job-1"}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("uncertain"), "{error}");
+        assert_eq!(store.status("job-1").unwrap()["status"], "cancelled");
+        let repeated_cancel = store
+            .call(&mut started, None, json!({"action":"cancel", "id":"job-1"}))
+            .await
+            .unwrap();
+        assert_eq!(repeated_cancel["status"], "cancelled", "{repeated_cancel}");
+        assert_eq!(
+            repeated_cancel["durability"], "uncertain",
+            "{repeated_cancel}"
+        );
+        let repeated = store
+            .call(&mut started, None, json!({"action":"start", "goal":goal}))
+            .await
+            .unwrap();
+        assert_eq!(repeated["id"], "job-1", "{repeated}");
+        assert_eq!(repeated["status"], "cancelled", "{repeated}");
+        assert_eq!(repeated["durability"], "uncertain", "{repeated}");
+        let later_completion = store
+            .call(
+                &mut HashMap::new(),
+                None,
+                json!({"action":"start", "goal":goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(later_completion["id"], "job-1", "{later_completion}");
+        assert_eq!(
+            later_completion["durability"], "uncertain",
+            "{later_completion}"
+        );
+        assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 1);
+
+        drop(previous_completion);
+        drop(store);
+        let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
+        let accepted_after_reopen = reopened.start(goal).unwrap();
+        assert_eq!(
+            accepted_after_reopen["id"], "job-2",
+            "{accepted_after_reopen}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn uncertain_replace_keeps_the_previous_goal_in_the_new_completion() {
+        let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
+        let (dir, store) = open_dir("replace-unsynced-cross-completion");
+        let old_goal = "查航班";
+        let new_goal = "查周五航班";
+        let mut previous_completion = HashMap::new();
+        store
+            .call(
+                &mut previous_completion,
+                None,
+                json!({"action":"start", "goal":old_goal}),
+            )
+            .await
+            .unwrap();
+        let mut started = HashMap::new();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_before_job_dir_sync(None);
+            }
+        }
+        let _reset = Reset;
+        let target = dir.join("jobs.json");
+        let fail = Arc::new(AtomicBool::new(true));
+        set_before_job_dir_sync(Some(Arc::new(move |path| {
+            if path == target && fail.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            Ok(())
+        })));
+        let replacement = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"replace", "id":"job-1", "goal":new_goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replacement["id"], "job-2", "{replacement}");
+        assert_eq!(replacement["durability"], "uncertain", "{replacement}");
+        let repeated_replace = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"replace", "id":"job-1", "goal":new_goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated_replace["id"], "job-2", "{repeated_replace}");
+        assert_eq!(
+            repeated_replace["durability"], "uncertain",
+            "{repeated_replace}"
+        );
+
+        let repeated_old = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"start", "goal":old_goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated_old["id"], "job-1", "{repeated_old}");
+        assert_eq!(repeated_old["status"], "cancelled", "{repeated_old}");
+        assert_eq!(repeated_old["replaced_by"], "job-2", "{repeated_old}");
+        assert_eq!(repeated_old["durability"], "uncertain", "{repeated_old}");
+        let later_completion = store
+            .call(
+                &mut HashMap::new(),
+                None,
+                json!({"action":"start", "goal":old_goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(later_completion["id"], "job-1", "{later_completion}");
+        assert_eq!(
+            later_completion["durability"], "uncertain",
+            "{later_completion}"
+        );
+        assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 2);
+
+        let repeated_successor = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"start", "goal":new_goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated_successor["id"], "job-2", "{repeated_successor}");
+        assert_eq!(
+            repeated_successor["status"], "queued",
+            "{repeated_successor}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn successful_replace_releases_the_old_goal_for_an_explicit_new_start() {
+        let (dir, store) = open_dir("replace-repeat-success-cross-completion");
+        let old_goal = "查航班";
+        let mut previous_completion = HashMap::new();
+        store
+            .call(
+                &mut previous_completion,
+                None,
+                json!({"action":"start", "goal":old_goal}),
+            )
+            .await
+            .unwrap();
+        let mut started = HashMap::new();
+        let replacement = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"replace", "id":"job-1", "goal":"查周五航班"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replacement["id"], "job-2", "{replacement}");
+        assert!(replacement["durability"].is_null(), "{replacement}");
+        let accepted = store
+            .call(
+                &mut started,
+                None,
+                json!({"action":"start", "goal":old_goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted["id"], "job-3", "{accepted}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn uncertain_forget_does_not_release_the_goal_in_the_same_completion() {
+        let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
+        let (dir, store) = open_dir("forget-unsynced-repeat");
+        let goal = "查航班";
+        let mut previous_completion = HashMap::new();
+        store
+            .call(
+                &mut previous_completion,
+                None,
+                json!({"action":"start", "goal":goal}),
+            )
+            .await
+            .unwrap();
+        let mut started = HashMap::new();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_before_job_dir_sync(None);
+            }
+        }
+        let _reset = Reset;
+        let target = dir.join("jobs.json");
+        let fail = Arc::new(AtomicBool::new(true));
+        set_before_job_dir_sync(Some(Arc::new(move |path| {
+            if path == target && fail.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
+            Ok(())
+        })));
+        let previous = store.begin_forget_release_hold().unwrap();
+        let error = store.invalidate_for_forget(Vec::new()).unwrap_err();
+        assert!(error.contains("uncertain"), "{error}");
+        store.rollback_forget_release_hold(previous);
+        let forgotten = store.status("job-1").unwrap();
+        assert_eq!(forgotten["forgotten"], true, "{forgotten}");
+        let blocked = store
+            .call(&mut started, None, json!({"action":"start", "goal":goal}))
+            .await
+            .unwrap_err();
+        assert!(blocked.contains("did not complete"), "{blocked}");
+        assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn successful_cancel_releases_the_goal_in_the_same_completion() {
+        let (dir, store) = open_dir("cancel-repeat-success");
+        let goal = "查航班";
+        let mut previous_completion = HashMap::new();
+        store
+            .call(
+                &mut previous_completion,
+                None,
+                json!({"action":"start", "goal":goal}),
+            )
+            .await
+            .unwrap();
+        let mut started = HashMap::new();
+        let cancelled = store
+            .call(&mut started, None, json!({"action":"cancel", "id":"job-1"}))
+            .await
+            .unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        let repeated = store
+            .call(&mut started, None, json!({"action":"start", "goal":goal}))
+            .await
+            .unwrap();
+        assert_eq!(repeated["id"], "job-2", "{repeated}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn terminal_dir_sync_failure_blocks_result_until_reopen() {
+        let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
+        let (dir, store) = open_dir("terminal-unsynced");
+        store.start("查航班并记录座位偏好").unwrap();
+        store.queued_for_start().unwrap().unwrap();
+        let memory = MemoryStore::open(
+            &dir,
+            Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+            clock_at(5_000),
+        )
+        .unwrap();
+        let tasks = TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap();
+        let turns = crate::TurnSlot::new();
+        turns.begin(
+            1,
+            String::new(),
+            String::new(),
+            Default::default(),
+            memory.epoch(),
+        );
+        turns.stage_text(1, crate::TextTarget::Profile, "靠窗座位".into());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_before_job_dir_sync(None);
+            }
+        }
+        let _reset = Reset;
+        let target = dir.join("jobs.json");
+        set_before_job_dir_sync(Some(Arc::new(move |path| {
+            if path == target {
+                let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                if file["jobs"][0]["status"] == "succeeded" {
+                    return Err(std::io::Error::other(
+                        "injected terminal directory sync failure",
+                    ));
+                }
+            }
+            Ok(())
+        })));
+        store
+            .finish(
+                "job-1",
+                Ok(("查到了航班".into(), turns.take(1))),
+                &memory,
+                &tasks,
+            )
+            .await;
+        let error = store.status("job-1").unwrap_err();
+        assert!(
+            error.contains("job-1") && error.contains("档案") && error.contains("uncertain"),
+            "{error}"
+        );
+        assert!(store.claim_delivery().is_none());
+        assert!(store.start("再查航班").is_err());
+        set_before_job_dir_sync(None);
+        let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
+        assert_eq!(reopened.status("job-1").unwrap()["status"], "succeeded");
+        assert_eq!(reopened.claim_delivery().unwrap().remaining, "查到了航班");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn unverified_rename_stops_all_job_writes_and_old_worker() {
         let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
         let (dir, store) = open_dir("unverified-dir-sync");
         store.start("旧航班").unwrap();
@@ -2304,7 +2965,9 @@ mod tests {
         )
         .unwrap();
         let tasks = TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap();
-        store.finish("job-1", Ok(("旧结果".into(), None)), &memory, &tasks);
+        store
+            .finish("job-1", Ok(("旧结果".into(), None)), &memory, &tasks)
+            .await;
         assert_eq!(fs::read(dir.join("jobs.json")).unwrap(), b"{unverifiable");
         assert!(
             store
@@ -2319,8 +2982,8 @@ mod tests {
     /// A finished external query staged a 档案 change. The marker save succeeds,
     /// then the terminal write fails before rename. Recovery ties the visible
     /// 档案 to this job without claiming the final answer was saved.
-    #[test]
-    fn restart_after_local_commit_and_failed_terminal_save_names_the_local_change() {
+    #[tokio::test]
+    async fn restart_after_local_commit_and_failed_terminal_save_names_the_local_change() {
         let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
         let (dir, store) = open_dir("local-commit-terminal-failure");
         store.start("查航班并记录座位偏好").unwrap();
@@ -2358,13 +3021,27 @@ mod tests {
                 }
             }
         })));
-        store.finish(
-            "job-1",
-            Ok(("查到了航班".into(), Some(pending))),
-            &memory,
-            &tasks,
-        );
+        store
+            .finish(
+                "job-1",
+                Ok(("查到了航班".into(), Some(pending))),
+                &memory,
+                &tasks,
+            )
+            .await;
         assert_eq!(fs::read_to_string(dir.join("档案")).unwrap(), "靠窗座位");
+        for action in [
+            json!({"action":"get", "id":"job-1"}),
+            json!({"action":"list"}),
+        ] {
+            let error = store
+                .call(&mut HashMap::new(), None, action)
+                .await
+                .unwrap_err();
+            assert!(error.contains("job-1"), "{error}");
+            assert!(error.contains("档案"), "{error}");
+            assert!(error.contains("当前") && error.contains("可能"), "{error}");
+        }
         fs::remove_dir(dir.join("jobs.json.tmp")).unwrap();
         set_after_job_save(None);
         let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
@@ -2375,8 +3052,8 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn failed_local_commit_marker_never_applies_the_profile() {
+    #[tokio::test]
+    async fn failed_local_commit_marker_never_applies_the_profile() {
         let (dir, store) = open_dir("local-marker-failure");
         store.start("查航班并记录偏好").unwrap();
         store.queued_for_start().unwrap().unwrap();
@@ -2397,12 +3074,14 @@ mod tests {
         );
         turns.stage_text(1, crate::TextTarget::Profile, "靠窗座位".into());
         fs::create_dir(dir.join("jobs.json.tmp")).unwrap();
-        store.finish(
-            "job-1",
-            Ok(("找到航班".into(), turns.take(1))),
-            &memory,
-            &tasks,
-        );
+        store
+            .finish(
+                "job-1",
+                Ok(("找到航班".into(), turns.take(1))),
+                &memory,
+                &tasks,
+            )
+            .await;
         assert!(
             !dir.join("档案").exists(),
             "an unsaved marker forbids the local commit"
@@ -2533,7 +3212,9 @@ mod tests {
         assert_eq!(repeated["error"], "航班查询失败");
         assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 1);
 
-        store.invalidate_for_forget().unwrap();
+        store.begin_forget_release_hold().unwrap();
+        store.invalidate_for_forget(Vec::new()).unwrap();
+        store.commit_forget_release_hold().unwrap();
         let accepted = store
             .call(&mut started, None, json!({"action":"start","goal":goal}))
             .await
@@ -2555,7 +3236,9 @@ mod tests {
         let (dir, store) = open_dir("forget-error");
         store.start("查明天上海到北京的航班").unwrap();
         fail(&store, "job-1", "查询失败：航班接口超时");
-        store.invalidate_for_forget().unwrap();
+        store.begin_forget_release_hold().unwrap();
+        store.invalidate_for_forget(Vec::new()).unwrap();
+        store.commit_forget_release_hold().unwrap();
         let forgotten = list_text(&store);
         assert!(
             !forgotten.contains("查询失败") && !forgotten.contains("航班接口超时"),
@@ -2579,11 +3262,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The deletion intent is durable and the memory save of that deletion
-    /// landed, but replacing 档案 failed. A job accepted after the forget must
-    /// not hand the still-on-disk profile to the model or finish as a success.
+    /// The deletion intent is durable and the memory save landed, but profile
+    /// recovery failed. Restarted dispatch must remain paused until that forget recovers.
     #[tokio::test]
-    async fn a_job_accepted_after_a_failed_profile_replacement_does_not_read_the_old_profile() {
+    async fn job_dispatch_after_failed_profile_replacement_stays_paused_and_hides_old_profile() {
         const OLD_FACT: &str = "旧档案事实-护照号E39281047";
         const REPLACEMENT: &str = "已移除护照号。";
         let (dir, memory) = profile_failure_memory("job-profile-read", OLD_FACT);
@@ -2610,30 +3292,14 @@ mod tests {
         let slots = ExecutionSlots::new();
         let jobs = Arc::new(JobStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
         memory.attach_jobs(Arc::clone(&jobs));
-        jobs.start("查明天上海到北京的航班").unwrap();
-        let tasks = Arc::new(TaskStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
-        let (doubles, completed) = refusing_complete(OLD_FACT);
-        let cancel = CancellationToken::new();
-        let running = tokio::spawn(run(
-            Arc::clone(&jobs),
-            tasks,
-            Arc::clone(&memory),
-            doubles,
-            cancel.clone(),
-        ));
-        let listed = wait_for_terminal(&jobs, "job-1").await;
-        cancel.cancel();
-        running.await.unwrap();
-
+        let blocked = jobs.start("查明天上海到北京的航班").unwrap_err();
+        assert!(blocked.contains("forget did not complete"), "{blocked}");
+        let blocked_other = jobs.start("查询其他城市天气").unwrap_err();
         assert!(
-            !completed.load(Ordering::SeqCst),
-            "complete must not run while the old 档案 is still unrecovered"
+            blocked_other.contains("forget did not complete"),
+            "{blocked_other}"
         );
-        assert!(
-            listed.contains("failed"),
-            "the job closes as failed: {listed}"
-        );
-        assert!(!listed.contains("succeeded"), "{listed}");
+        assert!(jobs.list_for_test().as_array().unwrap().is_empty());
         let prompt = memory.view("还记得护照号吗").await;
         assert!(
             prompt.error.is_some(),

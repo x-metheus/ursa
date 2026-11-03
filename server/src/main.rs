@@ -69,9 +69,13 @@ async fn run(config: config::Config) -> Result<(), String> {
     let doubles = cloud::doubles(&config).await?;
     let samples = server::voice_samples::VoiceSamples::from_env()?.map(std::sync::Arc::new);
     let options = server::SessionOptions {
-        correct: config.correction.clone().map(|config| correction::build(reqwest::Client::new(), config)),
+        correct: config
+            .correction
+            .clone()
+            .map(|config| correction::build(reqwest::Client::new(), config)),
         voice_samples: samples,
         before_job_start: None,
+        ..Default::default()
     };
     let memory_dir = std::path::PathBuf::from("data");
     std::fs::create_dir_all(&memory_dir).map_err(|err| format!("记忆目录: {err}"))?;
