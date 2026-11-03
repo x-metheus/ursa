@@ -577,22 +577,41 @@ impl JobStore {
     /// said. Only the newest 应答 reporting a job can be ahead, and only when it
     /// really is the head of that text.
     pub(crate) async fn reconcile_deliveries(&self, memory: &MemoryStore) -> std::io::Result<()> {
-        let owed: Vec<(String, String)> = {
+        let owed: Vec<(String, String, Option<String>)> = {
             let state = self.state.lock().expect("jobs");
             state
                 .doc
                 .deliveries
                 .iter()
-                .map(|delivery| (delivery.job.clone(), delivery.remaining.clone()))
+                .map(|delivery| {
+                    let result = state
+                        .doc
+                        .jobs
+                        .iter()
+                        .find(|job| job.id == delivery.job)
+                        .and_then(|job| job.result.clone());
+                    (delivery.job.clone(), delivery.remaining.clone(), result)
+                })
                 .collect()
         };
         let mut heard = Vec::new();
-        for (job, remaining) in owed {
-            if let Some(reply) = memory.job_reply(&job).await
+        for (job, remaining, result) in owed {
+            if let Some(reply) = memory.confirmed_result_for_job(&job).await
                 && !reply.is_empty()
-                && let Some(rest) = remaining.strip_prefix(&reply)
             {
-                heard.push((job, rest.to_string()));
+                // A previous progress write may already have retired the first
+                // confirmed sentence. Align only at the exact stored result
+                // boundary; never look for a matching substring in chat text.
+                let confirmed = result
+                    .as_deref()
+                    .and_then(|result| result.strip_suffix(&remaining))
+                    .and_then(|already_retired| reply.strip_prefix(already_retired))
+                    .unwrap_or(&reply);
+                if !confirmed.is_empty()
+                    && let Some(rest) = remaining.strip_prefix(confirmed)
+                {
+                    heard.push((job, rest.to_string()));
+                }
             }
         }
         if heard.is_empty() {
@@ -1165,6 +1184,25 @@ impl JobStore {
         unseen_tail(&delivery.remaining, spoken)
     }
 
+    /// The exact leading result text `spoken` confirmed, for a durable
+    /// per-Job fragment attribution even when the speech has an introduction.
+    pub(crate) fn preview_heard_prefix(&self, job: &str, spoken: &str) -> Option<String> {
+        let state = self.state.lock().expect("jobs");
+        let remaining = &state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)?
+            .remaining;
+        let tail = unseen_tail(remaining, spoken)?;
+        let canonical = crate::processors::delivery_sentences(remaining).join("");
+        remaining
+            .strip_suffix(&tail)
+            .or_else(|| canonical.strip_suffix(&tail))
+            .filter(|prefix| !prefix.is_empty())
+            .map(str::to_owned)
+    }
+
     /// The 应答 that claimed this answer finished playing. Only an answer every
     /// stored sentence of which a confirmed 应答片段 accounted for is retired;
     /// the rest stays owed and a later ordinary 应答 says it.
@@ -1543,7 +1581,7 @@ impl JobStore {
         if !self.delivery_withheld_job(job) {
             return false;
         }
-        let Some(reply) = memory.job_reply(job).await else {
+        let Some(reply) = memory.confirmed_result_for_job(job).await else {
             return false;
         };
         if !crate::processors::delivery_sentences(&reply)

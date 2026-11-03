@@ -35,6 +35,14 @@ pub enum SourceState {
 pub struct MemorySegment {
     pub text: String,
     pub at_ms: u64,
+    /// A confirmed fragment belongs to the named Jobs. Missing on old schema-3
+    /// fragments, which use the source-level `job`/`jobs` attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Vec<String>>,
+    /// Confirmed Job result prefixes, in `jobs` order. The spoken fragment may
+    /// also contain an introduction that is not part of any Job's result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_prefixes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -818,23 +826,41 @@ impl MemoryStore {
         Ok(id)
     }
 
-    /// The 应答片段 of the newest 应答 that reported `job`, in the order the user
-    /// heard them. A server that stopped mid-answer saved a confirmation before
-    /// the job's still-owed text was narrowed, so recovery compares the two
-    /// files instead of assuming they were committed together.
-    pub(crate) async fn job_reply(&self, job: &str) -> Option<String> {
+    /// The confirmed result prefix of the newest 应答 reporting `job`, in the
+    /// order the user heard it. Introductions and fragments belonging to other
+    /// Jobs are excluded. Old schema-3 segments use source attribution.
+    pub(crate) async fn confirmed_result_for_job(&self, job: &str) -> Option<String> {
         let doc = self.doc.lock().await;
         doc.sources
             .iter()
             .rev()
             .find(|source| source.reports(job))
-            .map(|source| source.reply.clone())
+            .map(|source| {
+                source
+                    .segments
+                    .iter()
+                    .flat_map(|segment| match &segment.jobs {
+                        Some(jobs) => jobs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, id)| id.as_str() == job)
+                            .map(|(index, _)| {
+                                segment
+                                    .result_prefixes
+                                    .get(index)
+                                    .map(String::as_str)
+                                    .unwrap_or(&segment.text)
+                            })
+                            .collect::<Vec<_>>(),
+                        None if source.reports(job) => vec![segment.text.as_str()],
+                        None => Vec::new(),
+                    })
+                    .collect()
+            })
     }
 
-    /// The 应答 source whose confirmed 应答片段 said a finished 独立任务's own
-    /// sentence keeps that job, so the answer is 记忆 as the work's result rather
-    /// than only as a chat turn. A reply that merely read the result is not
-    /// attributed to it.
+    /// Legacy source attribution is used by the existing store failure test.
+    #[cfg(test)]
     pub(crate) async fn attach_source_job(
         &self,
         epoch: u64,
@@ -854,7 +880,6 @@ impl MemoryStore {
         }
         save(&self.path, &next)?;
         *doc = next;
-        drop(doc);
         Ok(())
     }
 
@@ -915,8 +940,33 @@ impl MemoryStore {
         id: &str,
         text: &str,
     ) -> std::io::Result<()> {
-        self.append_source_segment(epoch, id, text, &[SourceState::InProgress])
+        self.append_source_segment(epoch, id, text, &[SourceState::InProgress], &[], &[])
             .await
+    }
+
+    /// Persist the confirmed sentence and every Job it reports in one memory write.
+    pub(crate) async fn append_result_segment(
+        self: &Arc<Self>,
+        epoch: u64,
+        id: &str,
+        text: &str,
+        jobs: &[String],
+        result_prefixes: &[String],
+    ) -> std::io::Result<()> {
+        if self.epoch() != epoch {
+            return Err(std::io::Error::other(
+                "memory generation changed before playback confirmation",
+            ));
+        }
+        self.append_source_segment(
+            epoch,
+            id,
+            text,
+            &[SourceState::InProgress],
+            jobs,
+            result_prefixes,
+        )
+        .await
     }
 
     pub(crate) async fn append_failure_notice(
@@ -925,7 +975,7 @@ impl MemoryStore {
         id: &str,
         text: &str,
     ) -> std::io::Result<()> {
-        self.append_source_segment(epoch, id, text, &[SourceState::Failed])
+        self.append_source_segment(epoch, id, text, &[SourceState::Failed], &[], &[])
             .await
     }
 
@@ -937,12 +987,16 @@ impl MemoryStore {
         epoch: u64,
         id: &str,
         text: &str,
+        jobs: &[String],
+        result_prefixes: &[String],
     ) -> std::io::Result<()> {
         self.append_source_segment(
             epoch,
             id,
             text,
             &[SourceState::InProgress, SourceState::Interrupted],
+            jobs,
+            result_prefixes,
         )
         .await
     }
@@ -989,24 +1043,49 @@ impl MemoryStore {
         id: &str,
         text: &str,
         states: &[SourceState],
+        jobs: &[String],
+        result_prefixes: &[String],
     ) -> std::io::Result<()> {
+        if jobs.len() != result_prefixes.len() {
+            return Err(invalid("each confirmed Job must have one result prefix"));
+        }
         let mut doc = self.doc.lock().await;
         if doc.generation != epoch {
-            return Ok(());
+            return if jobs.is_empty() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "memory generation changed before playback confirmation",
+                ))
+            };
         }
         let mut next = doc.clone();
         let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
-            return Ok(());
+            return if jobs.is_empty() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("playback source missing"))
+            };
         };
         if source
             .job
             .as_deref()
             .is_some_and(|job| self.job_invalid(job))
         {
-            return Ok(());
+            return if jobs.is_empty() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("the source's Job was forgotten"))
+            };
         }
         if !states.contains(&source.state) {
-            return Ok(());
+            return if jobs.is_empty() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "source ended before playback confirmation",
+                ))
+            };
         }
         // A confirmation retried after its progress write failed already has
         // this sentence. Recording it again would say it twice in 记忆.
@@ -1015,12 +1094,26 @@ impl MemoryStore {
             .last()
             .is_some_and(|segment| segment.text == text)
             && source.reply.ends_with(text)
+            && source
+                .segments
+                .last()
+                .is_some_and(|segment| segment.jobs.as_deref() == Some(jobs))
         {
             return Ok(());
+        }
+        for job in jobs {
+            if self.job_invalid(job) {
+                return Err(std::io::Error::other(
+                    "this 独立任务 was forgotten; its result is not recorded",
+                ));
+            }
+            source.note_job(job);
         }
         source.segments.push(MemorySegment {
             text: text.to_owned(),
             at_ms: (self.clock)(),
+            jobs: Some(jobs.to_vec()),
+            result_prefixes: result_prefixes.to_vec(),
         });
         source.reply.push_str(text);
         source.revision = source
@@ -1739,6 +1832,17 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
                     .iter()
                     .flat_map(|segment| segment.text.bytes())
                     .eq(source.reply.bytes())
+        })
+        || doc.sources.iter().any(|source| {
+            source.segments.iter().any(|segment| {
+                segment
+                    .jobs
+                    .as_ref()
+                    .map_or(!segment.result_prefixes.is_empty(), |jobs| {
+                        jobs.len() != segment.result_prefixes.len()
+                            || segment.result_prefixes.iter().any(String::is_empty)
+                    })
+            })
         })
         || doc.sources.iter().any(|s| !valid_counter(&s.id, "source-"))
         || doc

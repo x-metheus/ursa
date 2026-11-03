@@ -1153,13 +1153,6 @@ async fn account_result_segments(
                 .await;
             continue;
         };
-        if let Err(error) = memory
-            .attach_source_job(segment.memory_epoch, source_id, &job)
-            .await
-        {
-            tracing::error!(%error, %job, "应答来源保存失败");
-            continue;
-        }
         accounted.push(job.clone());
         if jobs.update_delivery_remaining(&job, &tail) {
             continue;
@@ -1216,20 +1209,27 @@ async fn record_heard_result_segment(
                 .await;
             continue;
         };
-        if let Err(error) = memory
-            .attach_source_job(segment.memory_epoch, source_id, &job)
-            .await
-        {
-            tracing::error!(%error, %job, "应答来源保存失败");
-            continue;
-        }
         pending.push((job, tail));
     }
     if pending.is_empty() {
         return HeardRecord::Unrelated;
     }
+    let reported: Vec<String> = pending.iter().map(|(job, _)| job.clone()).collect();
+    let result_prefixes: Vec<String> = pending
+        .iter()
+        .map(|(job, _)| {
+            jobs.preview_heard_prefix(job, &segment.text)
+                .unwrap_or_else(|| segment.text.clone())
+        })
+        .collect();
     match memory
-        .append_heard_segment(segment.memory_epoch, source_id, &segment.text)
+        .append_heard_segment(
+            segment.memory_epoch,
+            source_id,
+            &segment.text,
+            &reported,
+            &result_prefixes,
+        )
         .await
     {
         Ok(()) => {
@@ -1321,14 +1321,6 @@ async fn record_heard_result_segment(
         }
         Err(error) => {
             tracing::error!(%error, "打断后的应答片段保存失败");
-            for (job, _) in &pending {
-                if let Err(detach) = memory
-                    .detach_source_job(segment.memory_epoch, source_id, job)
-                    .await
-                {
-                    tracing::error!(%detach, %job, "未入账的应答来源撤回失败");
-                }
-            }
             HeardRecord::Unrelated
         }
     }
@@ -1419,7 +1411,13 @@ async fn keep_heard(
     let heard = active.sentences[active.played..=index].to_vec();
     for text in &heard {
         if let Err(error) = memory
-            .append_heard_segment(active.memory_epoch, &active.source_id, text)
+            .append_heard_segment(
+                active.memory_epoch,
+                &active.source_id,
+                text,
+                std::slice::from_ref(&active.job),
+                std::slice::from_ref(text),
+            )
             .await
         {
             tracing::error!(%error, job = %active.job, "打断后的应答片段保存失败");
@@ -2079,8 +2077,26 @@ async fn session(
                             let mut owed_unresolved = false;
                             while segments.front().is_some_and(|segment| segment.id <= id && segment.generation == current) {
                                 let segment = segments.front().expect("片段");
+                                let result_matches: Vec<(String, String)> = if segment.failure_notice {
+                                    Vec::new()
+                                } else {
+                                    let mut matches: Vec<(String, String)> = turns.deliveries_of(segment.generation).into_iter()
+                                        .filter_map(|job| stores.jobs.preview_heard_prefix(&job, &segment.text).map(|prefix| (job, prefix)))
+                                        .collect();
+                                    if let Some(active) = delivery.as_ref()
+                                        && active.generation == segment.generation
+                                        && active.sentences.get(active.played + confirmed)
+                                            .is_some_and(|sentence| sentence == &segment.text)
+                                        && !matches.iter().any(|(job, _)| job == &active.job)
+                                    {
+                                        matches.push((active.job.clone(), segment.text.clone()));
+                                    }
+                                    matches
+                                };
+                                let (result_jobs, result_prefixes): (Vec<_>, Vec<_>) = result_matches.into_iter().unzip();
                                 let result = match segment.source_id.as_deref() {
                                     Some(source_id) if segment.failure_notice => memory.append_failure_notice(segment.memory_epoch, source_id, &segment.text).await,
+                                    Some(source_id) if !result_jobs.is_empty() => memory.append_result_segment(segment.memory_epoch, source_id, &segment.text, &result_jobs, &result_prefixes).await,
                                     Some(source_id) => memory.append_segment(segment.memory_epoch, source_id, &segment.text).await,
                                     None => Ok(()),
                                 };
@@ -2356,6 +2372,7 @@ async fn session(
 
 #[cfg(test)]
 mod delivery_stop_tests {
+    static MEMORY_HOOK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use std::sync::Arc;
 
     use serde_json::json;
@@ -2639,8 +2656,11 @@ mod delivery_stop_tests {
         let blocked = dir.join("jobs.json.tmp");
         let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let saves_for_hook = Arc::clone(&saves);
+        let jobs_path = dir.join("jobs.json");
         super::jobs::set_after_job_save(Some(Arc::new(move |path: &std::path::Path| {
-            if saves_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            if path == jobs_path
+                && saves_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
                 let _ = std::fs::create_dir(path.with_extension("json.tmp"));
             }
         })));
@@ -2780,6 +2800,7 @@ mod delivery_stop_tests {
     /// only kept the last job cannot narrow the one it overwrote.
     #[tokio::test]
     async fn a_heard_sentence_names_every_job_it_accounted_for_after_restart() {
+        let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
             "ursa-source-jobs-{}-{}",
             std::process::id(),
@@ -2908,7 +2929,7 @@ mod delivery_stop_tests {
         let jobs = JobStore::open(&dir, clock, super::execution::ExecutionSlots::new()).unwrap();
         assert!(
             memory
-                .job_reply("job-1")
+                .confirmed_result_for_job("job-1")
                 .await
                 .unwrap_or_default()
                 .contains("查到了。"),
@@ -2916,7 +2937,7 @@ mod delivery_stop_tests {
         );
         assert!(
             memory
-                .job_reply("job-2")
+                .confirmed_result_for_job("job-2")
                 .await
                 .unwrap_or_default()
                 .contains("查到了。")
@@ -2941,6 +2962,156 @@ mod delivery_stop_tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn normal_played_commits_result_attribution_with_the_confirmed_sentence() {
+        let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-normal-result-{}-{}",
+            std::process::id(),
+            system_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let memory = Arc::new(
+            MemoryStore::open(&dir, Arc::new(|_, _, _, _| noop_summary()), clock).unwrap(),
+        );
+        let source = memory.record_delivery("job-1").await.unwrap();
+        let epoch = memory.epoch();
+        let path = dir.join("memory.json");
+        let saved_path = path.clone();
+        let test_thread = std::thread::current().id();
+        super::set_after_memory_save(Some(Arc::new(move || {
+            if std::thread::current().id() != test_thread {
+                return;
+            }
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&saved_path).unwrap()).unwrap();
+            let segment = &saved["sources"][0]["segments"][0];
+            if segment["text"] == "查到了。" {
+                assert_eq!(
+                    segment["jobs"],
+                    json!(["job-1", "job-2"]),
+                    "one durable confirmation includes every Job"
+                );
+                panic!("process exits after memory save, before jobs progress save");
+            }
+        })));
+        let memory_for_played = Arc::clone(&memory);
+        let played = tokio::spawn(async move {
+            memory_for_played
+                .append_result_segment(
+                    epoch,
+                    &source,
+                    "查到了。",
+                    &["job-1".into(), "job-2".into()],
+                    &["查到了。".into(), "查到了。".into()],
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+        super::set_after_memory_save(None);
+        assert!(
+            played.is_err(),
+            "the save hook simulates the crash boundary"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["sources"][0]["segments"][0]["jobs"],
+            json!(["job-1", "job-2"])
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_preface_or_unconfirmed_attribution_does_not_shrink_a_job_result() {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-preface-{}-{}",
+            std::process::id(),
+            system_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| noop_summary()),
+                Arc::clone(&clock),
+            )
+            .unwrap(),
+        );
+        let source = memory.record_delivery("job-1").await.unwrap();
+        let epoch = memory.epoch();
+        memory
+            .append_segment(epoch, &source, "查到了。")
+            .await
+            .unwrap();
+        let jobs_file = json!({
+            "next_id": 1,
+            "jobs": [{"id":"job-1", "goal":"查", "status":"succeeded", "created_at":1,
+                "started_at":1, "finished_at":2, "result":"查到了。后半句。",
+                "error":null, "replaces":null, "replaced_by":null}],
+            "deliveries":[{"job":"job-1", "remaining":"查到了。后半句。"}]
+        });
+        std::fs::write(
+            dir.join("jobs.json"),
+            serde_json::to_vec(&jobs_file).unwrap(),
+        )
+        .unwrap();
+        let jobs = JobStore::open(
+            &dir,
+            Arc::clone(&clock),
+            super::execution::ExecutionSlots::new(),
+        )
+        .unwrap();
+        jobs.reconcile_deliveries(&memory).await.unwrap();
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(
+            owed["deliveries"][0]["remaining"], "查到了。后半句。",
+            "source attribution alone cannot prove the preface was a result"
+        );
+        memory
+            .append_result_segment(
+                epoch,
+                &source,
+                "查到了。",
+                &["job-1".into()],
+                &["查到了。".into()],
+            )
+            .await
+            .unwrap();
+        jobs.reconcile_deliveries(&memory).await.unwrap();
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(owed["deliveries"][0]["remaining"], "后半句。");
+        assert_eq!(
+            jobs.preview_heard_prefix("job-1", "补充一下，后半句。")
+                .as_deref(),
+            Some("后半句。")
+        );
+        memory
+            .append_result_segment(
+                epoch,
+                &source,
+                "补充一下，后半句。",
+                &["job-1".into()],
+                &["后半句。".into()],
+            )
+            .await
+            .unwrap();
+        jobs.reconcile_deliveries(&memory).await.unwrap();
+        let owed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(
+            owed["deliveries"],
+            json!([]),
+            "restart retires the second confirmed sentence even when the first sentence was already accounted for"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// A memory file written before a source could name more than one job still
@@ -3012,7 +3183,7 @@ mod delivery_stop_tests {
         let jobs = JobStore::open(&dir, clock, super::execution::ExecutionSlots::new()).unwrap();
         assert!(
             memory
-                .job_reply("job-1")
+                .confirmed_result_for_job("job-1")
                 .await
                 .unwrap_or_default()
                 .contains("查到了。")

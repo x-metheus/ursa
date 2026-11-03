@@ -3655,6 +3655,7 @@ mod tests {
     /// Rig tool calls, execution runs outside the turn and the connection, and a
     /// later ordinary 应答 reports the real result.
     mod background {
+        static MEMORY_HOOK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -7029,6 +7030,131 @@ mod tests {
                 1,
                 "the external goal ran once"
             );
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_fast_result_after_a_preface_survives_a_played_crash_and_reconnect() {
+            let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const FIRST: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+            let mut harness = Harness::new(&["帮我查一下明天的航班"]).await;
+            harness.gate.add_permits(1);
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "我先去查。",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(accepted.tool_result().to_string().contains("job-1"));
+            accepted.action_tool(
+                "已经接下了。",
+                "job-check",
+                "jobs",
+                json!({"action":"get","id":"job-1"}),
+            );
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            finished.text(&format!("{FIRST}{REST}"));
+            let read = harness.next(false).await;
+            assert_eq!(job(&read)["status"], "succeeded");
+            read.text(&format!("{FIRST}{REST}"));
+
+            for _ in 0..2 {
+                let preface = segment_end(&mut socket).await;
+                played(&mut socket, preface).await;
+            }
+            let confirmed = wait_memory(&harness.data_dir(), |memory| {
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["reply"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("已经接下了。")
+                })
+            })
+            .await;
+            assert!(
+                confirmed["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|source| {
+                        source["segments"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|segment| segment["jobs"] == json!([]))
+                    })
+            );
+            let result = segment_end(&mut socket).await;
+            let memory_file = harness.data_dir().join("memory.json");
+            let saved_path = memory_file.clone();
+            let test_thread = std::thread::current().id();
+            server::set_after_memory_save(Some(Arc::new(move || {
+                if std::thread::current().id() != test_thread {
+                    return;
+                }
+                let saved: Value =
+                    serde_json::from_slice(&std::fs::read(&saved_path).unwrap()).unwrap();
+                if saved["sources"].as_array().unwrap().iter().any(|source| {
+                    source["segments"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|segment| {
+                            segment["text"] == FIRST && segment["jobs"] == json!(["job-1"])
+                        })
+                }) {
+                    panic!("exit after the played memory write, before job progress");
+                }
+            })));
+            played(&mut socket, result).await;
+            wait_memory(&harness.data_dir(), |memory| {
+                memory["sources"].as_array().unwrap().iter().any(|source| {
+                    source["segments"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|segment| {
+                            segment["text"] == FIRST && segment["jobs"] == json!(["job-1"])
+                        })
+                })
+            })
+            .await;
+            server::set_after_memory_save(None);
+            let owed = wait_owed(&harness.data_dir(), |deliveries| {
+                deliveries.iter().any(|delivery| {
+                    delivery["remaining"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with(FIRST)
+                })
+            })
+            .await;
+            assert_eq!(owed[0]["remaining"], format!("{FIRST}{REST}"));
+            harness.crash();
+            harness.restart().await;
+            let mut socket = harness.open().await;
+            hear_delivery(&mut socket).await;
+            assert_eq!(
+                harness.spoken().matches(FIRST).count(),
+                1,
+                "confirmed result repeated: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "unheard tail missing: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
 
@@ -11559,6 +11685,7 @@ mod tests {
         #[tokio::test]
         async fn a_played_sentence_before_interrupt_is_not_kept_when_the_job_store_cannot_save_it()
         {
+            let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const FIRST: &str = "查到了。";
             const REST: &str = "明天上午十点有一班 CA1234。";
@@ -11661,6 +11788,7 @@ mod tests {
         /// the whole answer again.
         #[tokio::test]
         async fn a_confirmed_sentence_stays_heard_when_retracting_it_also_fails() {
+            let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const FIRST: &str = "查到了。";
             const REST: &str = "明天上午十点有一班 CA1234。";
@@ -11712,10 +11840,9 @@ mod tests {
             std::fs::create_dir(&jobs_blocked).expect("block the job progress write");
             let memory_blocked = harness.data_dir().join("memory.tmp");
             let memory_blocked_for_hook = memory_blocked.clone();
-            let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let armed_for_hook = std::sync::Arc::clone(&armed);
+            let test_thread = std::thread::current().id();
             server::set_after_memory_save(Some(std::sync::Arc::new(move || {
-                if armed_for_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if std::thread::current().id() == test_thread {
                     let _ = std::fs::create_dir(&memory_blocked_for_hook);
                 }
             })));
