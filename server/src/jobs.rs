@@ -287,13 +287,16 @@ impl JobStore {
             if job.invalid_at.is_some() {
                 // 遗忘 already removed the goal and anything owed. A restart must
                 // not turn a still-queued forgotten job back into work, nor keep
-                // a forgotten result that a crash wrote after the invalidation.
+                // a forgotten result or failure reason that a crash wrote after
+                // the invalidation. A job accepted afterwards has no invalid_at.
                 job.goal.clear();
                 job.result = None;
                 if matches!(job.status, Status::Queued | Status::Running) {
                     job.status = Status::Cancelled;
                     job.finished_at = Some(now);
                     job.error = Some(FORGOTTEN.into());
+                } else {
+                    job.error = None;
                 }
             } else if job.status == Status::Running {
                 // A started external action may already have taken effect. Claiming
@@ -537,10 +540,12 @@ impl JobStore {
             job.result = None;
             job.replaces = None;
             job.replaced_by = None;
+            // A finished failure reason is part of the old text. Active work is
+            // rewritten to the goal-free stop notice instead.
+            job.error = if active { Some(FORGOTTEN.into()) } else { None };
             if active {
                 job.status = Status::Cancelled;
                 job.finished_at = Some(now);
-                job.error = Some(FORGOTTEN.into());
             }
             cleared.push(json!({"id": job.id, "status": job.status}));
         }
@@ -911,13 +916,12 @@ impl JobStore {
         if let Some(error) = &state.error {
             return Err(format!("job storage error: {error}"));
         }
-        let running = state.doc.jobs.iter().any(|job| {
-            job.id == id && job.status == Status::Running && job.invalid_at.is_none()
-        });
+        let running =
+            state.doc.jobs.iter().any(|job| {
+                job.id == id && job.status == Status::Running && job.invalid_at.is_none()
+            });
         if !running {
-            return Err(format!(
-                "job {id} is not running; no progress was reported"
-            ));
+            return Err(format!("job {id} is not running; no progress was reported"));
         }
         state.progress.insert(id.to_string(), facts.to_string());
         drop(state);
@@ -1032,8 +1036,7 @@ impl JobStore {
                 .position(|delivery| delivery.job == job)
         {
             let remaining = remaining.map(str::trim);
-            if remaining
-                .is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining)
+            if remaining.is_some_and(|remaining| remaining == state.doc.deliveries[index].remaining)
             {
                 return;
             }
@@ -1087,6 +1090,39 @@ impl JobStore {
                 state.speaking_progress.remove(job);
             }
         }
+    }
+
+    /// Accept one goal without a model turn. Tests use this to stage the
+    /// files a crash would reopen.
+    #[cfg(test)]
+    pub(crate) fn start_for_test(&self, goal: &str) -> Value {
+        self.start(goal).expect("job accepted")
+    }
+
+    /// What `list` would show the model. Tests assert through this rather than
+    /// the private document.
+    #[cfg(test)]
+    pub(crate) fn list_for_test(&self) -> Value {
+        self.call(&mut HashMap::new(), json!({"action":"list"}))
+            .expect("jobs listed")
+    }
+
+    /// Record a finished answer as owed, the way a successful execution would.
+    /// Tests use this to reach the crash window without running a model.
+    #[cfg(test)]
+    pub(crate) fn finish_for_test(&self, id: &str, result: &str) {
+        let mut state = self.state.lock().expect("jobs");
+        let mut doc = state.doc.clone();
+        let job = doc.jobs.iter_mut().find(|job| job.id == id).expect("job");
+        job.status = Status::Succeeded;
+        job.finished_at = Some((self.clock)());
+        job.result = Some(result.to_string());
+        doc.deliveries.push(Delivery {
+            job: id.to_string(),
+            remaining: result.to_string(),
+        });
+        self.save(&doc).expect("job result saved");
+        state.doc = doc;
     }
 
     /// Give one completion's model a `jobs` handle. The handle remembers the
@@ -1215,5 +1251,82 @@ async fn execute(
         // committing into a job that no longer owns them.
         _ = stop.cancelled() => {},
         result = execution => store.finish(&job.id, result, &memory, &tasks),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn clock_at(now: u64) -> Clock {
+        let now = Arc::new(AtomicU64::new(now));
+        Arc::new(move || now.load(Ordering::SeqCst))
+    }
+
+    fn open_dir(name: &str) -> (std::path::PathBuf, Arc<JobStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-job-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(JobStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap());
+        (dir, store)
+    }
+
+    fn list_text(store: &JobStore) -> String {
+        store
+            .call(&mut HashMap::new(), json!({"action":"list"}))
+            .unwrap()
+            .to_string()
+    }
+
+    /// Record a finished failure the way an execution would, without running one.
+    fn fail(store: &JobStore, id: &str, reason: &str) {
+        let mut state = store.state.lock().expect("jobs");
+        let mut doc = state.doc.clone();
+        let job = doc.jobs.iter_mut().find(|job| job.id == id).unwrap();
+        job.status = Status::Failed;
+        job.finished_at = Some((store.clock)());
+        job.error = Some(reason.to_string());
+        store.save(&doc).unwrap();
+        state.doc = doc;
+    }
+
+    /// A finished job's failure reason is part of its text. After an explicit
+    /// 遗忘 it must not be readable, while a job accepted afterwards keeps the
+    /// reason of a later failure.
+    #[test]
+    fn forget_clears_a_finished_jobs_error_and_a_later_job_keeps_its_own() {
+        let (dir, store) = open_dir("forget-error");
+        store.start("查明天上海到北京的航班").unwrap();
+        fail(&store, "job-1", "查询失败：航班接口超时");
+        store.invalidate_for_forget().unwrap();
+        let forgotten = list_text(&store);
+        assert!(
+            !forgotten.contains("查询失败") && !forgotten.contains("航班接口超时"),
+            "a forgotten failure reason must not stay readable: {forgotten}"
+        );
+        assert!(!forgotten.contains("上海到北京"), "{forgotten}");
+
+        store.start("查下周一深圳到杭州的航班").unwrap();
+        fail(&store, "job-2", "新查询失败：目的地不存在");
+        let later = list_text(&store);
+        assert!(
+            later.contains("新查询失败：目的地不存在"),
+            "a job accepted after the forget keeps its own error: {later}"
+        );
+        assert!(!later.contains("航班接口超时"), "{later}");
+
+        let reopened = JobStore::open(&dir, clock_at(7_000), ExecutionSlots::new()).unwrap();
+        let listed = list_text(&reopened);
+        assert!(!listed.contains("航班接口超时"), "{listed}");
+        assert!(listed.contains("新查询失败：目的地不存在"), "{listed}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

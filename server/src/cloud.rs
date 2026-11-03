@@ -8374,5 +8374,131 @@ mod tests {
             played(&mut socket, playback).await;
             harness.shutdown().await;
         }
+
+            /// An unrelated job already has a finished answer waiting to be said.
+            /// Forgetting something else clears that answer before it is spoken, and
+            /// a played ack from the connection that was still open cannot write it
+            /// into 记忆. A restart does not say it either.
+            #[tokio::test]
+            async fn forgetting_drops_an_unrelated_result_that_was_already_waiting_to_be_said() {
+                const KEPT_OUT: &str = "查询明天上海到北京的航班";
+                const UNRELATED: &str = "查询下周五从广州到成都的火车";
+                const WAITING: &str = "下周五下午两点有一班 G1842。";
+
+                let mut harness = Harness::new(&[
+                    "先查下周五去成都的火车",
+                    "再查明天去北京的航班",
+                    "把上海到北京那件事忘掉",
+                    "成都的火车查到了吗",
+                ])
+                .await;
+                let mut socket = harness.open().await;
+
+                // The train takes the only background slot and stops inside its tool,
+                // so the flight the user will name is accepted behind it and does
+                // not start. The train's answer is what will be waiting.
+                let train = dispatch_job(&mut socket, &mut harness, UNRELATED).await;
+                assert_eq!(train["id"], "job-1");
+                let execution = harness.next(true).await;
+                execution.tool("lookup_flights", json!({"destination":"成都"}));
+                harness.wait_calls(1).await;
+
+                let flight = dispatch_job(&mut socket, &mut harness, KEPT_OUT).await;
+                assert_eq!(flight["id"], "job-2");
+                assert_eq!(flight["status"], "queued");
+                assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+
+                // Release the train only after its result can be caught before the
+                // connection goes idle. Speech holds the floor; the answer is then
+                // owed and has not been said.
+                talk(&mut socket, 8000, frame_count(server::ONSET_SPEECH) + 5).await;
+                harness.gate.add_permits(1);
+                let finished = harness.next(true).await;
+                finished.text(WAITING);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    talk(&mut socket, 8000, 1).await;
+                    let owed = owed(&harness.data_dir());
+                    if owed.iter().any(|delivery| {
+                        delivery["job"] == "job-1" && delivery["remaining"].as_str() == Some(WAITING)
+                    }) {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the finished answer was not left waiting: {owed:?}"
+                    );
+                }
+
+                say(&mut socket).await;
+                let request = harness.next(false).await;
+                request.tool(
+                    "memory",
+                    json!({"action":"recall","query":"上海北京","include_all_ids":true}),
+                );
+                let recalled = harness.next(false).await;
+                let recalled_text = recalled.tool_result().to_string();
+                let ids: Vec<String> = recalled_text
+                    .match_indices("source-")
+                    .map(|(index, _)| {
+                        recalled_text[index..]
+                            .chars()
+                            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+                            .collect()
+                    })
+                    .collect();
+                assert!(!ids.is_empty(), "{recalled_text}");
+                recalled.tool("memory", json!({"action":"forget","source_ids":ids}));
+                let forgotten = harness.next(false).await;
+                let forgotten_text = forgotten.tool_result().to_string();
+                assert!(
+                    forgotten_text.contains("job-1"),
+                    "the forget must name the unrelated job whose answer was waiting: {forgotten_text}"
+                );
+                assert!(
+                    !forgotten_text.contains(WAITING) && !forgotten_text.contains("G1842"),
+                    "the forget must not repeat the waiting answer: {forgotten_text}"
+                );
+                forgotten.text("上海到北京那件忘掉了，广州到成都的火车也一起清掉了，需要的话再说一次。");
+                let playback = audio_end(&mut socket).await;
+                // The connection that was open for the waiting answer confirms the
+                // forget reply. That confirmation must not store the train result.
+                played(&mut socket, playback).await;
+                quiet(&mut socket).await;
+                assert!(
+                    !harness.spoken().contains(WAITING) && !harness.spoken().contains("G1842"),
+                    "the waiting answer must not be spoken after the forget: {}",
+                    harness.spoken()
+                );
+
+                say(&mut socket).await;
+                let query = harness.next(false).await;
+                query.tool("jobs", json!({"action":"get","id":"job-1"}));
+                let answered = harness.next(false).await;
+                let result = answered.tool_result().to_string();
+                assert!(
+                    !result.contains(WAITING) && !result.contains("G1842") && !result.contains(UNRELATED),
+                    "a query must not reveal the waiting result: {result}"
+                );
+                answered.text("那件旧事已经不在了。");
+                let playback = audio_end(&mut socket).await;
+                played(&mut socket, playback).await;
+                drop(socket);
+
+                harness.restart().await;
+                let mut socket = harness.open().await;
+                quiet(&mut socket).await;
+                assert!(
+                    !harness.spoken().contains("G1842"),
+                    "a restart must not say the waiting answer: {}",
+                    harness.spoken()
+                );
+                let memory = memory(&harness.data_dir()).to_string();
+                assert!(
+                    !memory.contains("G1842") && !memory.contains(WAITING),
+                    "the played ack must not have written the waiting answer into memory: {memory}"
+                );
+                harness.shutdown().await;
+            }
     }
 }
