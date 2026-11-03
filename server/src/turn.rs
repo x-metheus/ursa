@@ -221,6 +221,11 @@ impl TurnGate {
     /// again for a turn already replaced does nothing, so it cannot clear the
     /// playback of the turn that followed it.
     pub(crate) fn fail(&self, generation: u64) {
+        // Idle mark and Error share this lock with a background edge, a new
+        // turn, and cancel. The edge cannot see idle and present Working
+        // before Error is queued, and a newer turn cannot be covered by an
+        // older failure that was waiting on the lock.
+        let _decision = self.decision.lock().expect("presentation");
         if self.generation() != generation {
             return;
         }
@@ -232,6 +237,9 @@ impl TurnGate {
     }
 
     pub(crate) fn begin_failure_notice(&self, generation: u64) -> bool {
+        // Same lock as a background edge and a new turn. The active Error is
+        // queued before either of those can present over this generation.
+        let _decision = self.decision.lock().expect("presentation");
         if generation != self.generation() {
             return false;
         }

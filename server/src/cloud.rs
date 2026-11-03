@@ -4605,11 +4605,17 @@ mod tests {
             assert!(thinking >= working);
             foreground.fail();
             let error_states = states_until(&mut socket, |states| {
-                states
-                    .iter()
-                    .any(|(_, state, active)| {
-                        *state == protocol::BusinessState::Error && !*active
+                let error = states.iter().position(|(_, state, active)| {
+                    *state == protocol::BusinessState::Error && !*active
+                });
+                error.is_some_and(|index| {
+                    let generation = states[index].0;
+                    states[index..].iter().any(|(turn, state, active)| {
+                        *turn == generation
+                            && *state == protocol::BusinessState::Working
+                            && !*active
                     })
+                })
             })
             .await;
             let error_index = error_states
@@ -4619,13 +4625,29 @@ mod tests {
                 })
                 .expect("error state");
             let error_generation = error_states[error_index].0;
-            let baseline = error_states[..error_index]
+            // The failed turn's first new state is Error. A baseline sent ahead
+            // of it is a visible Working while ErrorFace has not entered Error
+            // yet, so it starts the error timer late. The baseline may follow,
+            // and it only names the state Error falls back to.
+            let same_generation = error_states
                 .iter()
-                .rev()
-                .find(|(generation, state, _)| {
-                    *generation == error_generation && *state != protocol::BusinessState::Error
-                })
-                .expect("the Error is preceded by its idle baseline");
+                .filter(|(generation, _, _)| *generation == error_generation)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                same_generation.first().map(|(_, state, active)| (*state, *active)),
+                Some((protocol::BusinessState::Error, false)),
+                "the failed turn's first new state must be Error, not a visible baseline: {error_states:?}"
+            );
+            assert!(
+                same_generation.iter().skip(1).all(|(_, state, active)| {
+                    !*active && *state != protocol::BusinessState::Error
+                }),
+                "after Error, only the inactive fallback baseline may follow: {error_states:?}"
+            );
+            let baseline = same_generation
+                .iter()
+                .find(|(_, state, _)| *state != protocol::BusinessState::Error)
+                .expect("the Error carries the idle baseline it falls back to");
             assert_eq!(
                 (baseline.1, baseline.2),
                 (protocol::BusinessState::Working, false),
@@ -4675,6 +4697,123 @@ mod tests {
             hear_delivery(&mut socket).await;
             wait_state(&mut socket, protocol::BusinessState::Listening, false).await;
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        /// The job edge and the failure are not ordered by the test. Whichever
+        /// presents second, the failed turn's first new state is still Error;
+        /// a later inactive frame only names the fallback and does not come first.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_job_that_ends_during_failure_does_not_show_before_error() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(Semaphore::new(1));
+            let mut harness = Harness::with_tool_and_synth(
+                &["帮我查一下明天的航班", "现在几点了"],
+                LookupFlights {
+                    calls: Arc::clone(&calls),
+                    queries: Arc::new(Mutex::new(Vec::new())),
+                    gate: Arc::clone(&gate),
+                },
+                calls,
+                Arc::new(Mutex::new(Vec::new())),
+                gate,
+                None,
+                |text| {
+                    if text.contains("刚才处理没能完成") {
+                        Err("notice synthesis unavailable".into())
+                    } else {
+                        Ok(vec![4000; 320])
+                    }
+                },
+            )
+            .await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start",
+                "jobs",
+                json!({"action":"start","goal":"查询明天上午上海到北京的航班"}),
+            );
+            let accepted = harness.next(false).await;
+            accepted.text("已经接下了，这就去查。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let working = wait_state(&mut socket, protocol::BusinessState::Working, false).await;
+
+            // The foreground model fails while the job is still inside its tool.
+            // Releasing the tool as the failure is presented lets the job's
+            // idle edge arrive on either side of Error. The client must still
+            // see Error before the Listening it falls back to.
+            say(&mut socket).await;
+            let foreground = harness.next(false).await;
+            let thinking = wait_state(&mut socket, protocol::BusinessState::Thinking, true).await;
+            assert!(thinking >= working);
+            foreground.fail();
+            // States from the failure onward. The turn may still be Working
+            // when the model fails; that frame is not part of the failure.
+            let error_states = states_until(&mut socket, |states| {
+                states.iter().any(|(_, state, active)| {
+                    *state == protocol::BusinessState::Error && !*active
+                })
+            })
+            .await;
+            // The job ends while Error is the face. Its edge may update the
+            // fallback, and its result may start a later turn. Neither may put
+            // a visible baseline ahead of the failure's Error.
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+            finished.text("查到了，明天上午十点有一班 CA1234。");
+            let followed = states_until(&mut socket, |states| {
+                states.iter().any(|(_, state, active)| {
+                    *state == protocol::BusinessState::Listening && *active
+                })
+            })
+            .await;
+            let error_generation = error_states
+                .iter()
+                .find(|(_, state, active)| {
+                    *state == protocol::BusinessState::Error && !*active
+                })
+                .map(|(generation, _, _)| *generation)
+                .expect("error state");
+            let failed: Vec<_> = error_states
+                .iter()
+                .chain(followed.iter())
+                .filter(|(generation, _, _)| *generation == error_generation)
+                .collect();
+            assert!(
+                matches!(
+                    failed.first().map(|(_, state, _)| *state),
+                    Some(protocol::BusinessState::Error)
+                ),
+                "a job ending during the failure must not show before Error: {error_states:?} {followed:?}"
+            );
+            assert!(
+                failed.iter().skip(1).all(|(_, state, active)| {
+                    *state == protocol::BusinessState::Error || !*active
+                }),
+                "after Error, the job edge may only update the inactive baseline: {followed:?}"
+            );
+            // The result is said as a later turn. Nothing from the failed
+            // generation follows that turn, and the new turn is not Error.
+            let after: Vec<_> = followed
+                .iter()
+                .filter(|(generation, _, _)| *generation > error_generation)
+                .collect();
+            assert!(
+                after.first().is_some_and(|(_, state, active)| {
+                    *state == protocol::BusinessState::Listening && *active
+                }),
+                "the finished job is said as a new turn, not over the Error: {followed:?}"
+            );
+            assert!(
+                after.iter().all(|(generation, _, _)| *generation != error_generation),
+                "the failed generation does not return after the new turn: {followed:?}"
+            );
             harness.shutdown().await;
         }
 

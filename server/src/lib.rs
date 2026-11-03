@@ -1138,11 +1138,19 @@ async fn send_presentation(
         if current.generation != gate.generation() || *sent == Some(current) {
             continue;
         }
-        // An Error is a temporary face over the idle baseline. Send that
-        // baseline first so the client can fall back to the state that is true
-        // now, not to an old Thinking.
+        // An Error is a temporary face over the idle baseline. Send Error
+        // first. The client has not entered Error yet, so a baseline ahead of
+        // it would be a visible Working or Listening and would start the error
+        // timer only on the following frame. The baseline follows, and an
+        // already-shown Error keeps it as the fallback without restarting.
+        write
+            .send(Message::Text(
+                protocol::state_text(current.generation, current.state, current.active).into(),
+            ))
+            .await?;
         if let (protocol::BusinessState::Error, false, Some(baseline)) =
             (current.state, current.active, current.error_baseline)
+            && baseline != current.state
         {
             write
                 .send(Message::Text(
@@ -1150,11 +1158,6 @@ async fn send_presentation(
                 ))
                 .await?;
         }
-        write
-            .send(Message::Text(
-                protocol::state_text(current.generation, current.state, current.active).into(),
-            ))
-            .await?;
         *sent = Some(current);
     }
     Ok(())
