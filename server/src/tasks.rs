@@ -616,7 +616,11 @@ pub(crate) async fn run(
                     jobs.spawn(async move {
                         let turns = Arc::new(TurnSlot::new());
                         struct Lease(Arc<TurnSlot>);
-                        impl Drop for Lease { fn drop(&mut self) { self.0.cancel_older_than(1); } }
+                        impl Drop for Lease {
+                            fn drop(&mut self) {
+                                self.0.cancel_older_than(1);
+                            }
+                        }
                         let _lease = Lease(turns.clone());
                         let execution = async {
                             let mut view: PromptView = memory.view(&task.prompt).await;
@@ -626,7 +630,13 @@ pub(crate) async fn run(
                                 return Err(error);
                             }
                             view.background = Some(BackgroundRun::Scheduled);
-                            let view = crate::processors::install_writer(0, view, turns.clone(), memory.clone(), store.clone());
+                            let view = crate::processors::install_writer(
+                                0,
+                                view,
+                                turns.clone(),
+                                memory.clone(),
+                                store.clone(),
+                            );
                             let mut chunks = complete(task.prompt, view);
                             let mut output = String::new();
                             while let Some(chunk) = chunks.next().await {
@@ -844,10 +854,16 @@ mod tests {
             !completed.load(Ordering::SeqCst),
             "complete must not run while the old 档案 is still unrecovered"
         );
-        assert!(listed.contains("failed"), "the task closes as failed: {listed}");
+        assert!(
+            listed.contains("failed"),
+            "the task closes as failed: {listed}"
+        );
         assert!(!listed.contains("succeeded"), "{listed}");
         let prompt = memory.view("还记得护照号吗").await;
-        assert!(prompt.error.is_some(), "the prompt keeps the recovery error");
+        assert!(
+            prompt.error.is_some(),
+            "the prompt keeps the recovery error"
+        );
         assert!(
             !prompt.profile.contains(OLD_FACT),
             "the prompt profile must hide the old fact: {}",
@@ -862,7 +878,9 @@ mod tests {
                 .call(&mut tasks.snapshot(), json!({"action":"list"}))
                 .unwrap()
                 .to_string();
-            if listed.contains(id) && listed.contains("finished_at") && !listed.contains("\"running\"")
+            if listed.contains(id)
+                && listed.contains("finished_at")
+                && !listed.contains("\"running\"")
             {
                 return listed;
             }

@@ -647,6 +647,7 @@ impl JobStore {
         if let Some(hook) = &self.after_save {
             hook(&self.path);
         }
+        #[cfg(test)]
         if let Some(hook) = AFTER_JOB_SAVE.lock().expect("job save hook").clone() {
             hook(&self.path);
         }
@@ -2470,6 +2471,7 @@ pub(crate) fn set_before_job_dir_sync(hook: Option<JobDirectorySyncHook>) {
 #[cfg(test)]
 pub(crate) static JOB_SAVE_HOOK_TEST: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
 static AFTER_JOB_SAVE: Mutex<Option<JobAfterSaveHook>> = Mutex::new(None);
 
 #[cfg(test)]

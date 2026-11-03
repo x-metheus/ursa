@@ -102,7 +102,11 @@ impl TurnGate {
 
     /// Hold the generation read lock only across the atomic file rename.
     /// Cancellation's generation change and a successful commit have one order.
-    pub(crate) fn commit_if_live<T>(&self, generation: u64, commit: impl FnOnce() -> T) -> Option<T> {
+    pub(crate) fn commit_if_live<T>(
+        &self,
+        generation: u64,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
         let live = self.generation.borrow();
         if *live != generation {
             return None;
@@ -147,12 +151,19 @@ impl TurnGate {
         // closes it: a foreground turn taken during the wait is visible, and
         // this edge then only updates the baseline.
         if self.is_idle() {
-            let pause = self.before_idle_present.lock().expect("presentation").clone();
+            let pause = self
+                .before_idle_present
+                .lock()
+                .expect("presentation")
+                .clone();
             if let Some(pause) = pause {
                 pause.1.store(true, Ordering::SeqCst);
                 pause.0.notified().await;
                 pause.1.store(false, Ordering::SeqCst);
-                self.before_idle_present.lock().expect("presentation").take();
+                self.before_idle_present
+                    .lock()
+                    .expect("presentation")
+                    .take();
             }
         }
         let _decision = self.decision.lock().expect("presentation");
