@@ -754,6 +754,9 @@ async fn bind_configured(
         Arc::clone(&executions),
     )?);
     let jobs = Arc::new(jobs::JobStore::open(memory_dir, clock, executions)?);
+    // A stopped server may have saved a confirmed 应答片段 without narrowing the
+    // result still owed for it; settle that before a 连接 can say it again.
+    jobs.reconcile_deliveries(&memory).await?;
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;

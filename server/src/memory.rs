@@ -677,6 +677,19 @@ impl MemoryStore {
         Ok(id)
     }
 
+    /// The 应答片段 of the newest 应答 that reported `job`, in the order the user
+    /// heard them. A server that stopped mid-answer saved a confirmation before
+    /// the job's still-owed text was narrowed, so recovery compares the two
+    /// files instead of assuming they were committed together.
+    pub(crate) async fn job_reply(&self, job: &str) -> Option<String> {
+        let doc = self.doc.lock().await;
+        doc.sources
+            .iter()
+            .rev()
+            .find(|source| source.job.as_deref() == Some(job))
+            .map(|source| source.reply.clone())
+    }
+
     pub(crate) async fn finish_source(
         self: &Arc<Self>,
         id: &str,
