@@ -16,6 +16,14 @@
 //! this store's lock, so an execution that finishes at the same moment either
 //! commits its result before the control or loses it. An external effect that
 //! already happened is never claimed to be undone.
+//!
+//! A goal can turn out to need something only the user can supply. The execution
+//! then asks through `ask_user` instead of guessing: the job ends as
+//! `needs_input` with the reason it stopped, the question is owed to the user
+//! like a result, and the slot frees at once, so no execution waits for an
+//! answer. Continuing the goal with the supplied detail accepts a new job linked
+//! to the stopped one; whatever the old run still had staged or would have said
+//! is dropped, because it no longer owns the goal.
 use crate::{
     BackgroundRun, CompletionEvent, PendingPlayback, PromptView, SessionDoubles, TurnSlot,
     execution::{ExecutionSlot, ExecutionSlots},
@@ -52,6 +60,8 @@ const FAILED: &str = "external actions may have taken effect; this job will not 
 /// Job lifecycle. `queued` is real waiting, `running` a started execution;
 /// neither is spoken as the other. `cancelled` is terminal: the local work will
 /// not run to a result, but an external effect that already happened stands.
+/// `needs_input` is terminal too: the execution stopped because the goal needs
+/// something only the user can supply, and it is not waiting for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
@@ -61,6 +71,7 @@ enum Status {
     Failed,
     Interrupted,
     Cancelled,
+    NeedsInput,
 }
 
 impl Status {
@@ -72,6 +83,7 @@ impl Status {
             Status::Failed => "failed",
             Status::Interrupted => "interrupted",
             Status::Cancelled => "cancelled",
+            Status::NeedsInput => "needs_input",
         }
     }
 }
@@ -109,6 +121,40 @@ impl JobTools {
     }
 }
 
+/// Asking the user, from a 独立任务 execution, for information only they can
+/// supply. Same shape as [`JobTools`]: a run that may not ask fails the call
+/// instead of pretending it asked.
+#[derive(Clone)]
+pub struct AskUserTools(Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>);
+impl Default for AskUserTools {
+    fn default() -> Self {
+        Self(Arc::new(|_| {
+            Err("only a running 独立任务 can ask the user for information".into())
+        }))
+    }
+}
+impl std::fmt::Debug for AskUserTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AskUserTools")
+    }
+}
+impl PartialEq for AskUserTools {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for AskUserTools {}
+impl AskUserTools {
+    pub fn call(&self, args: Value) -> Result<Value, String> {
+        (self.0)(args)
+    }
+    pub(crate) fn new(
+        call: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(call))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Job {
@@ -120,6 +166,10 @@ struct Job {
     finished_at: Option<u64>,
     result: Option<String>,
     error: Option<String>,
+    /// The information only the user could supply, recorded by a job that
+    /// stopped to ask for it.
+    #[serde(default)]
+    needed: Option<String>,
     /// The job this goal replaced, when the user changed the goal.
     #[serde(default)]
     replaces: Option<String>,
@@ -218,16 +268,27 @@ impl JobStore {
                 job.finished_at = Some(now);
                 job.error = Some(INTERRUPTED.into());
             }
+            if job.status == Status::NeedsInput
+                && job
+                    .needed
+                    .as_deref()
+                    .is_none_or(|needed| needed.trim().is_empty())
+            {
+                return Err(std::io::Error::other(
+                    "persisted job stopped without saying what it needs",
+                ));
+            }
         }
         let mut owed = HashSet::new();
         for delivery in &doc.deliveries {
-            // Only a finished answer can still be owed, and only once.
+            // Only an answer the job still owes, its result or its question, can
+            // be owed, and only once.
             if delivery.remaining.trim().is_empty()
                 || !owed.insert(delivery.job.clone())
-                || !doc
-                    .jobs
-                    .iter()
-                    .any(|job| job.id == delivery.job && job.status == Status::Succeeded)
+                || !doc.jobs.iter().any(|job| {
+                    job.id == delivery.job
+                        && matches!(job.status, Status::Succeeded | Status::NeedsInput)
+                })
             {
                 return Err(std::io::Error::other("invalid persisted job delivery"));
             }
@@ -353,6 +414,7 @@ impl JobStore {
             finished_at: None,
             result: None,
             error: None,
+            needed: None,
             replaces: replaces.map(str::to_string),
             replaced_by: None,
         });
@@ -426,6 +488,11 @@ impl JobStore {
     /// Repeating the same change answers with the accepted successor; a different
     /// goal is refused by name, so it stays new work instead of being recorded as
     /// an accepted successor that runs another goal.
+    ///
+    /// A job that stopped to ask the user is continued the same way: it keeps its
+    /// `needs_input` state and reason, and the successor carries the original goal
+    /// with the supplied detail. Nothing the stopped run left behind can commit
+    /// afterwards, because it no longer owns a running job.
     fn replace(&self, old: &str, goal: &str) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
@@ -458,7 +525,7 @@ impl JobStore {
             ));
         }
         match current.status {
-            Status::Queued | Status::Running => {}
+            Status::Queued | Status::Running | Status::NeedsInput => {}
             Status::Cancelled => {
                 return Err(format!(
                     "job {old} was already cancelled; the replacement was not accepted and nothing changed"
@@ -476,8 +543,10 @@ impl JobStore {
             .accept(&mut doc, goal, Some(old))
             .map_err(|error| format!("{error}; job {old} is unchanged"))?;
         let old_job = doc.jobs.iter_mut().find(|job| job.id == old).expect("job");
-        old_job.status = Status::Cancelled;
-        old_job.finished_at = Some((self.clock)());
+        if matches!(current.status, Status::Queued | Status::Running) {
+            old_job.status = Status::Cancelled;
+            old_job.finished_at = Some((self.clock)());
+        }
         old_job.replaced_by = Some(new_id.clone());
         self.save(&doc).map_err(|error| {
             format!(
@@ -499,6 +568,79 @@ impl JobStore {
         }
         self.changed.notify_one();
         serde_json::to_value(&accepted).map_err(|error| error.to_string())
+    }
+
+    /// The `ask_user` tool: the execution found the goal needs something only the
+    /// user can supply. The job ends as `needs_input` with the reason, the
+    /// question is owed to the user like a result, and the slot frees so nothing
+    /// waits for an answer. The rest of this run owns no job any more, so its
+    /// staged changes and any later text are dropped instead of being committed.
+    fn ask(&self, id: &str, args: Value) -> Result<Value, String> {
+        let field = |name: &str| {
+            args[name]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{name} must be a non-empty string"))
+        };
+        let object = args.as_object().ok_or("ask arguments must be an object")?;
+        let allowed = ["question", "needed"];
+        if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+            return Err(format!("unexpected argument {key} for ask_user"));
+        }
+        let question = field("question")?;
+        let needed = field("needed")?;
+        let mut state = self.state.lock().expect("jobs");
+        if let Some(error) = &state.error {
+            return Err(format!("job storage error: {error}"));
+        }
+        let current = state
+            .doc
+            .jobs
+            .iter()
+            .find(|job| job.id == id)
+            .ok_or_else(|| format!("job {id} not found"))?
+            .clone();
+        if current.status != Status::Running {
+            return Err(format!(
+                "job {id} already ended as {}; the question was not recorded",
+                current.status.label()
+            ));
+        }
+        let mut doc = state.doc.clone();
+        {
+            let job = doc
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == id)
+                .expect("running job");
+            job.status = Status::NeedsInput;
+            job.finished_at = Some((self.clock)());
+            job.needed = Some(needed.to_string());
+        }
+        // The stop reason and the question commit together, so a restart cannot
+        // lose what the user has not heard yet. An unheard progress fact is not
+        // that answer: the question replaces it.
+        doc.deliveries.push(Delivery {
+            job: id.to_string(),
+            remaining: question.to_string(),
+        });
+        self.save(&doc).map_err(|error| {
+            format!("job persistence failed: {error}; the question was not recorded")
+        })?;
+        let asked = doc
+            .jobs
+            .iter()
+            .find(|job| job.id == id)
+            .expect("asked job")
+            .clone();
+        state.doc = doc;
+        state.progress.remove(id);
+        state.running.remove(id);
+        drop(state);
+        self.changed.notify_one();
+        self.deliverable.send_modify(|version| *version += 1);
+        serde_json::to_value(&asked).map_err(|error| error.to_string())
     }
 
     /// The `jobs` tool. A goal this completion already started, cancelled or
@@ -656,9 +798,10 @@ impl JobStore {
     }
 
     /// Record one execution's outcome, committing its staged 人格, 档案 and 定时
-    /// changes only if the job is still the running one. A cancel or replacement
-    /// that reached the store first wins here under the same lock, so the late
-    /// result and its staged changes are dropped instead of coming back.
+    /// changes only if the job is still the running one. A cancel, a replacement
+    /// or the same run's own question that reached the store first wins here under
+    /// the same lock, so the late result and its staged changes are dropped
+    /// instead of coming back.
     fn finish(
         &self,
         id: &str,
@@ -912,6 +1055,14 @@ impl JobStore {
             store.call(&mut started.lock().expect("jobs"), args)
         }))
     }
+
+    /// Give one job execution its `ask_user` handle. Only the execution this
+    /// store started may record a question, and the store already knows the id.
+    pub(crate) fn attach_ask(self: &Arc<Self>, job: &str, view: PromptView) -> PromptView {
+        let store = Arc::clone(self);
+        let id = job.to_string();
+        view.with_ask(AskUserTools::new(move |args| store.ask(&id, args)))
+    }
 }
 
 /// Run accepted jobs outside any 连接 until the server stops.
@@ -982,6 +1133,7 @@ async fn execute(
     let execution = async {
         let mut view: PromptView = memory.view(&job.goal).await;
         view.background = Some(BackgroundRun::Job);
+        let view = store.attach_ask(&job.id, view);
         let view = crate::processors::install_writer(
             0,
             view,
@@ -1028,6 +1180,8 @@ async fn execute(
         // terminal state, so the staged changes are dropped here instead of
         // committing into a job that no longer owns them.
         _ = stop.cancelled() => {},
+        // A job that stopped to ask the user also lands here: `finish` finds it is
+        // no longer running and drops the rest of the run.
         result = execution => store.finish(&job.id, result, &memory, &tasks),
     }
 }
