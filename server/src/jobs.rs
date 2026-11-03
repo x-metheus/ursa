@@ -391,6 +391,8 @@ struct State {
     withheld: HashSet<String>,
     /// Job IDs whose forget invalidation completed with a directory sync in this process.
     durably_forgotten: HashSet<String>,
+    /// Hide forget releases until the memory side of the same forget commits.
+    forget_release_pending: bool,
     error: Option<String>,
     /// An unverified post-rename write forbids even recovery writes until reopen.
     frozen: bool,
@@ -540,6 +542,7 @@ impl JobStore {
                 speaking_progress: HashMap::new(),
                 withheld: HashSet::new(),
                 durably_forgotten: HashSet::new(),
+                forget_release_pending: false,
                 error: None,
                 frozen: false,
             }),
@@ -800,6 +803,11 @@ impl JobStore {
     /// names work that will keep running, and nothing external has happened yet.
     fn start(&self, goal: &str) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
+        if state.forget_release_pending {
+            return Err(
+                "job dispatch is paused while an explicit memory forget is completing".into(),
+            );
+        }
         if let Some(error) = &state.error {
             return Err(format!("job storage error: {error}"));
         }
@@ -1262,17 +1270,32 @@ impl JobStore {
     }
 
     fn was_durably_forgotten(&self, id: &str) -> bool {
-        self.state
-            .lock()
-            .expect("jobs")
-            .durably_forgotten
-            .contains(id)
+        let state = self.state.lock().expect("jobs");
+        !state.forget_release_pending && state.durably_forgotten.contains(id)
     }
 
-    /// A later memory-write failure means the explicit forget did not release
-    /// this turn's repeated dispatch. Job invalidation itself remains durable.
-    pub(crate) fn revoke_durable_forget_releases(&self) {
-        self.state.lock().expect("jobs").durably_forgotten.clear();
+    /// Hide newly durable forget releases until the related memory transaction
+    /// commits. This is process-local and never rolls back the job invalidation.
+    pub(crate) fn begin_forget_release_hold(&self) -> Result<HashSet<String>, String> {
+        let mut state = self.state.lock().expect("jobs");
+        if state.forget_release_pending {
+            return Err("a memory forget is already in progress".into());
+        }
+        state.forget_release_pending = true;
+        Ok(state.durably_forgotten.clone())
+    }
+
+    /// Publish releases once the paired memory forget has fully committed.
+    pub(crate) fn commit_forget_release_hold(&self) {
+        self.state.lock().expect("jobs").forget_release_pending = false;
+    }
+
+    /// Restore only release hints that predated this forget, then expose them
+    /// atomically with clearing the hold.
+    pub(crate) fn rollback_forget_release_hold(&self, previous: HashSet<String>) {
+        let mut state = self.state.lock().expect("jobs");
+        state.durably_forgotten = previous;
+        state.forget_release_pending = false;
     }
 
     /// Hold the next queued job after it is marked running and before its

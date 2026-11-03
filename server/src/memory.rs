@@ -218,20 +218,29 @@ type Summarize = Arc<
 
 /// Revoke the in-process repeated-dispatch release unless the full memory forget
 /// completes. The already-persisted job invalidation is intentionally untouched.
-struct ForgetReleaseGuard(Option<Arc<crate::jobs::JobStore>>);
+struct ForgetReleaseGuard {
+    jobs: Option<Arc<crate::jobs::JobStore>>,
+    previous: HashSet<String>,
+}
 impl ForgetReleaseGuard {
-    fn new(jobs: Option<Arc<crate::jobs::JobStore>>) -> Self {
-        Self(jobs)
+    fn new(jobs: Option<Arc<crate::jobs::JobStore>>) -> Result<Self, String> {
+        let previous = match &jobs {
+            Some(jobs) => jobs.begin_forget_release_hold()?,
+            None => HashSet::new(),
+        };
+        Ok(Self { jobs, previous })
     }
 
-    fn disarm(&mut self) {
-        self.0 = None;
+    fn commit(&mut self) {
+        if let Some(jobs) = self.jobs.take() {
+            jobs.commit_forget_release_hold();
+        }
     }
 }
 impl Drop for ForgetReleaseGuard {
     fn drop(&mut self) {
-        if let Some(jobs) = self.0.take() {
-            jobs.revoke_durable_forget_releases();
+        if let Some(jobs) = self.jobs.take() {
+            jobs.rollback_forget_release_hold(std::mem::take(&mut self.previous));
         }
     }
 }
@@ -254,6 +263,10 @@ pub(crate) struct MemoryStore {
     text_commit: StdMutex<()>,
     /// The 独立任务 store this session forgets through. Empty until bind.
     jobs: StdMutex<Option<Arc<crate::jobs::JobStore>>>,
+    /// Test hook: pause after job invalidation and before the memory intent.
+    #[cfg(test)]
+    pause_after_job_invalidation:
+        StdMutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Test hook: after the pending deletion is durable, stop before the text
     /// is removed. This is the crash between the two memory writes.
     #[cfg(test)]
@@ -340,8 +353,24 @@ impl MemoryStore {
             text_commit: StdMutex::new(()),
             jobs: StdMutex::new(None),
             #[cfg(test)]
+            pause_after_job_invalidation: StdMutex::new(None),
+            #[cfg(test)]
             pause_after_forget_intent: AtomicU64::new(0),
         })
+    }
+
+    /// Pause after durable job invalidation without holding the JobStore lock.
+    #[cfg(test)]
+    pub(crate) fn pause_after_job_invalidation(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, wait_for_resume) = std::sync::mpsc::channel();
+        let (resume, released) = std::sync::mpsc::channel();
+        *self
+            .pause_after_job_invalidation
+            .lock()
+            .expect("memory forget pause") = Some((entered, released));
+        (wait_for_resume, resume)
     }
 
     /// Stop `forget` once the deletion intent is durable and before sources go.
@@ -1420,13 +1449,25 @@ impl MemoryStore {
         // source text is deleted. The job file commits first, so a failed write
         // cannot be reported as a successful 遗忘 and the text stays as it was.
         let jobs = self.jobs.lock().expect("jobs").clone();
+        // Hide the release immediately, before invalidation can publish it. A
+        // concurrent start is then either reused or refused until memory commits.
+        let mut forget_release = ForgetReleaseGuard::new(jobs.clone())?;
         let cleared = match &jobs {
             Some(jobs) => Some(jobs.invalidate_for_forget()?),
             None => None,
         };
-        // Invalidation alone is not enough to release a repeated start: the
-        // source deletion intent and final memory state must also succeed.
-        let mut forget_release = ForgetReleaseGuard::new(jobs);
+        #[cfg(test)]
+        {
+            let pause = self
+                .pause_after_job_invalidation
+                .lock()
+                .expect("memory forget pause")
+                .take();
+            if let Some((entered, resume)) = pause {
+                let _ = entered.send(());
+                let _ = resume.recv_timeout(std::time::Duration::from_secs(5));
+            }
+        }
         // The job invalidation is already on disk and is not rolled back. Record
         // the deletion and fsync it before removing any source, so a crash here
         // still finishes the same deletion on the next open. A failed intent
@@ -1499,7 +1540,7 @@ impl MemoryStore {
         if let Some(cleared) = cleared {
             result["jobs"] = cleared;
         }
-        forget_release.disarm();
+        forget_release.commit();
         Ok(result)
     }
     pub(crate) fn abort_maintenance(&self) {
@@ -1646,7 +1687,7 @@ mod tests {
     /// The job invalidation is durable before the memory intent is written. If
     /// that second write fails, this process must not treat the old dispatch as
     /// released while its source text remains.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
         const HEARD: &str = "帮我查明天上海到北京的航班";
         const GOAL: &str = "查询明天上海到北京的航班";
@@ -1674,9 +1715,24 @@ mod tests {
         // Only the memory intent write fails. Job invalidation can still commit.
         let blocked = dir.join("memory.tmp");
         fs::create_dir(&blocked).unwrap();
-        let failed = memory
-            .forget(&json!({"source_ids":[source]}))
+        let (reached_invalidation, resume_forget) = memory.pause_after_job_invalidation();
+        let forgetting = {
+            let memory = Arc::clone(&memory);
+            let source = source.clone();
+            tokio::spawn(async move { memory.forget(&json!({"source_ids":[source]})).await })
+        };
+        reached_invalidation
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("forget reaches the interval after job invalidation");
+        let during_forget = job_tools
+            .call(json!({"action":"start","goal":GOAL}))
             .await
+            .unwrap();
+        assert_eq!(during_forget["id"], "job-1", "{during_forget}");
+        resume_forget.send(()).unwrap();
+        let failed = forgetting
+            .await
+            .unwrap()
             .expect_err("a blocked memory intent is not a successful forget");
         assert!(failed.contains("old text was not deleted"), "{failed}");
         assert!(
