@@ -742,6 +742,101 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Two completions can both stage from the same saved task. The one that
+    /// commits first wins; the other is a conflict, keeps the newer prompt, and
+    /// stays visible after the store is reopened. Two unconfirmed voice replies
+    /// can no longer reach this order: another connection's press cancels the
+    /// unconfirmed answer before its staged edit can commit.
+    #[test]
+    fn a_stale_staged_update_cannot_overwrite_a_newer_committed_prompt() {
+        const SAVED: &str = "明天上午查一次航班";
+        const FRESH: &str = "改成周五上午查一次航班";
+        const STALE: &str = "改成周三上午查一次航班";
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-task-stale-commit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let clock: Clock = Arc::new(|| 1_000_000);
+        let store = TaskStore::open(&dir, Arc::clone(&clock), ExecutionSlots::new()).unwrap();
+
+        let mut created = store.snapshot();
+        store
+            .call(
+                &mut created,
+                json!({"action":"create","schedule":"every 1d","prompt":SAVED}),
+            )
+            .unwrap();
+        store.commit(created).unwrap();
+
+        let mut stale = store.snapshot();
+        let mut fresh = store.snapshot();
+        store
+            .call(
+                &mut stale,
+                json!({"action":"update","id":"task-1","prompt":STALE}),
+            )
+            .unwrap();
+        store
+            .call(
+                &mut fresh,
+                json!({"action":"update","id":"task-1","prompt":FRESH}),
+            )
+            .unwrap();
+
+        store.commit(fresh).unwrap();
+        let conflict = store
+            .commit(stale)
+            .expect_err("the older edit is discarded");
+        assert!(
+            conflict.contains("changed"),
+            "the discarded edit names the conflict: {conflict}"
+        );
+
+        let saved = store
+            .call(&mut store.snapshot(), json!({"action":"get","id":"task-1"}))
+            .unwrap();
+        assert_eq!(saved["prompt"], FRESH, "the newer prompt stands: {saved}");
+        assert_ne!(
+            saved["prompt"], STALE,
+            "the stale prompt is not saved: {saved}"
+        );
+        let recorded = saved["commit_error"].as_str().unwrap_or_default();
+        assert!(
+            recorded.contains("changed"),
+            "get exposes the conflict: {saved}"
+        );
+
+        drop(store);
+        let reopened = TaskStore::open(&dir, clock, ExecutionSlots::new()).unwrap();
+        let saved = reopened
+            .call(
+                &mut reopened.snapshot(),
+                json!({"action":"get","id":"task-1"}),
+            )
+            .unwrap();
+        assert_eq!(
+            saved["prompt"], FRESH,
+            "reopening keeps the newer prompt: {saved}"
+        );
+        assert_ne!(
+            saved["prompt"], STALE,
+            "reopening does not restore the stale prompt: {saved}"
+        );
+        let recorded = saved["commit_error"].as_str().unwrap_or_default();
+        assert!(
+            recorded.contains("changed"),
+            "reopening keeps the conflict record: {saved}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The deletion intent is durable and the memory save of that deletion
     /// landed, but replacing 档案 failed. A scheduled task that comes due after
     /// the forget must not hand the still-on-disk profile to the model or

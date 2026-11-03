@@ -11057,6 +11057,51 @@ mod tests {
                     .contains(REST),
                 "the unheard tail is not recorded as heard: {interrupted}"
             );
+            let heard_segments: Vec<_> = interrupted["segments"]
+                .as_array()
+                .expect("the interrupted source keeps its confirmed segments")
+                .iter()
+                .filter(|segment| segment["text"] == HEARD)
+                .collect();
+            assert_eq!(
+                heard_segments.len(),
+                1,
+                "the confirmed result sentence is its own segment: {interrupted}"
+            );
+            assert_eq!(
+                heard_segments[0]["jobs"],
+                json!(["job-1"]),
+                "that segment names the Job, not only the source: {interrupted}"
+            );
+            assert_eq!(
+                heard_segments[0]["result_prefixes"],
+                json!([HEARD]),
+                "the segment records the result prefix the user heard: {interrupted}"
+            );
+            let completed = job_sources(&memory, "job-1")
+                .into_iter()
+                .find(|source| {
+                    source["state"] == "completed"
+                        && source["reply"].as_str().unwrap_or_default().contains(REST)
+                })
+                .expect("the later tail source is recorded");
+            assert_eq!(
+                completed["reply"], REST,
+                "the later source says only the unheard tail: {completed}"
+            );
+            assert_eq!(
+                completed["jobs"],
+                json!(["job-1"]),
+                "the later source names the same Job: {completed}"
+            );
+            assert!(
+                completed["segments"].as_array().is_some_and(|segments| {
+                    segments
+                        .iter()
+                        .all(|segment| segment["jobs"] == json!(["job-1"]))
+                }),
+                "every segment of the later source names the same Job: {completed}"
+            );
 
             // The Job itself was not cancelled. Asking still returns the result,
             // and that question does not say it a second time.
