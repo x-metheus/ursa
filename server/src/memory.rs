@@ -677,6 +677,17 @@ impl MemoryStore {
         Ok(id)
     }
 
+    /// The newest 应答 that reports `job`, as far as it has been confirmed.
+    /// Empty when the job was named before any of its sentences were saved.
+    pub(crate) async fn job_reply(&self, job: &str) -> Option<String> {
+        let doc = self.doc.lock().await;
+        doc.sources
+            .iter()
+            .rev()
+            .find(|source| source.job.as_deref() == Some(job))
+            .map(|source| source.reply.clone())
+    }
+
     /// The 应答 source whose confirmed 应答片段 said a finished 独立任务's own
     /// sentence keeps that job, so the answer is 记忆 as the work's result rather
     /// than only as a chat turn. A reply that merely read the result is not
@@ -844,6 +855,13 @@ impl MemoryStore {
             return Ok(());
         };
         if !states.contains(&source.state) {
+            return Ok(());
+        }
+        // A confirmation retried after its progress write failed already has
+        // this sentence. Recording it again would say it twice in 记忆.
+        if source.segments.last().is_some_and(|segment| segment.text == text)
+            && source.reply.ends_with(text)
+        {
             return Ok(());
         }
         source.segments.push(MemorySegment {
@@ -1377,7 +1395,30 @@ fn invalid(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
 }
 fn save(path: &Path, doc: &Document) -> std::io::Result<()> {
-    atomic_write(path, &serde_json::to_vec_pretty(doc).map_err(invalid)?)
+    let saved = atomic_write(path, &serde_json::to_vec_pretty(doc).map_err(invalid)?);
+    // A test may break the next write only after this one has committed, so a
+    // confirmation that records a sentence and then fails to take it back is
+    // reachable from the socket. Production never installs the hook.
+    if saved.is_ok() {
+        after_save_hook();
+    }
+    saved
+}
+
+fn after_save_hook() {
+    let hook = AFTER_SAVE.lock().expect("memory save hook").clone();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+static AFTER_SAVE: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>> = StdMutex::new(None);
+
+/// Run after every successful 记忆 save. Tests use this to make a later write
+/// fail only once the sentence it would remove is already durable. The hook
+/// stays installed until cleared, and production never sets one.
+pub fn set_after_memory_save(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *AFTER_SAVE.lock().expect("memory save hook") = hook;
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");

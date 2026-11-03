@@ -28,6 +28,7 @@ pub mod tasks;
 mod turn;
 pub use jobs::JobTools;
 pub use memory::{MemorySegment, MemorySource, MemoryTools, SourceState};
+pub use memory::set_after_memory_save;
 pub use tasks::TaskTools;
 pub mod volcengine;
 pub mod voice_samples;
@@ -785,6 +786,9 @@ async fn bind_configured(
     )?);
     let tasks = Arc::new(tasks::TaskStore::open(memory_dir, Arc::clone(&clock))?);
     let jobs = Arc::new(jobs::JobStore::open(memory_dir, clock)?);
+    // A stopped server may have saved a confirmed 应答片段 without narrowing the
+    // result still owed for it; settle that before a 连接 can say it again.
+    jobs.reconcile_deliveries(&memory).await?;
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -934,6 +938,7 @@ struct Unacked {
     pending: PendingPlayback,
 }
 
+#[derive(Clone)]
 struct UnackedSegment {
     id: u64,
     generation: u64,
@@ -941,6 +946,17 @@ struct UnackedSegment {
     memory_epoch: u64,
     text: String,
     failure_notice: bool,
+}
+
+/// A `played` whose sentence is already in 记忆, while the job file still owes
+/// the whole answer. The two files could not be made to agree, so the sentence
+/// stays where it is and this confirmation is applied again once the job file
+/// can be written. Until then the full answer is not said.
+struct PendingHeard {
+    segment: UnackedSegment,
+    /// Set when 打断 had already cleared playback, so the sentence belongs in
+    /// the interrupted 应答 rather than the live one.
+    after_clear: bool,
 }
 
 struct FailurePlayback {
@@ -982,10 +998,11 @@ async fn account_result_segments(
     jobs: &jobs::JobStore,
     turns: &TurnSlot,
     segment: &UnackedSegment,
-) {
+) -> bool {
     let Some(source_id) = segment.source_id.as_deref() else {
-        return;
+        return true;
     };
+    let mut durable = true;
     for job in turns.deliveries_of(segment.generation) {
         // The owed text shrinks only after the 记忆 names this sentence. A
         // failed write of either file leaves the previous answer owed.
@@ -999,10 +1016,30 @@ async fn account_result_segments(
             tracing::error!(%error, %job, "应答来源保存失败");
             continue;
         }
-        if !jobs.update_delivery_remaining(&job, &tail) {
-            tracing::error!(%job, "已听结果进度保存失败");
+        if jobs.update_delivery_remaining(&job, &tail) {
+            continue;
         }
+        // The sentence is already in 记忆 and the owed text on disk did not
+        // shrink. Take the sentence back, the same way a confirmation after
+        // 打断 does. When that also fails, the sentence and its job stay, and
+        // the full answer is not handed out again from the old text. Either
+        // way the 应答片段 stays unconfirmed until the progress can be saved.
+        tracing::error!(%job, "已听结果进度保存失败");
+        if let Err(error) = memory
+            .retract_heard_segment(segment.memory_epoch, source_id, &segment.text)
+            .await
+        {
+            tracing::error!(%error, "未入账的应答片段撤回失败");
+            jobs.withhold_delivery(&job);
+        } else if let Err(error) = memory
+            .detach_source_job(segment.memory_epoch, source_id, &job)
+            .await
+        {
+            tracing::error!(%error, %job, "未入账的应答来源撤回失败");
+        }
+        durable = false;
     }
+    durable
 }
 
 /// The client confirmed, after 打断 cleared playback, one 应答片段 of the turn
@@ -1015,11 +1052,10 @@ async fn record_heard_result_segment(
     jobs: &jobs::JobStore,
     turns: &TurnSlot,
     segment: &UnackedSegment,
-) -> bool {
+) -> HeardRecord {
     let Some(source_id) = segment.source_id.as_deref() else {
-        return false;
+        return HeardRecord::Unrelated;
     };
-    let mut heard = false;
     let mut pending = Vec::new();
     for job in turns.deliveries_of(segment.generation) {
         let Some(tail) = jobs.preview_heard_tail(&job, &segment.text) else {
@@ -1034,46 +1070,93 @@ async fn record_heard_result_segment(
         }
         pending.push((job, tail));
     }
-    if !pending.is_empty() {
-        match memory
-            .append_heard_segment(segment.memory_epoch, source_id, &segment.text)
-            .await
-        {
-            Ok(()) => {
-                for (job, tail) in &pending {
-                    if jobs.update_delivery_remaining(job, tail) {
-                        heard = true;
-                    } else {
-                        tracing::error!(%job, "已听结果进度保存失败");
-                        if let Err(error) = memory
-                            .retract_heard_segment(segment.memory_epoch, source_id, &segment.text)
-                            .await
-                        {
-                            tracing::error!(%error, "未入账的应答片段撤回失败");
-                        }
+    if pending.is_empty() {
+        return HeardRecord::Unrelated;
+    }
+    match memory
+        .append_heard_segment(segment.memory_epoch, source_id, &segment.text)
+        .await
+    {
+        Ok(()) => {
+            let mut heard = false;
+            let mut durable = true;
+            for (job, tail) in &pending {
+                if jobs.update_delivery_remaining(job, tail) {
+                    heard = true;
+                    continue;
+                }
+                tracing::error!(%job, "已听结果进度保存失败");
+                // One failed progress write stops the store, so every job
+                // already narrowed in this confirmation goes back to the text
+                // it owed before the sentence was recorded.
+                let mut undone = Vec::new();
+                for (saved, _) in pending.iter().take_while(|(saved, _)| saved != job) {
+                    if !jobs.restore_heard_prefix(saved, &segment.text) {
+                        undone.push(saved.clone());
+                    }
+                }
+                match memory
+                    .retract_heard_segment(segment.memory_epoch, source_id, &segment.text)
+                    .await
+                {
+                    Ok(()) => {
                         if let Err(error) = memory
                             .detach_source_job(segment.memory_epoch, source_id, job)
                             .await
                         {
                             tracing::error!(%error, %job, "未入账的应答来源撤回失败");
                         }
+                        for saved in &undone {
+                            jobs.withhold_delivery(saved);
+                            durable = false;
+                        }
+                    }
+                    Err(error) => {
+                        // The sentence is in 记忆 and the old full text is still
+                        // on disk. Keep the job on the source, and do not hand
+                        // that full text out again.
+                        tracing::error!(%error, "未入账的应答片段撤回失败");
+                        heard = true;
+                        durable = false;
+                        for saved in pending.iter().map(|(saved, _)| saved).chain(undone.iter()) {
+                            jobs.withhold_delivery(saved);
+                        }
                     }
                 }
             }
-            Err(error) => {
-                tracing::error!(%error, "打断后的应答片段保存失败");
-                for (job, _) in &pending {
-                    if let Err(detach) = memory
-                        .detach_source_job(segment.memory_epoch, source_id, job)
-                        .await
-                    {
-                        tracing::error!(%detach, %job, "未入账的应答来源撤回失败");
-                    }
-                }
+            if !durable {
+                HeardRecord::Kept
+            } else if heard {
+                HeardRecord::Accounted
+            } else {
+                HeardRecord::Unrelated
             }
         }
+        Err(error) => {
+            tracing::error!(%error, "打断后的应答片段保存失败");
+            for (job, _) in &pending {
+                if let Err(detach) = memory
+                    .detach_source_job(segment.memory_epoch, source_id, job)
+                    .await
+                {
+                    tracing::error!(%detach, %job, "未入账的应答来源撤回失败");
+                }
+            }
+            HeardRecord::Unrelated
+        }
     }
-    heard
+}
+
+/// What one confirmed 应答片段 did to a finished result.
+enum HeardRecord {
+    /// The fragment did not say a result this turn reported.
+    Unrelated,
+    /// The heard sentence and the text still owed were both saved.
+    Accounted,
+    /// The sentence is in 记忆, but the owed text could not be narrowed and
+    /// could not be taken back either. The confirmation has to be retried, and
+    /// the full answer stays withheld.
+    Kept,
 }
 
 /// The announced 应答片段 of the turn 打断 stopped that this `played` names. They
@@ -1223,7 +1306,44 @@ async fn session(
     // Announced 应答片段 of the turn 打断 just stopped. A `played` already on the
     // wire still names them, so they stay readable after playback was cleared.
     let mut interrupted: Vec<UnackedSegment> = Vec::new();
+    // Confirmations whose sentence is in 记忆 but whose owed text could not be
+    // narrowed. They are retried once the job file can be written; until then
+    // the full answer is withheld.
+    let mut pending_heard: Vec<PendingHeard> = Vec::new();
+    let mut heard_retry_at: Option<tokio::time::Instant> = None;
     loop {
+        if !pending_heard.is_empty()
+            && stores.jobs.delivery_writable()
+            && heard_retry_at.is_none_or(|at| tokio::time::Instant::now() >= at)
+        {
+            let retrying = std::mem::take(&mut pending_heard);
+            for pending in retrying {
+                let durable = if pending.after_clear {
+                    !matches!(
+                        record_heard_result_segment(
+                            &memory,
+                            &stores.jobs,
+                            &turns,
+                            &pending.segment,
+                        )
+                        .await,
+                        HeardRecord::Kept,
+                    )
+                } else {
+                    account_result_segments(&memory, &stores.jobs, &turns, &pending.segment).await
+                };
+                if !durable {
+                    pending_heard.push(pending);
+                }
+            }
+            if !pending_heard.is_empty() {
+                // The file is still not writable. Wait for the next wake
+                // instead of applying the same confirmation on every poll.
+                heard_retry_at = Some(
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(200),
+                );
+            }
+        }
         // 打断 hands back only what the user did not confirm. A confirmation the
         // client had already put on the wire may arrive after `clear`, so the
         // interrupted 应答 stays claimed until the turn 打断 started has begun
@@ -1337,6 +1457,9 @@ async fn session(
             _ = cancel.cancelled() => break,
             changed = finished_jobs.changed() => {
                 if changed.is_err() { break; }
+            }
+            _ = tokio::time::sleep_until(heard_retry_at.unwrap_or_else(tokio::time::Instant::now)), if heard_retry_at.is_some() => {
+                heard_retry_at = None;
             }
             _ = tokio::time::sleep_until(delivery_retry_at.unwrap_or_else(tokio::time::Instant::now)), if delivery_retry_at.is_some() => {
                 // Retry only at an idle moment; a turn in progress keeps the
@@ -1483,14 +1606,37 @@ async fn session(
                                 // the finished result they report.
                                 let heard = heard_interrupted(&mut interrupted, id);
                                 let mut said_result = false;
+                                let mut kept_confirmation = false;
                                 for segment in &heard {
-                                    said_result |= record_heard_result_segment(
+                                    match record_heard_result_segment(
                                         &memory,
                                         &stores.jobs,
                                         &turns,
                                         segment,
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        HeardRecord::Accounted => said_result = true,
+                                        HeardRecord::Kept => {
+                                            said_result = true;
+                                            kept_confirmation = true;
+                                            pending_heard.push(PendingHeard {
+                                                segment: segment.clone(),
+                                                after_clear: true,
+                                            });
+                                        }
+                                        HeardRecord::Unrelated => {}
+                                    }
+                                }
+                                if kept_confirmation {
+                                    for segment in heard.into_iter().filter(|segment| {
+                                        !pending_heard.iter().any(|pending| {
+                                            pending.segment.id == segment.id
+                                                && pending.segment.generation == segment.generation
+                                        })
+                                    }) {
+                                        interrupted.push(segment);
+                                    }
                                 }
                                 if said_result {
                                     tracing::info!(?peer, id, "打断前后的播放确认仍算已听到");
@@ -1559,6 +1705,7 @@ async fn session(
                             let mut saved = true;
                             let mut notice_played = false;
                             let mut confirmed = 0usize;
+                            let mut owed_unresolved = false;
                             while segments.front().is_some_and(|segment| segment.id <= id && segment.generation == current) {
                                 let segment = segments.front().expect("片段");
                                 let result = match segment.source_id.as_deref() {
@@ -1572,13 +1719,29 @@ async fn session(
                                     break;
                                 }
                                 notice_played |= segment.failure_notice;
-                                account_result_segments(&memory, &stores.jobs, &turns, segment).await;
+                                if !account_result_segments(&memory, &stores.jobs, &turns, segment).await {
+                                    // The sentence is in 记忆 and the full answer is
+                                    // still on disk. Keep this confirmation and do
+                                    // not treat the 应答片段 as settled.
+                                    pending_heard.push(PendingHeard {
+                                        segment: segment.clone(),
+                                        after_clear: false,
+                                    });
+                                    owed_unresolved = true;
+                                    break;
+                                }
                                 segments.pop_front();
                                 confirmed += 1;
                             }
                             if let Some(active) = &mut delivery
                                 && active.generation == current {
                                 active.played += confirmed;
+                            }
+                            if owed_unresolved {
+                                // The 应答 is still speaking this result. Settling
+                                // it here would both finish the turn and leave
+                                // the full answer free to be said again.
+                                continue;
                             }
                             if !saved {
                                 if let Some(source_id) = turns.source(current)

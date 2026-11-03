@@ -239,6 +239,10 @@ struct State {
     /// Jobs whose 应答 a 连接 is speaking right now. Not persisted: a stopped
     /// server leaves the answer owed, and a new delivery says it.
     speaking: HashSet<String>,
+    /// Answers whose heard sentence is in 记忆 while the full text is still on
+    /// disk. This process does not say them; the kept confirmation narrows the
+    /// text once the file can be written.
+    withheld: HashSet<String>,
     error: Option<String>,
 }
 
@@ -303,6 +307,7 @@ impl JobStore {
                 doc,
                 running: HashMap::new(),
                 speaking: HashSet::new(),
+                withheld: HashSet::new(),
                 error: None,
             }),
             changed: Notify::new(),
@@ -326,6 +331,57 @@ impl JobStore {
         file.sync_all()?;
         fs::rename(tmp, &self.path)?;
         fs::File::open(self.path.parent().expect("job directory"))?.sync_all()
+    }
+
+    /// Narrow the text still owed for each finished result to what 记忆 has not
+    /// confirmed as heard. 记忆 saves a 应答片段 as it is played, while this store
+    /// narrows the same answer when the 应答 settles, so a server that stopped
+    /// mid-answer leaves a fragment saved in one file and still owed in the
+    /// other. Saying it again would repeat what the user heard; the two files
+    /// cannot commit together, so recovery compares them before anything is
+    /// said. Only the newest 应答 reporting a job can be ahead, and only when it
+    /// really is the head of that text.
+    pub(crate) async fn reconcile_deliveries(&self, memory: &MemoryStore) -> std::io::Result<()> {
+        let owed: Vec<(String, String)> = {
+            let state = self.state.lock().expect("jobs");
+            state
+                .doc
+                .deliveries
+                .iter()
+                .map(|delivery| (delivery.job.clone(), delivery.remaining.clone()))
+                .collect()
+        };
+        let mut heard = Vec::new();
+        for (job, remaining) in owed {
+            if let Some(reply) = memory.job_reply(&job).await
+                && !reply.is_empty()
+                && let Some(rest) = remaining.strip_prefix(&reply)
+            {
+                heard.push((job, rest.to_string()));
+            }
+        }
+        if heard.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.lock().expect("jobs");
+        let mut doc = state.doc.clone();
+        for (job, remaining) in heard {
+            let Some(index) = doc
+                .deliveries
+                .iter()
+                .position(|delivery| delivery.job == job)
+            else {
+                continue;
+            };
+            if remaining.is_empty() {
+                doc.deliveries.remove(index);
+            } else {
+                doc.deliveries[index].remaining = remaining;
+            }
+        }
+        self.save(&doc)?;
+        state.doc = doc;
+        Ok(())
     }
 
     /// Add one accepted job to `doc`. The caller persists `doc`: nothing exists
@@ -858,7 +914,9 @@ impl JobStore {
             .doc
             .deliveries
             .iter()
-            .find(|delivery| !state.speaking.contains(&delivery.job))
+            .find(|delivery| {
+                !state.speaking.contains(&delivery.job) && !state.withheld.contains(&delivery.job)
+            })
             .cloned()?;
         state.speaking.insert(claim.job.clone());
         Some(claim)
@@ -883,6 +941,59 @@ impl JobStore {
         self.write_delivery(job, Some(remaining), false)
     }
 
+    /// Put back a sentence whose progress was saved and then had to be undone
+    /// because a later job in the same confirmation could not be saved. The
+    /// store may already be stopped, so a failed write keeps the previous text
+    /// and reports that the prefix is still missing.
+    pub(crate) fn restore_heard_prefix(&self, job: &str, heard: &str) -> bool {
+        let mut state = self.state.lock().expect("jobs");
+        let Some(current) = state
+            .doc
+            .deliveries
+            .iter()
+            .find(|delivery| delivery.job == job)
+            .map(|delivery| delivery.remaining.clone())
+        else {
+            return true;
+        };
+        if current.starts_with(heard) {
+            return true;
+        }
+        let mut restored = heard.to_string();
+        restored.push_str(&current);
+        let mut doc = state.doc.clone();
+        if let Some(delivery) = doc.deliveries.iter_mut().find(|delivery| delivery.job == job) {
+            delivery.remaining = restored;
+        }
+        // Ignore the stopped-store flag: this write is the undo of a progress
+        // update that already passed it, and must be attempted on its own.
+        let saved = self.save(&doc);
+        match saved {
+            Ok(()) => {
+                state.doc = doc;
+                true
+            }
+            Err(error) => {
+                tracing::error!(%error, job, "已缩减的结果进度回滚失败");
+                false
+            }
+        }
+    }
+
+    /// This process must not hand out `job`'s full answer. The disk copy is left
+    /// as it is: a restart still sees it, and the caller keeps the confirmation
+    /// so a later attempt can narrow it once the file can be written.
+    pub(crate) fn withhold_delivery(&self, job: &str) {
+        let mut state = self.state.lock().expect("jobs");
+        state.withheld.insert(job.to_string());
+    }
+
+    /// The job file can take another progress write. A stopped store cannot,
+    /// so a confirmation kept for retry waits until this is true.
+    pub(crate) fn delivery_writable(&self) -> bool {
+        self.state.lock().expect("jobs").error.is_none()
+    }
+
     fn settle_delivery(&self, job: &str, remaining: Option<&str>) {
         self.write_delivery(job, remaining, true);
     }
@@ -893,7 +1004,7 @@ impl JobStore {
     /// same sentence is not handed to another 应答 while this error stands.
     fn write_delivery(&self, job: &str, remaining: Option<&str>, release: bool) -> bool {
         let mut state = self.state.lock().expect("jobs");
-        if state.error.is_some() {
+        if state.error.is_some() && !state.withheld.contains(job) {
             return false;
         }
         let Some(index) = state
@@ -926,9 +1037,13 @@ impl JobStore {
         match self.save(&doc) {
             Ok(()) => {
                 state.doc = doc;
+                state.withheld.remove(job);
                 if release {
                     state.speaking.remove(job);
                 }
+                // The owed text and the heard sentence agree again, so a later
+                // write may proceed even though an earlier one had stopped.
+                state.error = None;
                 true
             }
             Err(error) => {
