@@ -979,11 +979,10 @@ impl JobStore {
         serde_json::to_value(asked.public()).map_err(|error| error.to_string())
     }
 
-    /// The `jobs` tool. A goal this completion already started, cancelled or
-    /// replaced is answered with that job while the recorded job is still queued or
-    /// running, so one turn does not run the same external work twice. A job that
-    /// already ended is not restored by repeating its goal, so the goal is accepted
-    /// as new work.
+    /// The `jobs` tool. A goal this completion already started is answered with
+    /// that job's current state, including a committed terminal result, so a
+    /// completed external action cannot be dispatched twice in one completion.
+    /// Explicit cancellation, replacement, or 遗忘 releases the old goal.
     async fn call(
         &self,
         started: &mut HashMap<String, String>,
@@ -1012,10 +1011,14 @@ impl JobStore {
         match action {
             "start" => {
                 let goal = field("goal")?;
-                if let Some(id) = started.get(goal.trim())
-                    && self.is_pending(id)
-                {
-                    return self.status(id);
+                if let Some(id) = started.get(goal.trim()) {
+                    let previous = self.status(id)?;
+                    if previous["status"] != "cancelled"
+                        && previous["forgotten"] != true
+                        && previous["replaced_by"].is_null()
+                    {
+                        return Ok(previous);
+                    }
                 }
                 let accepted = self.start(goal)?;
                 let id = accepted["id"].as_str().expect("accepted job id");
@@ -1058,17 +1061,6 @@ impl JobStore {
             ),
             _ => Err("unknown job action".into()),
         }
-    }
-
-    /// Work a later dispatch of the same goal may be answered with: queued or
-    /// running here, because a cancelled or replaced job must not be restored.
-    fn is_pending(&self, id: &str) -> bool {
-        let state = self.state.lock().expect("jobs");
-        state
-            .doc
-            .jobs
-            .iter()
-            .any(|job| job.id == id && matches!(job.status, Status::Queued | Status::Running))
     }
 
     /// `get` and the repeat-dispatch answer: identity plus the committed state.
@@ -1974,6 +1966,40 @@ mod tests {
         job.error = Some(reason.to_string());
         store.save(&doc).unwrap();
         state.doc = doc;
+    }
+
+    #[tokio::test]
+    async fn a_failed_dispatch_is_reused_until_explicit_forget_releases_its_goal() {
+        let (dir, store) = open_dir("failed-repeat-forget");
+        let goal = "查明天上海到北京的航班";
+        let mut started = HashMap::new();
+        let first = store
+            .call(&mut started, None, json!({"action":"start","goal":goal}))
+            .await
+            .unwrap();
+        assert_eq!(first["id"], "job-1");
+        fail(&store, "job-1", "航班查询失败");
+        let repeated = store
+            .call(&mut started, None, json!({"action":"start","goal":goal}))
+            .await
+            .unwrap();
+        assert_eq!(repeated["id"], "job-1");
+        assert_eq!(repeated["status"], "failed");
+        assert_eq!(repeated["error"], "航班查询失败");
+        assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 1);
+
+        store.invalidate_for_forget().unwrap();
+        let accepted = store
+            .call(&mut started, None, json!({"action":"start","goal":goal}))
+            .await
+            .unwrap();
+        assert_eq!(accepted["id"], "job-2");
+        assert_eq!(accepted["status"], "queued");
+        let jobs = store.state.lock().unwrap();
+        assert!(jobs.doc.jobs[0].invalid_at.is_some());
+        assert_eq!(jobs.doc.jobs[1].goal, goal);
+        drop(jobs);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A finished job's failure reason is part of its text. After an explicit

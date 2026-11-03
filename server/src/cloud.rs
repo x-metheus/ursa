@@ -5408,6 +5408,126 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn repeating_a_finished_dispatch_in_one_completion_reuses_its_committed_result() {
+            const GOAL: &str = "查询明天上海到北京的航班";
+            let mut harness = Harness::new(&["帮我查一下航班", "再查一次航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start-1",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let first = harness.next(false).await;
+            assert_eq!(job(&first)["id"], "job-1", "{}", first.tool_result());
+
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let result = harness.next(true).await;
+            assert!(result.tool_result().to_string().contains("CA1234"));
+            result.text("查到了 CA1234。");
+
+            // The external effect and the terminal state both precede the second
+            // tool call, while the foreground model completion is still open.
+            let jobs_file = harness.data_dir().join("jobs.json");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let saved: Value = serde_json::from_slice(&std::fs::read(&jobs_file).unwrap())
+                        .expect("persisted jobs");
+                    if saved["jobs"][0]["status"] == "succeeded" {
+                        assert_eq!(saved["jobs"].as_array().unwrap().len(), 1);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first result was not committed");
+            first.action_tool("", "start-2", "jobs", json!({"action":"start","goal":GOAL}));
+            let repeated = harness.next(false).await;
+            let state = job(&repeated);
+            assert_eq!(state["id"], "job-1", "{state}");
+            assert_eq!(state["status"], "succeeded", "{state}");
+            assert!(
+                state["result"].as_str().unwrap().contains("CA1234"),
+                "{state}"
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            let saved: Value = serde_json::from_slice(&std::fs::read(&jobs_file).unwrap()).unwrap();
+            assert_eq!(saved["jobs"].as_array().unwrap().len(), 1);
+            repeated.text("查到了 CA1234。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            hear_delivery(&mut socket).await;
+
+            // A later explicit user request has its own completion and may
+            // accept the same goal as new work.
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start-later",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let later = harness.next(false).await;
+            assert_eq!(job(&later)["id"], "job-2", "{}", later.tool_result());
+            later.text("这次也接下了。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn repeating_a_needs_input_dispatch_in_one_completion_reuses_the_question() {
+            const GOAL: &str = "查询明天去上海的航班";
+            let mut harness = Harness::new(&["帮我查一下航班"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.action_tool(
+                "",
+                "start-1",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let first = harness.next(false).await;
+            assert_eq!(job(&first)["id"], "job-1");
+            let execution = harness.next(true).await;
+            execution.tool(
+                "ask_user",
+                json!({"question":"从哪里出发？","needed":"出发城市"}),
+            );
+            let jobs_file = harness.data_dir().join("jobs.json");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let saved: Value = serde_json::from_slice(&std::fs::read(&jobs_file).unwrap())
+                        .expect("persisted jobs");
+                    if saved["jobs"][0]["status"] == "needs_input" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the question was not committed");
+            first.action_tool("", "start-2", "jobs", json!({"action":"start","goal":GOAL}));
+            let repeated = harness.next(false).await;
+            let state = job(&repeated);
+            assert_eq!(state["id"], "job-1", "{state}");
+            assert_eq!(state["status"], "needs_input", "{state}");
+            assert_eq!(state["needed"], "出发城市", "{state}");
+            let saved: Value = serde_json::from_slice(&std::fs::read(&jobs_file).unwrap()).unwrap();
+            assert_eq!(saved["jobs"].as_array().unwrap().len(), 1);
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 0);
+            repeated.text("还需要出发城市。");
+            let playback = audio_end(&mut socket).await;
+            played(&mut socket, playback).await;
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
         async fn repeating_the_same_dispatch_in_one_turn_runs_the_job_once() {
             let mut harness = Harness::new(&["帮我查一下航班", "查到什么了"]).await;
             let mut socket = harness.open().await;
