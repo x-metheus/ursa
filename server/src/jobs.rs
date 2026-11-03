@@ -1115,11 +1115,10 @@ impl JobStore {
         serde_json::to_value(asked.public()).map_err(|error| error.to_string())
     }
 
-    /// The `jobs` tool. A goal this completion already started, cancelled or
-    /// replaced is answered with that job while the recorded job is still queued or
-    /// running, so one turn does not run the same external work twice. A job that
-    /// already ended is not restored by repeating its goal, so the goal is accepted
-    /// as new work.
+    /// The `jobs` tool. A goal this completion already started is answered with
+    /// that job's current state, including a committed terminal result, so a
+    /// completed external action cannot be dispatched twice in one completion.
+    /// A successful cancellation, replacement, or 遗忘 releases the old goal.
     async fn call(
         &self,
         started: &mut HashMap<String, String>,
@@ -1148,10 +1147,22 @@ impl JobStore {
         match action {
             "start" => {
                 let goal = field("goal")?;
-                if let Some(id) = started.get(goal.trim())
-                    && self.is_pending(id)
-                {
-                    return self.status(id);
+                if let Some(id) = started.get(goal.trim()) {
+                    let mut previous = self.status(id)?;
+                    if previous["status"] != "cancelled"
+                        && previous["forgotten"] != true
+                        && previous["replaced_by"].is_null()
+                    {
+                        if previous["status"] == "succeeded"
+                            && let Some(turn) = turn
+                            && !self.claim_result(&previous, id, turn)
+                        {
+                            // The status is real, but another 应答 owns
+                            // the result's pending speech.
+                            previous["result"] = Value::Null;
+                        }
+                        return Ok(previous);
+                    }
                 }
                 let accepted = self.start(goal)?;
                 let id = accepted["id"].as_str().expect("accepted job id");
@@ -1194,17 +1205,6 @@ impl JobStore {
             ),
             _ => Err("unknown job action".into()),
         }
-    }
-
-    /// Work a later dispatch of the same goal may be answered with: queued or
-    /// running here, because a cancelled or replaced job must not be restored.
-    fn is_pending(&self, id: &str) -> bool {
-        let state = self.state.lock().expect("jobs");
-        state
-            .doc
-            .jobs
-            .iter()
-            .any(|job| job.id == id && matches!(job.status, Status::Queued | Status::Running))
     }
 
     /// `get` and the repeat-dispatch answer: identity plus the committed state.
@@ -1268,20 +1268,27 @@ impl JobStore {
         }
     }
 
-    /// The result this 应答 is about to report is claimed as the same single
-    /// delivery event an idle 连接 uses. A turn that already ended, or an answer
-    /// another 应答 owns, says nothing, so the claim is not kept.
-    fn claim_result(&self, job: &Value, id: &str, turn: &TurnClaim) {
+    /// Claim the result for this 应答 when it can speak it. If another 应答
+    /// already owns its pending delivery, its caller must not present the result
+    /// as this turn's own speech. An already played result remains queryable.
+    fn claim_result(&self, job: &Value, id: &str, turn: &TurnClaim) -> bool {
         if job["status"] != "succeeded"
             || job["result"]
                 .as_str()
                 .is_none_or(|result| result.trim().is_empty())
         {
-            return;
+            return true;
         }
-        if self.claim_delivery_of(id) && !turn.turns.claim_delivery(turn.generation, id) {
+        if self.claim_delivery_of(id) {
+            if turn.turns.claim_delivery(turn.generation, id) {
+                return true;
+            }
             self.unclaim_delivery(id);
+            return false;
         }
+        let owns_result = turn.turns.owns_delivery(turn.generation, id);
+        let state = self.state.lock().expect("jobs");
+        owns_result || !state.speaking.contains(id)
     }
 
     /// Claim one job's finished answer for the 应答 that is about to say it.
@@ -2442,6 +2449,102 @@ mod tests {
         job.error = Some(reason.to_string());
         store.persist(&mut state, &doc).unwrap();
         state.doc = doc;
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_does_not_report_a_result_another_turn_claimed() {
+        let (dir, store) = open_dir("repeat-other-claim");
+        let goal = "查明天上海到北京的航班";
+        let mut started = HashMap::new();
+        store
+            .call(&mut started, None, json!({"action":"start","goal":goal}))
+            .await
+            .unwrap();
+        {
+            let mut state = store.state.lock().expect("jobs");
+            let mut doc = state.doc.clone();
+            doc.jobs[0].status = Status::Succeeded;
+            doc.jobs[0].result = Some("查到了 CA1234。".into());
+            doc.deliveries.push(Delivery {
+                job: "job-1".into(),
+                remaining: "查到了 CA1234。".into(),
+            });
+            store.save(&doc).unwrap();
+            state.doc = doc;
+        }
+        let other = Arc::new(TurnSlot::new());
+        other.begin_delivery(1, 0);
+        let other_turn = TurnClaim {
+            generation: 1,
+            turns: other,
+        };
+        let claimed = store.read("job-1", Some(&other_turn)).await.unwrap();
+        assert_eq!(claimed["status"], "succeeded");
+        let same_turn = store
+            .call(
+                &mut started,
+                Some(&other_turn),
+                json!({"action":"start","goal":goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_turn["result"], "查到了 CA1234。");
+        let current = Arc::new(TurnSlot::new());
+        current.begin_delivery(2, 0);
+        let current_turn = TurnClaim {
+            generation: 2,
+            turns: current,
+        };
+        let reused = store
+            .call(
+                &mut started,
+                Some(&current_turn),
+                json!({"action":"start","goal":goal}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused["id"], "job-1");
+        assert_eq!(reused["status"], "succeeded");
+        assert!(
+            reused["result"].is_null(),
+            "another turn owns the result: {reused}"
+        );
+        assert_eq!(store.status("job-1").unwrap()["result"], "查到了 CA1234。");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_dispatch_is_reused_until_explicit_forget_releases_its_goal() {
+        let (dir, store) = open_dir("failed-repeat-forget");
+        let goal = "查明天上海到北京的航班";
+        let mut started = HashMap::new();
+        let first = store
+            .call(&mut started, None, json!({"action":"start","goal":goal}))
+            .await
+            .unwrap();
+        assert_eq!(first["id"], "job-1");
+        fail(&store, "job-1", "航班查询失败");
+        let repeated = store
+            .call(&mut started, None, json!({"action":"start","goal":goal}))
+            .await
+            .unwrap();
+        assert_eq!(repeated["id"], "job-1");
+        assert_eq!(repeated["status"], "failed");
+        assert_eq!(repeated["error"], "航班查询失败");
+        assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 1);
+
+        store.invalidate_for_forget().unwrap();
+        let accepted = store
+            .call(&mut started, None, json!({"action":"start","goal":goal}))
+            .await
+            .unwrap();
+        assert_eq!(accepted["id"], "job-2");
+        assert_eq!(accepted["status"], "queued");
+        let jobs = store.state.lock().unwrap();
+        assert!(jobs.doc.jobs[0].invalid_at.is_some());
+        assert_eq!(jobs.doc.jobs[1].goal, goal);
+        drop(jobs);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A finished job's failure reason is part of its text. After an explicit
