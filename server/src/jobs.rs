@@ -406,6 +406,8 @@ pub(crate) struct JobStore {
     clock: Clock,
     /// Shared with 定时执行; neither starts while the other holds it.
     slots: Arc<ExecutionSlots>,
+    #[cfg(test)]
+    delivery_progress_attempts: std::sync::atomic::AtomicUsize,
     /// Test-only hold before a queued job's running face is published. The job
     /// is already marked running and holds its share. Production leaves it unset,
     /// so acceptance still publishes the face immediately.
@@ -517,6 +519,8 @@ impl JobStore {
             settled: watch::channel(0).0,
             clock,
             slots,
+            #[cfg(test)]
+            delivery_progress_attempts: std::sync::atomic::AtomicUsize::new(0),
             before_start: Mutex::new(None),
         };
         {
@@ -1553,6 +1557,12 @@ impl JobStore {
         self.state.lock().expect("jobs").error.is_none()
     }
 
+    #[cfg(test)]
+    pub(crate) fn delivery_progress_attempts(&self) -> usize {
+        self.delivery_progress_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// A kept confirmation may be applied again. A stopped store still retries
     /// while an answer is withheld: that answer is the write the stop allows,
     /// and the stop lifts only after the last such answer's owed text matches.
@@ -1657,6 +1667,9 @@ impl JobStore {
     /// The claim is released only on success; a stopped store keeps it so the
     /// same sentence is not handed to another 应答 while this error stands.
     fn write_delivery(&self, job: &str, remaining: Option<&str>, release: bool) -> bool {
+        #[cfg(test)]
+        self.delivery_progress_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut state = self.state.lock().expect("jobs");
         if state.error.is_some() && !state.withheld.contains(job) {
             return false;

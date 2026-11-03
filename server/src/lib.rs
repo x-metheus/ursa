@@ -4037,6 +4037,7 @@ mod delivery_stop_tests {
                 std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
             }
         })));
+        let progress_attempts_before_played = jobs.delivery_progress_attempts();
         socket
             .send(Message::Text(protocol::played_text(final_id).into()))
             .await
@@ -4081,10 +4082,17 @@ mod delivery_stop_tests {
         assert!(!jobs.delivery_writable());
         assert!(memory.contents(super::TextTarget::Profile).is_empty());
 
-        // Let the real session timer retry while Job progress is still blocked.
-        // The prior Job's exact tail must remain protected; this retry must not
-        // retract the heard memory sentence or lift either withholding claim.
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        // Observe a third progress attempt: two belong to the initial Job writes,
+        // and this one proves the real session timer retried while still blocked.
+        // The prior Job's exact tail must remain protected; that retry must not
+        // retract the heard sentence or lift either withholding claim.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while jobs.delivery_progress_attempts() < progress_attempts_before_played + 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the session did not retry Job progress while the file stayed blocked");
         let memory_after_blocked_retry: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
         assert_eq!(
