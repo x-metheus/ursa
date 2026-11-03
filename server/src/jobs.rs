@@ -296,6 +296,9 @@ impl Job {
 struct Document {
     next_id: u64,
     jobs: Vec<Job>,
+    /// A paired memory forget has invalidated these jobs but is not yet complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forget_incomplete: Option<Vec<u8>>,
     /// Finished answers the user has not confirmed hearing yet.
     #[serde(default)]
     deliveries: Vec<Delivery>,
@@ -464,6 +467,7 @@ impl JobStore {
             Err(error) => return Err(error),
         };
         let now = clock();
+        let forget_release_failed = doc.forget_incomplete.is_some();
         let mut ids = HashSet::new();
         for job in &mut doc.jobs {
             // A forgotten job keeps its identity with the goal already removed.
@@ -557,7 +561,7 @@ impl JobStore {
                 withheld: HashSet::new(),
                 durably_forgotten: HashSet::new(),
                 forget_release_pending: false,
-                forget_release_failed: false,
+                forget_release_failed,
                 uncertain_controls: HashSet::new(),
                 error: None,
                 frozen: false,
@@ -934,13 +938,17 @@ impl JobStore {
     /// success stops local work before a late result or a restart can restore
     /// it. The cleared jobs are named without their goals, so the 应答 can say
     /// which work has to be asked for again without repeating what was forgotten.
-    pub(crate) fn invalidate_for_forget(&self) -> Result<Value, String> {
+    pub(crate) fn invalidate_for_forget(
+        &self,
+        forget_fingerprint: Vec<u8>,
+    ) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {
             return Err(format!("job storage error: {error}"));
         }
         let now = (self.clock)();
         let mut doc = state.doc.clone();
+        doc.forget_incomplete = Some(forget_fingerprint);
         let mut cleared = Vec::new();
         for job in &mut doc.jobs {
             if job.invalid_at.is_some() {
@@ -980,6 +988,7 @@ impl JobStore {
             );
         }
         state.doc = doc;
+        state.forget_release_failed = true;
         state.progress.clear();
         state.speaking_progress.clear();
         let running: Vec<_> = state.running.drain().map(|(_, running)| running).collect();
@@ -1403,19 +1412,66 @@ impl JobStore {
         Ok(state.durably_forgotten.clone())
     }
 
+    /// An intent-save failure can be retried after reopen only for the same
+    /// source/profile deletion represented by its opaque fingerprint.
+    pub(crate) fn check_forget_retry(&self, fingerprint: &[u8]) -> Result<(), String> {
+        let state = self.state.lock().expect("jobs");
+        if state
+            .doc
+            .forget_incomplete
+            .as_deref()
+            .is_some_and(|expected| expected != fingerprint)
+        {
+            return Err(
+                "a previous explicit memory forget is incomplete; retry the same recalled sources and profile change before dispatching new work".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Publish releases once the paired memory forget has fully committed.
-    pub(crate) fn commit_forget_release_hold(&self) {
-        self.publish_recovered_forget_releases();
+    pub(crate) fn commit_forget_release_hold(&self) -> Result<(), String> {
+        self.publish_recovered_forget_releases()
     }
 
     /// Publish release hints after memory recovery finishes a previously failed
     /// forget while this process still owns the shared commit gate.
-    pub(crate) fn complete_forget_recovery(&self) {
-        self.publish_recovered_forget_releases();
+    pub(crate) fn complete_forget_recovery(&self) -> Result<(), String> {
+        self.publish_recovered_forget_releases()
     }
 
-    fn publish_recovered_forget_releases(&self) {
+    fn publish_recovered_forget_releases(&self) -> Result<(), String> {
         let mut state = self.state.lock().expect("jobs");
+        if state.doc.forget_incomplete.is_some() {
+            let previous = state.doc.clone();
+            let mut doc = previous.clone();
+            doc.forget_incomplete = None;
+            match self.persist(&mut state, &doc) {
+                Ok(false) => {
+                    state.doc = doc;
+                    state.forget_release_failed = false;
+                }
+                Ok(true) => {
+                    // Keep this process closed and retryable even though the
+                    // cleared marker is visibly present; its directory sync failed.
+                    state.doc = previous;
+                    state.forget_release_failed = true;
+                    return Err(
+                        "job forget completion marker is visible but its directory sync failed; dispatch remains paused until retry or reopen".into(),
+                    );
+                }
+                Err(error) => {
+                    state.forget_release_failed = true;
+                    return Err(format!(
+                        "job forget completion marker could not be cleared: {error}; dispatch remains paused until retry or reopen"
+                    ));
+                }
+            }
+        } else if state.forget_release_failed {
+            return Err(
+                "job forget completion marker is missing; dispatch remains paused until retry or reopen".into(),
+            );
+        }
         let forgotten: HashSet<_> = state
             .doc
             .jobs
@@ -1429,6 +1485,7 @@ impl JobStore {
             .retain(|job| !forgotten.contains(job));
         state.forget_release_pending = false;
         state.forget_release_failed = false;
+        Ok(())
     }
 
     /// Restore only release hints that predated this forget. Keep dispatch
@@ -2772,7 +2829,7 @@ mod tests {
             Ok(())
         })));
         let previous = store.begin_forget_release_hold().unwrap();
-        let error = store.invalidate_for_forget().unwrap_err();
+        let error = store.invalidate_for_forget(Vec::new()).unwrap_err();
         assert!(error.contains("uncertain"), "{error}");
         store.rollback_forget_release_hold(previous);
         let forgotten = store.status("job-1").unwrap();
@@ -3155,7 +3212,9 @@ mod tests {
         assert_eq!(repeated["error"], "航班查询失败");
         assert_eq!(store.state.lock().unwrap().doc.jobs.len(), 1);
 
-        store.invalidate_for_forget().unwrap();
+        store.begin_forget_release_hold().unwrap();
+        store.invalidate_for_forget(Vec::new()).unwrap();
+        store.commit_forget_release_hold().unwrap();
         let accepted = store
             .call(&mut started, None, json!({"action":"start","goal":goal}))
             .await
@@ -3177,7 +3236,9 @@ mod tests {
         let (dir, store) = open_dir("forget-error");
         store.start("查明天上海到北京的航班").unwrap();
         fail(&store, "job-1", "查询失败：航班接口超时");
-        store.invalidate_for_forget().unwrap();
+        store.begin_forget_release_hold().unwrap();
+        store.invalidate_for_forget(Vec::new()).unwrap();
+        store.commit_forget_release_hold().unwrap();
         let forgotten = list_text(&store);
         assert!(
             !forgotten.contains("查询失败") && !forgotten.contains("航班接口超时"),
@@ -3201,11 +3262,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The deletion intent is durable and the memory save of that deletion
-    /// landed, but replacing 档案 failed. A job accepted after the forget must
-    /// not hand the still-on-disk profile to the model or finish as a success.
+    /// The deletion intent is durable and the memory save landed, but profile
+    /// recovery failed. Restarted dispatch must remain paused until that forget recovers.
     #[tokio::test]
-    async fn a_job_accepted_after_a_failed_profile_replacement_does_not_read_the_old_profile() {
+    async fn job_dispatch_after_failed_profile_replacement_stays_paused_and_hides_old_profile() {
         const OLD_FACT: &str = "旧档案事实-护照号E39281047";
         const REPLACEMENT: &str = "已移除护照号。";
         let (dir, memory) = profile_failure_memory("job-profile-read", OLD_FACT);
@@ -3232,30 +3292,14 @@ mod tests {
         let slots = ExecutionSlots::new();
         let jobs = Arc::new(JobStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
         memory.attach_jobs(Arc::clone(&jobs));
-        jobs.start("查明天上海到北京的航班").unwrap();
-        let tasks = Arc::new(TaskStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
-        let (doubles, completed) = refusing_complete(OLD_FACT);
-        let cancel = CancellationToken::new();
-        let running = tokio::spawn(run(
-            Arc::clone(&jobs),
-            tasks,
-            Arc::clone(&memory),
-            doubles,
-            cancel.clone(),
-        ));
-        let listed = wait_for_terminal(&jobs, "job-1").await;
-        cancel.cancel();
-        running.await.unwrap();
-
+        let blocked = jobs.start("查明天上海到北京的航班").unwrap_err();
+        assert!(blocked.contains("forget did not complete"), "{blocked}");
+        let blocked_other = jobs.start("查询其他城市天气").unwrap_err();
         assert!(
-            !completed.load(Ordering::SeqCst),
-            "complete must not run while the old 档案 is still unrecovered"
+            blocked_other.contains("forget did not complete"),
+            "{blocked_other}"
         );
-        assert!(
-            listed.contains("failed"),
-            "the job closes as failed: {listed}"
-        );
-        assert!(!listed.contains("succeeded"), "{listed}");
+        assert!(jobs.list_for_test().as_array().unwrap().is_empty());
         let prompt = memory.view("还记得护照号吗").await;
         assert!(
             prompt.error.is_some(),
