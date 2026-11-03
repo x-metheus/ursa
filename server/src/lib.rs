@@ -2060,6 +2060,7 @@ async fn session(
                 {
                     if bot_playback {
                         bot_playback = false;
+                        stores.connections.end_playback(connection);
                         let _ = queue.send(Frame::BotStoppedSpeaking);
                     }
                 }
@@ -2116,7 +2117,10 @@ async fn session(
             final_played = None;
             segments.clear();
             failure_playback = None;
-            bot_playback = false;
+            if bot_playback {
+                bot_playback = false;
+                stores.connections.end_playback(connection);
+            }
             stores.jobs.release_delivery(&active.job, "");
             if write
                 .send(Message::Text(protocol::clear_text().into()))
@@ -2348,7 +2352,11 @@ async fn session(
                 // until the next read is its chance, and one that never arrives
                 // cannot hold the tail forever.
                 let remote_cancel = stores.connections.take_remote_cancel(connection);
-                let already_read = if remote_cancel && delivery.is_some() {
+                // A finished-result delivery and a foreground reply both leave
+                // `played` in this read buffer. Either one names a sentence the
+                // user already heard, so it is kept before the tail is judged.
+                let already_read = if remote_cancel && (delivery.is_some() || !segments.is_empty())
+                {
                     played_already_read(&mut held, &mut read)
                 } else {
                     Vec::new()
@@ -2360,11 +2368,69 @@ async fn session(
                 // confirmation the client had on the wire; the delivery's own
                 // 应答片段 are handled with it below.
                 let delivery_generation = delivery.as_ref().map(|active| active.generation);
+                // One `played` confirms every announced 应答片段 up to that id,
+                // the same rule as a live confirmation. A later id therefore
+                // keeps its preface too.
+                let heard_through = already_read.iter().copied().max();
+                let mut kept_buffered: Vec<UnackedSegment> = Vec::new();
                 interrupted = segments
                     .drain(..)
-                    .filter(|segment| Some(segment.generation) != delivery_generation)
+                    .filter(|segment| {
+                        if Some(segment.generation) == delivery_generation {
+                            return false;
+                        }
+                        if remote_cancel
+                            && !segment.failure_notice
+                            && heard_through.is_some_and(|heard| segment.id <= heard)
+                        {
+                            kept_buffered.push(segment.clone());
+                            return false;
+                        }
+                        true
+                    })
                     .collect();
                 failure_playback = None;
+                if remote_cancel {
+                    for segment in kept_buffered
+                        .iter()
+                        .filter(|segment| !segment.failure_notice)
+                    {
+                        // A result sentence uses the same confirmation as one
+                        // that arrives after `clear`: 记忆 keeps it, and a job
+                        // write that cannot narrow the tail stays pending for
+                        // the ordinary retry instead of being dropped here.
+                        match record_heard_result_segment(
+                            &memory,
+                            &stores.jobs,
+                            &turns,
+                            segment,
+                        )
+                        .await
+                        {
+                            HeardRecord::Unrelated => {
+                                let Some(source_id) = segment.source_id.as_deref() else {
+                                    continue;
+                                };
+                                if let Err(error) = memory
+                                    .append_segment(
+                                        segment.memory_epoch,
+                                        source_id,
+                                        &segment.text,
+                                    )
+                                    .await
+                                {
+                                    tracing::error!(%error, "远端打断时已读到的播放确认保存失败");
+                                }
+                            }
+                            HeardRecord::Accounted => {}
+                            HeardRecord::Kept => pending_heard.push(PendingHeard {
+                                segment: segment.clone(),
+                                after_clear: true,
+                                memory_kept: true,
+                            }),
+                        }
+                    }
+                }
                 if let Some(active) = delivery.as_mut() {
                     // 打断 stops this 应答, not the job. What nobody confirmed is
                     // still owed; a confirmed sentence is not said again. The
@@ -2385,13 +2451,22 @@ async fn session(
                 turns.cancel_older_than(cleared);
                 // A result this 应答 read is not owed as an extra answer: 打断
                 // stopped the reply, so it goes back for a later ordinary 应答.
-                unsay(&mut unsaid, &turns, cleared, gate.is_idle());
+                // A remote 打断 has no following turn on this 连接, so the claim
+                // is ready to release at the next idle check. A local 打断 waits
+                // until the turn it started has been seen.
+                unsay(
+                    &mut unsaid,
+                    &turns,
+                    cleared,
+                    gate.is_idle() && !remote_cancel,
+                );
                 if let Some(id) = turns.take_source_older_than(cleared)
                     && let Err(error) = memory.finish_source(&id, SourceState::Interrupted).await {
                     tracing::error!(%error, "打断状态保存失败");
                 }
                 if bot_playback {
                     bot_playback = false;
+                    stores.connections.end_playback(connection);
                     let _ = queue.send(Frame::BotStoppedSpeaking);
                 }
                 if write
@@ -2588,6 +2663,7 @@ async fn session(
                                     &pending_heard, &mut final_played, &mut interrupted, &mut delivery, connection,
                                 ).await && bot_playback {
                                     bot_playback = false;
+                                    stores.connections.end_playback(connection);
                                     let _ = queue.send(Frame::BotStoppedSpeaking);
                                 }
                             }
@@ -2595,6 +2671,7 @@ async fn session(
                                 gate.end_turn(current);
                                 if bot_playback {
                                     bot_playback = false;
+                                    stores.connections.end_playback(connection);
                                     let _ = queue.send(Frame::BotStoppedSpeaking);
                                 }
                             }
@@ -2634,6 +2711,7 @@ async fn session(
                             }
                             if bot_playback {
                                 bot_playback = false;
+                                stores.connections.end_playback(connection);
                                 let _ = queue.send(Frame::BotStoppedSpeaking);
                             }
                             if write
@@ -2649,6 +2727,7 @@ async fn session(
                         if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         if !bot_playback {
                             bot_playback = true;
+                            stores.connections.begin_playback(connection);
                             tracing::info!(?peer, "开始播放");
                             // Arm Vad's barge-in gate before the client can answer
                             // this frame with speech. The head queue is ordered, so
@@ -2691,6 +2770,7 @@ async fn session(
                             }
                             if bot_playback {
                                 bot_playback = false;
+                                stores.connections.end_playback(connection);
                                 let _ = queue.send(Frame::BotStoppedSpeaking);
                             }
                             if write.send(Message::Text(protocol::clear_text().into())).await.is_err() { break; }
@@ -2699,6 +2779,9 @@ async fn session(
                         }
                         if generation != gate.generation() { continue; }
                         if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
+                        if !bot_playback {
+                            stores.connections.begin_playback(connection);
+                        }
                         bot_playback = true;
                         if queue.send(Frame::BotStartedSpeaking).is_err() { break; }
                         failure_playback = Some(FailurePlayback {
@@ -2712,6 +2795,9 @@ async fn session(
                             continue;
                         }
                         if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
+                        // `audio_end` means the bytes were sent, not that the
+                        // device finished playing them. This 连接 stays an answer
+                        // another 连接 can stop until the client confirms `played`.
                         next_id += 1;
                         let id = next_id;
                         tracing::info!(?peer, id, "应答已交付，等播放确认");
@@ -2745,6 +2831,7 @@ async fn session(
                         }
                         if bot_playback {
                             bot_playback = false;
+                            stores.connections.end_playback(connection);
                             let _ = queue.send(Frame::BotStoppedSpeaking);
                         }
                     }

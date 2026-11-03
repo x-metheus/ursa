@@ -10913,6 +10913,200 @@ mod tests {
             harness.shutdown().await;
         }
 
+        /// The current turn on A is already saying a foreground 应答, and a fast
+        /// Job result is inside that same reply. Speech or a press on B stops
+        /// that spoken answer. Only the 应答片段 A already confirmed stays heard;
+        /// the Job keeps its result and the unheard tail is still owed, and it
+        /// is not said on both 连接.
+        #[tokio::test]
+        async fn speaking_or_pressing_on_another_connection_stops_a_foreground_reply() {
+            const GOAL: &str = "查询明天上午上海到北京的航班";
+            const HEARD: &str = "查到了。";
+            const REST: &str = "明天上午十点有一班 CA1234。";
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let queries = Arc::new(Mutex::new(Vec::new()));
+            let gate = Arc::new(Semaphore::new(0));
+            let mut harness = Harness::with_tool(
+                &[
+                    "帮我查一下明天的航班",
+                    "等一下，现在几点了",
+                    "刚才那个航班呢",
+                ],
+                LookupFlights {
+                    calls: Arc::clone(&calls),
+                    queries: Arc::clone(&queries),
+                    gate: Arc::clone(&gate),
+                },
+                calls,
+                queries,
+                gate,
+                None,
+            )
+            .await;
+            harness.gate.add_permits(1);
+            let mut speaking = harness.open().await;
+            let mut other = harness.open().await;
+            online(&mut other).await;
+
+            // Dispatch, finish, and read in this turn: the result joins the
+            // foreground reply instead of waiting for an idle delivery.
+            say(&mut speaking).await;
+            harness.next(false).await.action_tool(
+                "",
+                "job-start",
+                "jobs",
+                json!({"action":"start","goal":GOAL}),
+            );
+            let accepted = harness.next(false).await;
+            assert!(
+                accepted.tool_result().to_string().contains("job-1"),
+                "{}",
+                accepted.tool_result()
+            );
+            accepted.action_tool(
+                "已经接下了。",
+                "job-check",
+                "jobs",
+                json!({"action":"get","id":"job-1"}),
+            );
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let finished = harness.next(true).await;
+            assert!(
+                finished.tool_result().to_string().contains("CA1234"),
+                "{}",
+                finished.tool_result()
+            );
+            finished.text(&format!("{HEARD}{REST}"));
+            let read = harness.next(false).await;
+            assert_eq!(job(&read)["status"], "succeeded", "{}", read.tool_result());
+            read.text(&format!("{HEARD}{REST}"));
+
+            // The preface and the fast result are confirmed. The tail has
+            // been sent (`audio_end`) but the client has not confirmed it, so
+            // the device can still be playing it when B observes the user.
+            let _preface = segment_end(&mut speaking).await;
+            let heard = segment_end(&mut speaking).await;
+            played(&mut speaking, heard).await;
+            let _tail = segment_end(&mut speaking).await;
+            let _final = audio_end(&mut speaking).await;
+
+            // B's speech stops that unconfirmed foreground reply. This is not
+            // an idle result delivery, and `audio_end` has not finished it.
+            say(&mut other).await;
+            wait_clear(&mut speaking).await;
+            quiet(&mut speaking).await;
+
+            let question = harness.next(false).await;
+            assert!(
+                replays_goal(&question.body, "等一下，现在几点了"),
+                "the user's new words reach the model: {}",
+                question.body
+            );
+            question.text("现在是下午两点。");
+            let playback = audio_end(&mut other).await;
+            played(&mut other, playback).await;
+
+            // The unheard tail is said once, on the connection the user just
+            // used, after that turn ends. The confirmed sentence is not said
+            // again, and the stopped connection stays quiet.
+            hear_delivery(&mut other).await;
+            quiet(&mut speaking).await;
+            quiet(&mut other).await;
+            assert_eq!(
+                harness.spoken().matches(HEARD).count(),
+                1,
+                "a confirmed foreground sentence is not said again: {}",
+                harness.spoken()
+            );
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "only the unheard tail is said, and only once more: {}",
+                harness.spoken()
+            );
+
+            let memory = wait_memory(&harness.data_dir(), |memory| {
+                let sources = job_sources(memory, "job-1");
+                sources
+                    .iter()
+                    .any(|source| source["state"] == "interrupted")
+                    && sources.iter().any(|source| {
+                        source["state"] == "completed"
+                            && source["reply"].as_str().unwrap_or_default().contains(REST)
+                    })
+            })
+            .await;
+            let interrupted = job_sources(&memory, "job-1")
+                .into_iter()
+                .find(|source| source["state"] == "interrupted")
+                .expect("the stopped foreground reply keeps its confirmed fragment");
+            assert!(
+                interrupted["reply"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(HEARD),
+                "only the persisted played sentence stays heard: {interrupted}"
+            );
+            assert!(
+                !interrupted["reply"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(REST),
+                "the unheard tail is not recorded as heard: {interrupted}"
+            );
+
+            // The Job itself was not cancelled. Asking still returns the result,
+            // and that question does not say it a second time.
+            say(&mut other).await;
+            let query = harness.next(false).await;
+            query.tool("jobs", json!({"action":"get","id":"job-1"}));
+            let answered = harness.next(false).await;
+            let result = answered.tool_result().to_string();
+            assert!(result.contains("succeeded"), "{result}");
+            assert!(result.contains("CA1234"), "{result}");
+            answered.text("结果还在，明天上午那班。");
+            let playback = audio_end(&mut other).await;
+            played(&mut other, playback).await;
+            quiet(&mut speaking).await;
+            quiet(&mut other).await;
+            assert_eq!(
+                harness.spoken().matches(REST).count(),
+                2,
+                "a query does not speak the confirmed result again: {}",
+                harness.spoken()
+            );
+
+            // A press on the other connection is the same user priority once a
+            // new ordinary answer is being spoken. The press stops it without
+            // starting another copy of the Job result.
+            say(&mut speaking).await;
+            let again = harness.next(false).await;
+            again.text("明天上午十点的 CA1234 还在。");
+            let _ = segment_end(&mut speaking).await;
+            other
+                .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+                .await
+                .unwrap();
+            wait_clear(&mut speaking).await;
+            other
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            quiet(&mut speaking).await;
+            quiet(&mut other).await;
+            assert_eq!(
+                harness.spoken().matches("CA1234").count(),
+                3,
+                "the press stops the new answer and does not start another copy: {}",
+                harness.spoken()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
         /// Three 连接 are idle and a finished result is already owed. The newest
         /// one never takes the delivery: it goes away, and the 连接 that is now
         /// newest has to wake and say the result. Waking only one sleeper can
