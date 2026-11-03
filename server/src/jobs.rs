@@ -1203,6 +1203,11 @@ async fn execute(
     let _lease = Lease(turns.clone());
     let execution = async {
         let mut view: PromptView = memory.view(&job.goal).await;
+        // A failed 档案 recovery still has the old file. Do not hand that
+        // view to the model, and do not record the run as a success.
+        if let Some(error) = view.error.clone() {
+            return Err(error);
+        }
         view.background = Some(BackgroundRun::Job);
         let view = crate::processors::install_writer(
             0,
@@ -1257,7 +1262,8 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::memory::MemoryStore;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     fn clock_at(now: u64) -> Clock {
         let now = Arc::new(AtomicU64::new(now));
@@ -1328,5 +1334,158 @@ mod tests {
         assert!(!listed.contains("航班接口超时"), "{listed}");
         assert!(listed.contains("新查询失败：目的地不存在"), "{listed}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The deletion intent is durable and the memory save of that deletion
+    /// landed, but replacing 档案 failed. A job accepted after the forget must
+    /// not hand the still-on-disk profile to the model or finish as a success.
+    #[tokio::test]
+    async fn a_job_accepted_after_a_failed_profile_replacement_does_not_read_the_old_profile() {
+        const OLD_FACT: &str = "旧档案事实-护照号E39281047";
+        const REPLACEMENT: &str = "已移除护照号。";
+        let (dir, memory) = profile_failure_memory("job-profile-read", OLD_FACT);
+        let failed = forget_profile(&dir, &memory, OLD_FACT, REPLACEMENT).await;
+        assert!(
+            !failed.contains("forgotten"),
+            "the forget must report failure, not success: {failed}"
+        );
+        let stored = fs::read_to_string(dir.join("memory.json")).unwrap();
+        assert!(
+            !stored.contains("pending_forget") && stored.contains("profile_commit"),
+            "the deletion save landed and the profile replacement is still pending: {stored}"
+        );
+        let on_disk = fs::read_to_string(dir.join("档案")).unwrap();
+        assert_eq!(on_disk, OLD_FACT, "the failed replacement leaves the old 档案");
+        assert!(
+            dir.join("档案.tmp").is_dir(),
+            "the replacement file is the failed write"
+        );
+
+        let slots = ExecutionSlots::new();
+        let jobs = Arc::new(JobStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
+        memory.attach_jobs(Arc::clone(&jobs));
+        jobs.start("查明天上海到北京的航班").unwrap();
+        let tasks = Arc::new(
+            TaskStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap(),
+        );
+        let (doubles, completed) = refusing_complete(OLD_FACT);
+        let cancel = CancellationToken::new();
+        let running = tokio::spawn(run(
+            Arc::clone(&jobs),
+            tasks,
+            Arc::clone(&memory),
+            doubles,
+            cancel.clone(),
+        ));
+        let listed = wait_for_terminal(&jobs, "job-1").await;
+        cancel.cancel();
+        running.await.unwrap();
+
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "complete must not run while the old 档案 is still unrecovered"
+        );
+        assert!(listed.contains("failed"), "the job closes as failed: {listed}");
+        assert!(!listed.contains("succeeded"), "{listed}");
+        let prompt = memory.view("还记得护照号吗").await;
+        assert!(prompt.error.is_some(), "the prompt keeps the recovery error");
+        assert!(
+            !prompt.profile.contains(OLD_FACT),
+            "the prompt profile must hide the old fact: {}",
+            prompt.profile
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn profile_failure_memory(name: &str, fact: &str) -> (PathBuf, Arc<MemoryStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-profile-fail-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("档案"), fact).unwrap();
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| {
+                    Box::pin(async {
+                        Ok(r#"{"observations":[],"profile":null,"reflection":""}"#.into())
+                    })
+                }),
+                clock_at(9_000),
+            )
+            .unwrap(),
+        );
+        let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+        memory.attach_jobs(jobs);
+        (dir, memory)
+    }
+
+    async fn forget_profile(
+        dir: &std::path::Path,
+        memory: &Arc<MemoryStore>,
+        fact: &str,
+        replacement: &str,
+    ) -> String {
+        let source = memory
+            .record_input("帮我记下护照号", &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .expect("source");
+        fs::create_dir(dir.join("档案.tmp")).unwrap();
+        memory
+            .view("")
+            .await
+            .memory
+            .call(json!({
+                "action": "forget",
+                "source_ids": [source],
+                "expected_profile": fact,
+                "profile": replacement
+            }))
+            .await
+            .expect_err("the blocked profile replacement is not a successful forget")
+    }
+
+    fn refusing_complete(old_fact: &'static str) -> (crate::SessionDoubles, Arc<AtomicBool>) {
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&completed);
+        let complete = Arc::new(move |goal: String, view: PromptView| {
+            flag.store(true, Ordering::SeqCst);
+            let leaked = view.profile.contains(old_fact);
+            let _ = (goal, leaked);
+            Box::pin(futures::stream::iter(std::iter::empty())) as crate::CompletionStream
+        });
+        let idle = Arc::new(|_: Arc<[i16]>| crate::ready(Ok(String::new())));
+        let speak = Arc::new(|_: String, _: String, _: u64| crate::ready(Ok(Vec::new())));
+        let summarize = Arc::new(|_: Option<String>, _: Vec<crate::FinishedTurn>, _: String, _: String| {
+            crate::ready(Ok(String::new()))
+        });
+        (
+            crate::SessionDoubles {
+                transcribe: idle,
+                complete,
+                synthesize: speak,
+                summarize,
+            },
+            completed,
+        )
+    }
+
+    async fn wait_for_terminal(jobs: &JobStore, id: &str) -> String {
+        for _ in 0..50 {
+            let listed = jobs.list_for_test().to_string();
+            if listed.contains(id) && !listed.contains("\"running\"") && !listed.contains("\"queued\"")
+            {
+                return listed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        jobs.list_for_test().to_string()
     }
 }

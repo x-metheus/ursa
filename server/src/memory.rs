@@ -390,7 +390,15 @@ impl MemoryStore {
             }
         };
         let persona = text(TextTarget::Persona);
-        let profile = text(TextTarget::Profile);
+        // profile_commit means the authorized replacement has not landed. The
+        // file may still be the old 档案, so a prompt must not read it. The
+        // recovery error above stays, and an unfinished pending_forget is the
+        // same window before that commit is stored.
+        let profile = if doc.profile_commit.is_some() || doc.pending_forget.is_some() {
+            String::new()
+        } else {
+            text(TextTarget::Profile)
+        };
         let epoch = readable.generation;
         drop(doc);
         let memory = Arc::clone(self);
