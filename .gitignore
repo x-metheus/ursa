@@ -1,4 +1,5 @@
 /target
+/.worktrees/
 /firmware/target
 /firmware/.embuild
 /firmware/managed_components

@@ -24,6 +24,11 @@
 - 命名用 `GLOSSARY.md` 里的词。不要用该条目 Avoid 下列出的说法。
 - 界面是 `client/ui/app.slint`。固件编译同一份文件。
 
+## 工作区与构建缓存
+
+- 附加 worktree 放在仓库根目录的 `.worktrees/`，用 `git worktree add/remove` 管理；子代理的自动工作区若不能使用该目录，就手动创建并指定其工作目录。任务结束后清理自己创建的 worktree。
+- 根 workspace 的 Rust 构建共用主工作区的 `target/`；在附加 worktree 中将 `CARGO_TARGET_DIR` 设为该目录的绝对路径。共用缓存的 Cargo 构建顺序运行，并清理任务生成的其他构建目录。固件仍按 `firmware/` 的构建规则执行。
+
 ## 分支与提交
 
 - `cargo test` 通过之后才提交或合并。
