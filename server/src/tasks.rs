@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -99,10 +99,19 @@ struct State {
     /// Executions in flight keyed by task id, each holding a share of the shared
     /// background resource until it ends.
     running: HashMap<String, ExecutionSlot>,
+    /// Accepted starts wait for their visible document to become durable.
+    pending_starts: Vec<(Task, ExecutionSlot)>,
+    pending_finishes: Vec<FinishedTask>,
     error: Option<String>,
 }
+#[derive(Clone)]
+struct FinishedTask {
+    id: String,
+    at: u64,
+    result: Result<String, String>,
+}
 pub(crate) struct TaskStore {
-    path: PathBuf,
+    file: crate::durable::DurableFile,
     state: Mutex<State>,
     pub(crate) changed: Notify,
     clock: Clock,
@@ -198,11 +207,13 @@ impl TaskStore {
             }
         }
         let store = Self {
-            path,
+            file: crate::durable::DurableFile::new(path.clone(), path.with_extension("json.tmp")),
             state: Mutex::new(State {
                 reserved: doc.next_id,
                 doc,
                 running: HashMap::new(),
+                pending_starts: Vec::new(),
+                pending_finishes: Vec::new(),
                 error: None,
             }),
             changed: Notify::new(),
@@ -211,19 +222,34 @@ impl TaskStore {
         };
         {
             let state = store.state.lock().expect("tasks");
-            store.save(&state.doc)?;
+            store
+                .file
+                .replace(&serde_json::to_vec_pretty(&state.doc).map_err(std::io::Error::other)?)
+                .map_err(crate::durable::WriteFailure::into_io)?;
         }
         Ok(store)
     }
-    fn save(&self, doc: &Document) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut file = fs::File::create(&tmp)?;
-        use std::io::Write;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(tmp, &self.path)?;
-        fs::File::open(self.path.parent().expect("task directory"))?.sync_all()
+    fn persist(&self, state: &mut State, doc: Document) -> std::io::Result<()> {
+        let result = self.file.commit(&mut state.doc, doc);
+        if let Err(error) = &result {
+            state.error = Some(error.to_string());
+        }
+        result
+    }
+    fn recover(&self, state: &mut State) -> Result<(), String> {
+        if let Some(error) = &state.error {
+            if !self.file.has_pending() {
+                return Err(format!("task storage error: {error}"));
+            }
+            self.file.retry().map_err(|error| error.to_string())?;
+            state.error = None;
+        }
+        while let Some(finished) = state.pending_finishes.last().cloned() {
+            self.record_finish(state, &finished)
+                .map_err(|error| error.to_string())?;
+            state.pending_finishes.pop();
+        }
+        Ok(())
     }
     pub(crate) fn snapshot(&self) -> StagedTasks {
         StagedTasks {
@@ -233,9 +259,7 @@ impl TaskStore {
     }
     pub(crate) fn call(&self, staged: &mut StagedTasks, args: Value) -> Result<Value, String> {
         let mut state = self.state.lock().expect("tasks");
-        if let Some(error) = &state.error {
-            return Err(format!("task storage error: {error}"));
-        }
+        self.recover(&mut state)?;
         let field = |name: &str| {
             args[name]
                 .as_str()
@@ -347,6 +371,7 @@ impl TaskStore {
             return Ok(());
         }
         let mut state = self.state.lock().expect("tasks");
+        self.recover(&mut state)?;
         let mut doc = state.doc.clone();
         let now = (self.clock)();
         for operation in &staged.operations {
@@ -359,18 +384,14 @@ impl TaskStore {
                 let mut failed = state.doc.clone();
                 if let Some(task) = failed.tasks.iter_mut().find(|task| &task.id == id) {
                     task.commit_error = Some(error.clone());
-                    self.save(&failed).map_err(|e| {
-                        state.error = Some(e.to_string());
-                        format!("task conflict record persistence failed: {e}")
-                    })?;
-                    state.doc = failed;
+                    self.persist(&mut state, failed)
+                        .map_err(|e| format!("task conflict record persistence failed: {e}"))?;
                 }
                 return Err(error);
             }
         }
         doc.next_id = state.reserved;
-        self.save(&doc).map_err(|e| { state.error = Some(e.to_string()); format!("task commit failed: {e}; some other committed operations may already have taken effect") })?;
-        state.doc = doc;
+        self.persist(&mut state, doc).map_err(|e| format!("task commit failed: {e}; some other committed operations may already have taken effect"))?;
         self.changed.notify_one();
         Ok(())
     }
@@ -383,8 +404,22 @@ impl TaskStore {
     fn due(&self) -> Result<(Vec<Task>, Option<Duration>), String> {
         let now = (self.clock)();
         let mut state = self.state.lock().expect("tasks");
-        if let Some(error) = &state.error {
-            return Err(error.clone());
+        self.recover(&mut state)?;
+        let mut ready = Vec::new();
+        for (pending, share) in std::mem::take(&mut state.pending_starts) {
+            if let Some(task) = state
+                .doc
+                .tasks
+                .iter()
+                .find(|task| task.id == pending.id && !task.cancelled)
+                .cloned()
+            {
+                state.running.insert(task.id.clone(), share);
+                ready.push(task);
+            }
+        }
+        if !ready.is_empty() {
+            return Ok((ready, Some(Duration::ZERO)));
         }
         let mut doc = state.doc.clone();
         let mut starts = Vec::new();
@@ -427,13 +462,13 @@ impl TaskStore {
             task.latest = Some(running(now));
             starts.push((task.clone(), share));
         }
-        let mut ready = Vec::new();
         if changed {
-            self.save(&doc).map_err(|e| {
-                state.error = Some(e.to_string());
-                e.to_string()
-            })?;
-            state.doc = doc;
+            if let Err(error) = self.persist(&mut state, doc) {
+                if self.file.has_pending() {
+                    state.pending_starts.extend(starts);
+                }
+                return Err(error.to_string());
+            }
             for (task, share) in starts {
                 state.running.insert(task.id.clone(), share);
                 ready.push(task);
@@ -450,12 +485,28 @@ impl TaskStore {
     }
     fn finish(&self, id: &str, result: Result<String, String>) {
         let mut state = self.state.lock().expect("tasks");
-        let finished_at = (self.clock)();
+        let finished = FinishedTask {
+            id: id.to_owned(),
+            at: (self.clock)(),
+            result,
+        };
+        if let Err(error) = self.record_finish(&mut state, &finished) {
+            tracing::error!(%error, "task result persistence failed");
+            if self.file.has_pending() {
+                state.pending_finishes.push(finished);
+            }
+        }
+        state.running.remove(id);
+        self.changed.notify_one();
+    }
+
+    fn record_finish(&self, state: &mut State, finished: &FinishedTask) -> std::io::Result<()> {
+        let finished_at = finished.at;
         let mut doc = state.doc.clone();
         let task = doc
             .tasks
             .iter_mut()
-            .find(|t| t.id == id)
+            .find(|t| t.id == finished.id)
             .expect("running task");
         if let Some(due) = task.next_run
             && due <= finished_at
@@ -466,10 +517,10 @@ impl TaskStore {
         }
         if let Some(latest) = &mut task.latest {
             latest.finished_at = Some(finished_at);
-            match result {
+            match &finished.result {
                 Ok(result) => {
                     latest.status = "succeeded".into();
-                    latest.result = Some(result);
+                    latest.result = Some(result.clone());
                 }
                 Err(error) => {
                     latest.status = "failed".into();
@@ -479,15 +530,7 @@ impl TaskStore {
                 }
             }
         }
-        match self.save(&doc) {
-            Ok(()) => state.doc = doc,
-            Err(error) => {
-                tracing::error!(%error, "task result persistence failed");
-                state.error = Some(error.to_string());
-            }
-        }
-        state.running.remove(id);
-        self.changed.notify_one();
+        self.persist(state, doc)
     }
 }
 /// The record of an execution that has just started.
@@ -659,8 +702,11 @@ pub(crate) async fn run(
                 delay
             }
             Err(error) => {
-                tracing::error!(%error, "task scheduling stopped by storage error");
-                None
+                tracing::error!(%error, "task scheduling deferred by storage error");
+                store
+                    .file
+                    .has_pending()
+                    .then_some(Duration::from_millis(200))
             }
         };
         tokio::select! {
@@ -682,6 +728,101 @@ mod tests {
     use super::*;
     use crate::memory::MemoryStore;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[test]
+    fn a_finished_result_survives_an_earlier_uncertain_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-task-finish-sync-{}-{}",
+            std::process::id(),
+            system_now()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let clock: Clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let store = TaskStore::open(&dir, clock, ExecutionSlots::new()).unwrap();
+        let mut staged = store.snapshot();
+        store
+            .call(
+                &mut staged,
+                json!({"action":"create","schedule":"in 1s","prompt":"查航班"}),
+            )
+            .unwrap();
+        store.commit(staged).unwrap();
+        now.fetch_add(1_000, Ordering::SeqCst);
+        let (starts, _) = store.due().unwrap();
+        assert_eq!(starts.len(), 1);
+        let mut another = store.snapshot();
+        store
+            .call(
+                &mut another,
+                json!({"action":"create","schedule":"in 1h","prompt":"稍后查天气"}),
+            )
+            .unwrap();
+        store.file.set_before_sync(Some(Arc::new(|_| {
+            Err(std::io::Error::other("sync unavailable"))
+        })));
+        assert!(store.commit(another).is_err());
+        store.finish(&starts[0].id, Ok("航班晚点了".into()));
+        store.file.set_before_sync(None);
+        let mut read = store.snapshot();
+        let result = store
+            .call(&mut read, json!({"action":"get","id":"task-1"}))
+            .unwrap();
+        assert_eq!(result["latest"]["status"], "succeeded");
+        assert_eq!(result["latest"]["result"], "航班晚点了");
+        assert!(
+            store.due().unwrap().0.is_empty(),
+            "completed work is not replayed"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_visible_start_waits_for_durability_and_runs_only_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-task-sync-{}-{}",
+            std::process::id(),
+            system_now()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let clock: Clock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || now.load(Ordering::SeqCst))
+        };
+        let store = TaskStore::open(&dir, clock, ExecutionSlots::new()).unwrap();
+        let mut staged = store.snapshot();
+        store
+            .call(
+                &mut staged,
+                json!({"action":"create","schedule":"in 1s","prompt":"查航班"}),
+            )
+            .unwrap();
+        store.commit(staged).unwrap();
+        now.fetch_add(1_000, Ordering::SeqCst);
+        store.file.set_before_sync(Some(Arc::new(|_| {
+            Err(std::io::Error::other("sync unavailable"))
+        })));
+        assert!(store.due().is_err());
+        assert!(
+            store.due().is_err(),
+            "no execution while its start is uncertain"
+        );
+        store.file.set_before_sync(None);
+        let (starts, _) = store.due().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].prompt, "查航班");
+        assert!(store.due().unwrap().0.is_empty());
+        store.finish(&starts[0].id, Ok("查到了".into()));
+        assert!(
+            store.due().unwrap().0.is_empty(),
+            "a recovered start is never replayed"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A restart must not turn a trigger that was waiting for the shared
     /// background resource into a missed one, even after the user changed the

@@ -9070,6 +9070,7 @@ dependencies = [
  "rmcp",
  "rusqlite",
  "rustls",
+ "schemars 1.2.2",
  "serde",
  "serde_json",
  "tokenizers 0.23.2",

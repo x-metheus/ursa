@@ -1,7 +1,6 @@
 //! Final inputs and acknowledged replies are authoritative; observations are disposable context.
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -262,6 +261,7 @@ struct MaintenanceJob {
 
 pub(crate) struct MemoryStore {
     path: PathBuf,
+    file: crate::durable::DurableFile,
     doc: Mutex<Document>,
     summarize: Summarize,
     budget: ContextBudget,
@@ -291,6 +291,7 @@ impl MemoryStore {
         let budget = ContextBudget::from_env().map_err(invalid)?;
         fs::create_dir_all(dir)?;
         let path = dir.join("memory.json");
+        let file = crate::durable::DurableFile::new(path.clone(), path.with_extension("tmp"));
         let mut doc = match fs::read(&path) {
             Ok(bytes) => {
                 let mut value: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
@@ -341,17 +342,18 @@ impl MemoryStore {
                 // Finish it before anything can recall or prompt with the old text.
                 // A failed write keeps the intent, so the next open tries again.
                 if loaded.pending_forget.is_some() {
-                    apply_pending_forget(&path, &mut loaded)?;
+                    apply_pending_forget(&file, &mut loaded)?;
                 }
-                save(&path, &loaded)?;
+                save(&file, &loaded)?;
                 loaded
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Document::default(),
             Err(error) => return Err(error),
         };
-        recover_profile(&path, &mut doc)?;
+        recover_profile(&file, &mut doc)?;
         Ok(Self {
             path,
+            file,
             epoch: AtomicU64::new(doc.generation),
             doc: Mutex::new(doc),
             summarize,
@@ -398,6 +400,12 @@ impl MemoryStore {
         self.epoch.load(Ordering::Acquire)
     }
 
+    fn recover_forget(&self, doc: &mut Document) -> std::io::Result<()> {
+        let result = apply_pending_forget(&self.file, doc);
+        self.epoch.store(doc.generation, Ordering::Release);
+        result
+    }
+
     fn job_invalid(&self, id: &str) -> bool {
         self.jobs
             .lock()
@@ -433,7 +441,7 @@ impl MemoryStore {
         heard: &str,
         current_source_id: Option<&str>,
     ) -> PromptView {
-        let mut error = None;
+        let mut error = self.file.retry().err().map(|error| error.to_string());
         let mut doc = self.doc.lock().await;
         {
             let _guard = self.text_commit.lock().expect("memory text");
@@ -441,12 +449,12 @@ impl MemoryStore {
             // this process, while its final write is still unfinished. The
             // document stays as stored: clearing it here would drop the intent.
             if doc.pending_forget.is_some() {
-                match apply_pending_forget(&self.path, &mut doc) {
+                match self.recover_forget(&mut doc) {
                     Ok(()) => self.epoch.store(doc.generation, Ordering::Release),
                     Err(message) => error = Some(message.to_string()),
                 }
             }
-            if let Err(message) = recover_profile(&self.path, &mut doc) {
+            if let Err(message) = recover_profile(&self.file, &mut doc) {
                 error = Some(message.to_string());
             }
         }
@@ -574,14 +582,14 @@ impl MemoryStore {
             {
                 let _guard = self.text_commit.lock().expect("memory text");
                 if doc.pending_forget.is_some() {
-                    apply_pending_forget(&self.path, &mut doc).map_err(|error| {
+                    self.recover_forget(&mut doc).map_err(|error| {
                         format!(
                             "a deletion is still pending and could not be finished: {error}; maintenance did not read the old text"
                         )
                     })?;
                     self.epoch.store(doc.generation, Ordering::Release);
                 }
-                recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
+                recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())?;
             }
             let reflecting = self.needs_reflection(&doc);
             let mut used = 0usize;
@@ -799,9 +807,8 @@ impl MemoryStore {
                     .extend(sources.iter().map(|s| s.id.clone()));
             }
         }
-        save(&self.path, &next).map_err(|e| e.to_string())?;
-        *doc = next;
-        recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())
+        commit(&self.file, &mut doc, next).map_err(|e| e.to_string())?;
+        recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())
     }
 
     pub(crate) async fn record_input(
@@ -832,21 +839,23 @@ impl MemoryStore {
             jobs: Vec::new(),
         });
         let bytes = serde_json::to_vec_pretty(&next).map_err(invalid)?;
-        let tmp = self.path.with_extension("tmp");
-        let mut file = File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        match gate.commit_if_live(generation, || fs::rename(&tmp, &self.path)) {
-            Some(result) => result?,
-            None => {
-                fs::remove_file(tmp)?;
-                return Ok(None);
-            }
+        let saved = self.file.replace_guarded(
+            &bytes,
+            |tmp, path| match gate.commit_if_live(generation, || fs::rename(tmp, path)) {
+                Some(result) => result.map(|()| true),
+                None => Ok(false),
+            },
+            |_| Ok(()),
+        );
+        if saved
+            .as_ref()
+            .map_or_else(|error| error.visible(), |renamed| *renamed)
+        {
+            *doc = next;
         }
-        if let Some(parent) = self.path.parent() {
-            File::open(parent)?.sync_all()?;
+        if !saved.map_err(crate::durable::WriteFailure::into_io)? {
+            return Ok(None);
         }
-        *doc = next;
         drop(doc);
         Ok(Some(id))
     }
@@ -878,8 +887,7 @@ impl MemoryStore {
             job: Some(job.to_owned()),
             jobs: vec![job.to_owned()],
         });
-        save(&self.path, &next)?;
-        *doc = next;
+        commit(&self.file, &mut doc, next)?;
         drop(doc);
         Ok(id)
     }
@@ -936,8 +944,7 @@ impl MemoryStore {
         if !source.note_job(job) {
             return Ok(());
         }
-        save(&self.path, &next)?;
-        *doc = next;
+        commit(&self.file, &mut doc, next)?;
         Ok(())
     }
 
@@ -960,8 +967,7 @@ impl MemoryStore {
         if !source.forget_job(job) {
             return Ok(());
         }
-        save(&self.path, &next)?;
-        *doc = next;
+        commit(&self.file, &mut doc, next)?;
         drop(doc);
         Ok(())
     }
@@ -985,8 +991,7 @@ impl MemoryStore {
             .checked_add(1)
             .ok_or_else(|| invalid("source revision exhausted"))?;
         next.observed.remove(id);
-        save(&self.path, &next)?;
-        *doc = next;
+        commit(&self.file, &mut doc, next)?;
         drop(doc);
         self.spawn_maintenance();
         Ok(())
@@ -1089,8 +1094,7 @@ impl MemoryStore {
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid("source revision exhausted"))?;
-        save(&self.path, &next)?;
-        *doc = next;
+        commit(&self.file, &mut doc, next)?;
         drop(doc);
         Ok(())
     }
@@ -1104,6 +1108,7 @@ impl MemoryStore {
         jobs: &[String],
         result_prefixes: &[String],
     ) -> std::io::Result<()> {
+        self.file.retry()?;
         if jobs.len() != result_prefixes.len() {
             return Err(invalid("each confirmed Job must have one result prefix"));
         }
@@ -1179,8 +1184,7 @@ impl MemoryStore {
             .checked_add(1)
             .ok_or_else(|| invalid("source revision exhausted"))?;
         next.observed.remove(id);
-        save(&self.path, &next)?;
-        *doc = next;
+        commit(&self.file, &mut doc, next)?;
         drop(doc);
         if !states.contains(&SourceState::InProgress) {
             self.spawn_maintenance();
@@ -1201,7 +1205,7 @@ impl MemoryStore {
             if self.epoch() != epoch {
                 return Ok(());
             }
-            recover_profile(&self.path, &mut doc)?;
+            recover_profile(&self.file, &mut doc)?;
             let mut errors = Vec::new();
             let mut accepted = [None, None];
             for target in [TextTarget::Persona, TextTarget::Profile] {
@@ -1239,11 +1243,10 @@ impl MemoryStore {
                     body: profile.body,
                 });
             }
-            if let Err(error) = save(&self.path, &doc) {
-                *doc = previous;
-                return Err(error);
-            }
-            if let Err(error) = recover_profile(&self.path, &mut doc) {
+            let candidate = doc.clone();
+            *doc = previous;
+            commit(&self.file, &mut doc, candidate)?;
+            if let Err(error) = recover_profile(&self.file, &mut doc) {
                 errors.push(error.to_string());
             }
             if let Some(persona) = accepted[TextTarget::Persona.index()].take()
@@ -1290,6 +1293,7 @@ impl MemoryStore {
         Ok(())
     }
     async fn call(&self, args: Value) -> Result<Value, String> {
+        self.file.retry().map_err(|error| error.to_string())?;
         match args.get("action").and_then(Value::as_str) {
             Some("recall") => self.recall(&args).await,
             Some("forget") => self.forget(&args).await,
@@ -1310,7 +1314,7 @@ impl MemoryStore {
                 let mut doc = self.doc.lock().await;
                 if doc.pending_forget.is_some() {
                     let _guard = self.text_commit.lock().expect("memory text");
-                    apply_pending_forget(&self.path, &mut doc).map_err(|error| {
+                    self.recover_forget(&mut doc).map_err(|error| {
                         format!(
                             "a deletion is still pending and could not be finished: {error}; the old text is not available"
                         )
@@ -1359,7 +1363,7 @@ impl MemoryStore {
         let mut doc = self.doc.lock().await;
         if doc.pending_forget.is_some() {
             let _guard = self.text_commit.lock().expect("memory text");
-            apply_pending_forget(&self.path, &mut doc).map_err(|error| {
+            self.recover_forget(&mut doc).map_err(|error| {
                 format!(
                     "a deletion is still pending and could not be finished: {error}; the old text is not available"
                 )
@@ -1431,8 +1435,7 @@ impl MemoryStore {
         }
         let mut next = doc.clone();
         next.forget_recovery_marker = false;
-        save(&self.path, &next)?;
-        *doc = next;
+        commit(&self.file, doc, next)?;
         Ok(())
     }
 
@@ -1448,7 +1451,7 @@ impl MemoryStore {
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");
         if doc.pending_forget.is_some() {
-            apply_pending_forget(&self.path, &mut doc).map_err(|error| {
+            self.recover_forget(&mut doc).map_err(|error| {
                 format!(
                     "a previous memory forget is still pending and could not be recovered: {error}; dispatch remains paused"
                 )
@@ -1471,7 +1474,7 @@ impl MemoryStore {
             );
         }
         let recovering_forget = doc.forget_recovery_marker;
-        recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
+        recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())?;
         if recovering_forget {
             if let Some(jobs) = &jobs {
                 jobs.complete_forget_recovery().map_err(|error| {
@@ -1546,12 +1549,11 @@ impl MemoryStore {
             profile: replacement.clone(),
             expected_profile: current.clone(),
         });
-        save(&self.path, &intent).map_err(|error| {
+        commit(&self.file, &mut doc, intent).map_err(|error| {
             format!(
                 "memory persistence failed: {error}; the old text was not deleted and the forget did not succeed. Old jobs were already invalidated and that is not undone; already happened external effects stand"
             )
         })?;
-        *doc = intent;
         #[cfg(test)]
         if self.pause_after_forget_intent.load(Ordering::SeqCst) == 1 {
             return Err(
@@ -1584,12 +1586,14 @@ impl MemoryStore {
             body,
         });
         next.pending_forget = None;
-        if let Err(error) = save(&self.path, &next) {
+        let saved = commit(&self.file, &mut doc, next);
+        self.epoch.store(doc.generation, Ordering::Release);
+        if let Err(error) = saved {
             // The intent is already durable. Finish it before returning, so this
             // process cannot recall the old text either. The intent stays in
             // memory until that write lands; the tool still says the forget
             // did not succeed.
-            return Err(match apply_pending_forget(&self.path, &mut doc) {
+            return Err(match self.recover_forget(&mut doc) {
                 Ok(()) => {
                     self.epoch.store(doc.generation, Ordering::Release);
                     match forget_release.commit() {
@@ -1611,10 +1615,8 @@ impl MemoryStore {
                 ),
             });
         }
-        self.epoch.store(next.generation, Ordering::Release);
-        *doc = next;
         self.abort_maintenance();
-        recover_profile(&self.path, &mut doc).map_err(|e| e.to_string())?;
+        recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())?;
         forget_release.commit().map_err(|error| {
             format!(
                 "the memory deletion and profile recovery completed but Job dispatch remains paused: {error}"
@@ -1690,6 +1692,41 @@ mod tests {
         );
         memory.attach_jobs(Arc::clone(&jobs));
         (dir, memory, jobs)
+    }
+
+    #[tokio::test]
+    async fn a_visible_input_survives_sync_failure_and_the_next_input() {
+        let (dir, memory, _jobs) = open_pair("visible-input");
+        memory.file.set_before_sync(Some(Arc::new(|_| {
+            Err(std::io::Error::other("directory sync unavailable"))
+        })));
+        let gate = crate::turn::TurnGate::new();
+        assert!(memory.record_input("第一句原话", &gate, 0).await.is_err());
+        assert!(memory.view("原话").await.error.is_some());
+        memory.file.set_before_sync(None);
+        memory.record_input("第二句原话", &gate, 0).await.unwrap();
+        let view = memory.view("原话").await;
+        assert!(view.error.is_none());
+        assert_eq!(
+            view.recent
+                .iter()
+                .map(|turn| turn.heard.as_str())
+                .collect::<Vec<_>>(),
+            ["第一句原话", "第二句原话"]
+        );
+        memory.quiesce().await;
+        drop(memory);
+        let reopened = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9_000)).unwrap());
+        let view = reopened.view("原话").await;
+        assert_eq!(
+            view.recent
+                .iter()
+                .map(|turn| turn.heard.as_str())
+                .collect::<Vec<_>>(),
+            ["第一句原话", "第二句原话"]
+        );
+        reopened.quiesce().await;
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2928,7 +2965,10 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
 /// sources and the 档案 replacement that were confirmed before the crash, so
 /// the deletion is the same one the user authorized. The intent stays until
 /// this write lands; it is not cleared while the old text is still readable.
-fn apply_pending_forget(path: &Path, doc: &mut Document) -> std::io::Result<()> {
+fn apply_pending_forget(
+    file: &crate::durable::DurableFile,
+    doc: &mut Document,
+) -> std::io::Result<()> {
     let Some(pending) = doc.pending_forget.clone() else {
         return Ok(());
     };
@@ -2957,30 +2997,28 @@ fn apply_pending_forget(path: &Path, doc: &mut Document) -> std::io::Result<()> 
         body,
     });
     next.pending_forget = None;
-    save(path, &next)?;
-    *doc = next;
-    recover_profile(path, doc)
+    commit(file, doc, next)?;
+    recover_profile(file, doc)
 }
 
-fn recover_profile(path: &Path, doc: &mut Document) -> std::io::Result<()> {
-    let Some(commit) = doc.profile_commit.clone() else {
+fn recover_profile(file: &crate::durable::DurableFile, doc: &mut Document) -> std::io::Result<()> {
+    file.retry()?;
+    let Some(update) = doc.profile_commit.clone() else {
         return Ok(());
     };
-    let profile = path.with_file_name(TextTarget::Profile.name());
+    let profile = file.path().with_file_name(TextTarget::Profile.name());
     let current = read_text(&profile)?;
-    if current != commit.body {
-        if current != commit.origin {
+    if current != update.body {
+        if current != update.origin {
             return Err(std::io::Error::other(
                 "pending memory profile update conflicts with a file edit; reconcile 档案 with memory.json profile_commit before restarting",
             ));
         }
-        atomic_write(&profile, commit.body.as_bytes())?;
+        atomic_write(&profile, update.body.as_bytes())?;
     }
     let mut next = doc.clone();
     next.profile_commit = None;
-    save(path, &next)?;
-    *doc = next;
-    Ok(())
+    commit(file, doc, next)
 }
 fn read_text(path: &Path) -> std::io::Result<String> {
     match fs::read_to_string(path) {
@@ -2991,13 +3029,24 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 fn invalid(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
 }
-fn save(path: &Path, doc: &Document) -> std::io::Result<()> {
-    let saved = atomic_write(path, &serde_json::to_vec_pretty(doc).map_err(invalid)?);
-    // A test may break the next write only after this one has committed, so a
-    // confirmation that records a sentence and then fails to take it back is
-    // reachable from the socket. Production never installs the hook.
+fn save(file: &crate::durable::DurableFile, doc: &Document) -> std::io::Result<()> {
+    let saved = file
+        .replace(&serde_json::to_vec_pretty(doc).map_err(invalid)?)
+        .map_err(crate::durable::WriteFailure::into_io);
     if saved.is_ok() {
-        after_save_hook(path);
+        after_save_hook(file.path());
+    }
+    saved
+}
+
+fn commit(
+    file: &crate::durable::DurableFile,
+    doc: &mut Document,
+    next: Document,
+) -> std::io::Result<()> {
+    let saved = file.commit(doc, next);
+    if saved.is_ok() {
+        after_save_hook(file.path());
     }
     saved
 }
@@ -3022,13 +3071,7 @@ pub fn set_after_memory_save(hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
     *AFTER_SAVE.lock().expect("memory save hook") = hook;
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut file = File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    crate::durable::DurableFile::new(path.to_path_buf(), path.with_extension("tmp"))
+        .replace(bytes)
+        .map_err(crate::durable::WriteFailure::into_io)
 }

@@ -27,8 +27,8 @@
 //! to the stopped one; whatever the old run still had staged or would have said
 //! is dropped, because it no longer owns the goal.
 use crate::{
-    BackgroundRun, CompletionEvent, JobAfterSaveHook, JobDirectorySyncHook, PendingPlayback,
-    PromptView, SessionDoubles, TurnSlot,
+    BackgroundRun, CompletionEvent, JobAction, JobAfterSaveHook, JobDirectorySyncHook,
+    PendingPlayback, PromptView, SessionDoubles, TurnSlot,
     execution::{ExecutionSlot, ExecutionSlots},
     memory::MemoryStore,
 };
@@ -115,7 +115,9 @@ pub(crate) struct TurnClaim {
 /// Job dispatch and read access for one completion. Same shape as [`crate::TaskTools`]:
 /// a missing handle fails every call instead of pretending the job exists.
 #[derive(Clone)]
-pub struct JobTools(Arc<dyn Fn(Value) -> crate::BoxFuture<Result<Value, String>> + Send + Sync>);
+pub struct JobTools(
+    Arc<dyn Fn(JobAction) -> crate::BoxFuture<Result<Value, String>> + Send + Sync>,
+);
 impl Default for JobTools {
     fn default() -> Self {
         Self(Arc::new(|_| {
@@ -136,10 +138,13 @@ impl PartialEq for JobTools {
 impl Eq for JobTools {}
 impl JobTools {
     pub async fn call(&self, args: Value) -> Result<Value, String> {
-        (self.0)(args).await
+        self.execute(JobAction::decode(args)?).await
+    }
+    pub async fn execute(&self, action: JobAction) -> Result<Value, String> {
+        (self.0)(action).await
     }
     pub(crate) fn new(
-        call: impl Fn(Value) -> crate::BoxFuture<Result<Value, String>> + Send + Sync + 'static,
+        call: impl Fn(JobAction) -> crate::BoxFuture<Result<Value, String>> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(call))
     }
@@ -422,6 +427,7 @@ struct Running {
 
 pub(crate) struct JobStore {
     path: PathBuf,
+    file: crate::durable::DurableFile,
     state: Mutex<State>,
     changed: Notify,
     /// Bumped when a finished answer starts waiting, so an idle 连接 speaks it.
@@ -450,11 +456,7 @@ pub(crate) struct JobStore {
         Mutex<Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>>,
 }
 
-#[derive(Debug)]
-enum SavePhase {
-    BeforeRename,
-    AfterRename,
-}
+use crate::durable::SavePhase;
 
 impl JobStore {
     pub(crate) fn open(
@@ -553,6 +555,7 @@ impl JobStore {
             }
         }
         let store = Self {
+            file: crate::durable::DurableFile::new(path.clone(), path.with_extension("json.tmp")),
             path,
             state: Mutex::new(State {
                 doc,
@@ -622,28 +625,24 @@ impl JobStore {
     /// The rename is the point at which another reader can see the candidate.
     /// A directory sync failure after it leaves durability unknown.
     fn save(&self, doc: &Document) -> Result<(), (SavePhase, std::io::Error)> {
-        let write = || -> std::io::Result<()> {
-            let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
-            let tmp = self.path.with_extension("json.tmp");
-            let mut file = fs::File::create(&tmp)?;
-            use std::io::Write;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(tmp, &self.path)?;
-            Ok(())
-        };
-        write().map_err(|error| (SavePhase::BeforeRename, error))?;
-        let sync = || -> std::io::Result<()> {
-            if let Some(hook) = &self.before_dir_sync {
-                hook(&self.path)?;
-            }
-            #[cfg(test)]
-            if let Some(hook) = BEFORE_JOB_DIR_SYNC.lock().expect("job sync hook").clone() {
-                hook(&self.path)?;
-            }
-            fs::File::open(self.path.parent().expect("job directory"))?.sync_all()
-        };
-        sync().map_err(|error| (SavePhase::AfterRename, error))?;
+        let bytes = serde_json::to_vec_pretty(doc)
+            .map_err(|error| (SavePhase::BeforeRename, std::io::Error::other(error)))?;
+        self.file
+            .replace_guarded(
+                &bytes,
+                |tmp, path| fs::rename(tmp, path).map(|()| true),
+                |_| {
+                    if let Some(hook) = &self.before_dir_sync {
+                        hook(&self.path)?;
+                    }
+                    #[cfg(test)]
+                    if let Some(hook) = BEFORE_JOB_DIR_SYNC.lock().expect("job sync hook").clone() {
+                        hook(&self.path)?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|error| (error.phase, error.into_io()))?;
         if let Some(hook) = &self.after_save {
             hook(&self.path);
         }
@@ -1234,34 +1233,25 @@ impl JobStore {
     /// that job's current state, including a committed terminal result, so a
     /// completed external action cannot be dispatched twice in one completion.
     /// A successful cancellation, replacement, or 遗忘 releases the old goal.
+    #[cfg(test)]
     async fn call(
         &self,
         started: &mut HashMap<String, StartedJob>,
         turn: Option<&TurnClaim>,
         args: Value,
     ) -> Result<Value, String> {
-        let field = |name: &str| {
-            args[name]
-                .as_str()
-                .ok_or_else(|| format!("{name} must be a string"))
-        };
-        let object = args.as_object().ok_or("job arguments must be an object")?;
-        let action = field("action")?;
-        let allowed: &[&str] = match action {
-            "start" => &["action", "goal"],
-            "get" => &["action", "id"],
-            "list" => &["action"],
-            "cancel" => &["action", "id"],
-            "replace" => &["action", "id", "goal"],
-            "progress" => &["action", "facts"],
-            _ => return Err("unknown job action".into()),
-        };
-        if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-            return Err(format!("unexpected argument {key} for {action}"));
-        }
+        self.execute(started, turn, JobAction::decode(args)?).await
+    }
+
+    async fn execute(
+        &self,
+        started: &mut HashMap<String, StartedJob>,
+        turn: Option<&TurnClaim>,
+        action: JobAction,
+    ) -> Result<Value, String> {
         match action {
-            "start" => {
-                let goal = field("goal")?;
+            JobAction::Start { ref goal } => {
+                let goal = goal.as_str();
                 if let Some(previous_start) = started.get(goal.trim()) {
                     let id = &previous_start.id;
                     let mut previous = self.status(id)?;
@@ -1287,8 +1277,8 @@ impl JobStore {
                 started.insert(goal.trim().to_string(), StartedJob { id: id.to_string(), released: false });
                 Ok(accepted)
             }
-            "get" => self.read(field("id")?, turn).await,
-            "list" => {
+            JobAction::Get { id } => self.read(&id, turn).await,
+            JobAction::List {} => {
                 let state = self.state.lock().expect("jobs");
                 if let Some(error) = &state.error {
                     return Err(format!("job storage error: {error}"));
@@ -1296,8 +1286,8 @@ impl JobStore {
                 let jobs: Vec<_> = state.doc.jobs.iter().map(Job::public).collect();
                 serde_json::to_value(&jobs).map_err(|error| error.to_string())
             }
-            "cancel" => {
-                let id = field("id")?;
+            JobAction::Cancel { ref id } => {
+                let id = id.as_str();
                 let current = self.status(id)?;
                 let cancelled = match self.cancel(id) {
                     Ok(cancelled) => cancelled,
@@ -1326,9 +1316,9 @@ impl JobStore {
                 }
                 Ok(cancelled)
             }
-            "replace" => {
-                let id = field("id")?;
-                let goal = field("goal")?;
+            JobAction::Replace { ref id, ref goal } => {
+                let id = id.as_str();
+                let goal = goal.as_str();
                 let old = self.status(id)?;
                 let accepted = match self.replace(id, goal) {
                     Ok(accepted) => accepted,
@@ -1366,11 +1356,10 @@ impl JobStore {
                 }
                 Ok(accepted)
             }
-            "progress" => Err(
+            JobAction::Progress { .. } => Err(
                 "只有正在执行的独立任务可以用 progress 上报进展；这次对话没有上报，也没有派发新任务"
                     .into(),
             ),
-            _ => Err("unknown job action".into()),
         }
     }
 
@@ -2293,7 +2282,7 @@ impl JobStore {
             let turn = turn.clone();
             Box::pin(async move {
                 let mut started = started.lock().await;
-                store.call(&mut started, Some(&turn), args).await
+                store.execute(&mut started, Some(&turn), args).await
             })
         }))
     }
@@ -2419,23 +2408,12 @@ async fn execute(
             let progress = Arc::clone(&progress);
             let job_id = job_id.clone();
             Box::pin(async move {
-            let object = args.as_object().ok_or("job progress arguments must be an object")?;
-            if object.get("action").and_then(Value::as_str) != Some("progress") {
-                return Err(format!(
-                    "job {job_id} is already running; it cannot dispatch, read or control jobs. Use progress to report a fact it found"
-                ));
-            }
-            if let Some(key) = object
-                .keys()
-                .find(|key| !matches!(key.as_str(), "action" | "facts"))
-            {
-                return Err(format!("unexpected argument {key} for progress"));
-            }
-            let facts = object
-                .get("facts")
-                .and_then(Value::as_str)
-                .ok_or("facts must be a string")?;
-            progress.report_progress(&job_id, facts)
+                match args {
+                    JobAction::Progress { facts } => progress.report_progress(&job_id, &facts),
+                    _ => Err(format!(
+                        "job {job_id} is already running; it cannot dispatch, read or control jobs. Use progress to report a fact it found"
+                    )),
+                }
             })
         }));
         let mut chunks = (doubles.complete)(job.goal.clone(), view);
