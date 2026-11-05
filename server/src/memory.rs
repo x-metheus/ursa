@@ -32,14 +32,18 @@ pub enum SourceState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemorySegment {
+    /// Client boundary identity within this original source. Separate heard
+    /// sentences may have identical text; retries must identify the fact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_id: Option<u64>,
     pub text: String,
     pub at_ms: u64,
     /// A confirmed fragment belongs to the named Jobs. Missing on old schema-3
     /// fragments, which use the source-level `job`/`jobs` attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<String>>,
-    /// Confirmed Job result prefixes, in `jobs` order. The spoken fragment may
-    /// also contain an introduction that is not part of any Job's result.
+    /// Legacy attribution preserved when reading and rewriting existing memory.
+    /// New heard facts carry only Job identities and the actual spoken text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub result_prefixes: Vec<String>,
 }
@@ -85,17 +89,6 @@ impl MemorySource {
             self.jobs.push(job.to_owned());
         }
         self.job = Some(job.to_owned());
-        true
-    }
-
-    fn forget_job(&mut self, job: &str) -> bool {
-        if !self.reports(job) {
-            return false;
-        }
-        self.jobs.retain(|id| id != job);
-        if self.job.as_deref() == Some(job) {
-            self.job = self.jobs.last().cloned();
-        }
         true
     }
 
@@ -259,6 +252,15 @@ struct MaintenanceJob {
     requested: bool,
 }
 
+pub(crate) struct ConfirmedFragment {
+    pub(crate) epoch: u64,
+    pub(crate) source_id: String,
+    pub(crate) playback_id: u64,
+    pub(crate) text: String,
+    pub(crate) jobs: Vec<String>,
+    pub(crate) failure_notice: bool,
+}
+
 pub(crate) struct MemoryStore {
     path: PathBuf,
     file: crate::durable::DurableFile,
@@ -270,6 +272,7 @@ pub(crate) struct MemoryStore {
     maintenance: Mutex<()>,
     folding: StdMutex<MaintenanceJob>,
     text_commit: StdMutex<()>,
+    recording_retries: StdMutex<Vec<JoinHandle<()>>>,
     /// The 独立任务 store this session forgets through. Empty until bind.
     jobs: StdMutex<Option<Arc<crate::jobs::JobStore>>>,
     /// Test hook: pause after job invalidation and before the memory intent.
@@ -294,40 +297,7 @@ impl MemoryStore {
         let file = crate::durable::DurableFile::new(path.clone(), path.with_extension("tmp"));
         let mut doc = match fs::read(&path) {
             Ok(bytes) => {
-                let mut value: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
-                match value.get("schema_version").and_then(Value::as_u64) {
-                    Some(2) => {
-                        let sources = value["sources"]
-                            .as_array_mut()
-                            .ok_or_else(|| invalid("missing memory sources"))?;
-                        for source in sources {
-                            let source = source
-                                .as_object_mut()
-                                .ok_or_else(|| invalid("invalid memory source"))?;
-                            if source.contains_key("state") || source.contains_key("revision") {
-                                return Err(invalid("schema 2 source contains schema 3 fields"));
-                            }
-                            source.insert("state".into(), json!("completed"));
-                            source.insert("revision".into(), json!(1));
-                            let text = source.get("reply").and_then(Value::as_str).unwrap_or("");
-                            let segments = if text.is_empty() {
-                                json!([])
-                            } else {
-                                json!([{"text":text,"at_ms":source["at_ms"]}])
-                            };
-                            source.insert("segments".into(), segments);
-                        }
-                        value["schema_version"] = json!(SCHEMA);
-                    }
-                    Some(version) if version == u64::from(SCHEMA) => {}
-                    _ => {
-                        return Err(invalid(
-                            "unsupported memory schema; restore a compatible memory.json without deleting existing data",
-                        ));
-                    }
-                }
-                let mut loaded: Document = serde_json::from_value(value).map_err(invalid)?;
-                validate_document(&loaded)?;
+                let mut loaded = decode_document(&bytes)?;
                 for source in &mut loaded.sources {
                     if source.state == SourceState::InProgress {
                         source.state = SourceState::Restarted;
@@ -362,6 +332,7 @@ impl MemoryStore {
             maintenance: Mutex::new(()),
             folding: StdMutex::new(MaintenanceJob::default()),
             text_commit: StdMutex::new(()),
+            recording_retries: StdMutex::new(Vec::new()),
             jobs: StdMutex::new(None),
             #[cfg(test)]
             pause_after_job_invalidation: StdMutex::new(None),
@@ -892,86 +863,6 @@ impl MemoryStore {
         Ok(id)
     }
 
-    /// The confirmed result prefix of the newest 应答 reporting `job`, in the
-    /// order the user heard it. Introductions and fragments belonging to other
-    /// Jobs are excluded. Old schema-3 segments use source attribution.
-    pub(crate) async fn confirmed_result_for_job(&self, job: &str) -> Option<String> {
-        let doc = self.doc.lock().await;
-        doc.sources
-            .iter()
-            .rev()
-            .find(|source| source.reports(job))
-            .map(|source| {
-                source
-                    .segments
-                    .iter()
-                    .flat_map(|segment| match &segment.jobs {
-                        Some(jobs) => jobs
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, id)| id.as_str() == job)
-                            .map(|(index, _)| {
-                                segment
-                                    .result_prefixes
-                                    .get(index)
-                                    .map(String::as_str)
-                                    .unwrap_or(&segment.text)
-                            })
-                            .collect::<Vec<_>>(),
-                        None if source.reports(job) => vec![segment.text.as_str()],
-                        None => Vec::new(),
-                    })
-                    .collect()
-            })
-    }
-
-    /// Legacy source attribution is used by the existing store failure test.
-    #[cfg(test)]
-    pub(crate) async fn attach_source_job(
-        &self,
-        epoch: u64,
-        id: &str,
-        job: &str,
-    ) -> std::io::Result<()> {
-        let mut doc = self.doc.lock().await;
-        if doc.generation != epoch {
-            return Ok(());
-        }
-        let mut next = doc.clone();
-        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
-            return Ok(());
-        };
-        if !source.note_job(job) {
-            return Ok(());
-        }
-        commit(&self.file, &mut doc, next)?;
-        Ok(())
-    }
-
-    /// Drop a job attribution that was saved before the confirmed sentence
-    /// itself could be. The source stays; only the unfinished attribution goes.
-    pub(crate) async fn detach_source_job(
-        &self,
-        epoch: u64,
-        id: &str,
-        job: &str,
-    ) -> std::io::Result<()> {
-        let mut doc = self.doc.lock().await;
-        if doc.generation != epoch {
-            return Ok(());
-        }
-        let mut next = doc.clone();
-        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
-            return Ok(());
-        };
-        if !source.forget_job(job) {
-            return Ok(());
-        }
-        commit(&self.file, &mut doc, next)?;
-        drop(doc);
-        Ok(())
-    }
-
     pub(crate) async fn finish_source(
         self: &Arc<Self>,
         id: &str,
@@ -1000,106 +891,107 @@ impl MemoryStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn append_segment(
         self: &Arc<Self>,
         epoch: u64,
         id: &str,
         text: &str,
     ) -> std::io::Result<()> {
-        self.append_source_segment(epoch, id, text, &[SourceState::InProgress], &[], &[])
+        self.append_source_segment(epoch, id, text, &[SourceState::InProgress], &[], None)
             .await
     }
 
     /// Persist the confirmed sentence and every Job it reports in one memory write.
+    #[cfg(test)]
     pub(crate) async fn append_result_segment(
         self: &Arc<Self>,
         epoch: u64,
         id: &str,
         text: &str,
         jobs: &[String],
-        result_prefixes: &[String],
     ) -> std::io::Result<()> {
         if self.epoch() != epoch {
             return Err(std::io::Error::other(
                 "memory generation changed before playback confirmation",
             ));
         }
-        self.append_source_segment(
-            epoch,
-            id,
-            text,
-            &[SourceState::InProgress],
-            jobs,
-            result_prefixes,
-        )
-        .await
-    }
-
-    pub(crate) async fn append_failure_notice(
-        self: &Arc<Self>,
-        epoch: u64,
-        id: &str,
-        text: &str,
-    ) -> std::io::Result<()> {
-        self.append_source_segment(epoch, id, text, &[SourceState::Failed], &[], &[])
+        self.append_source_segment(epoch, id, text, &[SourceState::InProgress], jobs, None)
             .await
     }
 
-    /// A 应答片段 confirmed as heard after 打断 already ended its source: the
-    /// user heard it, so the interrupted 应答 keeps it. The sentence is recorded
-    /// whether the source is still in progress or was already marked interrupted.
-    pub(crate) async fn append_heard_segment(
+    /// Persist an accepted confirmation by identity, including after the
+    /// transport ended. This interface owns visible-write sync recovery.
+    pub(crate) async fn record_confirmed(
         self: &Arc<Self>,
-        epoch: u64,
-        id: &str,
-        text: &str,
-        jobs: &[String],
-        result_prefixes: &[String],
+        fact: &ConfirmedFragment,
     ) -> std::io::Result<()> {
+        let states: &[SourceState] = if fact.failure_notice {
+            &[SourceState::Failed]
+        } else {
+            &[
+                SourceState::InProgress,
+                SourceState::Interrupted,
+                SourceState::Failed,
+                SourceState::Disconnected,
+            ]
+        };
         self.append_source_segment(
-            epoch,
-            id,
-            text,
-            &[SourceState::InProgress, SourceState::Interrupted],
-            jobs,
-            result_prefixes,
+            fact.epoch,
+            &fact.source_id,
+            &fact.text,
+            states,
+            &fact.jobs,
+            Some(fact.playback_id),
         )
         .await
     }
 
-    /// Remove the sentence just recorded when the job's owed text could not be
-    /// saved with it. Only that exact trailing sentence is removed.
-    pub(crate) async fn retract_heard_segment(
-        self: &Arc<Self>,
-        epoch: u64,
-        id: &str,
-        text: &str,
-    ) -> std::io::Result<()> {
-        let mut doc = self.doc.lock().await;
-        if doc.generation != epoch {
-            return Ok(());
+    /// Only accepted heard facts outlive a connection. No staged changes or
+    /// unconfirmed speech enter these managed, recording-only retries.
+    pub(crate) fn retain_confirmed(self: &Arc<Self>, facts: Vec<(ConfirmedFragment, SourceState)>) {
+        if facts.is_empty() {
+            return;
         }
-        let mut next = doc.clone();
-        let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
-            return Ok(());
-        };
-        if source
-            .segments
-            .last()
-            .is_none_or(|segment| segment.text != text)
-            || !source.reply.ends_with(text)
+        let memory = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            for (fact, state) in facts {
+                loop {
+                    if fact.epoch != memory.epoch()
+                        || fact.jobs.iter().any(|job| memory.job_invalid(job))
+                    {
+                        break;
+                    }
+                    match memory.record_confirmed(&fact).await {
+                        Ok(()) => {
+                            if memory
+                                .finish_source(&fact.source_id, state.clone())
+                                .await
+                                .is_ok()
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) => tracing::error!(%error, "断线后已确认片段保存等待重试"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        });
+        let mut tasks = self.recording_retries.lock().expect("confirmed recordings");
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+    }
+
+    pub(crate) fn abort_recordings(&self) {
+        for task in self
+            .recording_retries
+            .lock()
+            .expect("confirmed recordings")
+            .drain(..)
         {
-            return Ok(());
+            task.abort();
         }
-        source.segments.pop();
-        source.reply.truncate(source.reply.len() - text.len());
-        source.revision = source
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| invalid("source revision exhausted"))?;
-        commit(&self.file, &mut doc, next)?;
-        drop(doc);
-        Ok(())
     }
 
     async fn append_source_segment(
@@ -1109,12 +1001,9 @@ impl MemoryStore {
         text: &str,
         states: &[SourceState],
         jobs: &[String],
-        result_prefixes: &[String],
+        playback_id: Option<u64>,
     ) -> std::io::Result<()> {
         self.file.retry()?;
-        if jobs.len() != result_prefixes.len() {
-            return Err(invalid("each confirmed Job must have one result prefix"));
-        }
         let mut doc = self.doc.lock().await;
         if doc.generation != epoch {
             return if jobs.is_empty() {
@@ -1153,18 +1042,13 @@ impl MemoryStore {
                 ))
             };
         }
-        // A confirmation retried after its progress write failed already has
-        // this sentence. Recording it again would say it twice in 记忆.
-        if source
-            .segments
-            .last()
-            .is_some_and(|segment| segment.text == text)
-            && source.reply.ends_with(text)
-            && source
+        // Retrying the same heard fact must not append it twice.
+        if playback_id.is_some_and(|id| {
+            source
                 .segments
-                .last()
-                .is_some_and(|segment| segment.jobs.as_deref() == Some(jobs))
-        {
+                .iter()
+                .any(|segment| segment.playback_id == Some(id))
+        }) {
             return Ok(());
         }
         for job in jobs {
@@ -1176,12 +1060,14 @@ impl MemoryStore {
             source.note_job(job);
         }
         source.segments.push(MemorySegment {
+            playback_id,
             text: text.to_owned(),
             at_ms: (self.clock)(),
             jobs: Some(jobs.to_vec()),
-            result_prefixes: result_prefixes.to_vec(),
+            result_prefixes: Vec::new(),
         });
         source.reply.push_str(text);
+        let ended = source.state != SourceState::InProgress;
         source.revision = source
             .revision
             .checked_add(1)
@@ -1189,7 +1075,7 @@ impl MemoryStore {
         next.observed.remove(id);
         commit(&self.file, &mut doc, next)?;
         drop(doc);
-        if !states.contains(&SourceState::InProgress) {
+        if ended {
             self.spawn_maintenance();
         }
         Ok(())
@@ -1198,72 +1084,75 @@ impl MemoryStore {
     pub(crate) async fn commit_playback_at(
         self: &Arc<Self>,
         epoch: u64,
-        source_id: Option<String>,
-        _turn: Option<FinishedTurn>,
-        mut texts: crate::StagedTexts,
+        source_id: Option<&str>,
+        texts: &mut crate::StagedTexts,
     ) -> std::io::Result<()> {
         let result = {
             let mut doc = self.doc.lock().await;
             let _guard = self.text_commit.lock().expect("memory text");
+            // Idempotent completion still verifies any visible unsynced file.
+            self.file.retry()?;
             if self.epoch() != epoch {
+                *texts = crate::StagedTexts::default();
                 return Ok(());
             }
             recover_profile(&self.file, &mut doc)?;
-            let mut errors = Vec::new();
+            let mut conflicts = Vec::new();
             let mut accepted = [None, None];
             for target in [TextTarget::Persona, TextTarget::Profile] {
-                if let Some(staged) = texts.take(target) {
-                    match read_text(&self.text_path(target)) {
-                        Ok(current) if current == staged.origin => {
-                            accepted[target.index()] = Some(staged)
-                        }
-                        Ok(_) => errors.push(format!(
+                if let Some(staged) = texts.slots[target.index()].as_ref() {
+                    let current = read_text(&self.text_path(target))?;
+                    if current == staged.origin || current == staged.body {
+                        accepted[target.index()] = Some(staged.clone());
+                    } else {
+                        conflicts.push(format!(
                             "{} changed since completion began; retained current version",
                             target.name()
-                        )),
-                        Err(error) => errors.push(format!("{}: {error}", target.name())),
+                        ));
                     }
                 }
             }
-            let previous = doc.clone();
+            let mut next = doc.clone();
             if let Some(id) = source_id {
-                let Some(source) = doc.sources.iter_mut().find(|source| source.id == id) else {
+                let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
                     return Ok(());
                 };
-                if source.state != SourceState::InProgress {
-                    return Ok(());
+                match source.state {
+                    SourceState::InProgress => {
+                        source.state = SourceState::Completed;
+                        source.revision = source
+                            .revision
+                            .checked_add(1)
+                            .ok_or_else(|| invalid("source revision exhausted"))?;
+                        next.observed.remove(id);
+                    }
+                    SourceState::Completed => {}
+                    _ => return Ok(()),
                 }
-                source.state = SourceState::Completed;
-                source.revision = source
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("source revision exhausted"))?;
-                doc.observed.remove(&id);
             }
+            let accepted_profile = accepted[TextTarget::Profile.index()].is_some();
             if let Some(profile) = accepted[TextTarget::Profile.index()].take() {
-                doc.profile_commit = Some(TextCommit {
+                next.profile_commit = Some(TextCommit {
                     origin: profile.origin,
                     body: profile.body,
                 });
             }
-            let candidate = doc.clone();
-            *doc = previous;
-            commit(&self.file, &mut doc, candidate)?;
-            if let Err(error) = recover_profile(&self.file, &mut doc) {
-                errors.push(error.to_string());
+            commit(&self.file, &mut doc, next)?;
+            recover_profile(&self.file, &mut doc)?;
+            if accepted_profile {
+                texts.take(TextTarget::Profile);
             }
-            if let Some(persona) = accepted[TextTarget::Persona.index()].take()
-                && let Err(error) = atomic_write(
+            if let Some(persona) = accepted[TextTarget::Persona.index()].take() {
+                atomic_write(
                     &self.text_path(TextTarget::Persona),
                     persona.body.as_bytes(),
-                )
-            {
-                errors.push(error.to_string());
+                )?;
+                texts.take(TextTarget::Persona);
             }
-            if errors.is_empty() {
+            if conflicts.is_empty() {
                 Ok(())
             } else {
-                Err(std::io::Error::other(errors.join("; ")))
+                Err(invalid(conflicts.join("; ")))
             }
         };
         self.spawn_maintenance();
@@ -1520,8 +1409,8 @@ impl MemoryStore {
         if let Some(jobs) = &jobs {
             jobs.check_forget_retry(&forget_fingerprint)?;
         }
-        // Every old 独立任务 loses its result, progress and owed text before any
-        // source text is deleted. The job file commits first, so a failed write
+        // Every old 独立任务 loses its result, progress and first-offering state
+        // before any source text is deleted. The job file commits first, so a failed write
         // cannot be reported as a successful 遗忘 and the text stays as it was.
         // Hide the release immediately, before invalidation can publish it. A
         // concurrent start is then either reused or refused until memory commits.
@@ -1645,6 +1534,18 @@ impl MemoryStore {
         job.requested = false;
     }
     pub(crate) async fn quiesce(&self) {
+        let recordings: Vec<_> = self
+            .recording_retries
+            .lock()
+            .expect("confirmed recordings")
+            .drain(..)
+            .collect();
+        for task in &recordings {
+            task.abort();
+        }
+        for mut task in recordings {
+            let _ = tokio::time::timeout(QUIESCE_BOUND, &mut task).await;
+        }
         let task = self.folding.lock().expect("memory maintenance").task.take();
         if let Some(mut task) = task {
             if tokio::time::timeout(QUIESCE_BOUND, &mut task)
@@ -1744,6 +1645,111 @@ mod tests {
             !pending_after_recovery,
             "success means the earlier write is now durable"
         );
+    }
+
+    #[tokio::test]
+    async fn confirmed_identity_retry_requires_sync_and_preserves_identical_distinct_sentences() {
+        let (dir, memory, _jobs) = open_pair("confirmed-visible-sync");
+        let source = memory
+            .record_input("保留两句相同原话", &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut fact = ConfirmedFragment {
+            epoch: memory.epoch(),
+            source_id: source.clone(),
+            playback_id: 1,
+            text: "好的。".into(),
+            jobs: Vec::new(),
+            failure_notice: false,
+        };
+        memory.file.set_before_sync(Some(Arc::new(|_| {
+            Err(std::io::Error::other("heard directory sync unavailable"))
+        })));
+        for _ in 0..3 {
+            assert!(
+                memory.record_confirmed(&fact).await.is_err(),
+                "a visible identical fact is not yet durable"
+            );
+        }
+        memory.file.set_before_sync(None);
+        memory.record_confirmed(&fact).await.unwrap();
+        memory.record_confirmed(&fact).await.unwrap();
+        fact.playback_id = 2;
+        memory.record_confirmed(&fact).await.unwrap();
+        memory.record_confirmed(&fact).await.unwrap();
+        let doc = memory.doc.lock().await;
+        assert_eq!(doc.sources[0].reply, "好的。好的。");
+        assert_eq!(doc.sources[0].segments.len(), 2);
+        drop(doc);
+        memory.quiesce().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_completion_retries_visible_sync_failure_before_committing_staged_texts() {
+        let (dir, memory, _jobs) = open_pair("final-visible-sync");
+        let gate = crate::turn::TurnGate::new();
+        let source = memory
+            .record_input("正常完成后修改", &gate, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let turns = crate::TurnSlot::new();
+        turns.begin(
+            0,
+            String::new(),
+            String::new(),
+            crate::tasks::StagedTasks::default(),
+            memory.epoch(),
+        );
+        turns.stage_text(0, TextTarget::Persona, "确认后的人格".into());
+        turns.stage_text(0, TextTarget::Profile, "确认后的档案".into());
+        let mut pending = turns.take(0).unwrap();
+        memory.file.set_before_sync(Some(Arc::new(|_| {
+            Err(std::io::Error::other(
+                "completion directory sync unavailable",
+            ))
+        })));
+        for _ in 0..3 {
+            assert!(
+                memory
+                    .commit_playback_at(memory.epoch(), Some(&source), &mut pending.texts)
+                    .await
+                    .is_err()
+            );
+            assert!(memory.file.has_pending());
+            assert!(!dir.join("人格").exists());
+            assert!(!dir.join("档案").exists());
+        }
+        let visible: Value =
+            serde_json::from_slice(&fs::read(dir.join("memory.json")).unwrap()).unwrap();
+        assert_eq!(visible["sources"][0]["state"], "completed");
+        memory.file.set_before_sync(None);
+        memory
+            .commit_playback_at(memory.epoch(), Some(&source), &mut pending.texts)
+            .await
+            .unwrap();
+        assert!(!memory.file.has_pending());
+        assert_eq!(
+            fs::read_to_string(dir.join("人格")).unwrap(),
+            "确认后的人格"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("档案")).unwrap(),
+            "确认后的档案"
+        );
+        fs::write(dir.join("人格"), "后来人工修改").unwrap();
+        memory
+            .commit_playback_at(memory.epoch(), Some(&source), &mut pending.texts)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("人格")).unwrap(),
+            "后来人工修改"
+        );
+        memory.quiesce().await;
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2350,7 +2356,7 @@ mod tests {
             memory.epoch(),
         );
         turns.stage_text(2, crate::TextTarget::Profile, "前台档案更新".into());
-        let pending = turns.take(2).expect("foreground staged profile");
+        let mut pending = turns.take(2).expect("foreground staged profile");
         let profile = dir.join("档案");
         let profile_for_hook = profile.clone();
         let memory_path = dir.join("memory.json");
@@ -2367,7 +2373,7 @@ mod tests {
         }
         let _reset = ResetHook;
         let failed_profile_commit = memory
-            .commit_playback_at(memory.epoch(), None, pending.turn, pending.texts)
+            .commit_playback_at(memory.epoch(), None, &mut pending.texts)
             .await
             .expect_err("the ordinary foreground profile marker conflicts on recovery");
         assert!(
@@ -2957,6 +2963,53 @@ fn select_recent(doc: &Document, budget: usize) -> Vec<MemorySource> {
     sources.reverse();
     sources
 }
+/// Decode and validate without applying restart recovery or writing either store.
+pub(crate) fn compatibility_sources(dir: &Path) -> std::io::Result<Vec<MemorySource>> {
+    match fs::read(dir.join("memory.json")) {
+        Ok(bytes) => Ok(decode_document(&bytes)?.sources),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn decode_document(bytes: &[u8]) -> std::io::Result<Document> {
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+    match value.get("schema_version").and_then(Value::as_u64) {
+        Some(2) => {
+            let sources = value["sources"]
+                .as_array_mut()
+                .ok_or_else(|| invalid("missing memory sources"))?;
+            for source in sources {
+                let source = source
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("invalid memory source"))?;
+                if source.contains_key("state") || source.contains_key("revision") {
+                    return Err(invalid("schema 2 source contains schema 3 fields"));
+                }
+                source.insert("state".into(), json!("completed"));
+                source.insert("revision".into(), json!(1));
+                let text = source.get("reply").and_then(Value::as_str).unwrap_or("");
+                let segments = if text.is_empty() {
+                    json!([])
+                } else {
+                    json!([{"text":text,"at_ms":source["at_ms"]}])
+                };
+                source.insert("segments".into(), segments);
+            }
+            value["schema_version"] = json!(SCHEMA);
+        }
+        Some(version) if version == u64::from(SCHEMA) => {}
+        _ => {
+            return Err(invalid(
+                "unsupported memory schema; restore a compatible memory.json without deleting existing data",
+            ));
+        }
+    }
+    let loaded: Document = serde_json::from_value(value).map_err(invalid)?;
+    validate_document(&loaded)?;
+    Ok(loaded)
+}
+
 fn validate_document(doc: &Document) -> std::io::Result<()> {
     let ids: HashSet<_> = doc.sources.iter().map(|s| s.id.as_str()).collect();
     let valid_counter = |id: &str, prefix: &str| {
@@ -2988,7 +3041,8 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
                     .jobs
                     .as_ref()
                     .map_or(!segment.result_prefixes.is_empty(), |jobs| {
-                        jobs.len() != segment.result_prefixes.len()
+                        (!segment.result_prefixes.is_empty()
+                            && jobs.len() != segment.result_prefixes.len())
                             || segment.result_prefixes.iter().any(String::is_empty)
                     })
             })
@@ -3067,6 +3121,8 @@ fn recover_profile(file: &crate::durable::DurableFile, doc: &mut Document) -> st
             ));
         }
         atomic_write(&profile, update.body.as_bytes())?;
+    } else {
+        fs::File::open(profile.parent().expect("profile directory"))?.sync_all()?;
     }
     let mut next = doc.clone();
     next.profile_commit = None;

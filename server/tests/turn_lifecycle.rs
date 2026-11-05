@@ -588,7 +588,7 @@ async fn a_reply_is_not_stored_before_the_client_reports_it_played() {
 }
 
 #[tokio::test]
-async fn a_stale_ack_after_clear_is_ignored_and_the_reply_stays_absent() {
+async fn an_ordered_late_ack_records_the_interrupted_source_without_completing_it() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
     let bound = server::bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
@@ -613,13 +613,17 @@ async fn a_stale_ack_after_clear_is_ignored_and_the_reply_stays_absent() {
         .expect("session closed before clear");
     assert_eq!(clear, r#"{"type":"clear"}"#);
 
-    // The old ack arrives late. It must not commit the interrupted 应答.
+    // Spec story 14: a valid ordered late ACK records heard facts in the
+    // original source. It cannot turn interrupted playback into completion.
     ack(&mut socket, id).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        turns_on_disk(&dir).is_empty(),
-        "a stale ack committed the interrupted 应答"
+    assert_eq!(
+        turns_on_disk(&dir),
+        vec![(FIRST_TRANSCRIPT.to_string(), FIRST_REPLY.to_string())]
     );
+    let memory: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+    assert_eq!(memory["sources"][0]["state"], "interrupted");
 
     // The next turn still works and commits on its own ack.
     send_frames(&mut socket, 0, stop_frames()).await;
@@ -635,11 +639,14 @@ async fn a_stale_ack_after_clear_is_ignored_and_the_reply_stays_absent() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let turns = turns_on_disk(&dir);
-        if !turns.is_empty() {
+        if turns.len() == 2 {
             assert_eq!(
                 turns,
-                vec![(SECOND_TRANSCRIPT.to_string(), SECOND_REPLY.to_string())],
-                "only the acked 应答 is stored"
+                vec![
+                    (FIRST_TRANSCRIPT.to_string(), FIRST_REPLY.to_string()),
+                    (SECOND_TRANSCRIPT.to_string(), SECOND_REPLY.to_string())
+                ],
+                "each acknowledged reply stays in its own source"
             );
             break;
         }

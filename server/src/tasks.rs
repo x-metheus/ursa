@@ -237,11 +237,18 @@ impl TaskStore {
         result
     }
     fn recover(&self, state: &mut State) -> Result<(), String> {
-        if let Some(error) = &state.error {
-            if !self.file.has_pending() {
-                return Err(format!("task storage error: {error}"));
+        if state.error.is_some() {
+            // The file owns verification and sync retries. A failure before
+            // rename leaves the old document safe to modify again; a frozen
+            // unverified replacement still rejects this retry.
+            self.file
+                .retry()
+                .map_err(|error| format!("task storage error: {error}"))?;
+            let expected =
+                serde_json::to_vec_pretty(&state.doc).map_err(|error| error.to_string())?;
+            if fs::read(self.file.path()).ok().as_deref() != Some(expected.as_slice()) {
+                return Err("task storage error: current document could not be verified".into());
             }
-            self.file.retry().map_err(|error| error.to_string())?;
             state.error = None;
         }
         while let Some(finished) = state.pending_finishes.last().cloned() {
@@ -366,12 +373,18 @@ impl TaskStore {
             json!({"id":id,"status":"staged","commit":"after playback, or successful background completion","next_run":null}),
         )
     }
-    pub(crate) fn commit(&self, staged: StagedTasks) -> Result<(), String> {
+    pub(crate) fn commit(&self, mut staged: StagedTasks) -> Result<(), String> {
+        self.commit_pending(&mut staged)
+    }
+
+    /// A foreground final confirmation retains pre-rename failures for retry.
+    /// Visible operations are consumed once; even an empty retry must sync them.
+    pub(crate) fn commit_pending(&self, staged: &mut StagedTasks) -> Result<(), String> {
+        let mut state = self.state.lock().expect("tasks");
+        self.recover(&mut state)?;
         if staged.is_empty() {
             return Ok(());
         }
-        let mut state = self.state.lock().expect("tasks");
-        self.recover(&mut state)?;
         let mut doc = state.doc.clone();
         let now = (self.clock)();
         for operation in &staged.operations {
@@ -387,11 +400,16 @@ impl TaskStore {
                     self.persist(&mut state, failed)
                         .map_err(|e| format!("task conflict record persistence failed: {e}"))?;
                 }
+                staged.operations.clear();
                 return Err(error);
             }
         }
         doc.next_id = state.reserved;
-        self.persist(&mut state, doc).map_err(|e| format!("task commit failed: {e}; some other committed operations may already have taken effect"))?;
+        let saved = self.persist(&mut state, doc);
+        if saved.is_ok() || self.file.has_pending() {
+            staged.operations.clear();
+        }
+        saved.map_err(|e| format!("task commit failed: {e}; some other committed operations may already have taken effect"))?;
         self.changed.notify_one();
         Ok(())
     }

@@ -474,13 +474,22 @@ async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
                 .iter()
                 .find(|source| source.heard == FIRST_TRANSCRIPT)
                 .unwrap();
-            assert_eq!(original.reply, "First sentence.");
+            assert_eq!(original.reply, "First sentence.Second sentence.");
             let recalled = view
                 .memory()
                 .call(serde_json::json!({"action":"recall","source_ids":[original.id]}))
                 .await
                 .unwrap();
-            assert_eq!(recalled["sources"][0]["reply"], "First sentence.");
+            // Spec story 14: the second announced fragment's ordered late
+            // ACK records heard text in the interrupted original source.
+            assert_eq!(
+                recalled["sources"][0]["reply"],
+                "First sentence.Second sentence."
+            );
+            assert_eq!(
+                recalled["sources"][0]["segments"].as_array().unwrap().len(),
+                2
+            );
             assert_eq!(recalled["sources"][0]["state"], "interrupted");
             assert!(
                 view.persona.is_empty(),
