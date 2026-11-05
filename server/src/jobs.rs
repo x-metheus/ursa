@@ -1614,10 +1614,6 @@ impl JobStore {
         state.speaking_progress.remove(job);
     }
 
-    pub(crate) fn settle_claimed_delivery(&self, job: &str) {
-        self.finish_delivery(job);
-    }
-
     fn queued_for_start(&self) -> Result<Option<(Job, CancellationToken)>, String> {
         let mut state = self.state.lock().expect("jobs");
         if let Some(error) = &state.error {

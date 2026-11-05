@@ -901,7 +901,7 @@ pub(super) async fn finish_confirmed_playback(
     gate.end_turn(generation);
     tracing::info!(id, "播放完成");
     for job in turns.take_deliveries(generation) {
-        stores.jobs.settle_claimed_delivery(&job);
+        stores.jobs.finish_delivery(&job);
     }
     if delivery.as_ref().is_some_and(|active| {
         active.generation == generation && !stores.jobs.is_invalid(&active.job)

@@ -8699,8 +8699,8 @@ mod tests {
             let chat = harness.next(false).await;
             chat.text("现在是下午两点。");
             pending_final.text(FINAL);
-            // The conclusion is committed before the interrupted progress can
-            // resume, so it revokes the tail nobody heard.
+            // The conclusion is committed while the new question owns speech;
+            // it is a separate first offering after the progress attempt ended.
             wait_job_finished(&harness.data_dir(), "job-1").await;
             let playback = audio_end(&mut socket).await;
             played(&mut socket, playback).await;
@@ -8821,7 +8821,7 @@ mod tests {
             let playback = audio_end(&mut socket).await;
             played(&mut socket, playback).await;
 
-            // The confirmed sentence was heard; only the rest is owed.
+            // The confirmed sentence was heard; this stopped reply stays ended.
             quiet(&mut socket).await;
             assert_eq!(
                 harness.spoken().matches(FIRST).count(),
@@ -10945,8 +10945,8 @@ mod tests {
         /// The current turn on A is already saying a foreground 应答, and a fast
         /// Job result is inside that same reply. Speech or a press on B stops
         /// that spoken answer. Only the 应答片段 A already confirmed stays heard;
-        /// the Job keeps its result and the unheard tail is still owed, and it
-        /// is not said on both 连接.
+        /// the Job keeps its complete result and the stopped reply is not
+        /// resumed on either 连接.
         #[tokio::test]
         async fn speaking_or_pressing_on_another_connection_stops_a_foreground_reply() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
