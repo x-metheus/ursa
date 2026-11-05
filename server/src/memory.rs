@@ -978,6 +978,9 @@ impl MemoryStore {
         state: SourceState,
     ) -> std::io::Result<()> {
         let mut doc = self.doc.lock().await;
+        // A previous finish may be visible in this document without being
+        // durable. Even an idempotent return must complete that write first.
+        self.file.retry()?;
         let mut next = doc.clone();
         let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
             return Ok(());
@@ -1692,6 +1695,55 @@ mod tests {
         );
         memory.attach_jobs(Arc::clone(&jobs));
         (dir, memory, jobs)
+    }
+
+    #[tokio::test]
+    async fn proof_repeated_finish_must_not_report_unsynced_memory_as_saved() {
+        let (dir, memory, jobs) = open_pair("proof-repeated-finish");
+        let source = memory
+            .record_input("请保留这句话", &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&attempts);
+        memory.file.set_before_sync(Some(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("directory sync is still unavailable"))
+        })));
+        let first = memory
+            .finish_source(&source, SourceState::Interrupted)
+            .await;
+        assert!(
+            first.is_err(),
+            "the first finish must expose its failed sync"
+        );
+        let second = memory
+            .finish_source(&source, SourceState::Interrupted)
+            .await;
+        let sync_attempts = attempts.load(Ordering::SeqCst);
+        let still_pending = memory.file.has_pending();
+        memory.file.set_before_sync(None);
+        let recovered = memory
+            .finish_source(&source, SourceState::Interrupted)
+            .await;
+        let pending_after_recovery = memory.file.has_pending();
+        memory.quiesce().await;
+        drop(memory);
+        drop(jobs);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            second.is_err(),
+            "finish_source reported {second:?} while directory sync still fails; attempts={sync_attempts}, pending={still_pending}"
+        );
+        assert!(
+            recovered.is_ok(),
+            "the same finish succeeds after sync recovers"
+        );
+        assert!(
+            !pending_after_recovery,
+            "success means the earlier write is now durable"
+        );
     }
 
     #[tokio::test]

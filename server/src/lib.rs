@@ -2154,6 +2154,141 @@ mod delivery_stop_tests {
     use super::memory::{MEMORY_SAVE_HOOK_TEST as MEMORY_HOOK_TEST, MemoryStore};
     use super::tasks::system_now;
 
+    #[tokio::test]
+    async fn proof_cumulative_played_keeps_every_heard_sentence_after_progress_retry() {
+        cumulative_played_recovers_after_write_failure("jobs.json.tmp", false).await;
+    }
+
+    #[tokio::test]
+    async fn cumulative_played_keeps_every_heard_sentence_after_memory_retry() {
+        cumulative_played_recovers_after_write_failure("memory.tmp", false).await;
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_pending_cumulative_confirmation_never_restores_its_text() {
+        cumulative_played_recovers_after_write_failure("memory.tmp", true).await;
+    }
+
+    async fn cumulative_played_recovers_after_write_failure(blocked_file: &str, forget: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-proof-cumulative-{}-{}-{}-{}",
+            blocked_file,
+            forget,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
+        let slots = super::execution::ExecutionSlots::new();
+        let jobs = Arc::new(JobStore::open(&dir, Arc::clone(&clock), Arc::clone(&slots)).unwrap());
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                Arc::new(|_, _, _, _| noop_summary()),
+                Arc::clone(&clock),
+            )
+            .unwrap(),
+        );
+        memory.attach_jobs(Arc::clone(&jobs));
+        let tasks = Arc::new(super::tasks::TaskStore::open(&dir, clock, slots).unwrap());
+        let accepted = jobs.start_for_test("查三个已确认事项");
+        let id = accepted["id"].as_str().unwrap().to_owned();
+        const ANSWER: &str = "第一句。第二句。第三句。";
+        jobs.finish_for_test(&id, ANSWER);
+        let claim = jobs.claim_delivery().unwrap();
+        assert_eq!(claim.job, id);
+        let source = memory.record_delivery(&id).await.unwrap();
+        let turns = Arc::new(super::TurnSlot::new());
+        turns.begin_delivery(1, memory.epoch());
+        turns.set_source(1, source.clone());
+        assert!(turns.claim_delivery(1, &id));
+        let stores = super::Stores {
+            memory: Arc::clone(&memory),
+            tasks,
+            jobs: Arc::clone(&jobs),
+            connections: Arc::new(super::Connections::new()),
+        };
+        let confirmations = super::Confirmations::new(&stores, turns);
+        let mut active = super::ActiveDelivery {
+            generation: 1,
+            job: id.clone(),
+            sentences: vec!["第一句。".into(), "第二句。".into(), "第三句。".into()],
+            announced: vec![1, 2, 3],
+            played: 0,
+            source_id: source,
+            memory_epoch: memory.epoch(),
+            interrupted: true,
+            interrupted_generation: 2,
+            new_turn_seen: true,
+        };
+        let blocked = dir.join(blocked_file);
+        std::fs::create_dir(&blocked).unwrap();
+        let mut pending = Vec::new();
+        let through = active.newly_heard(3).unwrap();
+        assert!(
+            !confirmations
+                .heard(&mut active, through, &mut pending)
+                .await
+        );
+        assert!(
+            !pending.is_empty(),
+            "the failed confirmation write needs a retry"
+        );
+        assert!(
+            !confirmations
+                .heard(&mut active, through, &mut pending)
+                .await
+        );
+        let mut active = Some(active);
+        let mut segments = std::collections::VecDeque::new();
+        confirmations
+            .retry(&mut pending, &mut segments, &mut active)
+            .await;
+        assert!(
+            !pending.is_empty(),
+            "a repeated retry still waits for the failed write"
+        );
+        std::fs::remove_dir(blocked).unwrap();
+        if forget {
+            let source = active.as_ref().unwrap().source_id.clone();
+            memory
+                .view("请忘掉这个任务")
+                .await
+                .memory()
+                .call(json!({
+                    "action":"forget", "source_ids":[source],
+                }))
+                .await
+                .expect("the user-authorized forget completes before retry");
+        }
+        confirmations
+            .retry(&mut pending, &mut segments, &mut active)
+            .await;
+        assert!(pending.is_empty(), "the disk recovered");
+        let remaining = active.as_ref().unwrap().remaining();
+        let remembered = memory.confirmed_result_for_job(&id).await;
+        if forget {
+            assert!(jobs.is_invalid(&id));
+            assert!(remembered.is_none(), "forgotten fragments stay absent");
+            jobs.release_delivery(&id, &remaining);
+            assert!(
+                jobs.claim_delivery().is_none(),
+                "releasing an old attempt cannot recreate a forgotten answer"
+            );
+        } else {
+            assert_eq!(
+                remaining, "",
+                "played id=3 confirmed all three sentences; remembered={remembered:?}, still owed={remaining:?}"
+            );
+            assert_eq!(remembered.as_deref(), Some(ANSWER));
+        }
+        memory.quiesce().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn noop_summary() -> super::BoxFuture<Result<String, String>> {
         Box::pin(async { Ok(String::new()) })
     }

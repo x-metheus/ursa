@@ -50,7 +50,7 @@ impl Confirmations {
         )
         .await;
         if matches!(outcome, HeardRecord::Kept) {
-            Self::park(pending, segment);
+            Self::park(pending, segment, true);
         }
         outcome
     }
@@ -95,6 +95,7 @@ impl Confirmations {
                 .await
             {
                 tracing::error!(%error, job = %active.job, "打断后的应答片段保存失败");
+                Self::park_confirmed(active, at, index, pending, false);
                 return false;
             }
             let segment = UnackedSegment {
@@ -114,7 +115,7 @@ impl Confirmations {
             .await
                 == HeardProgress::Pending
             {
-                Self::park(pending, &segment);
+                Self::park_confirmed(active, at, index, pending, true);
                 return false;
             }
             active.played = at + 1;
@@ -162,14 +163,41 @@ impl Confirmations {
         .await
     }
 
-    fn park(pending: &mut Vec<PendingHeard>, segment: &UnackedSegment) {
-        pending.retain(|old| {
-            old.segment.id != segment.id || old.segment.generation != segment.generation
-        });
+    /// One cumulative played covers every announced fragment through `index`,
+    /// even when applying an earlier fragment fails. Keep the whole confirmed
+    /// suffix in order so recovery cannot turn heard text into new speech.
+    fn park_confirmed(
+        active: &ActiveDelivery,
+        from: usize,
+        index: usize,
+        pending: &mut Vec<PendingHeard>,
+        first_memory_kept: bool,
+    ) {
+        for at in from..=index {
+            let segment = UnackedSegment {
+                id: active.announced[at],
+                generation: active.generation,
+                source_id: Some(active.source_id.clone()),
+                memory_epoch: active.memory_epoch,
+                text: active.sentences[at].clone(),
+                failure_notice: false,
+            };
+            Self::park(pending, &segment, at == from && first_memory_kept);
+        }
+    }
+
+    fn park(pending: &mut Vec<PendingHeard>, segment: &UnackedSegment, memory_kept: bool) {
+        if let Some(existing) = pending.iter_mut().find(|old| {
+            old.segment.id == segment.id && old.segment.generation == segment.generation
+        }) {
+            existing.after_clear = true;
+            existing.memory_kept |= memory_kept;
+            return;
+        }
         pending.push(PendingHeard {
             segment: segment.clone(),
             after_clear: true,
-            memory_kept: true,
+            memory_kept,
         });
     }
 }
@@ -191,10 +219,10 @@ pub(super) struct UnackedSegment {
     pub(super) failure_notice: bool,
 }
 
-/// A `played` whose sentence is already in 记忆, while the job file still owes
-/// the whole answer. The two files could not be made to agree, so the sentence
-/// stays where it is and this confirmation is applied again once the job file
-/// can be written. Until then the full answer is not said.
+/// A confirmed fragment waiting for 记忆 or Job progress persistence. A
+/// cumulative confirmation keeps each covered fragment here, even when an
+/// earlier failure prevented saving this one's text. Once 记忆 has the sentence,
+/// it stays there while the owed text catches up; unresolved results stay withheld.
 pub(super) struct PendingHeard {
     pub(super) segment: UnackedSegment,
     /// Set when 打断 had already cleared playback, so the sentence belongs in
