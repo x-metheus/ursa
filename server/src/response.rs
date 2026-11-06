@@ -3,7 +3,8 @@
 //! Completion events describe execution facts, not playback. `AnswerRun` owns
 //! their stream, accumulated text and tool presentation until generation ends;
 //! `TurnSlot` retains staged writes and source/Job attribution until playback.
-//! This prefactor deliberately keeps cancellation coupled to the old turn gate.
+//! Issued direct tools belong to the session; the disposable model continuation
+//! and its delivery still belong to this turn.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -71,13 +72,20 @@ impl Answers {
         );
         // Reading a finished Job in this answer claims its delivery under the
         // same turn as its staged writes and memory source.
-        let view = self.jobs.attach(
+        let mut view = self.jobs.attach(
             view,
             crate::jobs::TurnClaim {
                 generation,
                 turns: Arc::clone(&self.turns),
             },
         );
+        view.direct = Some(self.memory.direct.foreground(
+            &self.memory,
+            view.memory_epoch(),
+            source_id,
+            Arc::clone(&self.gate),
+            generation,
+        ));
         Some(AnswerRun {
             chunks: (self.complete)(heard.to_owned(), view),
             generation,
@@ -109,8 +117,8 @@ pub(crate) struct AnswerRun {
 impl AnswerRun {
     /// Normal exhaustion stages the finished text once. Staleness and provider
     /// failure never stage it; downstream cancellation/failure still discards
-    /// writes under the existing playback rules. Dropping this owner drops the
-    /// completion wait, including any tool work it currently owns.
+    /// writes under the existing playback rules. Dropping this owner cancels the
+    /// old model/delivery wait, not tools already handed to the session.
     pub(crate) async fn next(&mut self) -> Result<Option<AnswerOutput>, String> {
         loop {
             let next = tokio::select! {

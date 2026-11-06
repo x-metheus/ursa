@@ -100,8 +100,8 @@ impl TurnGate {
         self.active.load(Ordering::SeqCst) == IDLE
     }
 
-    /// Hold the generation read lock only across the atomic file rename.
-    /// Cancellation's generation change and a successful commit have one order.
+    /// Order one synchronous commit (file rename or issued-tool registration)
+    /// with cancellation's generation change. Never hold this across an await.
     pub(crate) fn commit_if_live<T>(
         &self,
         generation: u64,

@@ -269,6 +269,7 @@ pub(crate) struct MemoryStore {
     budget: ContextBudget,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     epoch: AtomicU64,
+    pub(crate) direct: Arc<crate::direct_calls::DirectCalls>,
     maintenance: Mutex<()>,
     folding: StdMutex<MaintenanceJob>,
     text_commit: StdMutex<()>,
@@ -325,6 +326,7 @@ impl MemoryStore {
             path,
             file,
             epoch: AtomicU64::new(doc.generation),
+            direct: crate::direct_calls::DirectCalls::new(),
             doc: Mutex::new(doc),
             summarize,
             budget,
@@ -1323,11 +1325,13 @@ impl MemoryStore {
     }
     fn clear_forget_recovery_marker(&self, doc: &mut Document) -> std::io::Result<()> {
         if !doc.forget_recovery_marker {
+            self.direct.forget_completed();
             return Ok(());
         }
         let mut next = doc.clone();
         next.forget_recovery_marker = false;
         commit(&self.file, doc, next)?;
+        self.direct.forget_completed();
         Ok(())
     }
 
@@ -1415,6 +1419,7 @@ impl MemoryStore {
         // Hide the release immediately, before invalidation can publish it. A
         // concurrent start is then either reused or refused until memory commits.
         let mut forget_release = ForgetReleaseGuard::new(jobs.clone())?;
+        self.direct.forget();
         let cleared = match &jobs {
             Some(jobs) => Some(jobs.invalidate_for_forget(forget_fingerprint)?),
             None => None,
@@ -1519,7 +1524,7 @@ impl MemoryStore {
                 "the forget completed but its memory recovery marker could not be saved: {error}"
             )
         })?;
-        let mut result = json!({"forgotten":ids});
+        let mut result = json!({"forgotten":ids,"memory_epoch":doc.generation});
         if let Some(cleared) = cleared {
             result["jobs"] = cleared;
         }

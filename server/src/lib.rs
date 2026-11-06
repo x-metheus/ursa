@@ -21,8 +21,10 @@
 pub mod audio;
 mod connections;
 pub mod context;
+mod direct_calls;
 mod durable;
 mod execution;
+pub use direct_calls::DirectRun;
 mod job_action;
 pub mod jobs;
 mod memory;
@@ -287,6 +289,7 @@ pub struct PromptView {
     jobs: JobTools,
     ask: AskUserTools,
     writer: TextWriter,
+    direct: Option<DirectRun>,
 }
 
 /// In-process doubles for 听写, completion, 合成, and observation extraction. They do not
@@ -399,6 +402,11 @@ impl PromptView {
 
     pub fn memory_epoch(&self) -> u64 {
         self.memory_epoch
+    }
+
+    /// The actual direct-tool dispatch capability for this foreground answer.
+    pub fn direct(&self) -> Option<DirectRun> {
+        self.direct.clone()
     }
 
     pub(crate) fn with_tasks(mut self, tasks: TaskTools) -> Self {
@@ -921,6 +929,7 @@ impl BoundSession {
         if let Some(job) = self.jobs_job.take() {
             let _ = job.await;
         }
+        self.memory.direct.shutdown().await;
         self.memory.quiesce().await;
     }
 }
@@ -939,6 +948,7 @@ impl Drop for BoundSession {
         }
         // Background folds hold their own `Arc` of the store, so dropping the
         // session would otherwise leave them writing to the same files.
+        self.memory.direct.close();
         self.memory.abort_recordings();
         self.memory.abort_maintenance();
     }

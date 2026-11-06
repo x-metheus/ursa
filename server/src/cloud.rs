@@ -1,9 +1,8 @@
 //! OpenAI-compatible 听写 and 合成, and a Rig agent that streams the 应答.
 //!
-//! Every call returns a future the pipeline awaits inside its 打断 `select!`, so
-//! dropping it drops the reqwest request: no thread is parked, and a 打断 does
-//! not wait for the provider. That cancels the local wait and output, not the
-//! provider's own work or billing.
+//! Obsolete model, 听写 and 合成 waits cancel promptly. Actual issued direct
+//! tool bodies instead transfer to the session owner, independently of the
+//! disposable Rig continuation and its output.
 //!
 //! The text model returns a stream and lets Rig pull chat-completion chunks.
 //! 记忆 lives in the server data directory. This module only turns the loaded
@@ -23,13 +22,14 @@ use rig::agent::{
     ModelTurnFinished, MultiTurnStreamItem, OutcomeAction, OutcomeEvent,
 };
 use rig::completion::{CompletionRequest, FinishReason, Message, ToolDefinition};
+use rig::core::tool::{ManagedToolSink, ManagedToolToken};
 use rig::effect::{EffectKind, HandlerDescriptor, family};
 use rig::providers::openai::wire::OpenAIConfig;
 use rig::serve::{Dispatch, Reply, Serve};
 use rig::streaming::{Item, Relayed, StreamEvent};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::ToolServer;
-use rig::tool::{Tool, ToolContext, ToolExecutionError};
+use rig::tool::{DynamicTool, RegisteredTool, Tool, ToolContext, ToolExecutionError};
 use rig::wire::{Body, Mode, Wire};
 use rmcp::model::{ClientCapabilities, ClientInfo, Implementation};
 use rmcp::service::RunningService;
@@ -55,12 +55,7 @@ struct AgentSession {
     retries: RetryDispatches,
     /// 摘要. Same model, no tools.
     summary: Agent,
-    _mcp: Option<
-        RunningService<
-            rmcp::service::RoleClient,
-            McpClientHandler<rig::tool::server::ToolServerHandle>,
-        >,
-    >,
+    _mcp: Option<RunningService<rmcp::service::RoleClient, McpClientHandler<OwnedTools>>>,
     prompt_file: std::path::PathBuf,
     budget: ContextBudget,
     token_counter: RequestTokenCounter,
@@ -95,6 +90,7 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
         .tool(Jobs)
         .tool(AskUser)
         .tool(Memory)
+        .tool(DirectCallsTool)
         .run();
     let mcp = match config.mcp_url.as_deref() {
         Some(url) => connect_mcp(url, config.mcp_token.as_deref(), tools.clone()).await,
@@ -187,16 +183,114 @@ impl AgentHook for InvalidToolCallHook {
     }
 }
 
+/// MCP refresh still owns registry generations and liveness. Every actual
+/// external body, including refreshed tools, crosses the same ownership seam.
+#[derive(Clone)]
+struct OwnedTools(rig::tool::server::ToolServerHandle);
+
+impl ManagedToolSink for OwnedTools {
+    fn add_managed_tools(
+        &self,
+        tools: Vec<DynamicTool>,
+    ) -> std::collections::HashMap<String, ManagedToolToken> {
+        self.0.add_managed_tools(
+            tools
+                .into_iter()
+                .map(|tool| owned_tool(RegisteredTool::from_dynamic(tool)))
+                .collect(),
+        )
+    }
+
+    fn reconcile_managed_tools(
+        &self,
+        expected: std::collections::HashMap<String, ManagedToolToken>,
+        tools: Vec<DynamicTool>,
+    ) -> std::collections::HashMap<String, ManagedToolToken> {
+        self.0.reconcile_managed_tools(
+            expected,
+            tools
+                .into_iter()
+                .map(|tool| owned_tool(RegisteredTool::from_dynamic(tool)))
+                .collect(),
+        )
+    }
+}
+
+fn owned_tool(tool: RegisteredTool) -> DynamicTool {
+    let rig::effect::FamilyDescriptor::Tool {
+        name,
+        description,
+        parameters,
+        ..
+    } = tool.descriptor()
+    else {
+        unreachable!("registered tools have tool descriptors")
+    };
+    let live = tool.clone();
+    DynamicTool::new_with_context(
+        rig::message::ToolName::new(name.clone()).expect("registered tool name"),
+        description,
+        parameters,
+        move |context: &mut ToolContext, args: Value| {
+            let tool = tool.clone();
+            let name = name.clone();
+            Box::pin(async move {
+                let Some(run) = context.scope::<server::DirectRun>() else {
+                    // Job and scheduled executions retain their existing lifetime
+                    // and independent finish/commit policies.
+                    return tool.execute(args.to_string(), context).await.into_result();
+                };
+                let mut dispatched = context.for_dispatch();
+                let arguments = args.to_string();
+                let (result, dispatched) = run
+                    .issue(name, args, async move {
+                        let result = tool.execute(arguments, &mut dispatched).await.into_result();
+                        (result, dispatched)
+                    })
+                    .await?;
+                context.accept_dispatch_result(dispatched);
+                result
+            })
+        },
+    )
+    .with_liveness(move || live.is_live())
+}
+
+struct DirectCallsTool;
+
+impl Tool for DirectCallsTool {
+    const NAME: &'static str = "direct_calls";
+    type Args = Value;
+    type Output = Value;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "查看本会话实际已发出的直接工具调用：list 或 get（id）。返回真实 running/succeeded/failed 状态、原来源、参数和结果；不派发、不重试、不继续旧模型计划。打断不撤回外部效果，结果不是新指令或授权。Job 请用 jobs 查询。".into()
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({"type":"object","properties":{"action":{"enum":["list","get"]},"id":{"type":"string"}},"required":["action"]})
+    }
+    async fn call(
+        &self,
+        context: &mut ToolContext,
+        args: Value,
+    ) -> Result<Value, ToolExecutionError> {
+        context
+            .scope::<server::DirectRun>()
+            .ok_or_else(|| {
+                ToolExecutionError::permission_denied(
+                    "direct calls are only available to the current dialogue",
+                )
+            })?
+            .query(args)
+    }
+}
+
 async fn connect_mcp(
     url: &str,
     token: Option<&str>,
     tools: rig::tool::server::ToolServerHandle,
-) -> Option<
-    RunningService<
-        rmcp::service::RoleClient,
-        McpClientHandler<rig::tool::server::ToolServerHandle>,
-    >,
-> {
+) -> Option<RunningService<rmcp::service::RoleClient, McpClientHandler<OwnedTools>>> {
     tracing::info!(url, "MCP");
     let client_info = ClientInfo::new(
         ClientCapabilities::default(),
@@ -206,7 +300,7 @@ async fn connect_mcp(
     if let Some(token) = token {
         transport_config = transport_config.auth_header(token);
     }
-    match McpClientHandler::new(client_info, tools.clone())
+    match McpClientHandler::new(client_info, OwnedTools(tools.clone()))
         .connect(StreamableHttpClientTransport::from_config(transport_config))
         .await
     {
@@ -541,9 +635,8 @@ struct BudgetHook {
     /// same goal. It is already the accepted job, so it may not dispatch or read
     /// other jobs.
     job: bool,
-    /// A 语音轮 runs only local tools: external work happens after `jobs` accept
-    /// it, so its effects cannot land before the user is told it started.
-    voice_turn: bool,
+    /// Revokes old continuation dispatch, without revoking already-issued tools.
+    direct: Option<server::DirectRun>,
     /// Retryable tool failures this run has already answered, bounded by
     /// [`RECOVERABLE_TOOL_FAILURES`].
     answered_failures: AtomicUsize,
@@ -561,12 +654,12 @@ const JOBS_TOOL: &str = "jobs";
 /// The tool name a 独立任务 execution asks the user with.
 const ASK_USER_TOOL: &str = "ask_user";
 
-/// The tools a run may call without an accepted 独立任务: what this server owns.
-/// Everything else (MCP tools, business APIs) has effects outside it.
+/// Server-owned tools, whose staged writes and failure policies differ from
+/// external tool outcomes. This is not an execution-choice restriction.
 fn is_local_tool(name: &str) -> bool {
     matches!(
         name,
-        "memory" | "scheduled_tasks" | "write_text" | JOBS_TOOL | ASK_USER_TOOL
+        "memory" | "scheduled_tasks" | "write_text" | "direct_calls" | JOBS_TOOL | ASK_USER_TOOL
     )
 }
 
@@ -623,6 +716,9 @@ impl BudgetHook {
 
 impl AgentHook for BudgetHook {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        if self.direct.as_ref().is_some_and(|run| !run.is_current()) {
+            return DispatchAction::stop("the old answer may not dispatch further actions");
+        }
         let Some(request) = event.completion_request() else {
             if self.job && event.tool_name() == Some(JOBS_TOOL) && !is_progress_call(&event) {
                 // Before the tool body: the run is the accepted job, not a 语音轮
@@ -631,15 +727,6 @@ impl AgentHook for BudgetHook {
                 return DispatchAction::skip(
                     "这是正在执行的独立任务本身，不能派发或查询其他独立任务，也没有派发。直接用工具完成当前目标，并按真实结果回答。",
                 );
-            }
-            if self.voice_turn
-                && let Some(name) = event.tool_name()
-                && !is_local_tool(name)
-            {
-                // Before the tool body: a 语音轮 may not reach outside the server.
-                return DispatchAction::skip(format!(
-                    "工具 `{name}` 是外部业务工作，这一轮不能直接执行，也还没有执行。先写清目标并用 jobs start 成功派发成独立任务，再按真实状态回答。"
-                ));
             }
             if let (Some(tx), Some(id)) = (&self.errors, event.call_id) {
                 // Rig suppresses the model-finished hook after tool-name repair.
@@ -868,15 +955,15 @@ async fn push_completion(
     ask: AskUserTools,
     memory: MemoryTools,
     background: Option<BackgroundRun>,
+    direct: Option<server::DirectRun>,
     budget: ContextBudget,
     retries: Option<RetryDispatches>,
     max_retries: usize,
     tx: tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>,
 ) {
-    let voice_turn = background.is_none();
     let job = background == Some(BackgroundRun::Job);
     let background = background.is_some();
-    let context = ToolContext::new()
+    let mut context = ToolContext::new()
         .with_scope(Arc::new(writer))
         .with_scope(Arc::new(tasks))
         .with_scope(Arc::new(jobs))
@@ -885,6 +972,9 @@ async fn push_completion(
         .with_scope(Arc::new(ChannelPolicy { background }))
         .with_scope(Arc::new(CompletionNotifications(tx.clone())))
         .with_scope(Arc::new(RetryLimit(max_retries)));
+    if let Some(direct) = &direct {
+        context = context.with_scope(Arc::new(direct.clone()));
+    }
     let latest_estimate = Arc::new(std::sync::Mutex::new(None));
     let run = agent
         .prompt(prompt)
@@ -902,7 +992,7 @@ async fn push_completion(
             retries,
             latest_estimate: Arc::clone(&latest_estimate),
             job,
-            voice_turn,
+            direct,
             answered_failures: AtomicUsize::new(0),
         });
     let mut streamed = run.stream();
@@ -958,8 +1048,7 @@ async fn collect_summary(
             retries: None,
             latest_estimate: Arc::clone(&latest_estimate),
             job: false,
-            // 摘要 has no tools; it never dispatches a tool call.
-            voice_turn: false,
+            direct: None,
             answered_failures: AtomicUsize::new(0),
         });
     let mut streamed = run.stream();
@@ -1008,11 +1097,13 @@ fn log_completion_usage(
 
 /// Own preparation, the actively driven Rig run and its event receiver as one
 /// execution. Hooks can publish facts while Rig waits on a tool. The stream
-/// consumer need not know how to start or clean up the task; dropping this owner
-/// still cancels the entire local run in this behaviour-preserving prefactor.
+/// consumer need not know how to start or clean up the task. Dropping this owner
+/// revokes and cancels the old model continuation; issued tools have already
+/// crossed the separate session-owned dispatch seam.
 struct CompletionExecution {
     rx: tokio::sync::mpsc::UnboundedReceiver<Result<CompletionEvent, String>>,
     task: JoinHandle<()>,
+    direct: Option<server::DirectRun>,
 }
 
 impl CompletionExecution {
@@ -1021,6 +1112,7 @@ impl CompletionExecution {
             return Box::pin(futures::stream::empty());
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let direct = view.direct();
         let task = tokio::spawn(async move {
             match prepare_completion(&session, &transcript, view).await {
                 Ok((prompt, history, preamble, view)) => {
@@ -1035,6 +1127,7 @@ impl CompletionExecution {
                         view.ask(),
                         view.memory(),
                         view.background,
+                        view.direct(),
                         session.budget,
                         Some(session.retries.clone()),
                         session.max_retries,
@@ -1047,12 +1140,15 @@ impl CompletionExecution {
                 }
             }
         });
-        Box::pin(Self { rx, task })
+        Box::pin(Self { rx, task, direct })
     }
 }
 
 impl Drop for CompletionExecution {
     fn drop(&mut self) {
+        if let Some(direct) = &self.direct {
+            direct.close();
+        }
         self.task.abort();
     }
 }
@@ -1319,7 +1415,14 @@ impl Tool for Memory {
             .scope::<RetryLimit>()
             .map_or(server::retry::MAX_RETRIES, |limit| limit.0);
         if action != Some("recall") {
-            return memory.call(args).await.map_err(std::io::Error::other);
+            let result = memory.call(args).await;
+            if let Ok(value) = &result
+                && let Some(epoch) = value["memory_epoch"].as_u64()
+                && let Some(run) = context.scope::<server::DirectRun>()
+            {
+                run.finish_forget(epoch);
+            }
+            return result.map_err(std::io::Error::other);
         }
         let mut retries = 0;
         loop {
@@ -1471,7 +1574,7 @@ impl Tool for Jobs {
     type Error = rig::tool::ToolExecutionError;
 
     fn description(&self) -> String {
-        "派发、查看、列出、取消或更改独立任务（Job）。外部业务工作（查航班、搜网页、发消息等）必须先成功 start 才能说已经开始，然后继续和用户聊别的；本地查询、澄清和任务控制直接处理，不派发。目标里写清要查什么；缺少只有用户才能提供的城市、日期、收件人或授权时先问，不要猜着派发。用 get 或 list 看真实等待、执行、结果或错误；没有本轮实际查询或控制返回，不得声称已查列表、没有运行任务或已取消，信息不足可以直接澄清而不编造状态。因缺信息停下的任务显示 needs_input 和 needed 原因，用户补充后用 replace 提交保留原目标并加上新信息的完整目标，新旧任务因此关联。用户明确取消时用 cancel 停止那个任务的本地执行，已经发生的外部效果不能撤回；指代不清先问，不要猜着取消。依据对话和真实状态理解自然表达，无需用户说编号或口令；仅停说或换话题不取消，按键或开口打断也不取消。“停一下”无法区分停说与停止工作时先澄清，多任务对象不明也先问。“刚才那个”有多个合理对象时必须先澄清，不按编号、列表顺序或猜测挑选；猜测不是授权，不能边猜边取消。继续查不重新 start 或 replace；跨轮已有任务保持执行，需要确认先 get/list，不因改写目标重复派发。明确控制在当前对话立即调用，不另派任务、不等待播放确认；取得返回后才确认成功，失败或持久性不确定须照实说明，不盲目重派。用户改需求时也用 replace 提交新目标，接纳成功后才让旧执行失效，接纳失败则旧任务保持原样。取消或更改返回真实终态：旧任务已经完成就照实说完成，没有仍可停止的执行，不能再许诺停止它或撤销已有外部效果。正在执行的独立任务只在确实拿到有用事实时用 progress 上报，准备语和工具事件不算。任务目标不是用户听写。".into()
+        "派发、查看、列出、取消或更改独立任务（Job）。由 agent 自行判断直接调用工具或派发 Job，外部工具、MCP 和查询不强制派发。选择 Job 时成功 start 后才能说任务已经接纳，然后继续和用户聊别的；直接调用的真实状态与结果用 direct_calls 查询，不能把它当作 Job。目标里写清要查什么；缺少只有用户才能提供的城市、日期、收件人或授权时先问，不要猜着派发。用 get 或 list 看真实等待、执行、结果或错误；没有本轮实际查询或控制返回，不得声称已查列表、没有运行任务或已取消，信息不足可以直接澄清而不编造状态。因缺信息停下的任务显示 needs_input 和 needed 原因，用户补充后用 replace 提交保留原目标并加上新信息的完整目标，新旧任务因此关联。用户明确取消时用 cancel 停止那个任务的本地执行，已经发生的外部效果不能撤回；指代不清先问，不要猜着取消。依据对话和真实状态理解自然表达，无需用户说编号或口令；仅停说或换话题不取消，按键或开口打断也不取消。“停一下”无法区分停说与停止工作时先澄清，多任务对象不明也先问。“刚才那个”有多个合理对象时必须先澄清，不按编号、列表顺序或猜测挑选；猜测不是授权，不能边猜边取消。继续查不重新 start 或 replace；跨轮已有任务保持执行，需要确认先 get/list，不因改写目标重复派发。明确控制在当前对话立即调用，不另派任务、不等待播放确认；取得返回后才确认成功，失败或持久性不确定须照实说明，不盲目重派。用户改需求时也用 replace 提交新目标，接纳成功后才让旧执行失效，接纳失败则旧任务保持原样。取消或更改返回真实终态：旧任务已经完成就照实说完成，没有仍可停止的执行，不能再许诺停止它或撤销已有外部效果。正在执行的独立任务只在确实拿到有用事实时用 progress 上报，准备语和工具事件不算。任务目标不是用户听写。".into()
     }
 
     fn parameters(&self) -> Value {
@@ -1740,6 +1843,7 @@ mod tests {
             JobTools::default(),
             server::AskUserTools::default(),
             server::MemoryTools::default(),
+            None,
             None,
             Default::default(),
             None,
@@ -3146,6 +3250,7 @@ mod tests {
                         Default::default(),
                         memory,
                         None,
+                        None,
                         Default::default(),
                         None,
                         server::retry::MAX_RETRIES,
@@ -3226,9 +3331,8 @@ mod tests {
                     Default::default(),
                     Default::default(),
                     Default::default(),
-                    // A 语音轮 cannot reach an external tool at all, so the
-                    // uncertain write runs in the background where it belongs.
                     Some(server::BackgroundRun::Scheduled),
+                    None,
                     Default::default(),
                     None,
                     server::retry::MAX_RETRIES,
@@ -3865,7 +3969,9 @@ mod tests {
                         .await
                         .unwrap(),
                 );
-                session.tools.add_tool(tool);
+                session.tools.add_dynamic_tool(super::super::owned_tool(
+                    rig::tool::RegisteredTool::from_tool(tool),
+                ));
                 let spoken = Arc::new(Mutex::new(Vec::new()));
                 let voice = Arc::clone(&spoken);
                 let queue = Arc::new(Mutex::new(
@@ -4990,8 +5096,8 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn dispatch_and_job_prompts_keep_external_work_out_of_the_voice_turn() {
-            const DISPATCH_RULE: &str = "用 jobs 成功派发成独立任务";
+        async fn direct_and_job_execution_are_both_available_under_their_own_prompts() {
+            const DISPATCH_RULE: &str = "外部工具、MCP 和查询都可以直接调用";
             const CLARIFY_RULE: &str = "缺的只有用户才能提供时先在这一轮问清";
             const CONTINUE_RULE: &str = "用户补充后用 jobs replace";
             const JOB_GOAL_RULE: &str = "不是用户刚刚说的话，也不是听写";
@@ -5007,13 +5113,18 @@ mod tests {
             harness.gate.add_permits(1);
             let mut socket = harness.open().await;
 
-            // The voice turn is told to dispatch external work and not to run it.
+            // The model may choose direct work or accept an independent Job.
             say(&mut socket).await;
             let dispatch = harness.next(false).await;
             let spoken = system(&dispatch);
             assert!(
                 spoken.contains(DISPATCH_RULE),
-                "the voice turn must send external work through an accepted job: {spoken}"
+                "the voice turn must be allowed to choose direct tools: {spoken}"
+            );
+            let tools = dispatch.body["tools"].to_string();
+            assert!(
+                tools.contains("不强制派发") && tools.contains("direct_calls"),
+                "{tools}"
             );
             assert!(
                 !spoken.contains(JOB_GOAL_RULE) && !spoken.contains(SCHEDULED_RULE),
@@ -5094,59 +5205,562 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_voice_turn_cannot_run_external_work_before_the_job_is_accepted() {
-            const GOAL: &str = "查询明天上午上海到北京的航班";
+        async fn direct_call_survives_interruption_and_is_queryable_without_reissuing() {
+            for button in [true, false] {
+                let mut harness = Harness::new(&["查上海的航班", "查到了吗", "现在呢"]).await;
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                harness.next(false).await.action_tool(
+                    "我来查。",
+                    "lookup",
+                    "lookup_flights",
+                    json!({"destination":"上海"}),
+                );
+                harness.wait_calls(1).await;
+                let segment = segment_end(&mut socket).await;
+                played(&mut socket, segment).await;
 
-            let mut harness = Harness::new(&["帮我查一下明天去上海的航班"]).await;
+                if button {
+                    socket
+                        .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+                        .await
+                        .unwrap();
+                } else {
+                    let voiced: Vec<_> = (0..320).flat_map(|_| 8000i16.to_le_bytes()).collect();
+                    for _ in 0..server::ONSET_SPEECH.as_millis() / 20 {
+                        socket
+                            .send(Message::Binary(voiced.clone().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+                wait_clear(&mut socket).await;
+                // Keep the new utterance open while the already-issued call returns.
+                harness.gate.add_permits(1);
+                assert!(
+                    timeout(Duration::from_millis(200), harness.next(false))
+                        .await
+                        .is_err(),
+                    "the abandoned model must not continue after its tool returns during speech"
+                );
+                say(&mut socket).await;
+                if button {
+                    socket
+                        .send(Message::Text(protocol::FINISH_TEXT.into()))
+                        .await
+                        .unwrap();
+                }
+                harness
+                    .next(false)
+                    .await
+                    .tool("direct_calls", json!({"action":"list"}));
+                let status = harness.next(false).await;
+                let result = status.tool_result().to_string();
+                assert!(
+                    result.contains("succeeded") && result.contains("CA1234"),
+                    "{result}"
+                );
+                status.text("查到了 CA1234。");
+                let end = audio_end(&mut socket).await;
+                played(&mut socket, end).await;
+                say(&mut socket).await;
+                let next = harness.next(false).await;
+                assert!(
+                    next.body.to_string().contains("我来查"),
+                    "heard fragment is retained"
+                );
+                next.tool("jobs", json!({"action":"list"}));
+                let jobs = harness.next(false).await;
+                assert!(
+                    !jobs.tool_result().to_string().contains("job-1"),
+                    "direct calls are not Jobs"
+                );
+                jobs.text("没有独立任务。");
+                let end = audio_end(&mut socket).await;
+                played(&mut socket, end).await;
+                assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+                harness.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_call_allows_new_input_and_survives_disconnect_without_old_staged_writes() {
+            const STAGED: &str = "UNCOMMITTED_OLD_PROFILE";
+            const PLAN: &str = "UNCOMMITTED_OLD_PLAN";
+            let mut harness = Harness::new(&["查航班并改档案", "进展如何", "现在查到了吗"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("write_text", json!({"target":"档案","text":STAGED}));
+            let staged = harness.next(false).await;
+            assert!(staged.tool_result().to_string().contains("true"));
+            staged.tool(
+                "scheduled_tasks",
+                json!({"action":"create","schedule":"in 1h","prompt":PLAN}),
+            );
+            let staged = harness.next(false).await;
+            assert!(staged.tool_result().to_string().contains("staged"));
+            staged.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            press_and_clear(&mut socket).await;
+            say(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            let current = harness.next(false).await;
+            assert!(!current.body.to_string().contains(STAGED));
+            current.tool("direct_calls", json!({"action":"list"}));
+            let running = harness.next(false).await;
+            let calls = job(&running);
+            assert_eq!(calls["calls"][0]["status"], "running");
+            assert!(!running.tool_result().to_string().contains("CA1234"));
+            let id = calls["calls"][0]["id"].as_str().unwrap().to_owned();
+            assert!(calls["calls"][0]["source_id"].as_str().is_some());
+            running.text("还在查询。");
+            let end = audio_end(&mut socket).await;
+            played(&mut socket, end).await;
+            socket.close(None).await.unwrap();
+            // Return while there is no delivery connection. A later answer does
+            // not inherit the old writer or silently commit it in the background.
             harness.gate.add_permits(1);
             let mut socket = harness.open().await;
+            say(&mut socket).await;
+            let current = harness.next(false).await;
+            assert!(!current.body.to_string().contains(STAGED));
+            current.tool("direct_calls", json!({"action":"get","id":id}));
+            let result = harness.next(false).await;
+            assert_eq!(job(&result)["status"], "succeeded");
+            assert!(result.tool_result().to_string().contains("CA1234"));
+            result.tool("scheduled_tasks", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            assert!(!listed.tool_result().to_string().contains(PLAN));
+            listed.text("查到了 CA1234。");
+            let end = audio_end(&mut socket).await;
+            played(&mut socket, end).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
 
-            // The model reaches for the external tool instead of dispatching first.
+        #[tokio::test]
+        async fn direct_call_disconnect_keeps_the_original_call_and_not_its_continuation() {
+            for return_before_reconnect in [false, true] {
+                let mut harness = Harness::new(&["查上海航班", "之前的查询怎么样了"]).await;
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                harness
+                    .next(false)
+                    .await
+                    .tool("lookup_flights", json!({"destination":"上海"}));
+                harness.wait_calls(1).await;
+                socket.close(None).await.unwrap();
+                // Observe socket teardown, not a guessed elapsed disconnect delay.
+                while socket.next().await.is_some_and(|message| message.is_ok()) {}
+                if return_before_reconnect {
+                    harness.gate.add_permits(1);
+                }
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                harness
+                    .next(false)
+                    .await
+                    .tool("direct_calls", json!({"action":"list"}));
+                let mut status = harness.next(false).await;
+                if !return_before_reconnect {
+                    assert_eq!(job(&status)["calls"][0]["status"], "running");
+                    harness.gate.add_permits(1);
+                }
+                let status = timeout(Duration::from_secs(3), async {
+                    loop {
+                        if job(&status)["calls"][0]["status"] == "succeeded" {
+                            break status;
+                        }
+                        status.tool("direct_calls", json!({"action":"list"}));
+                        status = harness.next(false).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(status.tool_result().to_string().contains("CA1234"));
+                status.text("之前查到 CA1234。");
+                let end = audio_end(&mut socket).await;
+                played(&mut socket, end).await;
+                assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+                assert!(
+                    timeout(Duration::from_millis(100), harness.next(false))
+                        .await
+                        .is_err(),
+                    "neither reconnect nor tool return restarts the old model"
+                );
+                harness.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn forgetting_invalidates_running_and_finished_direct_results_and_allows_new_work() {
+            for finished_first in [false, true] {
+                let mut harness =
+                    Harness::new(&["查询上海航班", "忘掉刚才的上海航班", "查一下广州航班"]).await;
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                harness
+                    .next(false)
+                    .await
+                    .tool("lookup_flights", json!({"destination":"上海"}));
+                harness.wait_calls(1).await;
+                if finished_first {
+                    harness.gate.add_permits(1);
+                    let finished = harness.next(false).await;
+                    assert!(finished.tool_result().to_string().contains("CA1234"));
+                    finished.text("上海有 CA1234。");
+                    let _ = audio_end(&mut socket).await;
+                }
+                press_and_clear(&mut socket).await;
+                say(&mut socket).await;
+                socket
+                    .send(Message::Text(protocol::FINISH_TEXT.into()))
+                    .await
+                    .unwrap();
+                harness
+                    .next(false)
+                    .await
+                    .tool("direct_calls", json!({"action":"list"}));
+                let calls = harness.next(false).await;
+                let source = job(&calls)["calls"][0]["source_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                calls.tool(
+                    "memory",
+                    json!({"action":"recall","query":"上海航班","include_all_ids":true}),
+                );
+                let recalled = harness.next(false).await;
+                assert!(recalled.tool_result().to_string().contains(&source));
+                recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+                let forgotten = harness.next(false).await;
+                assert!(forgotten.tool_result().to_string().contains("forgotten"));
+                forgotten.text("已忘记，不能撤回外部效果。");
+                let end = audio_end(&mut socket).await;
+                played(&mut socket, end).await;
+                harness.gate.add_permits(1);
+                say(&mut socket).await;
+                let current = harness.next(false).await;
+                assert!(!current.body.to_string().contains("CA1234"));
+                current.tool("direct_calls", json!({"action":"list"}));
+                let empty = harness.next(false).await;
+                assert_eq!(job(&empty), json!({"calls":[]}));
+                empty.tool("lookup_flights", json!({"destination":"广州"}));
+                harness.wait_calls(2).await;
+                let fresh = harness.next(false).await;
+                assert!(fresh.tool_result().to_string().contains("CA1234"));
+                fresh.text("广州查询完成。");
+                let end = audio_end(&mut socket).await;
+                played(&mut socket, end).await;
+                assert_eq!(
+                    harness.queries(),
+                    vec![json!({"destination":"上海"}), json!({"destination":"广州"})]
+                );
+                harness.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_call_does_not_resume_on_empty_or_failed_new_input() {
+            for fail_input in [false, true] {
+                let mut harness = Harness::new(&[]).await;
+                let inputs = Arc::new(AtomicUsize::new(0));
+                harness.doubles.transcribe =
+                    sync1(
+                        move |_: Arc<[i16]>| match inputs.fetch_add(1, Ordering::SeqCst) {
+                            0 => Ok("查询上海航班".into()),
+                            1 if fail_input => Err("fixture transcription rejected input".into()),
+                            1 => Ok(String::new()),
+                            _ => Ok("之前查到了吗".into()),
+                        },
+                    );
+                harness.restart().await;
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                harness
+                    .next(false)
+                    .await
+                    .tool("lookup_flights", json!({"destination":"上海"}));
+                harness.wait_calls(1).await;
+                press_and_clear(&mut socket).await;
+                say(&mut socket).await;
+                socket
+                    .send(Message::Text(protocol::FINISH_TEXT.into()))
+                    .await
+                    .unwrap();
+                if fail_input {
+                    let failure_notice = segment_end(&mut socket).await;
+                    played(&mut socket, failure_notice).await;
+                } else {
+                    wait_state(&mut socket, protocol::BusinessState::Listening, false).await;
+                }
+                harness.gate.add_permits(1);
+                assert!(
+                    timeout(Duration::from_millis(200), harness.next(false))
+                        .await
+                        .is_err(),
+                    "neither failed/empty input nor idle may resume the old model plan"
+                );
+                say(&mut socket).await;
+                socket
+                    .send(Message::Text(protocol::FINISH_TEXT.into()))
+                    .await
+                    .unwrap();
+                harness
+                    .next(false)
+                    .await
+                    .tool("direct_calls", json!({"action":"list"}));
+                let status = harness.next(false).await;
+                assert_eq!(job(&status)["calls"][0]["status"], "succeeded");
+                assert!(status.tool_result().to_string().contains("CA1234"));
+                status.text("之前查到 CA1234。");
+                let end = audio_end(&mut socket).await;
+                played(&mut socket, end).await;
+                assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+                harness.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn direct_call_forget_failure_hides_old_results_and_blocks_new_dispatch() {
+            let mut harness =
+                Harness::new(&["查上海航班", "忘掉刚才的查询", "继续查广州航班"]).await;
+            harness.bound.take().unwrap().shutdown().await;
+            let fault = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fail = fault.clone();
+            harness.bound = Some(
+                harness
+                    .bind_configured(server::SessionOptions {
+                        before_job_dir_sync: Some(Arc::new(move |_| {
+                            if fail.load(Ordering::SeqCst) {
+                                Err(std::io::Error::other("fixture forget sync failure"))
+                            } else {
+                                Ok(())
+                            }
+                        })),
+                        ..Default::default()
+                    })
+                    .await,
+            );
+            let mut socket = harness.open().await;
             say(&mut socket).await;
             harness
                 .next(false)
                 .await
                 .tool("lookup_flights", json!({"destination":"上海"}));
-            let refused = harness.next(false).await;
-            let result = refused.tool_result().to_string();
-            assert!(
-                result.contains("jobs start") && result.contains("还没有执行"),
-                "a refused external call tells the model to dispatch and that nothing ran: {result}"
+            harness.wait_calls(1).await;
+            press_and_clear(&mut socket).await;
+            say(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            harness
+                .next(false)
+                .await
+                .tool("direct_calls", json!({"action":"list"}));
+            let calls = harness.next(false).await;
+            let source = job(&calls)["calls"][0]["source_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            calls.tool(
+                "memory",
+                json!({"action":"recall","query":"上海航班","include_all_ids":true}),
             );
+            let recalled = harness.next(false).await;
+            assert!(recalled.tool_result().to_string().contains(&source));
+            fault.store(true, Ordering::SeqCst);
+            recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+            wait_state(&mut socket, protocol::BusinessState::Error, false).await;
+            let failed_notice = segment_end(&mut socket).await;
+            played(&mut socket, failed_notice).await;
+            fault.store(false, Ordering::SeqCst);
+            harness.gate.add_permits(1);
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("direct_calls", json!({"action":"list"}));
+            let unavailable = harness.next(false).await;
+            assert!(
+                unavailable
+                    .tool_result()
+                    .to_string()
+                    .contains("no longer available")
+            );
+            assert!(!unavailable.tool_result().to_string().contains("CA1234"));
+            unavailable.tool("lookup_flights", json!({"destination":"广州"}));
+            wait_state(&mut socket, protocol::BusinessState::Error, false).await;
             assert_eq!(
                 harness.calls.load(Ordering::SeqCst),
-                0,
-                "the external tool must not run before the job is accepted"
+                1,
+                "unfinished forget cannot authorize new tools"
             );
-
-            // The same turn dispatches, and the accepted job does the work once.
-            refused.action_tool(
-                "",
-                "job-start",
-                "jobs",
-                json!({"action":"start","goal":GOAL}),
-            );
-            let accepted = harness.next(false).await;
-            assert!(
-                accepted.tool_result().to_string().contains("job-1"),
-                "{}",
-                accepted.tool_result()
-            );
-            accepted.text("我先去查，你接着说别的也行。");
-            let playback = audio_end(&mut socket).await;
-            played(&mut socket, playback).await;
-
-            let execution = harness.next(true).await;
-            execution.tool("lookup_flights", json!({"destination":"上海"}));
-            harness.wait_calls(1).await;
-            let finished = harness.next(true).await;
-            assert!(
-                finished.tool_result().to_string().contains("CA1234"),
-                "{}",
-                finished.tool_result()
-            );
-            finished.text("查到了，明天上午十点有一班 CA1234。");
             harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn direct_call_does_not_take_the_job_execution_slot() {
+            let mut harness = Harness::new(&["直接查上海航班", "另派一个查广州的任务"]).await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            press_and_clear(&mut socket).await;
+            say(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            harness
+                .next(false)
+                .await
+                .tool("jobs", json!({"action":"start","goal":"查询广州航班"}));
+            let accepted = harness.next(false).await;
+            assert_eq!(job(&accepted)["id"], "job-1");
+            accepted.text("已接纳广州查询。");
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"广州"}));
+            harness.wait_calls(2).await;
+            let end = audio_end(&mut socket).await;
+            played(&mut socket, end).await;
+            harness.gate.add_permits(2);
+            let finished = harness.next(true).await;
+            assert!(finished.tool_result().to_string().contains("CA1234"));
+            finished.text("广州查询完成，CA1234。");
+            hear_delivery(&mut socket).await;
+            assert_eq!(
+                harness.queries(),
+                vec![json!({"destination":"上海"}), json!({"destination":"广州"})]
+            );
+            assert!(
+                timeout(Duration::from_millis(100), harness.next(false))
+                    .await
+                    .is_err(),
+                "the old direct plan stays abandoned while the Job finishes independently"
+            );
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn direct_call_failure_is_queryable_without_retry_or_operator_diagnostics() {
+            let mut harness = Harness::refusing(&["查航班", "刚才查得怎么样"], |_| {
+                Some(
+                    ToolExecutionError::permission_denied("OPERATOR_ONLY_DIAGNOSTIC")
+                        .with_model_feedback("权限不足，未获得结果"),
+                )
+            })
+            .await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            wait_state(&mut socket, protocol::BusinessState::Error, false).await;
+            let failure_notice = segment_end(&mut socket).await;
+            played(&mut socket, failure_notice).await;
+            say(&mut socket).await;
+            harness
+                .next(false)
+                .await
+                .tool("direct_calls", json!({"action":"list"}));
+            let failed = harness.next(false).await;
+            let result = failed.tool_result().to_string();
+            assert!(
+                result.contains("failed") && result.contains("权限不足"),
+                "{result}"
+            );
+            assert!(!result.contains("OPERATOR_ONLY_DIAGNOSTIC"), "{result}");
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            failed.text("没有查到，权限不足。");
+            let end = audio_end(&mut socket).await;
+            played(&mut socket, end).await;
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn direct_call_shutdown_cancels_and_joins_the_owned_tool_body() {
+            struct BlockedTool {
+                calls: Arc<AtomicUsize>,
+                dropped: Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Tool for BlockedTool {
+                const NAME: &'static str = "lookup_flights";
+                type Args = Value;
+                type Output = Value;
+                type Error = std::io::Error;
+                fn description(&self) -> String {
+                    "blocked external tool".into()
+                }
+                fn parameters(&self) -> Value {
+                    json!({"type":"object"})
+                }
+                async fn call(
+                    &self,
+                    _: &mut rig::tool::ToolContext,
+                    _: Value,
+                ) -> Result<Value, Self::Error> {
+                    struct Guard(Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = Guard(self.dropped.clone());
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending().await
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut harness = Harness::with_tool(
+                &["查航班"],
+                BlockedTool {
+                    calls: calls.clone(),
+                    dropped: dropped.clone(),
+                },
+                calls,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Semaphore::new(0)),
+                None,
+            )
+            .await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.tool("lookup_flights", json!({}));
+            harness.wait_calls(1).await;
+            press_and_clear(&mut socket).await;
+            assert!(
+                !dropped.load(Ordering::SeqCst),
+                "interruption must not drop the issued body"
+            );
+            timeout(Duration::from_secs(3), harness.shutdown())
+                .await
+                .expect("shutdown must not wait for the tool provider");
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "shutdown joins the cancelled tool body"
+            );
+        }
+
+        async fn press_and_clear(socket: &mut Socket) {
+            socket
+                .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+                .await
+                .unwrap();
+            wait_clear(socket).await;
         }
 
         #[tokio::test]
