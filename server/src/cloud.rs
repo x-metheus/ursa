@@ -7863,6 +7863,123 @@ mod tests {
             harness.shutdown().await;
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn forgotten_direct_body_remains_owned_until_shutdown_joins_its_cleanup() {
+            struct HeldCleanup {
+                calls: Arc<AtomicUsize>,
+                entered: Arc<Semaphore>,
+                exited: Arc<Semaphore>,
+                release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+            }
+            impl Tool for HeldCleanup {
+                const NAME: &'static str = "lookup_flights";
+                type Args = Value;
+                type Output = Value;
+                type Error = std::io::Error;
+                fn description(&self) -> String {
+                    "external lookup with held cancellation cleanup".into()
+                }
+                fn parameters(&self) -> Value {
+                    json!({"type":"object"})
+                }
+                async fn call(
+                    &self,
+                    _: &mut rig::tool::ToolContext,
+                    _: Value,
+                ) -> Result<Value, Self::Error> {
+                    struct Cleanup {
+                        entered: Arc<Semaphore>,
+                        exited: Arc<Semaphore>,
+                        release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+                    }
+                    impl Drop for Cleanup {
+                        fn drop(&mut self) {
+                            self.entered.add_permits(1);
+                            let _ = self
+                                .release
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(10));
+                            self.exited.add_permits(1);
+                        }
+                    }
+                    let _cleanup = Cleanup {
+                        entered: self.entered.clone(),
+                        exited: self.exited.clone(),
+                        release: self.release.clone(),
+                    };
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending().await
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let entered = Arc::new(Semaphore::new(0));
+            let exited = Arc::new(Semaphore::new(0));
+            let (release, receiver) = std::sync::mpsc::channel();
+            let mut harness = Harness::with_tool(
+                &["查航班", "忘掉刚才查询"],
+                HeldCleanup {
+                    calls: calls.clone(),
+                    entered: entered.clone(),
+                    exited: exited.clone(),
+                    release: Arc::new(Mutex::new(receiver)),
+                },
+                calls,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Semaphore::new(0)),
+                None,
+            )
+            .await;
+            let mut socket = harness.open().await;
+            say(&mut socket).await;
+            harness.next(false).await.tool("lookup_flights", json!({}));
+            harness.wait_calls(1).await;
+            press_and_clear(&mut socket).await;
+            say(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            harness.next(false).await.tool(
+                "memory",
+                json!({"action":"forget","source_ids":["source-1"]}),
+            );
+            let forgotten = harness.next(false).await;
+            assert_eq!(job(&forgotten)["forgotten"], json!(["source-1"]));
+            timeout(Duration::from_secs(3), entered.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            forgotten.text("已遗忘旧来源，旧结果不会再使用。");
+            hear_delivery(&mut socket).await;
+            let mut shutdown = tokio::spawn(harness.shutdown());
+            let returned_early = timeout(Duration::from_millis(250), &mut shutdown)
+                .await
+                .is_ok();
+            let cleanup_was_held = exited.available_permits() == 0;
+            release.send(()).unwrap();
+            timeout(Duration::from_secs(3), exited.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            if !returned_early {
+                timeout(Duration::from_secs(3), shutdown)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                cleanup_was_held,
+                "fixture did not hold actual body destruction"
+            );
+            assert!(
+                !returned_early,
+                "shutdown returned while forgotten tool cleanup was still held"
+            );
+        }
+
         #[tokio::test]
         async fn direct_call_shutdown_cancels_and_joins_the_owned_tool_body() {
             struct BlockedTool {

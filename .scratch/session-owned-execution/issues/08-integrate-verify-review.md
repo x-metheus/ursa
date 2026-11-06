@@ -21,6 +21,13 @@
 
 ## Comments
 
+### 独立 Spec 审查及父会话处理（2026-11-06T13:15:04Z）
+
+- Spec 独立报告原文和逐项处理单列在 [reviews.md](../reviews.md)，不与尚未返回的 Standards 结论混排。审查基准为 `3b01f1c`。
+- 真正确认的缺陷是遗忘后丢失关闭监督。最高现有 socket/Rig/真实外部 body seam 的 held-cleanup 回归先 RED 后 GREEN：遗忘/close 请求停止并失效事实，但 join 留在 DirectCalls，只有实际结束才能回收，shutdown 等待仍未退出的 body。没有增加另一份状态 registry 或恢复已遗忘记录。
+- 延迟 cancellation wake 的竞态仅为疑点；补充真实语音插话、旧暂存丢弃与新整轮确认回归，176 个场景没有复现该特定时序，不冒充已反证，也没有未证实就修补运行时。保留精确窗口待进一步验证。
+- 独立完整测试 **592 passed / 0 failed / 2 ignored**，build/clippy/scoped formatting/diff 检查通过；日志与时间见验收记录。Standards 仍待返回，应用文本 route/key 仍缺，08 保持未完成。
+
 ### 父会话检查点（2026-11-06T12:38:38Z；仍未完成 08）
 
 - 独立读取实际新增 fixture、launcher、运行时差异和证据后，补齐了 DirectCalls 的 16 个实际 outstanding body 接纳名额：跨轮与连接替换共享，满额发出前明确拒绝，取消和正常完成只在 body 退出时释放；不驱逐旧事实，不强迫 Job，也不新增客户端设置。真实 socket/Rig 回归先 RED 后 GREEN，并保留取消、正常完成释放与拒绝不产生幽灵记录的断言。

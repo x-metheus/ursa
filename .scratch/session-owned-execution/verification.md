@@ -6,8 +6,10 @@ Host integration checks are validated; **ticket 08 is not done**. Actual-model
 understanding remains unverified because application configuration is absent.
 The parent has since added/tested direct-work admission and fixed a reproduced
 late-ACK normalization race (details below).
-Independent Standards and Spec reviews and final acceptance remain
-**pending**, owned by the parent. This writer performed self-inspection only.
+The independent Spec review has returned; its confirmed supervision defect was
+reproduced/fixed, and its delayed-wake concern remains unverified. Standards and
+final acceptance remain **pending**. See [separate review axes and parent
+disposition](reviews.md); the integration writer performed self-inspection only.
 
 - Original review base: `7f61bbe1a4dac7d862cefdf69a21ad2d39126954`.
 - Clean writer start / tested integrated HEAD:
@@ -236,9 +238,11 @@ model. There is no claim that this one scripted path validates them.
    Completed facts remain process-local until forget/shutdown, without arbitrary
    eviction; this does not claim bounded total history storage or non-cooperative
    adapter cleanup time. See parent evidence below.
-3. **Independent review pending:** no Standards/Spec reviewer has run in this
-   writer session; self-inspection is not independent review. Final acceptance,
-   ticket closure and commit are parent-only.
+3. **Independent review incomplete:** Standards remains pending. Spec returned
+   against `3b01f1c`; its reproduced supervision defect is fixed and verified,
+   while the proposed delayed-wake ordering remains unverified after stress
+   samples. See [reviews.md](reviews.md). Writer self-inspection is not independent
+   review, and complete acceptance/closure remain parent-only.
 4. Local cooperative cancellation cannot roll back remote effects. Non-yielding
    adapter cleanup can delay cancellation/shutdown; no finite-time guarantee.
    Direct results/IDs are intentionally process-local; restart does not replay
@@ -295,6 +299,26 @@ model. There is no claim that this one scripted path validates them.
 - Actual-model understanding remains unverified: application route/credentials
   absent. Independent reviews and complete ticket acceptance remain pending.
 
+## Post-Spec parent validation
+
+The independent review was against committed `3b01f1c`, not the later working
+correction. Its full report and parent evidence remain separately preserved in
+[reviews.md](reviews.md). Forget/close now invalidate public facts without dropping
+unfinished supervisor joins; new admission reaps only truly finished retired
+supervisors. The original shutdown joins everything still owned. Held real external
+cleanup regression was RED at 13:05:03Z and GREEN at 13:06:14Z.
+
+A supplementary real-socket voice-interruption test checks new audio and whole
+confirmation authority versus old unconfirmed staging. **176 scenarios passed**,
+but did not force/reproduce the review's proposed delayed-cancellation-wake
+window. That concern remains unverified; no speculative runtime change or claim
+of refutation was made.
+
+At **2026-11-06T13:15:04Z**, independent complete tests passed **592/0/2 ignored**;
+build/clippy exit 0, scoped formatting/diff check passed. Logs:
+`/tmp/ursa-ticket08-parent-post-spec-{test,build,clippy}.log`. Live model samples
+remain zero and Standards is pending; ticket 08 is not accepted.
+
 ## Parent checkpoint and independent-review packet
 
 After checking the actual working diff and making the parent-owned checkpoint,
@@ -322,8 +346,11 @@ omits these uncommitted validation changes: also inspect `git diff` and new file
   model feedback, Confirmations normalization and the original real-socket
   late-ACK regression; inspect these actual runtime corrections too.
 - Reproduce final `cargo build`, `cargo test`, `cargo clippy`, 21-file scoped
-  rustfmt and `git diff --check`. Expected parent totals: **590/0/2 ignored**.
-- Review results must remain separately recorded: **Standards — pending**;
-  **Spec — pending**. Fix confirmed findings and rerun affected/full checks
+  rustfmt and `git diff --check`. Review checkpoint totals: **590/0/2 ignored**;
+  post-Spec parent correction totals: **592/0/2 ignored**.
+- Review results remain separately recorded in [reviews.md](reviews.md):
+  **Standards — pending**; **Spec — returned, confirmed supervision defect fixed,
+  live acceptance blocked and delayed-wake concern unverified**.
+  Fix confirmed findings and rerun affected/full checks
   before parent final acceptance/commit. This record does not waive either
   blocker or declare all eight tickets complete.

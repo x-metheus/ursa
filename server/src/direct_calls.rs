@@ -229,7 +229,9 @@ impl DirectCalls {
         state.revision += 1;
         state.availability = Availability::Forgetting;
         state.records.clear();
-        for (_, running) in std::mem::take(&mut state.running) {
+        // Invalidating facts does not end supervision: abort only requests
+        // cancellation. Keep every join until actual exit/reaping or shutdown.
+        for running in state.running.values() {
             running.task.abort();
         }
         self.changed.notify_waiters();
@@ -245,7 +247,7 @@ impl DirectCalls {
     pub(crate) fn close(&self) {
         let mut state = self.state.lock().expect("direct calls");
         state.availability = Availability::Closed;
-        for (_, running) in std::mem::take(&mut state.running) {
+        for running in state.running.values() {
             running.task.abort();
         }
         self.changed.notify_waiters();
@@ -429,6 +431,10 @@ impl DirectRun {
             if !self.valid(&state) {
                 return Err(ToolExecutionError::cancelled("direct execution is no longer authorized"));
             }
+            // A forgotten task cannot publish/remove its old record. Reap only
+            // supervisors whose destruction has actually finished, not merely
+            // those whose public facts were invalidated.
+            state.running.retain(|_, running| !running.task.is_finished());
             let capacity = self.0.owner.capacity.clone().try_acquire_owned().map_err(|_| {
                 let refusal = DirectCallCapacity(());
                 ToolExecutionError::rate_limited(refusal.to_string()).with_source(refusal)

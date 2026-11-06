@@ -550,6 +550,94 @@ async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
 }
 
 #[tokio::test]
+async fn voice_interruption_preserves_the_new_answer_and_whole_confirmation() {
+    for trial in 0..16 {
+        let mut doubles = remembering();
+        let replies = Arc::new(AtomicU64::new(0));
+        doubles.complete = Arc::new(move |transcript, view| {
+            let text = if transcript == FIRST_TRANSCRIPT {
+                assert_eq!(
+                    view.write(server::TextTarget::Persona, "old unconfirmed persona"),
+                    server::WriteOutcome::Staged
+                );
+                "Old sentence."
+            } else if replies.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(
+                    view.write(server::TextTarget::Persona, "new confirmed persona"),
+                    server::WriteOutcome::Staged
+                );
+                "New sentence."
+            } else {
+                assert_eq!(
+                    view.persona, "new confirmed persona",
+                    "trial {trial}: a stale wake discarded new completion authority"
+                );
+                MEMORY_REPLY
+            };
+            Box::pin(futures::stream::iter([Ok(text.to_owned().into())])) as CompletionStream
+        });
+        let dir = memory_dir();
+        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let mut socket = open(bound.local_addr).await;
+        say(&mut socket, FIRST_SAMPLE).await;
+        // The old answer is delivered but not confirmed. New voice, not a
+        // button handshake waiting for clear, cancels it in the pipeline.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Message::Text(text) = socket.next().await.unwrap().unwrap()
+                    && protocol::parse_audio_end(&text).is_some()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        say(&mut socket, SECOND_SAMPLE).await;
+        let mut new_audio = false;
+        let id = timeout(Duration::from_secs(3), async {
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Binary(_) => new_audio = true,
+                    Message::Text(text) => {
+                        assert!(
+                            !(new_audio && text.trim() == protocol::clear_text()),
+                            "trial {trial}: cancellation wake cleared new audio"
+                        );
+                        if let Some(id) = protocol::parse_audio_end(&text) {
+                            break id;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(new_audio);
+        socket
+            .send(Message::Text(protocol::played_text(id).into()))
+            .await
+            .unwrap();
+        // Allow any already-ready cancellation wake to be consumed while there
+        // is no new input that could authorize a further clear.
+        while let Ok(Some(message)) = timeout(Duration::from_millis(30), socket.next()).await {
+            if let Message::Text(text) = message.unwrap() {
+                assert_ne!(
+                    text.trim(),
+                    protocol::clear_text(),
+                    "trial {trial}: delayed wake after new audio_end"
+                );
+            }
+        }
+        say(&mut socket, SECOND_SAMPLE).await;
+        assert_eq!(playback(&mut socket).await, memory_pcm());
+        bound.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn ordinary_maintenance_observes_one_completed_snapshot_after_all_segments() {
     let (observed, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
     let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
