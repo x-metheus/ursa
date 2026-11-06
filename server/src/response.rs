@@ -79,6 +79,9 @@ impl Answers {
                 turns: Arc::clone(&self.turns),
             },
         );
+        view.memory = self
+            .memory
+            .tools(Some((Arc::clone(&self.gate), generation)));
         view.direct = Some(self.memory.direct.foreground(
             &self.memory,
             view.memory_epoch(),
@@ -239,7 +242,7 @@ impl ConnectionRun {
         confirmations: &mut Confirmations,
         connection: ConnectionId,
     ) {
-        self.gate.cancel();
+        self.gate.retire();
         self.turns.cancel_older_than(u64::MAX);
         confirmations.disconnected(connection);
         self.cancel.cancel();
@@ -258,6 +261,8 @@ impl ConnectionRun {
 
 impl Drop for ConnectionRun {
     fn drop(&mut self) {
+        self.gate.retire();
+        self.turns.cancel_older_than(u64::MAX);
         self.task.abort();
     }
 }

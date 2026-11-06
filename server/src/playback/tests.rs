@@ -510,6 +510,8 @@ async fn legacy_started_presentations_keep_results_sources_and_observations_with
         let mut other = fixture.connect().await;
         quiet(&mut other).await;
         other.close(None).await.unwrap();
+        // The original socket was permanently replaced, not promoted again.
+        let mut socket = fixture.connect().await;
         say(&mut socket, 16_000).await;
         let (_, id, audio) = response(&mut socket).await;
         assert_eq!(audio, [frame(0x5555)]);
@@ -921,7 +923,7 @@ async fn middle_recording_failure_then_interrupt_keeps_the_complete_ack_without_
 
 #[tokio::test]
 async fn pending_ack_forget_then_new_job_never_restores_old_text_or_advances_the_new_reply() {
-    for disconnect in [false, true] {
+    for replacement in [false, true] {
         let mut fixture = Fixture::with_recording(true, false, true).await;
         let mut socket = fixture.connect().await;
         say(&mut socket, 8_000).await;
@@ -930,20 +932,28 @@ async fn pending_ack_forget_then_new_job_never_restores_old_text_or_advances_the
             .unwrap();
         fixture.release.notify_one();
         let (_, old_final, _) = response(&mut socket).await;
-        // Prepare the forget turn on another connection before blocking
-        // memory. Its model waits while the original socket accepts the ACK.
-        let mut other = fixture.connect().await;
+        // A local interrupt may still accept an ordered late ACK. A successful
+        // replacement instead retires the original ACK authority permanently.
+        let mut old = Some(socket);
+        let mut other = if replacement {
+            fixture.connect().await
+        } else {
+            old.take().unwrap()
+        };
         say(&mut other, 20_000).await;
         timeout(Duration::from_secs(3), fixture.started.notified())
             .await
             .unwrap();
-        clear(&mut socket).await;
         std::fs::create_dir(fixture.dir.join("memory.tmp")).unwrap();
-        send(&mut socket, &protocol::played_text(old_final)).await;
-        barrier(&mut socket).await;
-        quiet(&mut socket).await;
-        if disconnect {
-            socket.close(None).await.unwrap();
+        if let Some(old) = old.as_mut() {
+            // A closed peer may still buffer a write, but it cannot admit it.
+            let _ = old
+                .send(Message::Text(protocol::played_text(old_final).into()))
+                .await;
+        } else {
+            send(&mut other, &protocol::played_text(old_final)).await;
+            barrier(&mut other).await;
+            quiet(&mut other).await;
         }
         fixture.release.notify_one();
         let (_, id, _) = response(&mut other).await;
@@ -964,11 +974,15 @@ async fn pending_ack_forget_then_new_job_never_restores_old_text_or_advances_the
         fixture.release.notify_one();
         let (_, new_final, audio) = response(&mut other).await;
         assert_eq!(audio.len(), 3);
-        if !disconnect {
-            send(&mut socket, &protocol::played_text(old_final)).await;
-            barrier(&mut socket).await;
-            assert!(!fixture.dir.join("人格").exists());
+        if let Some(old) = old.as_mut() {
+            let _ = old
+                .send(Message::Text(protocol::played_text(old_final).into()))
+                .await;
+        } else {
+            send(&mut other, &protocol::played_text(old_final)).await;
         }
+        barrier(&mut other).await;
+        assert!(!fixture.dir.join("人格").exists());
         send(&mut other, &protocol::played_text(new_final)).await;
         quiet(&mut other).await;
         assert_eq!(

@@ -4231,6 +4231,20 @@ mod tests {
             }
         }
 
+        /// Observe retired transport teardown. Previously written bytes may
+        /// still be in flight; this barrier does not claim to unsend them.
+        async fn retired(socket: &mut Socket) {
+            timeout(Duration::from_secs(3), async {
+                while let Some(message) = socket.next().await {
+                    if matches!(message, Ok(Message::Close(_)) | Err(_)) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("replaced transport did not close");
+        }
+
         /// The client hears a finished result without asking, and confirms all
         /// of it. The caller checks what 合成 was asked to say.
         async fn hear_delivery(socket: &mut Socket) {
@@ -4361,18 +4375,6 @@ mod tests {
             })
             .await
             .expect("clear timed out")
-        }
-
-        /// Read until the pong. The server sends it and then returns to its
-        /// wait, and this runtime lets that happen before the read resolves.
-        async fn pong(socket: &mut Socket) {
-            loop {
-                match socket.next().await {
-                    Some(Ok(Message::Pong(_))) => return,
-                    Some(Ok(_)) => {}
-                    other => panic!("the ping was not answered: {other:?}"),
-                }
-            }
         }
 
         /// Wait until the server session has accepted the socket, so a
@@ -5988,6 +5990,292 @@ mod tests {
             let end = audio_end(&mut socket).await;
             played(&mut socket, end).await;
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn old_connection_played_ids_cannot_commit_the_new_response() {
+            let mut harness = Harness::new(&[
+                "修改旧档案",
+                "修改新档案",
+                "核对未播完的修改",
+                "核对已播完的修改",
+            ])
+            .await;
+            let mut old = harness.open().await;
+            say(&mut old).await;
+            harness.next(false).await.tool(
+                "write_text",
+                json!({"target":"档案","text":"OLD_STAGED_PROFILE"}),
+            );
+            harness.next(false).await.text("旧档案等播完。");
+            let old_end = audio_end(&mut old).await;
+            let mut current = harness.open().await;
+            online(&mut current).await;
+            say(&mut current).await;
+            let next = harness.next(false).await;
+            assert!(!next.body.to_string().contains("OLD_STAGED_PROFILE"));
+            next.tool(
+                "write_text",
+                json!({"target":"档案","text":"NEW_STAGED_PROFILE"}),
+            );
+            harness.next(false).await.text("新档案也等播完。");
+            let new_end = audio_end(&mut current).await;
+            assert_eq!(old_end, new_end, "wire IDs may coincide across connections");
+            // Whether the retired peer can still buffer this write or already
+            // sees EOF, its old ID cannot acknowledge the new owner's reply.
+            let _ = old
+                .send(Message::Text(protocol::played_text(old_end).into()))
+                .await;
+            retired(&mut old).await;
+            online(&mut current).await;
+            press_and_clear(&mut current).await;
+            say(&mut current).await; // interrupt the unconfirmed new staging too
+            current
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            let query = harness.next(false).await;
+            let body = query.body.to_string();
+            assert!(!body.contains("OLD_STAGED_PROFILE") && !body.contains("NEW_STAGED_PROFILE"));
+            query.tool(
+                "write_text",
+                json!({"target":"档案","text":"ACTUALLY_CONFIRMED_PROFILE"}),
+            );
+            harness.next(false).await.text("这次确认才保存。");
+            let end = audio_end(&mut current).await;
+            played(&mut current, end).await;
+            online(&mut current).await;
+            say(&mut current).await;
+            let query = harness.next(false).await;
+            assert!(
+                query
+                    .body
+                    .to_string()
+                    .contains("ACTUALLY_CONFIRMED_PROFILE")
+            );
+            query.text("只有确认过的修改生效。");
+            let end = audio_end(&mut current).await;
+            played(&mut current, end).await;
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn replacement_keeps_pending_heard_recording_on_the_original_job_source() {
+            const ANSWER: &str = "第一句结果。第二句结果。";
+            let mut harness = Harness::new(&["派发查询", "换连接后回忆听过的话"]).await;
+            let mut old = harness.open().await;
+            dispatch_job(&mut old, &mut harness, "查询航班").await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            harness.next(true).await.text(ANSWER);
+            let _first = segment_end(&mut old).await;
+            let second = segment_end(&mut old).await;
+            let _end = audio_end(&mut old).await;
+            let blocked = harness.data_dir().join("memory.tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            played(&mut old, second).await; // cumulative ACK accepted despite I/O failure
+            online(&mut old).await;
+            let mut current = harness.open().await;
+            online(&mut current).await;
+            retired(&mut old).await;
+            std::fs::remove_dir(blocked).unwrap();
+            say(&mut current).await;
+            harness.next(false).await.tool(
+                "memory",
+                json!({"action":"recall","source_ids":["source-2"]}),
+            );
+            let mut recalled = harness.next(false).await;
+            let recalled = timeout(Duration::from_secs(3), async {
+                loop {
+                    if job(&recalled)["sources"][0]["reply"] == ANSWER {
+                        break recalled;
+                    }
+                    recalled.tool(
+                        "memory",
+                        json!({"action":"recall","source_ids":["source-2"]}),
+                    );
+                    recalled = harness.next(false).await;
+                }
+            })
+            .await
+            .unwrap();
+            let source = &job(&recalled)["sources"][0];
+            assert_eq!(source["id"], "source-2");
+            assert_eq!(source["job"], "job-1");
+            assert_eq!(source["state"], "disconnected");
+            assert_eq!(source["segments"].as_array().unwrap().len(), 2);
+            recalled.text("两句已听结果仍在原来源。");
+            let end = audio_end(&mut current).await;
+            played(&mut current, end).await;
+            quiet(&mut current).await;
+            assert_eq!(harness.spoken().matches("第一句结果").count(), 1);
+            assert_eq!(harness.spoken().matches("第二句结果").count(), 1);
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn pending_and_failed_websocket_handshakes_do_not_replace_a_valid_owner() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut harness = Harness::new(&["原连接继续说话", "原连接再说一句"]).await;
+            let mut owner = harness.open().await;
+            online(&mut owner).await;
+            let addr = harness.bound.as_ref().unwrap().local_addr;
+            let mut pending = tokio::net::TcpStream::connect(addr).await.unwrap();
+            pending
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+                .await
+                .unwrap();
+            let mut failed = tokio::net::TcpStream::connect(addr).await.unwrap();
+            failed
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut rejection = Vec::new();
+            timeout(Duration::from_secs(3), failed.read_to_end(&mut rejection))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !rejection.starts_with(b"HTTP/1.1 101"),
+                "invalid upgrade must not succeed"
+            );
+            // The failed handshake has ended and the partial one is still open.
+            // Neither may steal input or output from the established owner.
+            for expected in ["原连接继续说话", "原连接再说一句"] {
+                say(&mut owner).await;
+                let request = harness.next(false).await;
+                assert!(request.body.to_string().contains(expected));
+                request.text("仍由原连接回答。");
+                let end = audio_end(&mut owner).await;
+                played(&mut owner, end).await;
+                online(&mut owner).await;
+            }
+            drop(pending);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn replacement_preserves_an_issued_direct_body_but_not_old_local_changes() {
+            const OLD: &str = "OLD_UNPLAYED_CHANGE";
+            const PLAN: &str = "OLD_UNPLAYED_SCHEDULE";
+            let mut harness =
+                Harness::new(&["查询并修改", "换连接后进展如何", "新连接确认后呢"]).await;
+            let mut old = harness.open().await;
+            say(&mut old).await;
+            harness
+                .next(false)
+                .await
+                .tool("write_text", json!({"target":"人格","text":OLD}));
+            harness
+                .next(false)
+                .await
+                .tool("write_text", json!({"target":"档案","text":OLD}));
+            harness.next(false).await.tool(
+                "scheduled_tasks",
+                json!({"action":"create","schedule":"in 1h","prompt":PLAN}),
+            );
+            harness
+                .next(false)
+                .await
+                .tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            let mut current = harness.open().await;
+            online(&mut current).await;
+            retired(&mut old).await;
+            say(&mut current).await;
+            let query = harness.next(false).await;
+            assert!(!query.body.to_string().contains(OLD));
+            query.tool("direct_calls", json!({"action":"list"}));
+            let status = harness.next(false).await;
+            let calls = job(&status);
+            assert_eq!(calls["calls"][0]["status"], "running");
+            let id = calls["calls"][0]["id"].as_str().unwrap().to_owned();
+            let source = calls["calls"][0]["source_id"].as_str().unwrap().to_owned();
+            assert_eq!(source, "source-1");
+            harness.gate.add_permits(1);
+            status.tool("direct_calls", json!({"action":"get","id":id}));
+            let mut result = harness.next(false).await;
+            let result = timeout(Duration::from_secs(3), async {
+                loop {
+                    if job(&result)["status"] == "succeeded" {
+                        break result;
+                    }
+                    result.tool("direct_calls", json!({"action":"get","id":id}));
+                    result = harness.next(false).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(result.tool_result().to_string().contains("CA1234"));
+            assert_eq!(job(&result)["source_id"], source);
+            result.tool("scheduled_tasks", json!({"action":"list"}));
+            let tasks = harness.next(false).await;
+            assert!(!tasks.tool_result().to_string().contains(PLAN));
+            tasks.tool(
+                "write_text",
+                json!({"target":"档案","text":"CURRENT_CONFIRMED_PROFILE"}),
+            );
+            harness.next(false).await.text("新连接说明已有结果。");
+            let end = audio_end(&mut current).await;
+            played(&mut current, end).await;
+            online(&mut current).await;
+            say(&mut current).await;
+            let next = harness.next(false).await;
+            assert!(next.body.to_string().contains("CURRENT_CONFIRMED_PROFILE"));
+            assert!(!next.body.to_string().contains(OLD));
+            next.text("只有新应答的修改已保存。");
+            let end = audio_end(&mut current).await;
+            played(&mut current, end).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(harness.queries(), vec![json!({"destination":"上海"})]);
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn successful_connection_replaces_the_old_owner_and_its_model_capability() {
+            let mut harness = Harness::new(&["旧连接的输入", "新连接的输入"]).await;
+            let mut old = harness.open().await;
+            say(&mut old).await;
+            // The old model has received its input but has not dispatched a tool.
+            let obsolete = harness.next(false).await;
+            let mut current = harness.open().await;
+            online(&mut current).await;
+            // Pong is the observable registration barrier. The old model's late
+            // response must not issue work after the new owner is effective.
+            obsolete.tool("lookup_flights", json!({"destination":"旧目标"}));
+            timeout(Duration::from_secs(3), async {
+                while let Some(message) = old.next().await {
+                    match message {
+                        Ok(Message::Close(_)) | Err(_) => return,
+                        Ok(Message::Text(text)) => assert!(
+                            protocol::parse_segment_end(&text).is_none()
+                                && protocol::parse_audio_end(&text).is_none(),
+                            "retired connection announced new playback: {text}"
+                        ),
+                        Ok(Message::Binary(_)) => panic!("retired connection sent new audio"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("successful replacement must close the old transport");
+            // Old teardown has now run. It must not unregister the replacement.
+            say(&mut current).await;
+            let next = harness.next(false).await;
+            assert!(
+                next.body.to_string().contains("新连接的输入"),
+                "{}",
+                next.body
+            );
+            assert!(next.body.to_string().contains("旧连接的输入"));
+            next.text("新连接继续同一份记忆。");
+            let end = audio_end(&mut current).await;
+            played(&mut current, end).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 0);
             harness.shutdown().await;
         }
 
@@ -11789,7 +12077,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_finished_result_is_said_once_on_the_newest_connection() {
+        async fn a_finished_job_survives_replacement_of_a_busy_connection() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const FIRST: &str = "查到了。";
             const REST: &str = "明天上午十点有一班 CA1234。";
@@ -11817,9 +12105,8 @@ mod tests {
             execution.tool("lookup_flights", json!({"destination":"上海"}));
             harness.wait_calls(1).await;
 
-            // The older 连接 is in the middle of an ordinary turn. A newer client
-            // opens and has never finished a turn of its own; the result belongs
-            // to that newest 连接 and the older busy one does not block it.
+            // Successful replacement revokes the busy old model but leaves the
+            // session-owned Job running. The new owner can deliver its result.
             say(&mut older).await;
             let busy = harness.next(false).await;
             let mut newest = harness.open().await;
@@ -11834,15 +12121,11 @@ mod tests {
             );
             finished.text(&format!("{FIRST}{REST}"));
 
+            retired(&mut older).await;
+            busy.text("旧轮迟到的应答不能播放。");
             hear_delivery(&mut newest).await;
-            quiet(&mut older).await;
             quiet(&mut newest).await;
-
-            // The older turn finishes normally and did not say the result too.
-            busy.text("现在是下午两点。");
-            let playback = audio_end(&mut older).await;
-            played(&mut older, playback).await;
-            quiet(&mut older).await;
+            assert!(!harness.spoken().contains("旧轮迟到"));
             assert_eq!(
                 harness.spoken().matches(FIRST).count(),
                 1,
@@ -11860,7 +12143,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn speaking_on_another_connection_ends_the_result_presentation() {
+        async fn replacement_ends_result_presentation_but_keeps_accepted_heard_facts() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const FIRST: &str = "查到了。";
             const REST: &str = "明天上午十点有一班 CA1234。";
@@ -11899,13 +12182,14 @@ mod tests {
             finished.text(&format!("{FIRST}{REST}"));
             let first = segment_end(&mut speaking).await;
             played(&mut speaking, first).await;
+            online(&mut speaking).await; // ordered ACK acceptance before replacement
 
             let mut asking = harness.open().await;
             online(&mut asking).await;
             say(&mut asking).await;
 
-            // The other client's speech stops that answer; the job is untouched.
-            wait_clear(&mut speaking).await;
+            // Replacement alone ends delivery; the new user's input proceeds.
+            retired(&mut speaking).await;
             let question = harness.next(false).await;
             assert!(
                 replays_goal(&question.body, "等一下，现在几点了"),
@@ -11930,22 +12214,21 @@ mod tests {
                 "the interrupted rest stays stopped after the new turn: {}",
                 harness.spoken()
             );
-            quiet(&mut speaking).await;
             quiet(&mut asking).await;
 
-            // Interruption ends this presentation; confirmed fragments stay in memory.
+            // Replacement ends this presentation; confirmed fragments stay in memory.
             let memory = wait_memory(&harness.data_dir(), |memory| {
                 let sources = job_sources(memory, "job-1");
                 sources.len() == 1
                     && sources
                         .iter()
-                        .any(|source| source["state"] == "interrupted")
+                        .any(|source| source["state"] == "disconnected")
             })
             .await;
             let sources = job_sources(&memory, "job-1");
             let interrupted = sources
                 .iter()
-                .find(|source| source["state"] == "interrupted")
+                .find(|source| source["state"] == "disconnected")
                 .expect("the interrupted answer keeps its confirmed fragment");
             assert_eq!(interrupted["reply"], FIRST);
             assert!(
@@ -11978,7 +12261,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_disconnected_newest_connection_does_not_keep_a_result_from_the_older_one() {
+        async fn disconnecting_the_replacement_does_not_reactivate_the_old_connection() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const REST: &str = "明天上午十点有一班 CA1234。";
 
@@ -12005,12 +12288,13 @@ mod tests {
             execution.tool("lookup_flights", json!({"destination":"上海"}));
             harness.wait_calls(1).await;
 
-            // The newest client goes away before the result is ready. The older
-            // still-open 连接 owns the next answer instead of the result waiting
-            // for a 连接 that no longer exists.
+            // Retirement is permanent: losing the replacement cannot promote
+            // the old socket. The next successful connection receives the Job.
             let mut briefly = harness.open().await;
             online(&mut briefly).await;
+            retired(&mut older).await;
             briefly.close(None).await.unwrap();
+            retired(&mut briefly).await;
 
             harness.gate.add_permits(1);
             let finished = harness.next(true).await;
@@ -12021,8 +12305,9 @@ mod tests {
             );
             finished.text(REST);
 
-            hear_delivery(&mut older).await;
-            quiet(&mut older).await;
+            let mut current = harness.open().await;
+            hear_delivery(&mut current).await;
+            quiet(&mut current).await;
             assert_eq!(
                 harness.spoken().matches(REST).count(),
                 1,
@@ -12034,7 +12319,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_press_on_another_connection_ends_the_result_presentation() {
+        async fn a_press_on_the_replacement_does_not_resume_old_result_audio() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const FIRST: &str = "查到了。";
             const REST: &str = "明天上午十点有一班 CA1234。";
@@ -12067,16 +12352,15 @@ mod tests {
             let first = segment_end(&mut speaking).await;
             played(&mut speaking, first).await;
 
-            // The user presses on another client and releases without speaking.
-            // The press alone is user priority, and the empty utterance leaves
-            // that client idle so the unheard rest can be said there.
+            // The user presses on the replacement and releases without speech.
+            // Neither replacement nor returning idle resumes the stopped tail.
             let mut pressing = harness.open().await;
             online(&mut pressing).await;
             pressing
                 .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
                 .await
                 .unwrap();
-            wait_clear(&mut speaking).await;
+            retired(&mut speaking).await;
             pressing
                 .send(Message::Text(protocol::FINISH_TEXT.into()))
                 .await
@@ -12095,20 +12379,15 @@ mod tests {
                 "the unheard rest is not repeated after the press: {}",
                 harness.spoken()
             );
-            quiet(&mut speaking).await;
             quiet(&mut pressing).await;
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
 
-        /// Connection A has already sent `played` for a finished 应答片段. Connection
-        /// B then observes the user, so A's answer is stopped from the other
-        /// 连接. That confirmation is already on the wire when the remote cancel
-        /// runs; the sentence it names stays heard, and only the tail is said again.
-        /// A `played` that never left the client is a different case: ADR-0019 lets
-        /// a local clear drop it, and that sentence may be said again.
+        /// Accepted played facts remain on the old source after replacement;
+        /// accepting a network ACK is ordered by a pong, not elapsed time.
         #[tokio::test]
-        async fn a_played_already_sent_when_another_connection_speaks_is_not_said_again() {
+        async fn accepted_played_before_replacement_keeps_its_original_source() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const FIRST: &str = "查到了。";
             const REST: &str = "明天上午十点有一班 CA1234。";
@@ -12140,18 +12419,17 @@ mod tests {
             finished.text(&format!("{FIRST}{REST}"));
             let first = segment_end(&mut speaking).await;
 
-            // A has put `played` on the socket before B speaks. The server reads
-            // a confirmation that is already buffered when the remote cancel
-            // runs; one that is still only on the network, or never left the
-            // client, is not claimed to be impossible to repeat.
+            // A confirmation accepted before revocation retains attribution.
+            // Bytes still on the network are not claimed as already accepted.
             speaking
                 .send(Message::Text(protocol::played_text(first).into()))
                 .await
                 .unwrap();
+            online(&mut speaking).await;
             let mut asking = harness.open().await;
             online(&mut asking).await;
             say(&mut asking).await;
-            wait_clear(&mut speaking).await;
+            retired(&mut speaking).await;
 
             let question = harness.next(false).await;
             assert!(
@@ -12182,13 +12460,13 @@ mod tests {
                 sources.len() == 1
                     && sources
                         .iter()
-                        .any(|source| source["state"] == "interrupted")
+                        .any(|source| source["state"] == "disconnected")
             })
             .await;
             let interrupted = job_sources(&memory, "job-1")
                 .into_iter()
-                .find(|source| source["state"] == "interrupted")
-                .expect("the interrupted answer keeps its source");
+                .find(|source| source["state"] == "disconnected")
+                .expect("the replaced answer keeps its source");
             assert_eq!(
                 interrupted["reply"], FIRST,
                 "the sentence A already confirmed stays on the old source: {interrupted}"
@@ -12200,19 +12478,16 @@ mod tests {
                     .contains(REST),
                 "the unheard tail is not recorded as heard: {interrupted}"
             );
-            quiet(&mut speaking).await;
             quiet(&mut asking).await;
             assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
             harness.shutdown().await;
         }
 
-        /// The current turn on A is already saying a foreground 应答, and a fast
-        /// Job result is inside that same reply. Speech or a press on B stops
-        /// that spoken answer. Only the 应答片段 A already confirmed stays heard;
-        /// the Job keeps its complete result and the stopped reply is not
-        /// resumed on either 连接.
+        /// Replacement stops foreground speech containing a Job result too.
+        /// Confirmed fragments keep Job attribution; local user priority still
+        /// stops a later ordinary answer on the sole effective connection.
         #[tokio::test]
-        async fn speaking_or_pressing_on_another_connection_stops_a_foreground_reply() {
+        async fn replacement_stops_foreground_job_speech_and_keeps_single_connection_priority() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const HEARD: &str = "查到了。";
             const REST: &str = "明天上午十点有一班 CA1234。";
@@ -12239,8 +12514,6 @@ mod tests {
             .await;
             harness.gate.add_permits(1);
             let mut speaking = harness.open().await;
-            let mut other = harness.open().await;
-            online(&mut other).await;
 
             // Dispatch, finish, and read in this turn: the result joins the
             // foreground reply instead of waiting for an idle delivery.
@@ -12286,11 +12559,13 @@ mod tests {
             let _tail = segment_end(&mut speaking).await;
             let _final = audio_end(&mut speaking).await;
 
-            // B's speech stops that unconfirmed foreground reply. This is not
-            // an idle result delivery, and `audio_end` has not finished it.
+            // Replacement stops the unconfirmed foreground reply even though
+            // generation/synthesis ended. Accepted segment facts stay on A.
+            online(&mut speaking).await;
+            let mut other = harness.open().await;
+            online(&mut other).await;
+            retired(&mut speaking).await;
             say(&mut other).await;
-            wait_clear(&mut speaking).await;
-            quiet(&mut speaking).await;
 
             let question = harness.next(false).await;
             assert!(
@@ -12302,11 +12577,7 @@ mod tests {
             let playback = audio_end(&mut other).await;
             played(&mut other, playback).await;
 
-            // The unheard tail is said once, on the connection the user just
-            // used, after that turn ends. The confirmed sentence is not said
-            // again, and the stopped connection stays quiet.
-            quiet(&mut other).await;
-            quiet(&mut speaking).await;
+            // No part of the interrupted result resumes on the replacement.
             quiet(&mut other).await;
             assert_eq!(
                 harness.spoken().matches(HEARD).count(),
@@ -12326,13 +12597,13 @@ mod tests {
                 sources.len() == 1
                     && sources
                         .iter()
-                        .any(|source| source["state"] == "interrupted")
+                        .any(|source| source["state"] == "disconnected")
             })
             .await;
             let interrupted = job_sources(&memory, "job-1")
                 .into_iter()
-                .find(|source| source["state"] == "interrupted")
-                .expect("the stopped foreground reply keeps its confirmed fragment");
+                .find(|source| source["state"] == "disconnected")
+                .expect("the replaced foreground reply keeps its confirmed fragment");
             assert!(
                 interrupted["reply"]
                     .as_str()
@@ -12386,7 +12657,6 @@ mod tests {
             answered.text("结果还在，明天上午那班。");
             let playback = audio_end(&mut other).await;
             played(&mut other, playback).await;
-            quiet(&mut speaking).await;
             quiet(&mut other).await;
             assert_eq!(
                 harness.spoken().matches(REST).count(),
@@ -12395,23 +12665,21 @@ mod tests {
                 harness.spoken()
             );
 
-            // A press on the other connection is the same user priority once a
-            // new ordinary answer is being spoken. The press stops it without
-            // starting another copy of the Job result.
-            say(&mut speaking).await;
+            // A local press on the sole connection still stops a later answer
+            // without starting another copy of the Job result.
+            say(&mut other).await;
             let again = harness.next(false).await;
             again.text("明天上午十点的 CA1234 还在。");
-            let _ = segment_end(&mut speaking).await;
+            let _ = segment_end(&mut other).await;
             other
                 .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
                 .await
                 .unwrap();
-            wait_clear(&mut speaking).await;
+            wait_clear(&mut other).await;
             other
                 .send(Message::Text(protocol::FINISH_TEXT.into()))
                 .await
                 .unwrap();
-            quiet(&mut speaking).await;
             quiet(&mut other).await;
             assert_eq!(
                 harness.spoken().matches("CA1234").count(),
@@ -12423,16 +12691,10 @@ mod tests {
             harness.shutdown().await;
         }
 
-        /// Three 连接 are idle and a finished result is already owed. The newest
-        /// one never takes the delivery: it goes away, and the 连接 that is now
-        /// newest has to wake and say the result. Waking only one sleeper can
-        /// pick a 连接 that is no longer allowed to speak, and then nobody says it.
-        ///
-        /// `current_thread` keeps the server's turn running through its next wait
-        /// before this task sees the pong, so the two older waits are registered
-        /// in the order of the pings.
+        /// Failure before first offering leaves the result available to the
+        /// replacement. Retiring the old retry cannot take the new reservation.
         #[tokio::test(flavor = "current_thread")]
-        async fn disconnecting_the_newest_idle_connection_wakes_the_connection_that_may_speak() {
+        async fn replacement_can_offer_a_job_after_the_old_source_write_failed() {
             const GOAL: &str = "查询明天上午上海到北京的航班";
             const ANSWER: &str = "明天上午十点有一班 CA1234。";
 
@@ -12455,13 +12717,7 @@ mod tests {
             let playback = audio_end(&mut oldest).await;
             played(&mut oldest, playback).await;
 
-            // Two newer clients come online before the result exists. Each ping
-            // is answered only after that 连接 is registered, so a later close is
-            // a change of ownership and not the registration itself.
-            let mut middle = harness.open().await;
-            online(&mut middle).await;
-            let mut newest = harness.open().await;
-            online(&mut newest).await;
+            online(&mut oldest).await;
 
             let execution = harness.next(true).await;
             execution.tool("lookup_flights", json!({"destination":"上海"}));
@@ -12473,18 +12729,23 @@ mod tests {
                 "{}",
                 finished.tool_result()
             );
-            // The result is ready, but 记忆 cannot name its source yet, so no
-            // 连接 starts saying it. While that write is blocked the three idle
-            // 连接 each observe the owed result and go back to sleep: the newest
-            // one keeps it, and the two older ones are refused.
+            // Source failure occurs before begin_presentation. The gate's
+            // active/idle pair is an observable barrier for that actual attempt.
             let blocked = harness.data_dir().join("memory.tmp");
             std::fs::create_dir(&blocked).expect("block the 记忆 write");
             finished.text(ANSWER);
-            tokio::time::timeout(Duration::from_secs(3), async {
-                tokio::join!(quiet(&mut oldest), quiet(&mut middle), quiet(&mut newest));
+            states_until(&mut oldest, |states| {
+                states.iter().any(|(generation, state, active)| {
+                    *active
+                        && *state == protocol::BusinessState::Listening
+                        && states.iter().any(|(later, state, active)| {
+                            later == generation
+                                && !active
+                                && *state == protocol::BusinessState::Listening
+                        })
+                })
             })
-            .await
-            .expect("the three idle 连接 did not settle");
+            .await;
             assert!(
                 never_offered(&harness.data_dir())
                     .iter()
@@ -12492,27 +12753,12 @@ mod tests {
                 "the finished answer is owed before anyone says it"
             );
 
-            // Both older 连接 go back to waiting, the one that must not speak
-            // first. Under this runtime its turn runs through the pong and into
-            // the next wait before this task continues, so one wake reaches that
-            // earlier waiter. It is not allowed to speak, and the suitable 连接
-            // is not told again.
-            oldest.send(Message::Ping(Vec::new().into())).await.unwrap();
-            pong(&mut oldest).await;
-            middle.send(Message::Ping(Vec::new().into())).await.unwrap();
-            pong(&mut middle).await;
-
-            // The newest 连接 leaves without ever holding the delivery. Whoever
-            // is now newest has to be told; waking the earlier waiter and
-            // stopping there leaves the answer unsaid.
-            newest.close(None).await.unwrap();
+            let mut current = harness.open().await;
+            online(&mut current).await;
+            retired(&mut oldest).await;
             std::fs::remove_dir(&blocked).expect("unblock the 记忆 write");
-
-            let heard = tokio::time::timeout(Duration::from_secs(2), audio_end(&mut middle)).await;
-            let id = heard.expect("the suitable 连接 was not woken");
-            played(&mut middle, id).await;
-            quiet(&mut oldest).await;
-            quiet(&mut middle).await;
+            hear_delivery(&mut current).await;
+            quiet(&mut current).await;
             assert_eq!(
                 harness.spoken().matches(ANSWER).count(),
                 1,

@@ -35,8 +35,14 @@ pub(crate) struct Presentation {
     pub(crate) error_baseline: Option<protocol::BusinessState>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Authority {
+    Live(u64),
+    Retired,
+}
+
 pub(crate) struct TurnGate {
-    generation: watch::Sender<u64>,
+    generation: watch::Sender<Authority>,
     cancel_epoch: watch::Sender<u64>,
     /// Generation of the turn in progress, or [`IDLE`]. Set at onset, cleared
     /// when that turn is confirmed played or abandoned.
@@ -63,7 +69,7 @@ pub(crate) struct TurnGate {
 
 impl TurnGate {
     pub(crate) fn new() -> Self {
-        let (generation, _) = watch::channel(0);
+        let (generation, _) = watch::channel(Authority::Live(0));
         let (cancel_epoch, _) = watch::channel(0);
         let (presentation, presentation_rx) = mpsc::unbounded_channel();
         Self {
@@ -91,7 +97,24 @@ impl TurnGate {
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        *self.generation.borrow()
+        match *self.generation.borrow() {
+            Authority::Live(generation) => generation,
+            Authority::Retired => IDLE,
+        }
+    }
+
+    /// Permanent connection revocation, ordered with turn start and every
+    /// guarded commit. Unlike cancel, queued input cannot open another turn.
+    pub(crate) fn retire(&self) {
+        let _decision = self.decision.lock().expect("presentation");
+        self.generation.send_replace(Authority::Retired);
+        self.active.store(IDLE, Ordering::SeqCst);
+        self.replying.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn retired(&self) {
+        let mut authority = self.generation.subscribe();
+        let _ = authority.wait_for(|now| *now == Authority::Retired).await;
     }
 
     /// No turn is being captured, answered or played. A finished 独立任务 result
@@ -108,7 +131,7 @@ impl TurnGate {
         commit: impl FnOnce() -> T,
     ) -> Option<T> {
         let live = self.generation.borrow();
-        if *live != generation {
+        if *live != Authority::Live(generation) {
             return None;
         }
         let result = commit();
@@ -117,7 +140,8 @@ impl TurnGate {
     }
 
     pub(crate) fn present(&self, generation: u64, state: protocol::BusinessState, active: bool) {
-        if generation != self.generation() {
+        let live = self.generation.borrow();
+        if *live != Authority::Live(generation) {
             return;
         }
         *self.shown.lock().expect("presentation") = state;
@@ -218,7 +242,7 @@ impl TurnGate {
         if self.active.swap(IDLE, Ordering::SeqCst) == IDLE {
             return false;
         }
-        self.generation.send_modify(|live| *live += 1);
+        self.advance();
         self.cancel_epoch.send_modify(|epoch| *epoch += 1);
         self.present(self.generation(), self.idle_state(), false);
         true
@@ -242,7 +266,7 @@ impl TurnGate {
         }
         self.replying.store(false, Ordering::SeqCst);
         self.active.store(IDLE, Ordering::SeqCst);
-        self.generation.send_modify(|live| *live += 1);
+        self.advance();
         self.cancel_epoch.send_modify(|epoch| *epoch += 1);
         self.present(self.generation(), protocol::BusinessState::Error, false);
     }
@@ -260,16 +284,27 @@ impl TurnGate {
         true
     }
 
-    /// Start a new turn and return its number.
-    pub(crate) fn begin_turn(&self) -> u64 {
+    fn advance(&self) {
+        self.generation.send_modify(|live| {
+            if let Authority::Live(generation) = live {
+                *generation += 1;
+            }
+        });
+    }
+
+    /// Start a new turn, unless this connection was permanently retired.
+    pub(crate) fn begin_turn(&self) -> Option<u64> {
         let _decision = self.decision.lock().expect("presentation");
+        if *self.generation.borrow() == Authority::Retired {
+            return None;
+        }
         self.replying.store(false, Ordering::SeqCst);
         self.working.store(false, Ordering::SeqCst);
-        self.generation.send_modify(|live| *live += 1);
+        self.advance();
         let generation = self.generation();
         self.active.store(generation, Ordering::SeqCst);
         self.present(generation, protocol::BusinessState::Listening, true);
-        generation
+        Some(generation)
     }
 
     /// This turn has its 听写: from here on its own speech is 打断.
@@ -307,6 +342,8 @@ impl TurnGate {
     /// Resolves once `generation` is no longer live.
     pub(crate) async fn stale(&self, generation: u64) {
         let mut live = self.generation.subscribe();
-        let _ = live.wait_for(|now| *now != generation).await;
+        let _ = live
+            .wait_for(|now| *now != Authority::Live(generation))
+            .await;
     }
 }

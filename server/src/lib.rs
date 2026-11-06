@@ -1,4 +1,4 @@
-//! 服务端 for one WebSocket 会话.
+//! 服务端 for one 会话 and its effective WebSocket 连接.
 //!
 //! Uplink binary frames are 20 ms PCM. Flowcat's `MockVad` (volume gate, no ONNX)
 //! plus `VadProcessor` marks 停说 after [`STOP_SILENCE`] of silence. The utterance
@@ -13,10 +13,9 @@
 //! spoken text. The final `audio_end` confirmation commits staged tool changes
 //! only after normal completion and all preceding segments are confirmed.
 //!
-//! A finished 独立任务's result is said on the newest idle 连接 as an ordinary
-//! 应答: its sentences go through the same 合成, `segment_end` and `played` path,
-//! so 打断 stops only that answer and the job keeps its result. When any 连接
-//! observes a speech onset or a press, another 连接 saying that answer stops.
+//! A finished 独立任务's result is said on the sole effective idle 连接 as an
+//! ordinary 应答. A successful replacement permanently revokes the old input,
+//! model continuation and delivery authority, not session-owned work.
 
 pub mod audio;
 mod connections;
@@ -441,6 +440,9 @@ impl PromptView {
 /// held until the client reports that 应答 played out.
 pub(crate) struct TurnSlot {
     inner: Mutex<TurnInner>,
+    /// Background staging has no transport authority. Foreground staging uses
+    /// the same gate as input, issued tools and output, including retirement.
+    gate: Option<Arc<TurnGate>>,
 }
 
 struct TurnInner {
@@ -556,6 +558,7 @@ impl PendingPlayback {
 impl TurnSlot {
     pub(crate) fn new() -> Self {
         Self {
+            gate: None,
             inner: Mutex::new(TurnInner {
                 owner: None,
                 state: TurnState::Idle,
@@ -569,6 +572,24 @@ impl TurnSlot {
         }
     }
 
+    pub(crate) fn foreground(gate: Arc<TurnGate>) -> Self {
+        Self {
+            gate: Some(gate),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn commit_if_live<T>(
+        &self,
+        generation: u64,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        match &self.gate {
+            Some(gate) => gate.commit_if_live(generation, commit),
+            None => Some(commit()),
+        }
+    }
+
     /// Start this run's staging and give tools generation/epoch-scoped handles.
     /// Callers never coordinate snapshots, late writers or profile refreshes.
     pub(crate) fn prepare(
@@ -579,13 +600,15 @@ impl TurnSlot {
         tasks: Arc<tasks::TaskStore>,
     ) -> PromptView {
         let memory_epoch = view.memory_epoch();
-        self.begin(
-            generation,
-            view.persona.clone(),
-            view.profile.clone(),
-            tasks.snapshot(),
-            memory_epoch,
-        );
+        self.commit_if_live(generation, || {
+            self.begin(
+                generation,
+                view.persona.clone(),
+                view.profile.clone(),
+                tasks.snapshot(),
+                memory_epoch,
+            )
+        });
         let task_turns = Arc::clone(self);
         let task_memory = Arc::clone(&memory);
         let view = view.with_tasks(TaskTools::new(move |args| {
@@ -594,7 +617,13 @@ impl TurnSlot {
                     "memory changed during this completion; task operation discarded".into(),
                 );
             }
-            task_turns.task_call(generation, &tasks, args)
+            task_turns
+                .commit_if_live(generation, || {
+                    task_turns.task_call(generation, &tasks, args)
+                })
+                .unwrap_or_else(|| {
+                    Err("completion is no longer active; task operation discarded".into())
+                })
         }));
         let turns = Arc::clone(self);
         let refresh_turns = Arc::clone(self);
@@ -610,14 +639,24 @@ impl TurnSlot {
                         .unwrap_or_else(|| memory.contents(target));
                     return WriteOutcome::OverLimit { current };
                 }
-                turns.stage_text(generation, target, body.to_string());
-                WriteOutcome::Staged
+                turns
+                    .commit_if_live(generation, || {
+                        turns.stage_text(generation, target, body.to_string());
+                        WriteOutcome::Staged
+                    })
+                    .unwrap_or(WriteOutcome::Stale)
             }),
             Arc::new(move |previous, current| {
                 if refresh_memory.epoch() != memory_epoch {
                     return Err("memory changed during context preparation".into());
                 }
-                refresh_turns.refresh_profile_origin(generation, previous, current)
+                refresh_turns
+                    .commit_if_live(generation, || {
+                        refresh_turns.refresh_profile_origin(generation, previous, current)
+                    })
+                    .unwrap_or_else(|| {
+                        Err("completion is no longer active; profile refresh discarded".into())
+                    })
             }),
         )
     }
@@ -881,9 +920,8 @@ pub struct BoundSession {
     memory: Arc<memory::MemoryStore>,
     tasks_job: Option<JoinHandle<()>>,
     jobs_job: Option<JoinHandle<()>>,
-    /// The live connection's turn gate, so a test can hold its next idle
-    /// presentation and start a foreground turn inside that window.
-    gates: Arc<std::sync::Mutex<Vec<std::sync::Weak<TurnGate>>>>,
+    /// Existing presentation-test controls use the actual effective owner.
+    connections: Arc<Connections>,
 }
 
 impl BoundSession {
@@ -896,11 +934,7 @@ impl BoundSession {
             tokio::sync::Notify::new(),
             std::sync::atomic::AtomicBool::new(false),
         ));
-        let gates = self.gates.lock().expect("gates");
-        let gate = gates
-            .iter()
-            .find_map(std::sync::Weak::upgrade)
-            .expect("an open connection");
+        let gate = self.connections.gate().expect("an open connection");
         gate.arm_before_idle_present(pause.clone());
         pause
     }
@@ -908,12 +942,8 @@ impl BoundSession {
     /// Start a foreground turn on the open connection. Used only to enter the
     /// window an idle job edge is already holding.
     pub fn begin_foreground_turn(&self) -> u64 {
-        let gates = self.gates.lock().expect("gates");
-        let gate = gates
-            .iter()
-            .find_map(std::sync::Weak::upgrade)
-            .expect("an open connection");
-        gate.begin_turn()
+        let gate = self.connections.gate().expect("an open connection");
+        gate.begin_turn().expect("an effective connection")
     }
 
     /// Stop accepting connections and close open sessions, then wait for the
@@ -1030,8 +1060,6 @@ async fn bind_configured(
         jobs.arm_before_start(pause);
     }
     let connections = Arc::new(Connections::new());
-    let gates = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let connection_gates = Arc::clone(&gates);
     let bound_memory = Arc::clone(&memory);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -1054,7 +1082,7 @@ async fn bind_configured(
         memory: Arc::clone(&bound_memory),
         tasks: tasks.clone(),
         jobs: Arc::clone(&jobs),
-        connections,
+        connections: Arc::clone(&connections),
     };
     let join = tokio::spawn(async move {
         let mut sessions = tokio::task::JoinSet::new();
@@ -1068,9 +1096,8 @@ async fn bind_configured(
                     let stores = stores.clone();
                     let cancel = cancel_loop.clone();
                     let options = options.clone();
-                    let gates = connection_gates.clone();
                     sessions.spawn(async move {
-                        session(socket, doubles, stores, cancel, options, gates).await;
+                        session(socket, doubles, stores, cancel, options).await;
                     });
                 }
             }
@@ -1084,7 +1111,7 @@ async fn bind_configured(
         memory: bound_memory,
         tasks_job: Some(tasks_job),
         jobs_job: Some(jobs_job),
-        gates,
+        connections,
     })
 }
 
@@ -1098,7 +1125,7 @@ fn pipeline_params() -> PipelineTaskParams {
     }
 }
 
-/// Server-owned state every 连接 shares.
+/// Session-owned state retained across connection replacement.
 #[derive(Clone)]
 struct Stores {
     memory: Arc<memory::MemoryStore>,
@@ -1112,7 +1139,6 @@ fn build_pipeline(
     doubles: SessionDoubles,
     stores: &Stores,
     downlink: mpsc::UnboundedSender<processors::DownlinkMessage>,
-    user_turns: mpsc::UnboundedSender<()>,
     gate: Arc<TurnGate>,
     turns: Arc<TurnSlot>,
     options: SessionOptions,
@@ -1130,7 +1156,7 @@ fn build_pipeline(
     let max_retries = options.max_retries.unwrap_or(retry::MAX_RETRIES);
     let processors: Vec<Box<dyn FrameProcessor>> = vec![
         Box::new(VadProcessor::new(vad, protocol::SAMPLES_PER_FRAME)),
-        processors::utterance_gate(Arc::clone(&gate), user_turns),
+        processors::utterance_gate(Arc::clone(&gate)),
         processors::listen(
             Arc::clone(&doubles.transcribe),
             Arc::clone(&gate),
@@ -1182,64 +1208,82 @@ fn decode_frame(bytes: &[u8]) -> Option<Vec<i16>> {
     )
 }
 
-/// The next socket message. One put back by a confirmation scan comes first,
-/// still in the order it arrived; otherwise the socket itself is read.
-async fn next_incoming(
-    held: &mut std::collections::VecDeque<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-    read: &mut futures::stream::SplitStream<tokio_tungstenite::WebSocketStream<TcpStream>>,
-) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
-    if let Some(message) = held.pop_front() {
-        return Some(message);
-    }
-    read.next().await
+/// Actual socket polls cross the same revocable authority as tool/input
+/// commits, not a check before an await. Guard reads as well: tungstenite can
+/// flush automatic control replies while reading. Bytes written before
+/// retirement cannot be recalled from the network.
+struct ConnectionSocket {
+    socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+    gate: Arc<TurnGate>,
 }
 
-/// `played` messages already sitting in this socket's read buffer. Anything
-/// still on the network, or still inside the client, is not here: a later read
-/// can keep it only while this 应答 is still claimed. The whole prefix is put
-/// back when it is not confirmations all the way through, so a binary frame or
-/// another text keeps its place ahead of those confirmations.
-fn played_already_read(
-    held: &mut std::collections::VecDeque<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-    read: &mut futures::stream::SplitStream<tokio_tungstenite::WebSocketStream<TcpStream>>,
-) -> Vec<u64> {
-    let waker = futures::task::noop_waker();
-    let mut context = std::task::Context::from_waker(&waker);
-    let mut taken = Vec::new();
-    let mut played = Vec::new();
-    let mut clean = true;
-    loop {
-        match std::pin::Pin::new(&mut *read).poll_next(&mut context) {
-            std::task::Poll::Ready(Some(Ok(Message::Text(text)))) => {
-                if let Some(id) = protocol::parse_played(text.trim()) {
-                    played.push(id);
-                } else {
-                    clean = false;
-                }
-                taken.push(Ok(Message::Text(text)));
-                if !clean {
-                    break;
-                }
-            }
-            std::task::Poll::Ready(Some(other)) => {
-                taken.push(other);
-                clean = false;
-                break;
-            }
-            std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
-        }
+impl Stream for ConnectionSocket {
+    type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        this.gate
+            .commit_if_live(this.gate.generation(), || {
+                Pin::new(&mut this.socket).poll_next(cx)
+            })
+            .unwrap_or(std::task::Poll::Ready(None))
     }
-    if !clean {
-        for message in taken.into_iter().rev() {
-            held.push_front(message);
-        }
-        return Vec::new();
+}
+
+impl futures::Sink<Message> for ConnectionSocket {
+    type Error = tokio_tungstenite::tungstenite::Error;
+
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        let this = self.get_mut();
+        this.gate
+            .commit_if_live(this.gate.generation(), || {
+                Pin::new(&mut this.socket).poll_ready(cx)
+            })
+            .unwrap_or(std::task::Poll::Ready(Err(Self::Error::ConnectionClosed)))
     }
-    played
+
+    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        let this = self.get_mut();
+        this.gate
+            .commit_if_live(this.gate.generation(), || {
+                Pin::new(&mut this.socket).start_send(item)
+            })
+            .unwrap_or(Err(Self::Error::ConnectionClosed))
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        let this = self.get_mut();
+        this.gate
+            .commit_if_live(this.gate.generation(), || {
+                Pin::new(&mut this.socket).poll_flush(cx)
+            })
+            .unwrap_or(std::task::Poll::Ready(Err(Self::Error::ConnectionClosed)))
+    }
+
+    fn poll_close(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        let this = self.get_mut();
+        this.gate
+            .commit_if_live(this.gate.generation(), || {
+                Pin::new(&mut this.socket).poll_close(cx)
+            })
+            .unwrap_or(std::task::Poll::Ready(Err(Self::Error::ConnectionClosed)))
+    }
 }
 
 async fn send_presentation(
-    write: &mut futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, Message>,
+    write: &mut futures::stream::SplitSink<ConnectionSocket, Message>,
     gate: &TurnGate,
     presentation: &mut tokio::sync::mpsc::UnboundedReceiver<turn::Presentation>,
     first: Option<turn::Presentation>,
@@ -1281,7 +1325,6 @@ async fn session(
     stores: Stores,
     cancel: CancellationToken,
     options: SessionOptions,
-    gates: Arc<std::sync::Mutex<Vec<std::sync::Weak<TurnGate>>>>,
 ) {
     let memory = Arc::clone(&stores.memory);
     let peer = socket.peer_addr().ok();
@@ -1290,12 +1333,11 @@ async fn session(
         _ = cancel.cancelled() => return,
         result = tokio_tungstenite::accept_async(socket) => match result {
             Ok(ws) => ws,
-            Err(_) => { tracing::warn!(?peer, "会话握手失败"); return; }
+            Err(_) => { tracing::warn!(?peer, "连接握手失败"); return; }
         },
     };
-    tracing::info!(?peer, "会话接入");
+    tracing::info!(?peer, "连接接入");
     let (down_tx, mut down_rx) = mpsc::unbounded_channel();
-    let (user_tx, mut user_rx) = mpsc::unbounded_channel();
     let gate = Arc::new(TurnGate::new());
     let connection = stores.connections.register(Arc::clone(&gate));
     struct ConnectionGuard(Arc<Connections>, ConnectionId);
@@ -1305,16 +1347,14 @@ async fn session(
         }
     }
     let _connection_guard = ConnectionGuard(Arc::clone(&stores.connections), connection);
-    gates.lock().expect("gates").push(Arc::downgrade(&gate));
     let mut execution_rx = stores.jobs.execution();
     gate.set_background(stores.jobs.is_executing()).await;
-    let turns = Arc::new(TurnSlot::new());
+    let turns = Arc::new(TurnSlot::foreground(Arc::clone(&gate)));
     let mut confirmations = Confirmations::new(&stores, Arc::clone(&turns));
     let pipeline = build_pipeline(
         doubles,
         &stores,
         down_tx,
-        user_tx,
         Arc::clone(&gate),
         Arc::clone(&turns),
         options,
@@ -1326,12 +1366,11 @@ async fn session(
         Arc::clone(&memory),
     );
 
-    let (mut write, mut read) = ws.split();
-    // Messages a cancel scan put back. They are read before the socket, in the
-    // order they arrived, so a confirmation scan cannot drop a later frame.
-    let mut held: std::collections::VecDeque<
-        Result<Message, tokio_tungstenite::tungstenite::Error>,
-    > = std::collections::VecDeque::new();
+    let (mut write, mut read) = ConnectionSocket {
+        socket: ws,
+        gate: Arc::clone(&gate),
+    }
+    .split();
     let mut cancel_rx = gate.cancelled();
     let mut presentation_rx = gate.presentation();
     let mut sent_presentation: Option<turn::Presentation> = None;
@@ -1346,10 +1385,12 @@ async fn session(
     // The generation the client has been told to clear. A newer one must not
     // send PCM before its `clear`, even if the wake is still queued.
     let mut cleared = gate.generation();
+    // Finish admitted recording/source bookkeeping before teardown rather than
+    // dropping a reserved Job midway through its source write. Its old gate
+    // already forbids new input commits, dispatch and actual output polls.
     loop {
         if confirmations.retry(&gate, connection).await && bot_playback {
             bot_playback = false;
-            stores.connections.end_playback(connection);
             let _ = queue.send(Frame::BotStoppedSpeaking);
         }
         confirmations.settle_idle(
@@ -1361,7 +1402,6 @@ async fn session(
             failure_playback = None;
             if bot_playback {
                 bot_playback = false;
-                stores.connections.end_playback(connection);
             }
             if write
                 .send(Message::Text(protocol::clear_text().into()))
@@ -1375,8 +1415,7 @@ async fn session(
         }
         // A finished job result is said as an ordinary 应答 once nothing else is
         // in flight, so it never talks over the user or joins an older reply.
-        // 连接 arbitration picks the newest 连接 that has shown the user, so two
-        // clients cannot say the same result at once.
+        // Only the effective owner can reserve delivery.
         if confirmations.can_offer()
             && delivery_retry_at.is_none()
             && failure_playback.is_none()
@@ -1398,23 +1437,17 @@ async fn session(
                         stores.jobs.finish_delivery(&claim.job);
                         stores.connections.end_delivery(connection);
                     } else {
-                        let generation = gate.begin_turn();
-                        gate.begin_reply(generation);
-                        // The user may have shown up on another 连接 between
-                        // claiming and starting this turn; that input wins.
-                        if stores.connections.take_remote_cancel(connection) {
-                            gate.cancel();
+                        let Some(generation) = gate.begin_turn() else {
                             stores.jobs.release_delivery(&claim.job);
                             stores.connections.end_delivery(connection);
-                            continue;
-                        }
+                            break;
+                        };
+                        gate.begin_reply(generation);
                         turns.begin_delivery(generation, memory.epoch());
                         match memory.record_delivery(&claim.job).await {
                             Ok(source_id) => {
                                 turns.set_source(generation, source_id.clone());
-                                if generation != gate.generation()
-                                    || stores.connections.take_remote_cancel(connection)
-                                {
+                                if generation != gate.generation() {
                                     // The user spoke while the source was being
                                     // saved. The answer stays owed and nothing of
                                     // it was said yet.
@@ -1431,7 +1464,12 @@ async fn session(
                                     stores.connections.end_delivery(connection);
                                     continue;
                                 }
-                                if !turns.claim_delivery(generation, &claim.job) {
+                                if !gate
+                                    .commit_if_live(generation, || {
+                                        turns.claim_delivery(generation, &claim.job)
+                                    })
+                                    .unwrap_or(false)
+                                {
                                     // Track the original source for this result's heard fragments.
                                     tracing::warn!(job = %claim.job, "独立任务结果交付已失去轮次归属");
                                     turns.cancel_older_than(generation + 1);
@@ -1447,7 +1485,16 @@ async fn session(
                                     stores.connections.end_delivery(connection);
                                     continue;
                                 }
-                                if !stores.jobs.begin_presentation(&claim.job) {
+                                if !gate
+                                    .commit_if_live(generation, || {
+                                        stores.jobs.begin_presentation(&claim.job)
+                                    })
+                                    .unwrap_or(false)
+                                {
+                                    // Relinquish this attempt exactly once. Its
+                                    // later teardown must not release a new
+                                    // owner's reservation for the same Job.
+                                    turns.take_deliveries(generation);
                                     turns.cancel_older_than(generation + 1);
                                     gate.end_turn(generation);
                                     stores.jobs.release_delivery(&claim.job);
@@ -1478,8 +1525,8 @@ async fn session(
                             }
                             Err(error) => {
                                 // A reply the 记忆 cannot name is not spoken at
-                                // all; it stays in the job, and another 连接 may
-                                // try to say it.
+                                // all; it stays in the Job for this owner to
+                                // retry, or a later replacement to offer.
                                 tracing::error!(
                                     %error,
                                     job = %claim.job,
@@ -1501,16 +1548,10 @@ async fn session(
         // job edge that is already waiting before that turn can own the gate,
         // instead of leaving the edge behind a full audio select arm.
         tokio::select! {
+            _ = gate.retired() => break,
             _ = cancel.cancelled() => break,
             changed = finished_jobs.changed() => {
                 if changed.is_err() { break; }
-            }
-            _ = stores.connections.changed() => {}
-            Some(()) = user_rx.recv() => {
-                // The pipeline took a speech onset or button press as a new
-                // 语音轮. This 连接 is now the newest place to say a result, and
-                // any other 连接 saying one stops.
-                stores.connections.observed_user(connection);
             }
             _ = tokio::time::sleep_until(confirmations.retry_at().unwrap_or_else(tokio::time::Instant::now)), if confirmations.retry_at().is_some() => {
                 confirmations.retry_woke();
@@ -1565,26 +1606,11 @@ async fn session(
                 }
                 // 打断. Nothing from the old 应答 may commit or keep playing.
                 tracing::info!(?peer, "清空播放");
-                // The user may have shown up on another 连接. There is no local
-                // turn to wait for here. A `played` already in the read buffer
-                // still names a sentence heard from this 应答. Preserve its
-                // attribution while ending the speaking attempt; releasing
-                // the claim cannot queue any part of this answer again.
-                let remote_cancel = stores.connections.take_remote_cancel(connection);
-                // Dedicated and foreground replies share the same heard-fact
-                // rule for confirmations already readable before remote clear.
-                let already_read = if remote_cancel && (confirmations.has_delivery() || confirmations.has_segments())
-                {
-                    played_already_read(&mut held, &mut read)
-                } else {
-                    Vec::new()
-                };
                 cleared = gate.generation();
-                confirmations.cleared(&gate, cleared, remote_cancel, already_read).await;
+                confirmations.cleared(&gate, cleared).await;
                 failure_playback = None;
                 if bot_playback {
                     bot_playback = false;
-                    stores.connections.end_playback(connection);
                     let _ = queue.send(Frame::BotStoppedSpeaking);
                 }
                 if write
@@ -1597,7 +1623,7 @@ async fn session(
                 sent_presentation = None;
                 if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
             }
-            incoming = next_incoming(&mut held, &mut read) => {
+            incoming = read.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(payload))) => {
                         let Some(pcm) = decode_frame(&payload) else {
@@ -1646,7 +1672,6 @@ async fn session(
                         } else if let Some(id) = protocol::parse_played(trimmed) {
                             if confirmations.played_event(id, &gate, connection).await && bot_playback {
                                 bot_playback = false;
-                                stores.connections.end_playback(connection);
                                 let _ = queue.send(Frame::BotStoppedSpeaking);
                             }
                         } else {
@@ -1677,7 +1702,6 @@ async fn session(
                             confirmations.superseded(generation, &gate).await;
                             if bot_playback {
                                 bot_playback = false;
-                                stores.connections.end_playback(connection);
                                 let _ = queue.send(Frame::BotStoppedSpeaking);
                             }
                             if write
@@ -1693,7 +1717,6 @@ async fn session(
                         if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         if !bot_playback {
                             bot_playback = true;
-                            stores.connections.begin_playback(connection);
                             tracing::info!(?peer, "开始播放");
                             // Arm Vad's barge-in gate before the client can answer
                             // this frame with speech. The head queue is ordered, so
@@ -1725,7 +1748,6 @@ async fn session(
                             confirmations.superseded(generation, &gate).await;
                             if bot_playback {
                                 bot_playback = false;
-                                stores.connections.end_playback(connection);
                                 let _ = queue.send(Frame::BotStoppedSpeaking);
                             }
                             if write.send(Message::Text(protocol::clear_text().into())).await.is_err() { break; }
@@ -1734,9 +1756,6 @@ async fn session(
                         }
                         if generation != gate.generation() { continue; }
                         if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
-                        if !bot_playback {
-                            stores.connections.begin_playback(connection);
-                        }
                         bot_playback = true;
                         if queue.send(Frame::BotStartedSpeaking).is_err() { break; }
                         failure_playback = Some(FailurePlayback {
@@ -1751,8 +1770,8 @@ async fn session(
                         }
                         if send_presentation(&mut write, &gate, &mut presentation_rx, None, &mut sent_presentation).await.is_err() { break; }
                         // `audio_end` means the bytes were sent, not that the
-                        // device finished playing them. This 连接 stays an answer
-                        // another 连接 can stop until the client confirms `played`.
+                        // device finished playing them. User input can still
+                        // stop this answer until the client confirms `played`.
                         next_id += 1;
                         let id = next_id;
                         tracing::info!(?peer, id, "应答已交付，等播放确认");
@@ -1774,7 +1793,6 @@ async fn session(
                         confirmations.aborted(generation, connection);
                         if bot_playback {
                             bot_playback = false;
-                            stores.connections.end_playback(connection);
                             let _ = queue.send(Frame::BotStoppedSpeaking);
                         }
                     }
@@ -1784,7 +1802,7 @@ async fn session(
         }
     }
 
-    tracing::info!(?peer, "会话结束");
+    tracing::info!(?peer, "连接结束");
     run.disconnect(&mut confirmations, connection).await;
 }
 
@@ -2053,8 +2071,6 @@ mod delivery_stop_tests {
         let addr = listener.local_addr().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let session_cancel = cancel.clone();
-        let gates = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let session_gates = Arc::clone(&gates);
         let session_task = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             super::session(
@@ -2063,7 +2079,6 @@ mod delivery_stop_tests {
                 stores,
                 session_cancel,
                 super::SessionOptions::default(),
-                session_gates,
             )
             .await;
         });

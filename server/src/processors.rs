@@ -285,10 +285,6 @@ pub(crate) fn utterance_press(control: UtteranceControl) -> Frame {
 
 struct UtteranceGate {
     gate: Arc<TurnGate>,
-    /// Tells the socket task that the user started a turn here, so another
-    /// 连接 saying a result can stop and this 连接 becomes the newest place to
-    /// say the next one.
-    user: mpsc::UnboundedSender<()>,
     speaking: bool,
     /// The turn this utterance belongs to, taken at onset or button press.
     generation: u64,
@@ -301,11 +297,10 @@ struct UtteranceGate {
 }
 
 impl UtteranceGate {
-    fn new(gate: Arc<TurnGate>, user: mpsc::UnboundedSender<()>) -> Self {
+    fn new(gate: Arc<TurnGate>) -> Self {
         let generation = gate.generation();
         Self {
             gate,
-            user,
             speaking: false,
             generation,
             turn_open: false,
@@ -318,6 +313,9 @@ impl UtteranceGate {
     /// Silence is not an utterance, so it ends the turn instead.
     async fn release(&mut self, link: &Link, mode: &'static str) {
         let pcm = std::mem::take(&mut self.pcm);
+        if self.gate.commit_if_live(self.generation, || ()).is_none() {
+            return;
+        }
         if !pcm.iter().any(|sample| *sample != 0) {
             self.gate.end_turn(self.generation);
             return;
@@ -358,12 +356,14 @@ impl UtteranceGate {
     fn press(&mut self, control: UtteranceControl) {
         match control {
             UtteranceControl::Interrupt => {
+                self.pcm.clear();
+                let Some(generation) = self.gate.begin_turn() else {
+                    return;
+                };
                 self.button_mode = true;
                 self.speaking = true;
-                self.pcm.clear();
-                self.generation = self.gate.begin_turn();
+                self.generation = generation;
                 self.turn_open = true;
-                self.user_present();
             }
             UtteranceControl::Finish => {
                 self.turn_open = false;
@@ -380,13 +380,11 @@ impl UtteranceGate {
             link.broadcast(Frame::Interruption).await;
         }
         // This utterance is a new turn, with its own number.
-        self.generation = self.gate.begin_turn();
+        let Some(generation) = self.gate.begin_turn() else {
+            return;
+        };
+        self.generation = generation;
         self.turn_open = true;
-        self.user_present();
-    }
-
-    fn user_present(&self) {
-        let _ = self.user.send(());
     }
 }
 
@@ -444,14 +442,7 @@ impl FrameProcessor for UtteranceGate {
             Frame::Custom(custom) if custom.name() == "UtteranceWake" => {
                 if let Some(wake) = custom.as_any().downcast_ref::<UtteranceWake>() {
                     match wake.0 {
-                        UtteranceControl::Interrupt => {
-                            self.button_mode = true;
-                            self.speaking = true;
-                            self.pcm.clear();
-                            self.generation = self.gate.begin_turn();
-                            self.turn_open = true;
-                            self.user_present();
-                        }
+                        UtteranceControl::Interrupt => self.press(UtteranceControl::Interrupt),
                         UtteranceControl::Finish => {
                             self.turn_open = false;
                             self.finish(link).await;
@@ -1151,11 +1142,8 @@ impl FrameProcessor for Downlink {
     }
 }
 
-pub(crate) fn utterance_gate(
-    gate: Arc<TurnGate>,
-    user: mpsc::UnboundedSender<()>,
-) -> Box<dyn FrameProcessor> {
-    Box::new(UtteranceGate::new(gate, user))
+pub(crate) fn utterance_gate(gate: Arc<TurnGate>) -> Box<dyn FrameProcessor> {
+    Box::new(UtteranceGate::new(gate))
 }
 
 pub(crate) fn listen(

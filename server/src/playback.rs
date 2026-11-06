@@ -1,5 +1,5 @@
 //! 应答片段 confirmation, heard-memory recording and final completion.
-//! Connection arbitration and transport stay with the caller.
+//! Effective connection ownership and transport stay with the caller.
 use super::*;
 
 /// Owns the announced fragments, received confirmations, and final completion
@@ -36,12 +36,6 @@ impl Confirmations {
     pub(super) fn has_reply(&self) -> bool {
         self.unacked.is_some()
     }
-    pub(super) fn has_segments(&self) -> bool {
-        !self.segments.is_empty()
-    }
-    pub(super) fn has_delivery(&self) -> bool {
-        self.delivery.is_some()
-    }
     pub(super) fn can_offer(&self) -> bool {
         self.delivery.is_none() && self.unacked.is_none() && self.segments.is_empty()
     }
@@ -69,7 +63,7 @@ impl Confirmations {
             pending,
         });
     }
-    async fn played(&mut self, id: u64, generation: u64) -> PlayedSegments {
+    async fn played(&mut self, id: u64, generation: u64, gate: &TurnGate) -> PlayedSegments {
         record_played_segments(
             &self.stores.memory,
             &self.stores.jobs,
@@ -79,6 +73,7 @@ impl Confirmations {
             &mut self.delivery,
             id,
             generation,
+            gate,
         )
         .await
     }
@@ -157,7 +152,7 @@ impl Confirmations {
             && self.pending_heard.is_empty()
             && generation == gate.generation()
         {
-            let outcome = self.played(id, generation).await;
+            let outcome = self.played(id, generation, gate).await;
             if !outcome.recording_pending && self.finish(gate, connection).await {
                 return true;
             }
@@ -197,6 +192,7 @@ impl Confirmations {
             })
             && gate.is_idle();
         if settle_interrupted && let Some(active) = self.delivery.take() {
+            self.turns.take_deliveries(active.generation);
             self.stores.jobs.finish_delivery(&active.job);
             self.stores.connections.end_delivery(connection);
         }
@@ -236,6 +232,7 @@ impl Confirmations {
             .is_some_and(|active| self.stores.jobs.is_invalid(&active.job))
         {
             let active = self.delivery.take().expect("forgotten delivery");
+            self.turns.take_deliveries(active.generation);
             gate.fail(active.generation);
             self.unacked = None;
             self.final_played = None;
@@ -245,13 +242,7 @@ impl Confirmations {
         }
         false
     }
-    pub(super) async fn cleared(
-        &mut self,
-        gate: &TurnGate,
-        cleared: u64,
-        remote_cancel: bool,
-        already_read: Vec<u64>,
-    ) {
+    pub(super) async fn cleared(&mut self, gate: &TurnGate, cleared: u64) {
         self.interrupted_final = self.unacked.take().map(|waiting| waiting.id);
         self.final_played = None;
         for pending in &mut self.pending_heard {
@@ -261,67 +252,25 @@ impl Confirmations {
         // confirmation the client had on the wire; the delivery's own
         // 应答片段 are handled with it below.
         let delivery_generation = self.delivery.as_ref().map(|active| active.generation);
-        // One `played` confirms every announced 应答片段 up to that id,
-        // the same rule as a live confirmation. A later id therefore
-        // keeps its preface too.
-        let heard_through = already_read.iter().copied().max();
-        let mut kept_buffered: Vec<UnackedSegment> = Vec::new();
         self.interrupted = self
             .segments
             .drain(..)
-            .filter(|segment| {
-                if Some(segment.generation) == delivery_generation {
-                    return false;
-                }
-                if remote_cancel
-                    && !segment.failure_notice
-                    && heard_through.is_some_and(|heard| segment.id <= heard)
-                {
-                    kept_buffered.push(segment.clone());
-                    return false;
-                }
-                true
-            })
+            .filter(|segment| Some(segment.generation) != delivery_generation)
             .collect();
-        if remote_cancel {
-            for segment in kept_buffered
-                .iter()
-                .filter(|segment| !segment.failure_notice)
-            {
-                // A result sentence uses the same heard-memory retry as a
-                // confirmation that arrives after `clear`.
-                self.after_clear(segment).await;
-            }
-        }
         if let Some(active) = self.delivery.as_mut() {
             // Keep this attempt's announced ids available for in-flight ACKs.
             // Its remaining sentences will never become another presentation.
             active.interrupted = true;
             active.interrupted_generation = gate.generation();
-            active.new_turn_seen = remote_cancel || !gate.is_idle();
-            for id in already_read {
-                if let Some(index) = active.newly_heard(id, self.interrupted_final)
-                    && record_delivery_heard(
-                        &self.stores,
-                        &self.turns,
-                        active,
-                        index,
-                        &mut self.pending_heard,
-                    )
-                    .await
-                {
-                    tracing::info!(id, "远端打断时已读到的播放确认仍算已听到");
-                }
-            }
+            active.new_turn_seen = !gate.is_idle();
         }
         self.turns.cancel_older_than(cleared);
-        // A remote stop has no following local utterance. A local stop keeps
-        // the attribution until the ordered socket has read the next turn.
+        // Keep attribution until the ordered socket has read the next turn.
         hold_stopped_claims(
             &mut self.stopped_claims,
             &self.turns,
             cleared,
-            gate.is_idle() && !remote_cancel,
+            gate.is_idle(),
         );
         if let Some(id) = self.turns.take_source_older_than(cleared)
             && let Err(error) = self
@@ -376,7 +325,8 @@ impl Confirmations {
             // playback still names what the user heard in the
             // interrupted 应答: record those 应答片段 and account
             // the finished result they report.
-            let Some(heard) = self.interrupted_prefix(id) else {
+            let Some(Some(heard)) = gate.commit_if_live(current, || self.interrupted_prefix(id))
+            else {
                 tracing::info!(id, "忽略已等待重试的播放确认");
                 return false;
             };
@@ -401,7 +351,10 @@ impl Confirmations {
                     tracing::info!(id, "打断后的播放确认已交给重试");
                     return false;
                 }
-                if let Some(index) = active.newly_heard(id, self.interrupted_final) {
+                if let Some(index) = gate
+                    .commit_if_live(current, || active.newly_heard(id, self.interrupted_final))
+                    .flatten()
+                {
                     if record_delivery_heard(
                         &self.stores,
                         &self.turns,
@@ -427,7 +380,7 @@ impl Confirmations {
         let PlayedSegments {
             notice_played,
             recording_pending,
-        } = self.played(id, current).await;
+        } = self.played(id, current, gate).await;
         if final_match {
             self.final_played = Some((id, current));
         }
@@ -477,6 +430,7 @@ impl Confirmations {
             .is_some_and(|active| active.generation == generation)
             && let Some(active) = self.delivery.take()
         {
+            self.turns.take_deliveries(active.generation);
             self.stores.jobs.release_delivery(&active.job);
             self.stores.connections.end_delivery(connection);
         }
@@ -501,6 +455,9 @@ impl Confirmations {
             .collect();
         self.stores.memory.retain_confirmed(facts);
         if let Some(active) = self.delivery.take() {
+            // The dedicated delivery and TurnSlot name the same reservation.
+            // Releasing both could remove a replacement's later reservation.
+            self.turns.take_deliveries(active.generation);
             if active.interrupted {
                 self.stores.jobs.finish_delivery(&active.job);
             } else {
@@ -744,34 +701,37 @@ pub(super) async fn record_played_segments(
     delivery: &mut Option<ActiveDelivery>,
     id: u64,
     current: u64,
+    gate: &TurnGate,
 ) -> PlayedSegments {
     let notice_played = segments
         .iter()
         .any(|segment| segment.id <= id && segment.generation == current && segment.failure_notice);
     // Accept the complete cumulative range before attempting any I/O. Once
     // accepted, only this queue owns retries, including duplicates and clear.
-    while segments
-        .front()
-        .is_some_and(|segment| segment.id <= id && segment.generation == current)
-    {
-        let segment = segments.pop_front().expect("片段");
-        let mut reported = if segment.failure_notice {
-            Vec::new()
-        } else {
-            turns.deliveries_of(segment.generation)
-        };
-        if let Some(active) = delivery.as_ref()
-            && active.generation == segment.generation
-            && !reported.contains(&active.job)
+    gate.commit_if_live(current, || {
+        while segments
+            .front()
+            .is_some_and(|segment| segment.id <= id && segment.generation == current)
         {
-            reported.push(active.job.clone());
+            let segment = segments.pop_front().expect("片段");
+            let mut reported = if segment.failure_notice {
+                Vec::new()
+            } else {
+                turns.deliveries_of(segment.generation)
+            };
+            if let Some(active) = delivery.as_ref()
+                && active.generation == segment.generation
+                && !reported.contains(&active.job)
+            {
+                reported.push(active.job.clone());
+            }
+            pending_heard.push(PendingHeard {
+                segment,
+                jobs: reported,
+                after_clear: false,
+            });
         }
-        pending_heard.push(PendingHeard {
-            segment,
-            jobs: reported,
-            after_clear: false,
-        });
-    }
+    });
     retry_heard_segments(memory, jobs, turns, pending_heard, segments, delivery).await;
     PlayedSegments {
         notice_played,
@@ -874,12 +834,15 @@ pub(super) async fn finish_confirmed_playback(
             pending.memory_epoch,
             pending.source_id.as_deref(),
             &mut pending.texts,
+            Some((gate, generation)),
         )
         .await
     {
         Ok(()) => {
             if pending.memory_epoch == memory.epoch()
-                && let Err(error) = stores.tasks.commit_pending(&mut pending.tasks)
+                && let Some(Err(error)) = gate.commit_if_live(generation, || {
+                    stores.tasks.commit_pending(&mut pending.tasks)
+                })
             {
                 tracing::error!(%error, "定时任务变更等待重试");
                 return false;
@@ -900,15 +863,18 @@ pub(super) async fn finish_confirmed_playback(
     unacked.take();
     gate.end_turn(generation);
     tracing::info!(id, "播放完成");
-    for job in turns.take_deliveries(generation) {
-        stores.jobs.finish_delivery(&job);
-    }
+    let mut finished = turns.take_deliveries(generation);
     if delivery.as_ref().is_some_and(|active| {
         active.generation == generation && !stores.jobs.is_invalid(&active.job)
     }) && let Some(active) = delivery.take()
     {
-        stores.jobs.finish_delivery(&active.job);
+        if !finished.contains(&active.job) {
+            finished.push(active.job);
+        }
         stores.connections.end_delivery(connection);
+    }
+    for job in finished {
+        stores.jobs.finish_delivery(&job);
     }
     true
 }

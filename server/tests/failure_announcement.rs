@@ -328,7 +328,27 @@ async fn late_failure_notice_ack_cannot_restore_interrupted_or_forgotten_speech(
             .unwrap()
             .unwrap();
         if forget {
-            original_view.memory().call(serde_json::json!({"action":"forget","source_ids":[original_view.current_source_id.as_ref().unwrap()]})).await.unwrap();
+            let source = original_view.current_source_id.as_ref().unwrap();
+            assert!(
+                original_view
+                    .memory()
+                    .call(serde_json::json!({"action":"forget","source_ids":[source]}))
+                    .await
+                    .is_err(),
+                "a failed model's old capability cannot control memory"
+            );
+            // Forget through the current dialogue, not a retained tool handle
+            // belonging to the failed generation.
+            say(&mut socket, 9000).await;
+            let current_view = timeout(Duration::from_secs(3), view_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            current_view
+                .memory()
+                .call(serde_json::json!({"action":"forget","source_ids":[source]}))
+                .await
+                .unwrap();
         } else {
             socket
                 .send(Message::Text(protocol::interrupt_text().into()))
@@ -346,7 +366,9 @@ async fn late_failure_notice_ack_cannot_restore_interrupted_or_forgotten_speech(
             .unwrap();
         if forget {
             assert!(
-                view.recent_sources.is_empty(),
+                view.recent_sources
+                    .iter()
+                    .all(|source| source.heard != ORIGINAL),
                 "notice acknowledgment must not resurrect forgotten input"
             );
         } else {

@@ -1241,6 +1241,28 @@ impl JobStore {
         turn: Option<&TurnClaim>,
         action: JobAction,
     ) -> Result<Value, String> {
+        // Only get waits. All dispatch/control effects below are synchronous
+        // and ordered with the foreground connection's permanent revocation.
+        if let JobAction::Get { id } = &action {
+            return self.read(id, turn).await;
+        }
+        match turn {
+            Some(turn) => turn
+                .turns
+                .commit_if_live(turn.generation, || {
+                    self.execute_ready(started, Some(turn), action)
+                })
+                .unwrap_or_else(|| Err("the old answer may not dispatch or control Jobs".into())),
+            None => self.execute_ready(started, None, action),
+        }
+    }
+
+    fn execute_ready(
+        &self,
+        started: &mut HashMap<String, StartedJob>,
+        turn: Option<&TurnClaim>,
+        action: JobAction,
+    ) -> Result<Value, String> {
         match action {
             JobAction::Start { ref goal } => {
                 let goal = goal.as_str();
@@ -1266,10 +1288,13 @@ impl JobStore {
                 }
                 let accepted = self.start(goal)?;
                 let id = accepted["id"].as_str().expect("accepted job id");
-                started.insert(goal.trim().to_string(), StartedJob { id: id.to_string(), released: false });
+                started.insert(
+                    goal.trim().to_string(),
+                    StartedJob { id: id.to_string(), released: false },
+                );
                 Ok(accepted)
             }
-            JobAction::Get { id } => self.read(&id, turn).await,
+            JobAction::Get { .. } => unreachable!("get handled before synchronous effects"),
             JobAction::List {} => {
                 let state = self.state.lock().expect("jobs");
                 if let Some(error) = &state.error {
@@ -1518,7 +1543,9 @@ impl JobStore {
                 // The result is here, or the wait ran out: either way this is the
                 // real status, and a result it reports belongs to this 应答.
                 if let Some(turn) = turn {
-                    self.claim_result(&job, id, turn);
+                    turn.turns
+                        .commit_if_live(turn.generation, || self.claim_result(&job, id, turn))
+                        .ok_or("the old answer may not claim a Job result")?;
                     self.status(id)?;
                 }
                 return Ok(job);
@@ -1846,9 +1873,9 @@ impl JobStore {
         self.deliverable.subscribe()
     }
 
-    /// The answer or progress one 连接 may speak now. A finished result comes
-    /// before a running job's progress. Claiming is the single delivery event:
-    /// two 连接, or a repeated notification, cannot say the same content twice.
+    /// The answer or progress the effective 连接 may speak now. A finished
+    /// result comes before running progress. Its reservation spans source
+    /// preparation, so repeated notifications cannot offer the same work twice.
     pub(crate) fn claim_delivery(&self) -> Option<Delivery> {
         let mut state = self.state.lock().expect("jobs");
         if state.error.is_some() {

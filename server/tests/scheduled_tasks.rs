@@ -14,6 +14,19 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn replaced(socket: &mut Socket) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(message) = socket.next().await {
+            if matches!(message, Ok(Message::Close(_)) | Err(_)) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("successful replacement closes the old transport");
+}
+
 struct Fixture {
     dir: PathBuf,
     now: Arc<AtomicU64>,
@@ -341,9 +354,8 @@ async fn editing_waits_for_playback_and_cancellation_survives_old_completion() {
         .await;
     let playback_id = f.last_audio_end;
     assert_eq!(edited["status"], "staged");
-    // The edit is still waiting for this 连接's playback confirmation. Confirm
-    // it before another 连接 observes the user: that observation would stop
-    // this unconfirmed answer and drop the staged edit.
+    // Confirm the edit before replacement; replacement itself would discard
+    // an unplayed edit, without waiting for another user observation.
     socket
         .send(Message::Text(protocol::played_text(playback_id).into()))
         .await
@@ -360,16 +372,10 @@ async fn editing_waits_for_playback_and_cancellation_survives_old_completion() {
         .request(&mut other, json!({"action":"get","id":id}), true)
         .await;
     assert_eq!(before["prompt"], "new");
-    socket
+    let _ = socket
         .send(Message::Text(protocol::played_text(playback_id).into()))
-        .await
-        .unwrap();
-    socket.send(Message::Ping(vec![1].into())).await.unwrap();
-    loop {
-        if matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {
-            break;
-        }
-    }
+        .await;
+    replaced(&mut socket).await;
     let after = f
         .request(&mut other, json!({"action":"get","id":id}), true)
         .await;
@@ -549,9 +555,8 @@ async fn committed_delay_starts_at_playback_and_duplicate_confirmation_has_no_ef
         )
         .await;
     let playback_id = f.last_audio_end;
-    // The task is staged, not committed. Time passing on this same 连接 does
-    // not start it. Another 连接 is not opened yet: its user would stop this
-    // unconfirmed answer and drop the staged create.
+    // Time passing before playback does not start the staged task. Confirm
+    // before opening a replacement, which would discard unplayed staging.
     f.now.fetch_add(10_000, Ordering::SeqCst);
     assert_eq!(f.effects.load(Ordering::SeqCst), 0);
     socket
@@ -564,15 +569,7 @@ async fn committed_delay_starts_at_playback_and_duplicate_confirmation_has_no_ef
             break;
         }
     }
-    let mut other = f.open(&server).await;
-    assert_eq!(
-        f.request(&mut other, json!({"action":"list"}), true)
-            .await
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    // Duplicates on the same live connection must be idempotent too.
     socket
         .send(Message::Text(protocol::played_text(playback_id).into()))
         .await
@@ -587,6 +584,8 @@ async fn committed_delay_starts_at_playback_and_duplicate_confirmation_has_no_ef
             break;
         }
     }
+    let mut other = f.open(&server).await;
+    replaced(&mut socket).await;
     let task = f
         .request(&mut other, json!({"action":"get","id":task["id"]}), true)
         .await;
@@ -603,7 +602,7 @@ async fn committed_delay_starts_at_playback_and_duplicate_confirmation_has_no_ef
 }
 
 #[tokio::test]
-async fn concurrent_staged_update_cannot_overwrite_later_committed_edit() {
+async fn replaced_staged_update_cannot_overwrite_later_committed_edit() {
     let mut f = Fixture::new();
     let server = f.bind().await;
     let mut first = f.open(&server).await;
@@ -622,39 +621,19 @@ async fn concurrent_staged_update_cannot_overwrite_later_committed_edit() {
     )
     .await;
     let playback_id = f.last_audio_end;
-    // The second 连接 speaks only after this answer has stopped waiting for
-    // playback. Opening it earlier is itself a user observation and would
-    // drop the staged edit before the revisions can be compared.
-    first
-        .send(Message::Text(protocol::played_text(playback_id).into()))
-        .await
-        .unwrap();
-    first.send(Message::Ping(vec![1].into())).await.unwrap();
-    loop {
-        if matches!(first.next().await.unwrap().unwrap(), Message::Pong(_)) {
-            break;
-        }
-    }
+    // The old edit is still staged when the successful replacement arrives.
+    // Its stale confirmation cannot overwrite the replacement's committed edit.
     let mut second = f.open(&server).await;
-    // The fresh edit is staged against the revision the first confirmation
-    // committed. Repeating that confirmation is not a new commit, so it
-    // neither replaces the fresh edit nor invents a conflict for it.
     f.request(
         &mut second,
         json!({"action":"update","id":id,"prompt":"fresh"}),
         true,
     )
     .await;
-    first
+    let _ = first
         .send(Message::Text(protocol::played_text(playback_id).into()))
-        .await
-        .unwrap();
-    first.send(Message::Ping(vec![1].into())).await.unwrap();
-    loop {
-        if matches!(first.next().await.unwrap().unwrap(), Message::Pong(_)) {
-            break;
-        }
-    }
+        .await;
+    replaced(&mut first).await;
     let task = f
         .request(&mut second, json!({"action":"get","id":id}), true)
         .await;
@@ -663,11 +642,10 @@ async fn concurrent_staged_update_cannot_overwrite_later_committed_edit() {
     server.shutdown().await;
 }
 
-/// Another 连接 observes the user while this one is still waiting for `played`.
-/// The bytes were sent, but the device has not confirmed playback, so the old
-/// answer stops and its staged 定时任务 change is not committed.
+/// A successful replacement alone stops an unconfirmed answer and discards
+/// its staged 定时任务, even without speech or a press on the new connection.
 #[tokio::test]
-async fn another_connection_stops_an_unconfirmed_reply_and_drops_its_staged_task() {
+async fn replacement_stops_an_unconfirmed_reply_and_drops_its_staged_task() {
     let mut f = Fixture::new();
     let server = f.bind().await;
     let mut speaking = f.open(&server).await;
@@ -682,25 +660,7 @@ async fn another_connection_stops_an_unconfirmed_reply_and_drops_its_staged_task
     let id = staged["id"].clone();
 
     let mut other = f.open(&server).await;
-    other
-        .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
-        .await
-        .unwrap();
-    let cleared = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Message::Text(text) = speaking.next().await.unwrap().unwrap()
-                && text.trim() == protocol::clear_text()
-            {
-                return;
-            }
-        }
-    })
-    .await;
-    assert!(cleared.is_ok(), "the unconfirmed answer is stopped");
-    other
-        .send(Message::Text(protocol::FINISH_TEXT.into()))
-        .await
-        .unwrap();
+    replaced(&mut speaking).await;
 
     let listed = f.request(&mut other, json!({"action":"list"}), true).await;
     assert_eq!(listed, json!([]));
