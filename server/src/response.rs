@@ -53,7 +53,12 @@ impl Answers {
         }
     }
 
-    pub(crate) async fn start(&self, generation: u64, heard: &str) -> Option<AnswerRun> {
+    pub(crate) async fn start(
+        &self,
+        generation: u64,
+        heard: &str,
+        reserved: Option<crate::DirectRun>,
+    ) -> Option<AnswerRun> {
         let source_id = self.turns.source(generation);
         let view = tokio::select! {
             biased;
@@ -81,14 +86,23 @@ impl Answers {
         view.memory = self
             .memory
             .tools(Some((Arc::clone(&self.gate), generation)));
-        view.direct = Some(self.memory.direct.foreground(
-            &self.memory,
-            view.memory_epoch(),
-            source_id,
-            Arc::clone(&self.gate),
-            generation,
-        ));
+        let direct = reserved.unwrap_or_else(|| {
+            self.memory.direct.foreground(
+                &self.memory,
+                view.memory_epoch(),
+                source_id,
+                Arc::clone(&self.gate),
+                generation,
+                false,
+            )
+        });
+        view.direct_results = direct.facts();
+        if heard.is_empty() && view.direct_results.is_none() {
+            return None;
+        }
+        view.direct = Some(direct.clone());
         Some(AnswerRun {
+            direct,
             chunks: (self.complete)(heard.to_owned(), view),
             generation,
             heard: heard.to_owned(),
@@ -107,6 +121,7 @@ pub(crate) enum AnswerOutput {
 }
 
 pub(crate) struct AnswerRun {
+    direct: crate::DirectRun,
     chunks: CompletionStream,
     generation: u64,
     heard: String,
@@ -130,6 +145,7 @@ impl AnswerRun {
             };
             let Some(chunk) = next else {
                 if self.generation == self.gate.generation() {
+                    self.direct.handled();
                     let reply = spoken_reply(&self.reply);
                     if reply.is_empty() {
                         tracing::info!("应答为空");
@@ -146,10 +162,25 @@ impl AnswerRun {
                 }
                 return Ok(None);
             };
-            match chunk? {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    // Preparation/budget/permanent provider failures end this
+                    // handling attempt. Facts remain queryable, but releasing
+                    // the stream must not repeatedly announce the same error.
+                    if !crate::retry::is_transient(&error) {
+                        self.direct.handled();
+                    }
+                    return Err(error);
+                }
+            };
+            match chunk {
                 CompletionEvent::Text(text) => {
                     let text = spoken_chars(&text);
                     if !text.is_empty() {
+                        if !text.trim().is_empty() {
+                            self.direct.handled();
+                        }
                         self.reply.push_str(&text);
                         return Ok(Some(AnswerOutput::Text(text)));
                     }

@@ -44,6 +44,62 @@ impl ResultAdmission {
         self.retry_at = (!gate.is_idle()).then(|| Instant::now() + RETRY);
     }
 
+    /// Direct facts use a fresh no-input source and the normal model/answer
+    /// lifecycle, not the Job result renderer or its durable offering schema.
+    /// DirectCalls alone reserves facts and ends their handling in AnswerRun.
+    pub(crate) async fn offer_direct(
+        &mut self,
+        gate: &Arc<TurnGate>,
+        queue: &mpsc::UnboundedSender<Frame>,
+    ) -> bool {
+        if self.retry_at.is_some() || !self.stores.memory.direct.has_ready() {
+            return false;
+        }
+        let Some(_owner) = self.stores.connections.begin_delivery(self.connection) else {
+            return false;
+        };
+        let Some(generation) = gate.begin_turn() else {
+            return false;
+        };
+        gate.begin_reply(generation);
+        let direct = self.stores.memory.direct.foreground(
+            &self.stores.memory,
+            self.stores.memory.epoch(),
+            None,
+            Arc::clone(gate),
+            generation,
+            true,
+        );
+        if !direct.reserve_ready() {
+            gate.end_turn(generation);
+            return false;
+        }
+        self.turns
+            .begin_delivery(generation, self.stores.memory.epoch());
+        // This schema already supports no-input answers. Empty heard, no Job
+        // attribution, and a new source ID truthfully describe this response.
+        match self.stores.memory.record_input("", gate, generation).await {
+            Ok(Some(source)) => {
+                self.turns.set_source(generation, source);
+                if gate.commit_if_live(generation, || {
+                    queue
+                        .send(processors::direct_result(generation, direct.clone()))
+                        .is_ok()
+                }) == Some(true)
+                {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(%error, "直接调用结果应答来源保存失败");
+                self.retry_at = Some(Instant::now() + RETRY);
+            }
+        }
+        self.abort(gate, generation).await;
+        false
+    }
+
     /// The caller supplies an available transport, not knowledge of preparation
     /// stages. No authority lock spans source I/O. First offering and dispatch
     /// are synchronous commits under the terminal foreground authority.

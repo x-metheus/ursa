@@ -53,7 +53,7 @@ pub struct MemorySegment {
 pub struct MemorySource {
     pub id: String,
     pub at_ms: u64,
-    /// The user's own 听写, empty for a 应答 that only reports a 独立任务.
+    /// The user's own 听写, empty for a no-input 应答 (Job or returned direct facts).
     pub heard: String,
     pub reply: String,
     pub revision: u64,
@@ -780,6 +780,8 @@ impl MemoryStore {
         recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())
     }
 
+    /// Name a current source before model output. `heard` is empty only for an
+    /// admitted no-input answer: it records no invented user words or Job ID.
     pub(crate) async fn record_input(
         self: &Arc<Self>,
         heard: &str,
@@ -825,6 +827,7 @@ impl MemoryStore {
         if !saved.map_err(crate::durable::WriteFailure::into_io)? {
             return Ok(None);
         }
+        after_save_hook(self.file.path());
         drop(doc);
         Ok(Some(id))
     }

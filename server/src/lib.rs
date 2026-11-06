@@ -286,6 +286,8 @@ pub struct PromptView {
     ask: AskUserTools,
     writer: TextWriter,
     direct: Option<DirectRun>,
+    /// Current process-local returned tool facts, never user instructions.
+    direct_results: Option<serde_json::Value>,
 }
 
 /// In-process doubles for 听写, completion, 合成, and observation extraction. They do not
@@ -403,6 +405,10 @@ impl PromptView {
     /// The actual direct-tool dispatch capability for this foreground answer.
     pub fn direct(&self) -> Option<DirectRun> {
         self.direct.clone()
+    }
+
+    pub fn direct_results(&self) -> Option<&serde_json::Value> {
+        self.direct_results.as_ref()
     }
 
     pub(crate) fn with_tasks(mut self, tasks: TaskTools) -> Self {
@@ -785,8 +791,8 @@ impl TurnSlot {
         inner.memory_epoch = memory_epoch;
     }
 
-    /// Start staging for a 应答 that reports a finished 独立任务. It has no
-    /// 听写 and runs no tools, so it stages no 人格 or 档案 write either.
+    /// Start provisional staging for a no-input 应答. No earlier turn's writes
+    /// transfer; a current model answer prepares its own scoped handles later.
     pub(crate) fn begin_delivery(&self, generation: u64, memory_epoch: u64) {
         self.begin(
             generation,
@@ -1373,6 +1379,7 @@ async fn session(
     let mut failure_playback: Option<FailurePlayback> = None;
     let mut admission = admission::ResultAdmission::new(&stores, Arc::clone(&turns), connection);
     let mut finished_jobs = stores.jobs.delivery_ready();
+    let mut direct_ready = stores.memory.direct.ready();
     // The generation the client has been told to clear. A newer one must not
     // send PCM before its `clear`, even if the wake is still queued.
     let mut cleared = gate.generation();
@@ -1407,16 +1414,24 @@ async fn session(
             && !bot_playback
             // Onset is user priority even before VAD finishes capture.
             && !hearing
-            && let Some(active) = admission.offer(&gate, &queue).await
         {
-            confirmations.begin_delivery(active);
+            if !admission.offer_direct(&gate, &queue).await
+                && let Some(active) = admission.offer(&gate, &queue).await
+            {
+                confirmations.begin_delivery(active);
+            }
         }
+        let direct_retry = stores.memory.direct.retry_at();
         // A test holds user-speech onset before the turn is marked. Apply a
         // job edge that is already waiting before that turn can own the gate,
         // instead of leaving the edge behind a full audio select arm.
         tokio::select! {
             _ = gate.retired() => break,
             _ = cancel.cancelled() => break,
+            changed = direct_ready.changed() => {
+                if changed.is_err() { break; }
+            }
+            _ = tokio::time::sleep_until(direct_retry.unwrap_or_else(tokio::time::Instant::now)), if direct_retry.is_some() => {}
             changed = finished_jobs.changed() => {
                 if changed.is_err() { break; }
             }
@@ -1519,6 +1534,7 @@ async fn session(
                                 break;
                             }
                         } else if trimmed == protocol::INTERRUPT_TEXT {
+                            hearing = true;
                             gate.cancel();
                             // Ahead of the PCM this press starts, so that audio
                             // is collected under the new turn.

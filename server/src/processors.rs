@@ -81,11 +81,12 @@ pub(crate) struct Heard {
     pub(crate) mode: &'static str,
 }
 
-/// The 听写 of one utterance, in the same turn.
+/// Current answer input: real 听写, or an admitted no-input result capability.
 #[derive(Debug)]
 pub(crate) struct HeardText {
     pub(crate) generation: u64,
     pub(crate) text: String,
+    pub(crate) direct: Option<crate::DirectRun>,
 }
 
 /// One chunk of 应答 text, in the same turn.
@@ -236,6 +237,15 @@ custom_frame!(UtteranceWake, FrameClass::Control);
 
 pub(crate) fn utterance_wake(control: UtteranceControl) -> Frame {
     Frame::Custom(Arc::new(UtteranceWake(control)))
+}
+
+/// Carry a reserved result through the normal current-answer lifecycle.
+pub(crate) fn direct_result(generation: u64, direct: crate::DirectRun) -> Frame {
+    Frame::Custom(Arc::new(HeardText {
+        generation,
+        text: String::new(),
+        direct: Some(direct),
+    }))
 }
 
 /// One sentence of a finished 独立任务's 应答, queued by the socket task.
@@ -482,8 +492,11 @@ impl FrameProcessor for Listen {
         let Frame::Custom(custom) = &env.frame else {
             return Ok(());
         };
-        if custom.as_any().is::<DeliveryText>() || custom.as_any().is::<DeliveryEnd>() {
-            // A finished job's answer has no 听写 to take; it goes straight on.
+        if custom.as_any().is::<DeliveryText>()
+            || custom.as_any().is::<DeliveryEnd>()
+            || custom.as_any().is::<HeardText>()
+        {
+            // Admitted no-input answers have no 听写 to take; go straight on.
             link.push(env.meta, env.frame, env.direction).await;
             return Ok(());
         }
@@ -616,8 +629,12 @@ impl FrameProcessor for Listen {
             }
             return Ok(());
         }
-        link.push_down(Frame::Custom(Arc::new(HeardText { generation, text })))
-            .await;
+        link.push_down(Frame::Custom(Arc::new(HeardText {
+            generation,
+            text,
+            direct: None,
+        })))
+        .await;
         Ok(())
     }
 }
@@ -635,9 +652,10 @@ impl Answer {
         &self,
         generation: u64,
         heard: &str,
+        direct: Option<crate::DirectRun>,
         link: &Link,
     ) -> std::result::Result<(), String> {
-        let Some(mut run) = self.answers.start(generation, heard).await else {
+        let Some(mut run) = self.answers.start(generation, heard, direct).await else {
             return Ok(());
         };
         while let Some(output) = run.next().await? {
@@ -716,7 +734,10 @@ impl FrameProcessor for Answer {
         }
         tracing::info!(generation, "开始应答");
         link.push_down(Frame::Custom(Arc::clone(custom))).await;
-        match self.stream(generation, &heard.text, link).await {
+        match self
+            .stream(generation, &heard.text, heard.direct.clone(), link)
+            .await
+        {
             Ok(()) => {}
             Err(err) => {
                 // No complete 应答: `Downlink` drops the staged turn and text,

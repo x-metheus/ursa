@@ -3,7 +3,9 @@
 //! An answer receives a revocable dispatch permit. Issuing a tool atomically
 //! hands its body to this owner; dropping the answer only drops its result wait.
 //! Results remain queryable for this process's session, until explicit forgetting
-//! invalidates them. There is no replay, automatic continuation, or Job identity.
+//! invalidates them. Unhandled returned facts can enter a current answer; their
+//! reservation/first explanation also belongs here, not to a second result store.
+//! There is no replay, automatic continuation, or Job identity.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,8 +14,11 @@ use std::sync::{Arc, Mutex, Weak};
 use rig::tool::{ToolContext, ToolExecutionError, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+const PREPARATION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 use crate::memory::MemoryStore;
 use crate::turn::TurnGate;
@@ -21,6 +26,7 @@ use crate::turn::TurnGate;
 pub(crate) struct DirectCalls {
     state: Mutex<State>,
     changed: Notify,
+    ready: watch::Sender<u64>,
 }
 
 /// Actions and their model schema share one definition. Continuing is not an
@@ -48,6 +54,7 @@ struct RunningCall {
 struct State {
     revision: u64,
     next: u64,
+    next_run: u64,
     availability: Availability,
     records: BTreeMap<String, Call>,
     running: BTreeMap<String, RunningCall>,
@@ -69,6 +76,40 @@ struct Call {
     arguments: Value,
     #[serde(flatten)]
     outcome: CallOutcome,
+    #[serde(skip)]
+    handling: Handling,
+    #[serde(skip)]
+    retry_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handling {
+    Pending,
+    Claimed(u64),
+    Handled,
+}
+
+impl Call {
+    fn returned(&self) -> bool {
+        matches!(
+            self.outcome,
+            CallOutcome::Succeeded { .. } | CallOutcome::Failed { .. }
+        )
+    }
+
+    fn claim(&mut self, run: u64) -> bool {
+        if !self.returned() || self.handling == Handling::Handled {
+            return false;
+        }
+        self.handling = Handling::Claimed(run);
+        true
+    }
+
+    fn ready(&self) -> bool {
+        self.returned()
+            && self.handling == Handling::Pending
+            && self.retry_at.is_none_or(|at| at <= Instant::now())
+    }
 }
 
 #[derive(Serialize)]
@@ -86,6 +127,7 @@ impl DirectCalls {
         Arc::new(Self {
             state: Mutex::new(State::default()),
             changed: Notify::new(),
+            ready: watch::channel(0).0,
         })
     }
 
@@ -96,10 +138,15 @@ impl DirectCalls {
         source: Option<String>,
         gate: Arc<TurnGate>,
         generation: u64,
+        result_only: bool,
     ) -> DirectRun {
+        let mut state = self.state.lock().expect("direct calls");
+        state.next_run += 1;
         DirectRun(Arc::new(Permit {
             owner: Arc::clone(self),
-            revision: self.state.lock().expect("direct calls").revision,
+            revision: state.revision,
+            run: state.next_run,
+            result_only,
             memory: Arc::downgrade(memory),
             epoch,
             continuation_epoch: AtomicU64::new(epoch),
@@ -108,6 +155,46 @@ impl DirectCalls {
             generation,
             closed: AtomicBool::new(false),
         }))
+    }
+
+    pub(crate) fn ready(&self) -> watch::Receiver<u64> {
+        self.ready.subscribe()
+    }
+
+    pub(crate) fn has_ready(&self) -> bool {
+        let state = self.state.lock().expect("direct calls");
+        matches!(state.availability, Availability::Open) && state.records.values().any(Call::ready)
+    }
+
+    pub(crate) fn retry_at(&self) -> Option<Instant> {
+        let state = self.state.lock().expect("direct calls");
+        if !matches!(state.availability, Availability::Open) {
+            return None;
+        }
+        state
+            .records
+            .values()
+            .filter(|call| call.returned() && call.handling == Handling::Pending)
+            .filter_map(|call| call.retry_at)
+            .filter(|at| *at > Instant::now())
+            .min()
+    }
+
+    fn release(&self, run: u64, retry: bool) {
+        let mut state = self.state.lock().expect("direct calls");
+        let mut released = false;
+        for call in state.records.values_mut() {
+            if call.handling == Handling::Claimed(run) {
+                call.handling = Handling::Pending;
+                // Only an unbegun result-only attempt needs retry backoff.
+                // Successful/silent handling never delays other calls or Jobs.
+                call.retry_at = retry.then(|| Instant::now() + PREPARATION_RETRY);
+                released = true;
+            }
+        }
+        if released {
+            self.ready.send_modify(|revision| *revision += 1);
+        }
     }
 
     /// Fail closed before a validated forget starts mutating stores. Even if a
@@ -172,6 +259,8 @@ pub struct DirectRun(Arc<Permit>);
 struct Permit {
     owner: Arc<DirectCalls>,
     revision: u64,
+    run: u64,
+    result_only: bool,
     memory: Weak<MemoryStore>,
     epoch: u64,
     continuation_epoch: AtomicU64,
@@ -179,6 +268,12 @@ struct Permit {
     gate: Arc<TurnGate>,
     generation: u64,
     closed: AtomicBool,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.owner.release(self.run, self.result_only);
+    }
 }
 
 impl std::fmt::Debug for DirectRun {
@@ -198,6 +293,70 @@ type ToolAnswer = (Result<ToolOutput, ToolExecutionError>, ToolContext);
 impl DirectRun {
     pub fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
+        self.0.owner.release(self.0.run, self.0.result_only);
+    }
+
+    /// A result notification carries data, never renewed action authority.
+    pub fn result_only(&self) -> bool {
+        self.0.result_only
+    }
+
+    /// Claim before source I/O. Replacement can then accept input without
+    /// competing for the same facts or blocking its socket on that source save.
+    pub(crate) fn reserve_ready(&self) -> bool {
+        self.0.gate.commit_if_live(self.0.generation, || {
+            let mut state = self.0.owner.state.lock().expect("direct calls");
+            if !self.valid(&state) {
+                return false;
+            }
+            let mut claimed = false;
+            for call in state.records.values_mut() {
+                if call.ready() {
+                    claimed |= call.claim(self.0.run);
+                }
+            }
+            claimed
+        }) == Some(true)
+    }
+
+    /// Reserve/read returned facts under this current answer. No copied result
+    /// store or presentation cursor survives it. Preparation failure releases
+    /// the claim; first text or normal silence ends handling forever.
+    pub(crate) fn facts(&self) -> Option<Value> {
+        self.0
+            .gate
+            .commit_if_live(self.0.generation, || {
+                let mut state = self.0.owner.state.lock().expect("direct calls");
+                if !self.valid(&state) {
+                    return None;
+                }
+                let calls: Vec<_> = state
+                    .records
+                    .values_mut()
+                    .filter_map(|call| {
+                        // A genuine current dialogue supersedes a retired preparer.
+                        // Its later release compares run identity, so it cannot make
+                        // facts already decided here pending again.
+                        call.claim(self.0.run).then(|| json!(call))
+                    })
+                    .collect();
+                (!calls.is_empty()).then(|| json!({"calls":calls}))
+            })
+            .flatten()
+    }
+
+    pub(crate) fn handled(&self) {
+        let _ = self.0.gate.commit_if_live(self.0.generation, || {
+            let mut state = self.0.owner.state.lock().expect("direct calls");
+            if !self.valid(&state) {
+                return;
+            }
+            for call in state.records.values_mut() {
+                if call.handling == Handling::Claimed(self.0.run) {
+                    call.handling = Handling::Handled;
+                }
+            }
+        });
     }
 
     fn valid(&self, state: &State) -> bool {
@@ -238,6 +397,11 @@ impl DirectRun {
         args: Value,
         body: impl Future<Output = ToolAnswer> + Send + 'static,
     ) -> Result<ToolAnswer, ToolExecutionError> {
+        if self.result_only() {
+            return Err(ToolExecutionError::cancelled(
+                "returned facts do not authorize new external work",
+            ));
+        }
         let waiting = self.0.gate.commit_if_live(self.0.generation, || {
             let mut state = self.0.owner.state.lock().expect("direct calls");
             if !self.valid(&state) {
@@ -247,7 +411,7 @@ impl DirectRun {
             let id = format!("direct-{}", state.next);
             state.records.insert(id.clone(), Call {
                 id: id.clone(), source_id: self.0.source.clone(), tool: name,
-                arguments: args, outcome: CallOutcome::Running,
+                arguments: args, outcome: CallOutcome::Running, handling: Handling::Pending, retry_at: None,
             });
             let (tx, rx) = oneshot::channel();
             let owner = Arc::downgrade(&self.0.owner);
@@ -292,27 +456,43 @@ impl DirectRun {
                         }
                         state.running.remove(&task_id);
                         owner.changed.notify_waiters();
+                        owner.ready.send_modify(|revision| *revision += 1);
                     }
                 }
                 let _ = tx.send(answer);
             });
-            state.running.insert(id, RunningCall { task, abort });
-            Ok(rx)
+            state.running.insert(id.clone(), RunningCall { task, abort });
+            Ok((id, rx))
         });
         let waiting = waiting.ok_or_else(|| {
             ToolExecutionError::cancelled("the old answer may not dispatch tools")
         })??;
-        waiting.await.map_err(|_| {
+        let (id, waiting) = waiting;
+        let answer = waiting.await.map_err(|_| {
             ToolExecutionError::cancelled(
                 "direct call stopped locally; external effects may already have occurred",
             )
-        })?
+        })?;
+        let _ = self.0.gate.commit_if_live(self.0.generation, || {
+            let mut state = self.0.owner.state.lock().expect("direct calls");
+            if self.valid(&state)
+                && let Some(call) = state.records.get_mut(&id)
+            {
+                call.claim(self.0.run);
+            }
+        });
+        answer
     }
 
     /// Status and immediate control cross the same authority. A control never
     /// revives the old model, stages a write, or waits for speech playback.
     pub async fn act(&self, action: DirectCallAction) -> Result<Value, ToolExecutionError> {
         let cancel = matches!(action, DirectCallAction::Cancel { .. });
+        if cancel && self.result_only() {
+            return Err(ToolExecutionError::cancelled(
+                "returned facts do not authorize work control",
+            ));
+        }
         let id = match action {
             DirectCallAction::List {} => None,
             DirectCallAction::Get { id } | DirectCallAction::Cancel { id } => Some(id),
@@ -334,6 +514,9 @@ impl DirectRun {
                         ));
                     }
                     let Some(id) = &id else {
+                        for call in state.records.values_mut() {
+                            call.claim(self.0.run);
+                        }
                         return Ok(Some(
                             json!({"calls":state.records.values().collect::<Vec<_>>()}),
                         ));
@@ -353,7 +536,8 @@ impl DirectRun {
                         state.records.get_mut(id).expect("direct record").outcome =
                             CallOutcome::Cancelling;
                     }
-                    let call = state.records.get(id).expect("direct record");
+                    let call = state.records.get_mut(id).expect("direct record");
+                    call.claim(self.0.run);
                     if cancel && matches!(call.outcome, CallOutcome::Cancelling) {
                         Ok(None)
                     } else {
