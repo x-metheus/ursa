@@ -3,7 +3,8 @@
 
 Usage: python3 server/tests/run_job_control_live.py [path/to/.env]
 Reads literal KEY=value text, never evaluates shell expressions or prints secrets.
-Only text-model and tokenizer/budget settings are forwarded from the optional file.
+Only text-model routes, their provider keys, and tokenizer/budget settings are
+forwarded from the optional file.
 """
 
 import os
@@ -12,10 +13,15 @@ import subprocess
 import sys
 
 ALLOWED = {
-    "URSA_TEXT_BASE_URL", "URSA_TEXT_API_KEY", "URSA_TEXT_MODEL",
+    "URSA_TEXT_PROVIDER", "URSA_TEXT_BASE_URL", "URSA_TEXT_MODEL",
+    "URSA_TEXT_DISABLE_THINKING",
     "URSA_TOKENIZER_FILE", "URSA_MODEL_CONTEXT_TOKENS", "URSA_APP_INPUT_TOKENS",
     "URSA_OUTPUT_TOKENS", "URSA_CONTEXT_MARGIN_TOKENS",
 }
+
+
+def allowed(key):
+    return key in ALLOWED or key.startswith("URSA_PROVIDER_")
 
 
 def main():
@@ -25,13 +31,13 @@ def main():
     if len(sys.argv) == 2:
         for line in Path(sys.argv[1]).read_text().splitlines():
             key, separator, value = line.strip().partition("=")
-            if separator and key.strip() in ALLOWED:
+            if separator and allowed(key.strip()):
                 configured[key.strip()] = value.strip().strip("\"'")
     # In particular, do not forward MCP credentials, production paths or speech
     # endpoint settings. The Rust check refuses MCP configuration as a backstop.
     environment = {key: value for key, value in os.environ.items() if not key.startswith("URSA_")}
     environment.update(configured)
-    environment.update({key: value for key, value in os.environ.items() if key in ALLOWED})
+    environment.update({key: value for key, value in os.environ.items() if allowed(key)})
     root = Path(__file__).resolve().parents[2]
     # A worktree shares the main workspace Cargo cache, as required by AGENTS.md.
     common = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=root, text=True).strip()

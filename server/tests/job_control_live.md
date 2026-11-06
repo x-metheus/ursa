@@ -6,9 +6,10 @@ Run explicitly from the workspace:
 python3 server/tests/run_job_control_live.py /path/to/main-workspace/.env
 ```
 
-Alternatively export `URSA_TEXT_BASE_URL`, `URSA_TEXT_API_KEY`, and
-`URSA_TEXT_MODEL`, then run the script without a filename. It forwards only
-text-model and tokenizer/budget configuration; it never evaluates the file as
+Alternatively export `URSA_TEXT_PROVIDER`, `URSA_TEXT_BASE_URL`,
+`URSA_TEXT_MODEL`, and the referenced provider's
+`URSA_PROVIDER_<NAME>_API_KEY`, then run the script without a filename. It forwards only
+text-route, provider-key and tokenizer/budget configuration; it never evaluates the file as
 shell code or prints credentials. It uses the main workspace's Cargo cache under
 `/tmp/ursa-playback-ticket-cargo.lock`. Under the lock it refreshes `cloud.rs`'s
 mtime, forcing Cargo to check this worktree's source rather than reusing a newer

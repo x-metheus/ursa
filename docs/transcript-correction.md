@@ -4,25 +4,31 @@
 
 ## 配置
 
-配置在启动时读取，修改后重启。常规听写、应答、合成端点仍按 `server/AGENTS.md` 配置；纠错不借用主应答模型或其 tokenizer。
+配置在启动时读取，修改后重启。常规听写、应答、合成路由仍按 `server/AGENTS.md` 配置。纠错是一条可选文本路由：默认沿用文本路由的 provider 与 URL，但使用单独指定的模型名，也不使用主模型 tokenizer。
 
 | 变量 | 默认／要求 |
 | --- | --- |
-| `URSA_CORRECTION_ENABLED` | 未设置关闭；`1`、`true`、`yes` 开启 |
-| `URSA_CORRECTION_BASE_URL` | 开启时必填，兼容 OpenAI 的接口根地址 |
-| `URSA_CORRECTION_API_KEY` | 开启时必填，独立密钥 |
-| `URSA_CORRECTION_MODEL` | 开启时必填，部署者选择轻量文本模型 |
+| `URSA_CORRECTION_MODEL` | 不设置则关闭；设置后启用，部署者选择轻量文本模型 |
+| `URSA_CORRECTION_PROVIDER` | 可选，默认沿用文本路由的 provider |
+| `URSA_CORRECTION_BASE_URL` | 可选，默认沿用文本路由的 URL；换 provider 时必填 |
 | `URSA_CORRECTION_TIMEOUT_MS` | 默认 `500`，正整数毫秒，覆盖请求发送、响应及输出接收 |
-| `URSA_CORRECTION_TERMS_FILE` | 不设为空词表；相对工作目录的 UTF-8 文件 |
+| `URSA_CORRECTION_TERMS_FILE` | 不设置为空词表；相对工作目录的 UTF-8 文件 |
 
-开启时缺少必填项、等待为零／非整数／溢出、指定词表不可读或非 UTF-8 均启动失败。关闭时不解析等待参数、不读取词表、不要求纠错端点。词表一行一个正确专名，忽略首尾空白及空行，允许空文件。不把它解释为错词替换规则，也不从历史提取或同步供应商热词。
+密钥由 provider 决定：`URSA_PROVIDER_<大写名字>_API_KEY`，不再单独配置纠错密钥。只设置其他纠错变量、没有 `URSA_CORRECTION_MODEL` 时，纠错保持关闭，也不解析这些值。启用后等待为零／非整数／溢出、指定词表不可读或非 UTF-8 均启动失败。词表一行一个正确专名，忽略首尾空白及空行，允许空文件。不把它解释为错词替换规则，也不从历史提取或同步供应商热词。
 
-例如，在已有语音端点配置的环境中启动：
+例如，只换轻量模型、沿用文本路由：
 
 ```sh
-URSA_CORRECTION_ENABLED=1 \
+URSA_CORRECTION_MODEL=light-text-model \
+cargo run -p server --bin server
+```
+
+需要另一个 provider 时，显式指定 provider、URL 和该 provider 的密钥：
+
+```sh
+URSA_PROVIDER_LOCAL_API_KEY=local-fixture \
+URSA_CORRECTION_PROVIDER=local \
 URSA_CORRECTION_BASE_URL=http://127.0.0.1:9001/v1 \
-URSA_CORRECTION_API_KEY=local-fixture \
 URSA_CORRECTION_MODEL=light-text-model \
 URSA_CORRECTION_TIMEOUT_MS=500 \
 URSA_CORRECTION_TERMS_FILE=/absolute/path/correct-terms.txt \

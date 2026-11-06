@@ -1,31 +1,93 @@
 //! Operator configuration for 听写, the text model, 合成, and the
 //! address the 会话 listens on.
 //!
-//! Each model endpoint needs a base URL, an API key, and a model name. The base
-//! URL is the OpenAI-compatible root those calls are appended to
-//! (`/audio/transcriptions`, `/chat/completions`, `/audio/speech`).
-//! No vendor hostname is built in.
+//! A provider is a named credential and protocol family. A route names the
+//! provider, endpoint URL and model for one capability. `volc_agent_plan` is
+//! the Agent Plan speech protocol; other providers are OpenAI-compatible unless
+//! their `URSA_PROVIDER_<NAME>_KIND` says otherwise. No vendor hostname is
+//! sniffed and no vendor credential is built in.
 //!
 //! `URSA_BIND_ADDR` is the numeric `ip:port` to listen on. Unset or blank means
-//! [`DEFAULT_BIND_ADDR`] (`0.0.0.0:8080`).
+//! [`DEFAULT_BIND_ADDR`] (`0.0.0.0:8080`). `URSA_DATA_DIR` is where memory,
+//! 人格, 档案, tasks and jobs live. `URSA_HTTP_TIMEOUT_SECS` and
+//! `URSA_MAX_RETRIES` bound model HTTP calls and transient retries. Optional
+//! vendor knobs (`URSA_MCP_URL`, `URSA_MCP_TOKEN`) are resolved here too, so
+//! nothing secret or deployment specific is built in.
 
 use std::env;
 
-/// One configured OpenAI-compatible endpoint.
-#[derive(Clone)]
+/// Protocol family of a registered provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderKind {
+    /// OpenAI-compatible HTTP: chat, multipart 听写 and `/audio/speech` 合成.
+    OpenAi,
+    /// 火山 Agent Plan speech protocol: custom WebSocket 听写 and 合成.
+    VolcAgentPlan,
+}
+
+impl ProviderKind {
+    fn parse(name: &str, value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "openai" => Ok(Self::OpenAi),
+            "volc_agent_plan" => Ok(Self::VolcAgentPlan),
+            other => Err(format!(
+                "{name} must be openai or volc_agent_plan, got {other}"
+            )),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::VolcAgentPlan => "volc_agent_plan",
+        }
+    }
+
+    fn serves(self, capability: Capability) -> bool {
+        match self {
+            Self::OpenAi => true,
+            Self::VolcAgentPlan => {
+                matches!(capability, Capability::Transcribe | Capability::Synthesize)
+            }
+        }
+    }
+}
+
+/// One resolved model route: provider credential, protocol, URL and model.
+#[derive(Clone, Debug)]
 pub struct Endpoint {
+    pub provider: String,
+    pub kind: ProviderKind,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
 }
+
 impl Endpoint {
-    pub fn is_volcengine(&self) -> bool {
-        self.base_url.contains("bytedance.com") || self.base_url.contains("volcengine")
+    pub fn is_volc_agent_plan(&self) -> bool {
+        matches!(self.kind, ProviderKind::VolcAgentPlan)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Capability {
+    Transcribe,
+    Text,
+    Synthesize,
+}
+
+impl Capability {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Transcribe => "听写",
+            Self::Text => "文本",
+            Self::Synthesize => "合成",
+        }
     }
 }
 
 /// Independent, optional 听写纠错 dependencies, resolved once at startup.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Correction {
     pub endpoint: Endpoint,
     pub timeout: std::time::Duration,
@@ -45,36 +107,54 @@ pub struct Config {
     pub bind_addr: String,
     /// Absolute developer-owned prompt path, resolved once and read every model run.
     pub system_prompt_file: std::path::PathBuf,
+    /// Directory for memory, 人格, 档案, tasks and jobs.
+    pub data_dir: std::path::PathBuf,
+    /// Timeout for each HTTP request to a model endpoint.
+    pub http_timeout: std::time::Duration,
+    /// Retries after the first transient failure.
+    pub max_retries: usize,
+    /// MCP gateway URL. Unset means no MCP tools.
+    pub mcp_url: Option<String>,
+    /// Bearer token for the MCP gateway. Unset means no auth header.
+    pub mcp_token: Option<String>,
     pub context_budget: server::context::ContextBudget,
     pub correction: Option<Correction>,
 }
 
-const REQUIRED: &[(&str, &str, &str)] = &[
-    (
-        "URSA_TRANSCRIBE_BASE_URL",
-        "URSA_TRANSCRIBE_API_KEY",
-        "URSA_TRANSCRIBE_MODEL",
-    ),
-    ("URSA_TEXT_BASE_URL", "URSA_TEXT_API_KEY", "URSA_TEXT_MODEL"),
-    (
-        "URSA_SYNTHESIZE_BASE_URL",
-        "URSA_SYNTHESIZE_API_KEY",
-        "URSA_SYNTHESIZE_MODEL",
-    ),
+struct Route {
+    provider: &'static str,
+    base_url: &'static str,
+    model: &'static str,
+    capability: Capability,
+}
+
+const ROUTES: [Route; 3] = [
+    Route {
+        provider: "URSA_TRANSCRIBE_PROVIDER",
+        base_url: "URSA_TRANSCRIBE_BASE_URL",
+        model: "URSA_TRANSCRIBE_MODEL",
+        capability: Capability::Transcribe,
+    },
+    Route {
+        provider: "URSA_TEXT_PROVIDER",
+        base_url: "URSA_TEXT_BASE_URL",
+        model: "URSA_TEXT_MODEL",
+        capability: Capability::Text,
+    },
+    Route {
+        provider: "URSA_SYNTHESIZE_PROVIDER",
+        base_url: "URSA_SYNTHESIZE_BASE_URL",
+        model: "URSA_SYNTHESIZE_MODEL",
+        capability: Capability::Synthesize,
+    },
 ];
 
 /// Read configuration from the environment.
 ///
 /// Missing or blank variables are an error that names each one.
 pub fn load() -> Result<Config, String> {
-    let mut missing = Vec::new();
-    let transcribe = endpoint(REQUIRED[0], &mut missing);
-    let text = endpoint(REQUIRED[1], &mut missing);
-    let synthesize = endpoint(REQUIRED[2], &mut missing);
-    if !missing.is_empty() {
-        return Err(format!("missing configuration: {}", missing.join(", ")));
-    }
-    let text = text.expect("required text endpoint checked");
+    let get = |name: &str| env::var(name).ok();
+    let (transcribe, text, synthesize) = resolve_routes(&get)?;
     if std::env::var_os("URSA_TOKENIZER_FILE").is_none()
         && !matches!(
             text.model.as_str(),
@@ -99,21 +179,195 @@ pub fn load() -> Result<Config, String> {
             .map(str::trim),
         Some("1" | "true" | "yes")
     );
+    let data_dir = parse_data_dir(env::var("URSA_DATA_DIR").ok().as_deref());
+    let http_timeout = parse_positive_seconds(
+        "URSA_HTTP_TIMEOUT_SECS",
+        env::var("URSA_HTTP_TIMEOUT_SECS").ok().as_deref(),
+        DEFAULT_HTTP_TIMEOUT_SECS,
+    )?;
+    let max_retries = parse_retries(
+        env::var("URSA_MAX_RETRIES").ok().as_deref(),
+        server::retry::MAX_RETRIES,
+    )?;
+    let mcp_url = optional_trimmed(env::var("URSA_MCP_URL").ok());
+    let mcp_token = optional_trimmed(env::var("URSA_MCP_TOKEN").ok());
+    let correction = load_correction(&text, get)?;
     Ok(Config {
-        transcribe: transcribe.unwrap(),
+        transcribe,
         text,
-        synthesize: synthesize.unwrap(),
+        synthesize,
         synthesize_voice,
         disable_thinking,
         bind_addr,
         system_prompt_file: crate::cloud::prompts::configured_path()?,
+        data_dir,
+        http_timeout,
+        max_retries,
+        mcp_url,
+        mcp_token,
         context_budget: server::context::ContextBudget::from_env()?,
-        correction: load_correction(|name| env::var(name).ok())?,
+        correction,
     })
+}
+
+fn resolve_routes(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<(Endpoint, Endpoint, Endpoint), String> {
+    let mut missing = Vec::new();
+    for route in &ROUTES {
+        for name in [route.provider, route.base_url, route.model] {
+            if value(get, name).is_none() {
+                missing.push(name.to_string());
+            }
+        }
+        if let Some(provider) = value(get, route.provider) {
+            collect_provider_missing(&provider, route.capability, get, &mut missing)?;
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    if !missing.is_empty() {
+        return Err(format!("missing configuration: {}", missing.join(", ")));
+    }
+    Ok((
+        route_endpoint(&ROUTES[0], get)?,
+        route_endpoint(&ROUTES[1], get)?,
+        route_endpoint(&ROUTES[2], get)?,
+    ))
+}
+
+fn collect_provider_missing(
+    name: &str,
+    capability: Capability,
+    get: &impl Fn(&str) -> Option<String>,
+    missing: &mut Vec<String>,
+) -> Result<(), String> {
+    let suffix = provider_suffix(name, capability)?;
+    let kind = provider_kind(&suffix, get)?;
+    if !kind.serves(capability) {
+        return Err(format!(
+            "provider {name} ({}) cannot serve {}",
+            kind.label(),
+            capability.label()
+        ));
+    }
+    let key = format!("URSA_PROVIDER_{suffix}_API_KEY");
+    if value(get, &key).is_none() {
+        missing.push(key);
+    }
+    Ok(())
+}
+
+fn route_endpoint(
+    route: &Route,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Endpoint, String> {
+    let provider = value(get, route.provider)
+        .ok_or_else(|| format!("missing configuration: {}", route.provider))?;
+    let suffix = provider_suffix(&provider, route.capability)?;
+    let kind = provider_kind(&suffix, get)?;
+    let api_key = value(get, &format!("URSA_PROVIDER_{suffix}_API_KEY"))
+        .ok_or_else(|| format!("missing configuration: URSA_PROVIDER_{suffix}_API_KEY"))?;
+    let base_url = value(get, route.base_url)
+        .ok_or_else(|| format!("missing configuration: {}", route.base_url))?
+        .trim_end_matches('/')
+        .to_owned();
+    let model =
+        value(get, route.model).ok_or_else(|| format!("missing configuration: {}", route.model))?;
+    Ok(Endpoint {
+        provider,
+        kind,
+        base_url,
+        api_key,
+        model,
+    })
+}
+
+fn provider_kind(
+    suffix: &str,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<ProviderKind, String> {
+    let name = format!("URSA_PROVIDER_{suffix}_KIND");
+    match value(get, &name) {
+        Some(value) => ProviderKind::parse(&name, &value),
+        None => Ok(ProviderKind::OpenAi),
+    }
+}
+
+fn provider_suffix(name: &str, capability: Capability) -> Result<String, String> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(format!(
+            "{} provider {name:?} must use lowercase letters, digits or underscore",
+            capability.label()
+        ));
+    }
+    Ok(name.to_ascii_uppercase())
+}
+
+fn value(get: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    get(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 /// Listen address used when `URSA_BIND_ADDR` is unset or blank.
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
+/// Data directory used when `URSA_DATA_DIR` is unset or blank.
+pub const DEFAULT_DATA_DIR: &str = "data";
+/// HTTP timeout used when `URSA_HTTP_TIMEOUT_SECS` is unset or blank.
+pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
+
+/// Resolve `URSA_DATA_DIR`.
+///
+/// Missing or blank uses [`DEFAULT_DATA_DIR`]. The path is kept as written;
+/// relative paths stay relative to the process working directory.
+pub fn parse_data_dir(value: Option<&str>) -> std::path::PathBuf {
+    match value.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(path) => std::path::PathBuf::from(path),
+        None => std::path::PathBuf::from(DEFAULT_DATA_DIR),
+    }
+}
+
+/// Resolve a positive number of seconds such as `URSA_HTTP_TIMEOUT_SECS`.
+///
+/// Missing or blank uses `default`. Zero and non-integers are an error that
+/// names the variable.
+pub fn parse_positive_seconds(
+    name: &str,
+    value: Option<&str>,
+    default: u64,
+) -> Result<std::time::Duration, String> {
+    let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(std::time::Duration::from_secs(default));
+    };
+    let seconds = raw
+        .parse::<u64>()
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| format!("{name} must be a positive integer in seconds"))?;
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+/// Resolve `URSA_MAX_RETRIES`.
+///
+/// Missing or blank uses `default`. Zero is valid and means no retry.
+pub fn parse_retries(value: Option<&str>, default: usize) -> Result<usize, String> {
+    let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(default);
+    };
+    raw.parse::<usize>()
+        .map_err(|_| "URSA_MAX_RETRIES must be a non-negative integer".to_string())
+}
+
+fn optional_trimmed(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
 
 /// Resolve `URSA_BIND_ADDR`.
 ///
@@ -129,59 +383,136 @@ pub fn parse_bind_addr(value: Option<&str>) -> Result<String, String> {
     Ok(addr.to_string())
 }
 
-fn endpoint(
-    names: (&'static str, &'static str, &'static str),
-    missing: &mut Vec<&'static str>,
-) -> Option<Endpoint> {
-    let base_url = required(names.0, missing).map(|url| url.trim_end_matches('/').to_string());
-    let api_key = required(names.1, missing);
-    let model = required(names.2, missing);
-    Some(Endpoint {
-        base_url: base_url?,
-        api_key: api_key?,
-        model: model?,
-    })
-}
-
-fn required(name: &'static str, missing: &mut Vec<&'static str>) -> Option<String> {
-    match env::var(name) {
-        Ok(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
-        _ => {
-            missing.push(name);
-            None
+fn load_correction(
+    text: &Endpoint,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Correction>, String> {
+    // The optional model name is the switch. Without it the other correction
+    // values are ignored, so stale tuning never turns the feature on.
+    let read = |name: &str| value(&get, name);
+    let Some(model) = read("URSA_CORRECTION_MODEL") else {
+        return Ok(None);
+    };
+    // The correction route may reuse the text provider. A different provider
+    // brings its own key and needs an explicit URL.
+    let provider = read("URSA_CORRECTION_PROVIDER").unwrap_or_else(|| text.provider.clone());
+    let same_provider = provider == text.provider;
+    let (kind, api_key) = if same_provider {
+        (text.kind, text.api_key.clone())
+    } else {
+        let suffix = provider_suffix(&provider, Capability::Text)?;
+        let kind = provider_kind(&suffix, &get)?;
+        if !kind.serves(Capability::Text) {
+            return Err(format!(
+                "provider {provider} ({}) cannot serve 文本",
+                kind.label()
+            ));
+        }
+        let api_key = read(&format!("URSA_PROVIDER_{suffix}_API_KEY"))
+            .ok_or_else(|| format!("missing configuration: URSA_PROVIDER_{suffix}_API_KEY"))?;
+        (kind, api_key)
+    };
+    let base_url = match read("URSA_CORRECTION_BASE_URL") {
+        Some(url) => url,
+        None if same_provider => text.base_url.clone(),
+        None => {
+            return Err(
+                "missing configuration: URSA_CORRECTION_BASE_URL (required when \
+                 URSA_CORRECTION_PROVIDER differs from the text provider)"
+                    .to_string(),
+            );
         }
     }
-}
-
-fn load_correction(get: impl Fn(&str) -> Option<String>) -> Result<Option<Correction>, String> {
-    if !matches!(get("URSA_CORRECTION_ENABLED").as_deref().map(str::trim), Some("1" | "true" | "yes")) {
-        return Ok(None);
-    }
-    let required = |name: &str| get(name).filter(|value| !value.trim().is_empty())
-        .map(|value| value.trim().to_owned())
-        .ok_or_else(|| format!("missing configuration: {name}"));
-    let endpoint = Endpoint {
-        base_url: required("URSA_CORRECTION_BASE_URL")?.trim_end_matches('/').to_owned(),
-        api_key: required("URSA_CORRECTION_API_KEY")?,
-        model: required("URSA_CORRECTION_MODEL")?,
-    };
-    let timeout = match get("URSA_CORRECTION_TIMEOUT_MS") {
+    .trim_end_matches('/')
+    .to_owned();
+    let timeout = match read("URSA_CORRECTION_TIMEOUT_MS") {
         None => 500,
-        Some(value) => value.trim().parse::<u64>().ok().filter(|value| *value > 0)
-            .ok_or_else(|| "URSA_CORRECTION_TIMEOUT_MS must be a positive integer in milliseconds".to_string())?,
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                "URSA_CORRECTION_TIMEOUT_MS must be a positive integer in milliseconds".to_string()
+            })?,
     };
-    let terms = match get("URSA_CORRECTION_TERMS_FILE") {
+    let terms = match read("URSA_CORRECTION_TERMS_FILE") {
         None => Vec::new(),
-        Some(path) => std::fs::read_to_string(path.trim())
+        Some(path) => std::fs::read_to_string(path)
             .map_err(|error| format!("URSA_CORRECTION_TERMS_FILE: {error}"))?
-            .lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect(),
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
     };
-    Ok(Some(Correction { endpoint, timeout: std::time::Duration::from_millis(timeout), terms }))
+    Ok(Some(Correction {
+        endpoint: Endpoint {
+            provider,
+            kind,
+            base_url,
+            api_key,
+            model,
+        },
+        timeout: std::time::Duration::from_millis(timeout),
+        terms,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_BIND_ADDR, parse_bind_addr};
+    use super::{
+        DEFAULT_BIND_ADDR, DEFAULT_DATA_DIR, DEFAULT_HTTP_TIMEOUT_SECS, parse_bind_addr,
+        parse_data_dir, parse_positive_seconds, parse_retries,
+    };
+
+    #[test]
+    fn data_dir_defaults_and_keeps_a_configured_path() {
+        assert_eq!(
+            parse_data_dir(None),
+            std::path::PathBuf::from(DEFAULT_DATA_DIR)
+        );
+        assert_eq!(
+            parse_data_dir(Some("  ")),
+            std::path::PathBuf::from(DEFAULT_DATA_DIR)
+        );
+        assert_eq!(
+            parse_data_dir(Some(" /var/lib/ursa ")),
+            std::path::PathBuf::from("/var/lib/ursa")
+        );
+        assert_eq!(
+            parse_data_dir(Some("run/data")),
+            std::path::PathBuf::from("run/data")
+        );
+    }
+
+    #[test]
+    fn http_timeout_requires_a_positive_number_of_seconds() {
+        assert_eq!(
+            parse_positive_seconds("URSA_HTTP_TIMEOUT_SECS", None, DEFAULT_HTTP_TIMEOUT_SECS)
+                .unwrap(),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_positive_seconds("URSA_HTTP_TIMEOUT_SECS", Some(" 90 "), 60).unwrap(),
+            std::time::Duration::from_secs(90)
+        );
+        for value in ["0", "-1", "1.5", "abc"] {
+            let error =
+                parse_positive_seconds("URSA_HTTP_TIMEOUT_SECS", Some(value), 60).expect_err(value);
+            assert!(error.contains("URSA_HTTP_TIMEOUT_SECS"), "{error}");
+        }
+    }
+
+    #[test]
+    fn retries_allow_zero_and_reject_non_integers() {
+        assert_eq!(parse_retries(None, 2).unwrap(), 2);
+        assert_eq!(parse_retries(Some(" 0 "), 2).unwrap(), 0);
+        assert_eq!(parse_retries(Some("5"), 2).unwrap(), 5);
+        for value in ["-1", "1.5", "abc"] {
+            let error = parse_retries(Some(value), 2).expect_err(value);
+            assert!(error.contains("URSA_MAX_RETRIES"), "{error}");
+        }
+    }
 
     #[test]
     fn missing_or_blank_bind_addr_defaults_to_all_interfaces() {
@@ -209,49 +540,287 @@ mod tests {
     }
 
     #[test]
-    fn correction_configuration_is_independent_and_disabled_dependencies_are_untouched() {
-        let disabled = super::load_correction(|name| match name {
+    fn correction_uses_the_text_endpoint_unless_overridden_and_model_is_the_switch() {
+        let text = super::Endpoint {
+            provider: "text-provider".into(),
+            kind: super::ProviderKind::OpenAi,
+            base_url: "http://127.0.0.1:9000/v1".into(),
+            api_key: "text-key".into(),
+            model: "text-model".into(),
+        };
+        // No correction model: other correction values never turn it on.
+        let disabled = super::load_correction(&text, |name| match name {
             "URSA_CORRECTION_TIMEOUT_MS" => Some("invalid".into()),
             "URSA_CORRECTION_TERMS_FILE" => Some("/does/not/exist".into()),
+            "URSA_CORRECTION_BASE_URL" => Some("http://127.0.0.1:9999/v1".into()),
             _ => None,
-        }).unwrap();
+        })
+        .unwrap();
         assert!(disabled.is_none());
+
+        // A model name alone reuses the text endpoint and key.
+        let minimal = super::load_correction(&text, |name| match name {
+            "URSA_CORRECTION_MODEL" => Some(" light-text-model ".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(minimal.endpoint.base_url, "http://127.0.0.1:9000/v1");
+        assert_eq!(minimal.endpoint.api_key, "text-key");
+        assert_eq!(minimal.endpoint.model, "light-text-model");
+        assert_eq!(minimal.timeout, std::time::Duration::from_millis(500));
+        assert!(minimal.terms.is_empty());
+
         let configured = |name: &str| match name {
-            "URSA_CORRECTION_ENABLED" => Some("yes".into()),
-            "URSA_CORRECTION_BASE_URL" => Some("http://127.0.0.1:9999/v1/".into()),
-            "URSA_CORRECTION_API_KEY" => Some("correction-key".into()),
             "URSA_CORRECTION_MODEL" => Some("light-text-model".into()),
+            "URSA_CORRECTION_BASE_URL" => Some("http://127.0.0.1:9999/v1/".into()),
             _ => None,
         };
-        let correction = super::load_correction(configured).unwrap().unwrap();
-        assert_eq!(correction.timeout, std::time::Duration::from_millis(500));
+        let correction = super::load_correction(&text, configured).unwrap().unwrap();
         assert_eq!(correction.endpoint.base_url, "http://127.0.0.1:9999/v1");
-        assert!(correction.terms.is_empty());
+        assert_eq!(correction.endpoint.api_key, "text-key");
         for value in ["0", "-1", "1.5", "invalid", "18446744073709551616"] {
-            let error = super::load_correction(|name| if name == "URSA_CORRECTION_TIMEOUT_MS" {
-                Some(value.into())
-            } else { configured(name) }).err().unwrap();
+            let error = super::load_correction(&text, |name| {
+                if name == "URSA_CORRECTION_TIMEOUT_MS" {
+                    Some(value.into())
+                } else {
+                    configured(name)
+                }
+            })
+            .err()
+            .unwrap();
             assert!(error.contains("URSA_CORRECTION_TIMEOUT_MS"), "{error}");
         }
-        for absent in ["URSA_CORRECTION_BASE_URL", "URSA_CORRECTION_API_KEY", "URSA_CORRECTION_MODEL"] {
-            let error = super::load_correction(|name| if name == absent { None } else { configured(name) }).err().unwrap();
-            assert!(error.contains(absent), "{error}");
-        }
-        let correction = super::load_correction(|name| if name == "URSA_CORRECTION_TIMEOUT_MS" {
-            Some("1250".into())
-        } else { configured(name) }).unwrap().unwrap();
+        let correction = super::load_correction(&text, |name| {
+            if name == "URSA_CORRECTION_TIMEOUT_MS" {
+                Some("1250".into())
+            } else {
+                configured(name)
+            }
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!(correction.timeout, std::time::Duration::from_millis(1250));
-        let path = std::env::temp_dir().join(format!("ursa-correction-terms-{}", std::process::id()));
-        let with_file = |name: &str| if name == "URSA_CORRECTION_TERMS_FILE" {
-            Some(path.to_str().unwrap().to_string())
-        } else { configured(name) };
-        assert!(super::load_correction(with_file).err().unwrap().contains("URSA_CORRECTION_TERMS_FILE"));
-        std::fs::write(&path, "  小爱音箱  \n\n 小米灯\n").unwrap();
-        assert_eq!(super::load_correction(with_file).unwrap().unwrap().terms, ["小爱音箱", "小米灯"]);
+        let path =
+            std::env::temp_dir().join(format!("ursa-correction-terms-{}", std::process::id()));
+        let with_file = |name: &str| {
+            if name == "URSA_CORRECTION_TERMS_FILE" {
+                Some(path.to_str().unwrap().to_string())
+            } else {
+                configured(name)
+            }
+        };
+        assert!(
+            super::load_correction(&text, with_file)
+                .err()
+                .unwrap()
+                .contains("URSA_CORRECTION_TERMS_FILE")
+        );
+        std::fs::write(&path, "  专名甲  \n\n 专名乙\n").unwrap();
+        assert_eq!(
+            super::load_correction(&text, with_file)
+                .unwrap()
+                .unwrap()
+                .terms,
+            ["专名甲", "专名乙"]
+        );
         std::fs::write(&path, "").unwrap();
-        assert!(super::load_correction(with_file).unwrap().unwrap().terms.is_empty());
+        assert!(
+            super::load_correction(&text, with_file)
+                .unwrap()
+                .unwrap()
+                .terms
+                .is_empty()
+        );
         std::fs::write(&path, [0xff]).unwrap();
-        assert!(super::load_correction(with_file).err().unwrap().contains("URSA_CORRECTION_TERMS_FILE"));
+        assert!(
+            super::load_correction(&text, with_file)
+                .err()
+                .unwrap()
+                .contains("URSA_CORRECTION_TERMS_FILE")
+        );
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let values: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        move |name| values.get(name).cloned()
+    }
+
+    fn env_owned(pairs: &[(String, String)]) -> impl Fn(&str) -> Option<String> {
+        let values: std::collections::HashMap<String, String> = pairs.iter().cloned().collect();
+        move |name| values.get(name).cloned()
+    }
+
+    fn routes(transcribe: &str, text: &str, synthesize: &str) -> Vec<(String, String)> {
+        vec![
+            ("URSA_TRANSCRIBE_PROVIDER".into(), transcribe.into()),
+            (
+                "URSA_TRANSCRIBE_BASE_URL".into(),
+                "http://asr.invalid/v1".into(),
+            ),
+            ("URSA_TRANSCRIBE_MODEL".into(), "asr-model".into()),
+            ("URSA_TEXT_PROVIDER".into(), text.into()),
+            (
+                "URSA_TEXT_BASE_URL".into(),
+                "https://text.invalid/v1".into(),
+            ),
+            ("URSA_TEXT_MODEL".into(), "text-model".into()),
+            ("URSA_SYNTHESIZE_PROVIDER".into(), synthesize.into()),
+            (
+                "URSA_SYNTHESIZE_BASE_URL".into(),
+                "http://tts.invalid/v1".into(),
+            ),
+            ("URSA_SYNTHESIZE_MODEL".into(), "tts-model".into()),
+        ]
+    }
+
+    fn with_provider(
+        mut pairs: Vec<(String, String)>,
+        name: &str,
+        kind: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let suffix = name.to_ascii_uppercase();
+        if let Some(kind) = kind {
+            pairs.push((format!("URSA_PROVIDER_{suffix}_KIND"), kind.into()));
+        }
+        pairs.push((
+            format!("URSA_PROVIDER_{suffix}_API_KEY"),
+            format!("{name}-key"),
+        ));
+        pairs
+    }
+
+    #[test]
+    fn routes_resolve_provider_credentials_and_trim_the_url() {
+        let pairs = with_provider(
+            with_provider(
+                with_provider(routes("asr", "ark", "tts"), "asr", None),
+                "ark",
+                None,
+            ),
+            "tts",
+            None,
+        );
+        let get = env_owned(&pairs);
+        let (transcribe, text, synthesize) = super::resolve_routes(&get).unwrap();
+        assert_eq!(transcribe.provider, "asr");
+        assert_eq!(transcribe.kind, super::ProviderKind::OpenAi);
+        assert_eq!(transcribe.base_url, "http://asr.invalid/v1");
+        assert_eq!(transcribe.api_key, "asr-key");
+        assert_eq!(transcribe.model, "asr-model");
+        assert_eq!(text.provider, "ark");
+        assert_eq!(text.api_key, "ark-key");
+        assert_eq!(synthesize.provider, "tts");
+        assert_eq!(synthesize.kind, super::ProviderKind::OpenAi);
+    }
+
+    #[test]
+    fn volc_agent_plan_resolves_speech_routes_and_rejects_text() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            None,
+        );
+        let (transcribe, text, synthesize) = super::resolve_routes(&env_owned(&pairs)).unwrap();
+        assert_eq!(transcribe.kind, super::ProviderKind::VolcAgentPlan);
+        assert_eq!(synthesize.kind, super::ProviderKind::VolcAgentPlan);
+        assert_eq!(text.kind, super::ProviderKind::OpenAi);
+
+        let pairs = with_provider(
+            with_provider(routes("asr", "volc", "tts"), "asr", None),
+            "volc",
+            Some("volc_agent_plan"),
+        );
+        let error = super::resolve_routes(&env_owned(&pairs)).unwrap_err();
+        assert!(
+            error.contains("cannot serve") && error.contains("文本"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn missing_routes_and_provider_keys_are_named_together() {
+        let get = env(&[
+            ("URSA_TRANSCRIBE_PROVIDER", "volc"),
+            ("URSA_TEXT_PROVIDER", "ark"),
+            ("URSA_SYNTHESIZE_PROVIDER", "volc"),
+            ("URSA_PROVIDER_VOLC_KIND", "volc_agent_plan"),
+        ]);
+        let error = super::resolve_routes(&get).unwrap_err();
+        for name in [
+            "URSA_TRANSCRIBE_BASE_URL",
+            "URSA_TRANSCRIBE_MODEL",
+            "URSA_TEXT_BASE_URL",
+            "URSA_TEXT_MODEL",
+            "URSA_SYNTHESIZE_BASE_URL",
+            "URSA_SYNTHESIZE_MODEL",
+            "URSA_PROVIDER_VOLC_API_KEY",
+            "URSA_PROVIDER_ARK_API_KEY",
+        ] {
+            assert!(error.contains(name), "missing {name} in {error}");
+        }
+    }
+
+    #[test]
+    fn provider_kind_and_name_are_validated() {
+        let pairs = with_provider(
+            with_provider(
+                with_provider(routes("asr", "ark", "tts"), "asr", None),
+                "ark",
+                Some("bogus"),
+            ),
+            "tts",
+            None,
+        );
+        let error = super::resolve_routes(&env_owned(&pairs)).unwrap_err();
+        assert!(error.contains("URSA_PROVIDER_ARK_KIND"), "{error}");
+        assert!(error.contains("openai or volc_agent_plan"), "{error}");
+
+        let pairs = with_provider(
+            with_provider(routes("Bad-Name", "ark", "tts"), "Bad-Name", None),
+            "ark",
+            None,
+        );
+        let error = super::resolve_routes(&env_owned(&pairs)).unwrap_err();
+        assert!(error.contains("lowercase"), "{error}");
+    }
+
+    #[test]
+    fn correction_on_another_provider_needs_its_key_and_url() {
+        let text = super::Endpoint {
+            provider: "text-provider".into(),
+            kind: super::ProviderKind::OpenAi,
+            base_url: "http://127.0.0.1:9000/v1".into(),
+            api_key: "text-key".into(),
+            model: "text-model".into(),
+        };
+        let configured = |name: &str| match name {
+            "URSA_CORRECTION_MODEL" => Some("light-model".into()),
+            "URSA_CORRECTION_PROVIDER" => Some("other".into()),
+            "URSA_PROVIDER_OTHER_API_KEY" => Some("other-key".into()),
+            "URSA_CORRECTION_BASE_URL" => Some("http://other.invalid/v1/".into()),
+            _ => None,
+        };
+        let correction = super::load_correction(&text, configured).unwrap().unwrap();
+        assert_eq!(correction.endpoint.provider, "other");
+        assert_eq!(correction.endpoint.api_key, "other-key");
+        assert_eq!(correction.endpoint.base_url, "http://other.invalid/v1");
+
+        let missing_url = |name: &str| match name {
+            "URSA_CORRECTION_MODEL" => Some("light-model".into()),
+            "URSA_CORRECTION_PROVIDER" => Some("other".into()),
+            "URSA_PROVIDER_OTHER_API_KEY" => Some("other-key".into()),
+            _ => None,
+        };
+        let error = super::load_correction(&text, missing_url).unwrap_err();
+        assert!(error.contains("URSA_CORRECTION_BASE_URL"), "{error}");
     }
 }

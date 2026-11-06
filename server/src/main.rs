@@ -51,8 +51,20 @@ fn load_dotenv() {
 }
 
 async fn run(config: config::Config) -> Result<(), String> {
-    tracing::info!(url = %config.transcribe.base_url, model = %config.transcribe.model, "听写");
-    tracing::info!(url = %config.text.base_url, model = %config.text.model, "文本模型");
+    tracing::info!(
+        provider = %config.transcribe.provider,
+        kind = ?config.transcribe.kind,
+        url = %config.transcribe.base_url,
+        model = %config.transcribe.model,
+        "听写"
+    );
+    tracing::info!(
+        provider = %config.text.provider,
+        kind = ?config.text.kind,
+        url = %config.text.base_url,
+        model = %config.text.model,
+        "文本模型"
+    );
     tracing::info!(
         tokenizer = server::context::tokenizer_name(),
         app_input_budget_tokens = config.context_budget.app_input_tokens,
@@ -61,6 +73,8 @@ async fn run(config: config::Config) -> Result<(), String> {
         "上下文预算（tokenizer 估算，模型窗口由配置提供）"
     );
     tracing::info!(
+        provider = %config.synthesize.provider,
+        kind = ?config.synthesize.kind,
         url = %config.synthesize.base_url,
         model = %config.synthesize.model,
         voice = %config.synthesize_voice.as_deref().unwrap_or("未设置"),
@@ -74,15 +88,22 @@ async fn run(config: config::Config) -> Result<(), String> {
             .clone()
             .map(|config| correction::build(reqwest::Client::new(), config)),
         voice_samples: samples,
+        max_retries: Some(config.max_retries),
         before_job_start: None,
         ..Default::default()
     };
-    let memory_dir = std::path::PathBuf::from("data");
+    let memory_dir = config.data_dir.clone();
     std::fs::create_dir_all(&memory_dir).map_err(|err| format!("记忆目录: {err}"))?;
     let bound = server::bind_with_options(doubles, &memory_dir, &config.bind_addr, options)
         .await
         .map_err(|err| format!("session socket failed: {err}"))?;
-    tracing::info!(addr = %bound.local_addr, "listening");
+    tracing::info!(
+        addr = %bound.local_addr,
+        data_dir = %config.data_dir.display(),
+        http_timeout_secs = config.http_timeout.as_secs(),
+        max_retries = config.max_retries,
+        "listening"
+    );
     let _ = tokio::signal::ctrl_c().await;
     bound.shutdown().await;
     Ok(())

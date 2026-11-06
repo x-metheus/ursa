@@ -65,11 +65,12 @@ struct AgentSession {
     budget: ContextBudget,
     token_counter: RequestTokenCounter,
     tools: rig::tool::server::ToolServerHandle,
+    max_retries: usize,
 }
 
 pub async fn doubles(config: &Config) -> Result<server::SessionDoubles, String> {
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(config.http_timeout)
         .build()
         .map_err(|err| format!("http client: {err}"))?;
     let session = Arc::new(agent_session(config).await?);
@@ -95,11 +96,8 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
         .tool(AskUser)
         .tool(Memory)
         .run();
-    let mcp = match std::env::var("URSA_MCP_URL")
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-    {
-        Some(url) => connect_mcp(&url, tools.clone()).await,
+    let mcp = match config.mcp_url.as_deref() {
+        Some(url) => connect_mcp(url, config.mcp_token.as_deref(), tools.clone()).await,
         None => None,
     };
 
@@ -118,6 +116,7 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
             RecoverModel {
                 model,
                 retries: retries.clone(),
+                max_retries: config.max_retries,
             },
         )
         .add_hook(InvalidToolCallHook)
@@ -143,6 +142,7 @@ async fn agent_session(config: &Config) -> Result<AgentSession, String> {
         budget: config.context_budget,
         token_counter: RequestTokenCounter::default(),
         tools,
+        max_retries: config.max_retries,
     })
 }
 #[derive(Clone)]
@@ -189,6 +189,7 @@ impl AgentHook for InvalidToolCallHook {
 
 async fn connect_mcp(
     url: &str,
+    token: Option<&str>,
     tools: rig::tool::server::ToolServerHandle,
 ) -> Option<
     RunningService<
@@ -202,11 +203,8 @@ async fn connect_mcp(
         Implementation::new("ursa", "0.1.0"),
     );
     let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url);
-    if let Some(token) = std::env::var("URSA_MCP_TOKEN")
-        .ok()
-        .filter(|token| !token.trim().is_empty())
-    {
-        transport_config = transport_config.auth_header(token.trim());
+    if let Some(token) = token {
+        transport_config = transport_config.auth_header(token);
     }
     match McpClientHandler::new(client_info, tools.clone())
         .connect(StreamableHttpClientTransport::from_config(transport_config))
@@ -239,29 +237,11 @@ fn transcribe(
             if pcm.is_empty() {
                 return Ok(String::new());
             }
-            if endpoint.is_volcengine() {
-                let boosting_table_id = std::env::var("URSA_TRANSCRIBE_BOOSTING_TABLE_ID")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| Some("ccfc290c-eade-4ec5-8c44-8dc43df6c598".to_string()));
-                let app_id = std::env::var("URSA_TRANSCRIBE_APP_ID")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| Some("8855166912".to_string()));
-                let access_token = std::env::var("URSA_TRANSCRIBE_ACCESS_TOKEN")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| Some("yizVq0ipv9-iLS8Cia8GhGiB9IFPuALi".to_string()));
+            if endpoint.is_volc_agent_plan() {
                 let volc_ep = server::volcengine::asr::VolcAsrEndpoint {
                     url: endpoint.base_url.clone(),
                     api_key: endpoint.api_key.clone(),
                     resource_id: endpoint.model.clone(),
-                    boosting_table_id,
-                    app_id,
-                    access_token,
                 };
                 server::volcengine::asr::transcribe_volc(&http, &volc_ep, &pcm).await
             } else {
@@ -284,7 +264,7 @@ fn synthesize(
             if text.is_empty() {
                 return Ok(Vec::new());
             }
-            if endpoint.is_volcengine() {
+            if endpoint.is_volc_agent_plan() {
                 let voice = voice
                     .as_deref()
                     .unwrap_or(server::volcengine::tts::DEFAULT_VOLC_TTS_VOICE);
@@ -334,6 +314,7 @@ fn complete(
                         view.background,
                         session.budget,
                         Some(session.retries.clone()),
+                        session.max_retries,
                         tx,
                     )
                     .await;
@@ -808,6 +789,7 @@ struct RetryDispatches(
 struct RecoverModel {
     model: rig::DynModel<rig::operation::Completion>,
     retries: RetryDispatches,
+    max_retries: usize,
 }
 
 impl Serve for RecoverModel {
@@ -833,6 +815,7 @@ impl Serve for RecoverModel {
             .remove(&dispatch.id())
             .and_then(|tx| tx.upgrade());
         let observation = dispatch.adapter_context();
+        let max_retries = self.max_retries;
         // Retry only this model dispatch, before any content can reach Rig or speech.
         let state = (
             model,
@@ -846,7 +829,7 @@ impl Serve for RecoverModel {
         );
         Reply::Stream(Box::pin(futures::stream::unfold(
             state,
-            |(model, tx, observation, request, mut stream, mut retries, mut content, done)| async move {
+            move |(model, tx, observation, request, mut stream, mut retries, mut content, done)| async move {
                 if done {
                     return None;
                 }
@@ -867,9 +850,7 @@ impl Serve for RecoverModel {
                     let item = stream.as_mut().expect("model stream").next().await;
                     match item {
                         Some(Err(error))
-                            if !content
-                                && error.retryable
-                                && retries < server::retry::MAX_RETRIES =>
+                            if !content && error.retryable && retries < max_retries =>
                         {
                             retries += 1;
                             tracing::warn!(attempt = retries, error = %error.message, "retrying safe model dispatch");
@@ -920,6 +901,7 @@ async fn push_completion(
     background: Option<BackgroundRun>,
     budget: ContextBudget,
     retries: Option<RetryDispatches>,
+    max_retries: usize,
     tx: tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>,
 ) {
     let voice_turn = background.is_none();
@@ -932,7 +914,8 @@ async fn push_completion(
         .with_scope(Arc::new(ask))
         .with_scope(Arc::new(memory))
         .with_scope(Arc::new(ChannelPolicy { background }))
-        .with_scope(Arc::new(CompletionNotifications(tx.clone())));
+        .with_scope(Arc::new(CompletionNotifications(tx.clone())))
+        .with_scope(Arc::new(RetryLimit(max_retries)));
     let latest_estimate = Arc::new(std::sync::Mutex::new(None));
     let run = agent
         .prompt(prompt)
@@ -1277,6 +1260,8 @@ struct ChannelPolicy {
 }
 
 struct CompletionNotifications(tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>);
+/// Transient retry budget for read-only tool calls in this run.
+struct RetryLimit(usize);
 struct Memory;
 
 impl Tool for Memory {
@@ -1322,16 +1307,16 @@ impl Tool for Memory {
         let memory = context
             .scope::<MemoryTools>()
             .ok_or_else(|| std::io::Error::other("memory unavailable for this run"))?;
+        let max_retries = context
+            .scope::<RetryLimit>()
+            .map_or(server::retry::MAX_RETRIES, |limit| limit.0);
         if action != Some("recall") {
             return memory.call(args).await.map_err(std::io::Error::other);
         }
         let mut retries = 0;
         loop {
             match memory.call(args.clone()).await {
-                Err(error)
-                    if server::retry::is_transient(&error)
-                        && retries < server::retry::MAX_RETRIES =>
-                {
+                Err(error) if server::retry::is_transient(&error) && retries < max_retries => {
                     retries += 1;
                     tracing::warn!(attempt = retries, %error, "retrying memory recall");
                     if let Some(events) = context.scope::<CompletionNotifications>() {
@@ -1443,6 +1428,9 @@ impl Tool for ScheduledTasks {
         let tasks = context
             .scope::<TaskTools>()
             .ok_or_else(|| std::io::Error::other("scheduled tasks are unavailable in this run"))?;
+        let max_retries = context
+            .scope::<RetryLimit>()
+            .map_or(server::retry::MAX_RETRIES, |limit| limit.0);
         if !matches!(
             args.get("action").and_then(Value::as_str),
             Some("list" | "get")
@@ -1452,10 +1440,7 @@ impl Tool for ScheduledTasks {
         let mut retries = 0;
         loop {
             match tasks.call(args.clone()) {
-                Err(error)
-                    if server::retry::is_transient(&error)
-                        && retries < server::retry::MAX_RETRIES =>
-                {
+                Err(error) if server::retry::is_transient(&error) && retries < max_retries => {
                     retries += 1;
                     tracing::warn!(attempt = retries, %error, "retrying scheduled task read");
                     if let Some(events) = context.scope::<CompletionNotifications>() {
@@ -1574,6 +1559,8 @@ mod tests {
 
     fn endpoint(addr: std::net::SocketAddr) -> Endpoint {
         Endpoint {
+            provider: "test".into(),
+            kind: crate::config::ProviderKind::OpenAi,
             base_url: format!("http://{addr}"),
             api_key: "test-key".into(),
             model: "test-model".into(),
@@ -1748,6 +1735,7 @@ mod tests {
             None,
             Default::default(),
             None,
+            server::retry::MAX_RETRIES,
             tx,
         )
         .await;
@@ -1989,6 +1977,11 @@ mod tests {
                     disable_thinking: false,
                     bind_addr: "127.0.0.1:0".into(),
                     system_prompt_file: super::super::prompts::default_path(),
+                    data_dir: std::path::PathBuf::from("data"),
+                    http_timeout: Duration::from_secs(60),
+                    max_retries: server::retry::MAX_RETRIES,
+                    mcp_url: None,
+                    mcp_token: None,
                     context_budget: Default::default(),
                     correction: None,
                 }
@@ -3147,6 +3140,7 @@ mod tests {
                         None,
                         Default::default(),
                         None,
+                        server::retry::MAX_RETRIES,
                         tx,
                     )
                     .await;
@@ -3229,6 +3223,7 @@ mod tests {
                     Some(server::BackgroundRun::Scheduled),
                     Default::default(),
                     None,
+                    server::retry::MAX_RETRIES,
                     tx,
                 )
                 .await;

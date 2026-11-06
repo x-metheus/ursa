@@ -524,7 +524,11 @@ impl FrameProcessor for Listen {
             match result {
                 Err(error)
                     if crate::retry::is_transient(&error)
-                        && attempt < crate::retry::MAX_RETRIES =>
+                        && attempt
+                            < self
+                                .options
+                                .max_retries
+                                .unwrap_or(crate::retry::MAX_RETRIES) =>
                 {
                     attempt += 1;
                     self.gate
@@ -841,6 +845,8 @@ struct SpeakSentences {
     turn: Option<(u64, bool)>,
     /// 听写 of the 应答 being spoken. Every sentence of that 应答 uses the same one.
     heard: String,
+    /// Transient 合成 retries for one sentence.
+    max_retries: usize,
 }
 
 impl SpeakSentences {
@@ -860,10 +866,7 @@ impl SpeakSentences {
                 pcm = (self.synthesize)(text.clone(), heard.to_string(), generation) => pcm,
             };
             match result {
-                Err(error)
-                    if crate::retry::is_transient(&error)
-                        && attempt < crate::retry::MAX_RETRIES =>
-                {
+                Err(error) if crate::retry::is_transient(&error) && attempt < self.max_retries => {
                     attempt += 1;
                     self.gate
                         .present(generation, protocol::BusinessState::Error, true);
@@ -1274,6 +1277,7 @@ pub(crate) fn speak_sentences(
             + Sync,
     >,
     gate: Arc<TurnGate>,
+    max_retries: usize,
 ) -> Box<dyn FrameProcessor> {
     Box::new(SpeakSentences {
         aggregate: SimpleTextAggregator::new(),
@@ -1281,6 +1285,7 @@ pub(crate) fn speak_sentences(
         gate,
         turn: None,
         heard: String::new(),
+        max_retries,
     })
 }
 

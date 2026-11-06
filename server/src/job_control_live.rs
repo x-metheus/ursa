@@ -45,12 +45,20 @@ fn config() -> crate::config::Config {
         "unset URSA_MCP_URL: this check must not connect business tools"
     );
     let required = |name| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let text_provider = required("URSA_TEXT_PROVIDER");
     let text = crate::config::Endpoint {
+        provider: text_provider.clone(),
+        kind: crate::config::ProviderKind::OpenAi,
         base_url: required("URSA_TEXT_BASE_URL"),
-        api_key: required("URSA_TEXT_API_KEY"),
+        api_key: required(&format!(
+            "URSA_PROVIDER_{}_API_KEY",
+            text_provider.to_ascii_uppercase()
+        )),
         model: required("URSA_TEXT_MODEL"),
     };
     let unused = crate::config::Endpoint {
+        provider: "unused".into(),
+        kind: crate::config::ProviderKind::OpenAi,
         base_url: "http://127.0.0.1:1".into(),
         api_key: "unused".into(),
         model: "unused".into(),
@@ -63,6 +71,11 @@ fn config() -> crate::config::Config {
         disable_thinking: true,
         bind_addr: "127.0.0.1:0".into(),
         system_prompt_file: prompts::default_path(),
+        data_dir: std::path::PathBuf::from("data"),
+        http_timeout: std::time::Duration::from_secs(60),
+        max_retries: server::retry::MAX_RETRIES,
+        mcp_url: None,
+        mcp_token: None,
         context_budget: server::context::ContextBudget::from_env().unwrap(),
         correction: None,
     }

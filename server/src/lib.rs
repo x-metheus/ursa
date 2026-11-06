@@ -111,6 +111,8 @@ pub struct SessionOptions {
     /// Scoped storage fault seam for WebSocket tests; unset in production.
     pub after_job_save: Option<JobAfterSaveHook>,
     pub before_job_dir_sync: Option<JobDirectorySyncHook>,
+    /// Transient retries for 听写 and 合成. Unset keeps [`retry::MAX_RETRIES`].
+    pub max_retries: Option<usize>,
 }
 
 impl SessionOptions {
@@ -1061,6 +1063,7 @@ fn build_pipeline(
         protocol::SAMPLES_PER_FRAME,
         vad_params,
     );
+    let max_retries = options.max_retries.unwrap_or(retry::MAX_RETRIES);
     let processors: Vec<Box<dyn FrameProcessor>> = vec![
         Box::new(VadProcessor::new(vad, protocol::SAMPLES_PER_FRAME)),
         processors::utterance_gate(Arc::clone(&gate), user_turns),
@@ -1081,7 +1084,11 @@ fn build_pipeline(
             Arc::clone(&stores.tasks),
             Arc::clone(&stores.jobs),
         ),
-        processors::speak_sentences(Arc::clone(&doubles.synthesize), Arc::clone(&gate)),
+        processors::speak_sentences(
+            Arc::clone(&doubles.synthesize),
+            Arc::clone(&gate),
+            max_retries,
+        ),
         processors::downlink(
             downlink,
             gate,

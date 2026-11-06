@@ -3,8 +3,8 @@
 //! Connects via WebSocket stream (`/bigmodel_async`) or HTTP.
 //! Only typed transport failures and HTTP 408/429/5xx are marked retryable;
 //! incomplete WebSocket results are discarded before retrying the pure request.
-//! Supplier text is preserved apart from surrounding whitespace; remote hotwords
-//! remain part of the WebSocket request, independent of transcript correction.
+//! Supplier text is preserved apart from surrounding whitespace; no vendor
+//! hotword table is configured.
 
 use futures::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -113,9 +113,6 @@ pub struct VolcAsrEndpoint {
     pub url: String,
     pub api_key: String,
     pub resource_id: String,
-    pub boosting_table_id: Option<String>,
-    pub app_id: Option<String>,
-    pub access_token: Option<String>,
 }
 
 /// Request Volcengine ASR transcription.
@@ -164,14 +161,8 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
 
     let (mut write, mut read) = ws_stream.split();
 
-    // 1. Initial config JSON frame (Strictly following official documentation)
-    let mut corpus_obj = serde_json::Map::new();
-    if let Some(table_id) = &endpoint.boosting_table_id {
-        corpus_obj.insert(
-            "boosting_table_id".into(),
-            serde_json::Value::String(table_id.clone()),
-        );
-    }
+    // 1. Initial config JSON frame (Strictly following official documentation).
+    // No hotword table: keep the empty corpus envelope the vendor request used before.
     let request_obj = serde_json::json!({
         "model_name": "bigmodel",
         "enable_itn": true,
@@ -179,7 +170,7 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
         "enable_ddc": true,
         "show_utterances": true,
         "enable_nonstream": false,
-        "corpus": corpus_obj
+        "corpus": {}
     });
     let config_payload = serde_json::json!({
         "user": { "uid": "ursa_device" },
@@ -410,9 +401,6 @@ mod tests {
             url,
             api_key: "test-key".into(),
             resource_id: DEFAULT_VOLC_ASR_RESOURCE_ID.into(),
-            boosting_table_id: None,
-            app_id: None,
-            access_token: None,
         }
     }
 
@@ -433,37 +421,29 @@ mod tests {
                 text
             );
         }
-        for table_id in [None, Some("test-remote-table")] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("ws://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
-                let config = websocket.next().await.unwrap().unwrap().into_data();
-                let config: Value = serde_json::from_slice(&config[8..]).unwrap();
-                assert_eq!(
-                    config
-                        .pointer("/request/corpus/boosting_table_id")
-                        .and_then(Value::as_str),
-                    table_id
-                );
-                let audio = websocket.next().await.unwrap().unwrap().into_data();
-                assert_eq!(audio[1], 0x22);
-                assert_eq!(&audio[8..], &[1, 0, 254, 255]);
-                let payload = serde_json::json!({"result": {"text": text}}).to_string();
-                let mut frame = vec![0x11, 0x92, 0x10, 0];
-                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                frame.extend_from_slice(payload.as_bytes());
-                websocket.send(Message::Binary(frame.into())).await.unwrap();
-            });
-            let mut endpoint = endpoint(url);
-            endpoint.boosting_table_id = table_id.map(str::to_string);
-            assert_eq!(
-                transcribe_volc(&http, &endpoint, &[1, -2]).await.unwrap(),
-                text
-            );
-            server.await.unwrap();
-        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            // Initial config frame, then one audio frame.
+            websocket.next().await.unwrap().unwrap();
+            let audio = websocket.next().await.unwrap().unwrap().into_data();
+            assert_eq!(audio[1], 0x22);
+            assert_eq!(&audio[8..], &[1, 0, 254, 255]);
+            let payload = serde_json::json!({"result": {"text": text}}).to_string();
+            let mut frame = vec![0x11, 0x92, 0x10, 0];
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(payload.as_bytes());
+            websocket.send(Message::Binary(frame.into())).await.unwrap();
+        });
+        assert_eq!(
+            transcribe_volc(&http, &endpoint(url), &[1, -2])
+                .await
+                .unwrap(),
+            text
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -820,9 +800,6 @@ mod tests {
             url: DEFAULT_VOLC_ASR_URL.to_string(),
             api_key: "k".into(),
             resource_id: DEFAULT_VOLC_ASR_RESOURCE_ID.into(),
-            boosting_table_id: Some("test-table-id".into()),
-            app_id: Some("app1".into()),
-            access_token: Some("token1".into()),
         };
         assert_eq!(ep.resource_id, "volc.seedasr.sauc.duration");
     }
