@@ -1,11 +1,10 @@
 //! Server-owned schedules and latest execution records. Voice mutations remain staged until played.
 use crate::{
-    BackgroundRun, PromptView, SessionDoubles, TurnSlot,
+    BackgroundRun, PromptView, SessionDoubles,
     execution::{ExecutionSlot, ExecutionSlots},
     memory::MemoryStore,
     schedule::Schedule,
 };
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -675,14 +674,6 @@ pub(crate) async fn run(
                     let complete = doubles.complete.clone();
                     let cancel = cancel.clone();
                     jobs.spawn(async move {
-                        let turns = Arc::new(TurnSlot::new());
-                        struct Lease(Arc<TurnSlot>);
-                        impl Drop for Lease {
-                            fn drop(&mut self) {
-                                self.0.cancel_older_than(1);
-                            }
-                        }
-                        let _lease = Lease(turns.clone());
                         let execution = async {
                             let mut view: PromptView = memory.view(&task.prompt).await;
                             // A failed 档案 recovery still has the old file. Do not hand that
@@ -691,21 +682,15 @@ pub(crate) async fn run(
                                 return Err(error);
                             }
                             view.background = Some(BackgroundRun::Scheduled);
-                            let view = crate::processors::install_writer(
-                                0,
+                            let (output, pending) = crate::response::background(
+                                complete,
+                                task.prompt,
                                 view,
-                                turns.clone(),
-                                memory.clone(),
-                                store.clone(),
-                            );
-                            let mut chunks = complete(task.prompt, view);
-                            let mut output = String::new();
-                            while let Some(chunk) = chunks.next().await {
-                                if let crate::CompletionEvent::Text(text) = chunk? {
-                                    output.push_str(&text);
-                                }
-                            }
-                            if let Some(mut pending) = turns.take(0) {
+                                Arc::clone(&memory),
+                                Arc::clone(&store),
+                            )
+                            .await?;
+                            if let Some(mut pending) = pending {
                                 pending.commit_background(&memory, &store)?;
                             }
                             Ok(output)

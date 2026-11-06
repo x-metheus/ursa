@@ -26,12 +26,11 @@
 //! to the stopped one; whatever the old run still had staged or would have said
 //! is dropped, because it no longer owns the goal.
 use crate::{
-    BackgroundRun, CompletionEvent, JobAction, JobAfterSaveHook, JobDirectorySyncHook,
-    PendingPlayback, PromptView, SessionDoubles, TurnSlot,
+    BackgroundRun, JobAction, JobAfterSaveHook, JobDirectorySyncHook, PendingPlayback, PromptView,
+    SessionDoubles, TurnSlot,
     execution::{ExecutionSlot, ExecutionSlots},
     memory::MemoryStore,
 };
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -2037,14 +2036,6 @@ async fn execute(
     stop: CancellationToken,
     cancel: CancellationToken,
 ) {
-    let turns = Arc::new(TurnSlot::new());
-    struct Lease(Arc<TurnSlot>);
-    impl Drop for Lease {
-        fn drop(&mut self) {
-            self.0.cancel_older_than(1);
-        }
-    }
-    let _lease = Lease(turns.clone());
     let execution = async {
         let mut view: PromptView = memory.view(&job.goal).await;
         // A failed 档案 recovery still has the old file. Do not hand that
@@ -2054,13 +2045,6 @@ async fn execute(
         }
         view.background = Some(BackgroundRun::Job);
         let view = store.attach_ask(&job.id, view);
-        let view = crate::processors::install_writer(
-            0,
-            view,
-            turns.clone(),
-            memory.clone(),
-            tasks.clone(),
-        );
         // The execution may report facts it already found. This handle is scoped
         // to its own job: it cannot dispatch, read or control another job.
         let progress = Arc::clone(&store);
@@ -2077,14 +2061,14 @@ async fn execute(
                 }
             })
         }));
-        let mut chunks = (doubles.complete)(job.goal.clone(), view);
-        let mut output = String::new();
-        while let Some(chunk) = chunks.next().await {
-            if let CompletionEvent::Text(text) = chunk? {
-                output.push_str(&text);
-            }
-        }
-        Ok((output, turns.take(0)))
+        crate::response::background(
+            Arc::clone(&doubles.complete),
+            job.goal.clone(),
+            view,
+            Arc::clone(&memory),
+            Arc::clone(&tasks),
+        )
+        .await
     };
     tokio::select! {
         biased;

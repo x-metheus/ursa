@@ -293,38 +293,7 @@ fn complete(
     session: Arc<AgentSession>,
 ) -> Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync> {
     Arc::new(move |transcript, view| {
-        if transcript.is_empty() {
-            return Box::pin(futures::stream::empty()) as CompletionStream;
-        }
-        let session = Arc::clone(&session);
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(async move {
-            match prepare_completion(&session, &transcript, view).await {
-                Ok((prompt, history, preamble, view)) => {
-                    push_completion(
-                        &session.reply,
-                        prompt,
-                        history,
-                        preamble,
-                        view.writer(),
-                        view.tasks(),
-                        view.jobs(),
-                        view.ask(),
-                        view.memory(),
-                        view.background,
-                        session.budget,
-                        Some(session.retries.clone()),
-                        session.max_retries,
-                        tx,
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    let _ = tx.send(Err(error));
-                }
-            }
-        });
-        Box::pin(AbortOnDrop { rx, task }) as CompletionStream
+        CompletionExecution::start(Arc::clone(&session), transcript, view)
     })
 }
 
@@ -1037,19 +1006,58 @@ fn log_completion_usage(
     }
 }
 
-/// Dropping the stream aborts the provider task, so a 打断 does not leave it running.
-struct AbortOnDrop {
+/// Own preparation, the actively driven Rig run and its event receiver as one
+/// execution. Hooks can publish facts while Rig waits on a tool. The stream
+/// consumer need not know how to start or clean up the task; dropping this owner
+/// still cancels the entire local run in this behaviour-preserving prefactor.
+struct CompletionExecution {
     rx: tokio::sync::mpsc::UnboundedReceiver<Result<CompletionEvent, String>>,
     task: JoinHandle<()>,
 }
 
-impl Drop for AbortOnDrop {
+impl CompletionExecution {
+    fn start(session: Arc<AgentSession>, transcript: String, view: PromptView) -> CompletionStream {
+        if transcript.is_empty() {
+            return Box::pin(futures::stream::empty());
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            match prepare_completion(&session, &transcript, view).await {
+                Ok((prompt, history, preamble, view)) => {
+                    push_completion(
+                        &session.reply,
+                        prompt,
+                        history,
+                        preamble,
+                        view.writer(),
+                        view.tasks(),
+                        view.jobs(),
+                        view.ask(),
+                        view.memory(),
+                        view.background,
+                        session.budget,
+                        Some(session.retries.clone()),
+                        session.max_retries,
+                        tx,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
+            }
+        });
+        Box::pin(Self { rx, task })
+    }
+}
+
+impl Drop for CompletionExecution {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
-impl futures::Stream for AbortOnDrop {
+impl futures::Stream for CompletionExecution {
     type Item = Result<CompletionEvent, String>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {

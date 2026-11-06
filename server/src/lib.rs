@@ -29,6 +29,7 @@ mod memory;
 mod playback;
 mod processors;
 mod prompt_view;
+mod response;
 pub mod retry;
 mod schedule;
 pub mod tasks;
@@ -50,7 +51,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use flowcat_core::audio::{MockVad, VadProcessor};
-use flowcat_core::pipeline::{Pipeline, PipelineTask, PipelineTaskParams};
+use flowcat_core::pipeline::{Pipeline, PipelineTaskParams};
 use flowcat_core::processor::FrameProcessor;
 use flowcat_core::processor::frame::{AudioFrame, Frame, VadParams};
 use futures::{SinkExt, Stream, StreamExt};
@@ -560,6 +561,59 @@ impl TurnSlot {
         }
     }
 
+    /// Start this run's staging and give tools generation/epoch-scoped handles.
+    /// Callers never coordinate snapshots, late writers or profile refreshes.
+    pub(crate) fn prepare(
+        self: &Arc<Self>,
+        generation: u64,
+        view: PromptView,
+        memory: Arc<memory::MemoryStore>,
+        tasks: Arc<tasks::TaskStore>,
+    ) -> PromptView {
+        let memory_epoch = view.memory_epoch();
+        self.begin(
+            generation,
+            view.persona.clone(),
+            view.profile.clone(),
+            tasks.snapshot(),
+            memory_epoch,
+        );
+        let task_turns = Arc::clone(self);
+        let task_memory = Arc::clone(&memory);
+        let view = view.with_tasks(TaskTools::new(move |args| {
+            if task_memory.epoch() != memory_epoch {
+                return Err(
+                    "memory changed during this completion; task operation discarded".into(),
+                );
+            }
+            task_turns.task_call(generation, &tasks, args)
+        }));
+        let turns = Arc::clone(self);
+        let refresh_turns = Arc::clone(self);
+        let refresh_memory = Arc::clone(&memory);
+        view.with_writer(
+            Arc::new(move |target, body| {
+                if memory.epoch() != memory_epoch {
+                    return WriteOutcome::Stale;
+                }
+                if body.chars().count() > TEXT_CHAR_LIMIT {
+                    let current = turns
+                        .staged_body(generation, target)
+                        .unwrap_or_else(|| memory.contents(target));
+                    return WriteOutcome::OverLimit { current };
+                }
+                turns.stage_text(generation, target, body.to_string());
+                WriteOutcome::Staged
+            }),
+            Arc::new(move |previous, current| {
+                if refresh_memory.epoch() != memory_epoch {
+                    return Err("memory changed during context preparation".into());
+                }
+                refresh_turns.refresh_profile_origin(generation, previous, current)
+            }),
+        )
+    }
+
     pub(crate) fn set_source(&self, generation: u64, id: String) {
         self.inner.lock().expect("记忆").source = Some((generation, id));
     }
@@ -724,7 +778,7 @@ impl TurnSlot {
         }
     }
 
-    pub(crate) fn refresh_profile_origin(
+    fn refresh_profile_origin(
         &self,
         generation: u64,
         previous: &str,
@@ -742,7 +796,7 @@ impl TurnSlot {
         Ok(())
     }
 
-    pub(crate) fn task_call(
+    fn task_call(
         &self,
         generation: u64,
         store: &tasks::TaskStore,
@@ -1078,11 +1132,9 @@ fn build_pipeline(
         ),
         processors::answer(
             Arc::clone(&doubles.complete),
-            Arc::clone(&stores.memory),
+            stores,
             Arc::clone(&turns),
             Arc::clone(&gate),
-            Arc::clone(&stores.tasks),
-            Arc::clone(&stores.jobs),
         ),
         processors::speak_sentences(
             Arc::clone(&doubles.synthesize),
@@ -1257,22 +1309,12 @@ async fn session(
         Arc::clone(&turns),
         options,
     );
-    let task = PipelineTask::new(pipeline, pipeline_params(), vec![]);
-    let queue = task.queue_sender();
-    let pipe_cancel = task.cancel_token();
-    let pipe = tokio::spawn(async move {
-        if let Err(err) = task.run().await {
-            tracing::error!(%err, "voice pipeline");
-        }
-    });
-    // A session can be aborted by the owning JoinSet before reaching its tail.
-    struct PipelineGuard(tokio::task::AbortHandle);
-    impl Drop for PipelineGuard {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _pipeline_guard = PipelineGuard(pipe.abort_handle());
+    let (run, queue) = response::ConnectionRun::start(
+        pipeline,
+        Arc::clone(&gate),
+        Arc::clone(&turns),
+        Arc::clone(&memory),
+    );
 
     let (mut write, mut read) = ws.split();
     // Messages a cancel scan put back. They are read before the socket, in the
@@ -1732,18 +1774,8 @@ async fn session(
         }
     }
 
-    gate.cancel();
-    turns.cancel_older_than(u64::MAX);
     tracing::info!(?peer, "会话结束");
-    confirmations.disconnected(connection);
-    pipe_cancel.cancel();
-    pipe.abort();
-    let _ = pipe.await;
-    if let Some(id) = turns.take_source_older_than(u64::MAX)
-        && let Err(error) = memory.finish_source(&id, SourceState::Disconnected).await
-    {
-        tracing::error!(%error, "断线状态保存失败");
-    }
+    run.disconnect(&mut confirmations, connection).await;
 }
 
 #[cfg(test)]

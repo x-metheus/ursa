@@ -17,7 +17,6 @@
 //! VAD edge during capture is still the same utterance.
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -25,10 +24,10 @@ use flowcat_core::Result;
 use flowcat_core::agent::text_filter::{SimpleTextAggregator, TextAggregator};
 use flowcat_core::processor::frame::{CustomFrame, Frame, FrameClass};
 use flowcat_core::processor::{Envelope, FrameProcessor, Link};
-use futures::StreamExt;
 use tokio::sync::mpsc;
 
 use crate::memory::MemoryStore;
+use crate::response::{AnswerOutput, Answers, spoken_chars, spoken_reply};
 use crate::turn::TurnGate;
 use crate::{
     BoxFuture, CompletionStream, FinishedTurn, PendingPlayback, PromptView, TurnSlot,
@@ -632,92 +631,34 @@ impl FrameProcessor for Listen {
     }
 }
 
-/// Run the 应答, cancellable at every await, and stage the finished turn.
+/// Adapt answer output to pipeline frames; execution and staging live in `Answers`.
 struct Answer {
-    complete: Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>,
-    memory: Arc<MemoryStore>,
+    answers: Answers,
     turns: Arc<TurnSlot>,
     gate: Arc<TurnGate>,
-    tasks: Arc<crate::tasks::TaskStore>,
-    jobs: Arc<crate::jobs::JobStore>,
 }
 
 impl Answer {
-    /// Stream one 应答. `Err` is a provider failure; the turn is not staged.
+    /// Translate spoken output only; the run owns execution facts and staging.
     async fn stream(
         &self,
         generation: u64,
         heard: &str,
         link: &Link,
-    ) -> std::result::Result<String, String> {
-        let source_id = self.turns.source(generation);
-        let view = tokio::select! {
-            biased;
-            _ = self.gate.stale(generation) => return Ok(String::new()),
-            view = self.memory.view_for(heard, source_id.as_deref()) => view,
+    ) -> std::result::Result<(), String> {
+        let Some(mut run) = self.answers.start(generation, heard).await else {
+            return Ok(());
         };
-        if generation != self.gate.generation() {
-            return Ok(String::new());
+        while let Some(output) = run.next().await? {
+            let frame = match output {
+                AnswerOutput::Text(text) => {
+                    Frame::Custom(Arc::new(AnswerText { generation, text }))
+                }
+                AnswerOutput::Boundary => Frame::Custom(Arc::new(AnswerBoundary { generation })),
+            };
+            link.push_down(frame).await;
         }
-        let view = install_writer(
-            generation,
-            view,
-            Arc::clone(&self.turns),
-            Arc::clone(&self.memory),
-            Arc::clone(&self.tasks),
-        );
-        // A finished job this 应答 reads can be said in this same reply, and the
-        // turn settles or hands back the delivery the read claimed.
-        let view = self.jobs.attach(
-            view,
-            crate::jobs::TurnClaim {
-                generation,
-                turns: Arc::clone(&self.turns),
-            },
-        );
-        let mut chunks = (self.complete)(heard.to_string(), view);
-        let mut reply = String::new();
-        let mut tools = HashSet::new();
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = self.gate.stale(generation) => return Ok(reply),
-                next = chunks.next() => next,
-            };
-            let Some(chunk) = next else {
-                break;
-            };
-            let text = match chunk {
-                Ok(crate::CompletionEvent::Text(text)) => spoken_chars(&text),
-                Ok(crate::CompletionEvent::Boundary) => {
-                    link.push_down(Frame::Custom(Arc::new(AnswerBoundary { generation })))
-                        .await;
-                    continue;
-                }
-                Ok(crate::CompletionEvent::ToolStarted { id }) => {
-                    tools.insert(id);
-                    self.gate.set_working(generation, true);
-                    continue;
-                }
-                Ok(crate::CompletionEvent::ToolFinished { id }) => {
-                    tools.remove(&id);
-                    self.gate.set_working(generation, !tools.is_empty());
-                    continue;
-                }
-                Ok(crate::CompletionEvent::Retrying) => {
-                    self.gate.resume_processing(generation);
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            if text.is_empty() {
-                continue;
-            }
-            reply.push_str(&text);
-            link.push_down(Frame::Custom(Arc::new(AnswerText { generation, text })))
-                .await;
-        }
-        Ok(reply)
+        Ok(())
     }
 }
 
@@ -734,8 +675,8 @@ impl FrameProcessor for Answer {
         if let Some(delivery) = custom.as_any().downcast_ref::<DeliveryText>() {
             // A finished job's answer is already written; it only has to be said.
             // Each sentence ends one 应答片段, so a played ack names what the user
-            // has heard and a later delivery says only the rest. 遗忘 makes the
-            // turn stale before this frame is read, so it is not synthesized.
+            // has heard. Interrupted results do not resume. 遗忘 makes the turn
+            // stale before this frame is read, so it is not synthesized.
             let generation = delivery.generation;
             if generation != self.gate.generation() {
                 return Ok(());
@@ -784,8 +725,8 @@ impl FrameProcessor for Answer {
         }
         tracing::info!(generation, "开始应答");
         link.push_down(Frame::Custom(Arc::clone(custom))).await;
-        let reply = match self.stream(generation, &heard.text, link).await {
-            Ok(reply) => reply,
+        match self.stream(generation, &heard.text, link).await {
+            Ok(()) => {}
             Err(err) => {
                 // No complete 应答: `Downlink` drops the staged turn and text,
                 // and no `audio_end` is announced for it.
@@ -804,19 +745,6 @@ impl FrameProcessor for Answer {
         if generation != self.gate.generation() {
             tracing::info!("应答被打断，不记入记忆");
             return Ok(());
-        }
-        let reply = spoken_reply(&reply);
-        if reply.is_empty() {
-            tracing::info!("应答为空");
-        } else {
-            tracing::info!(characters = reply.chars().count(), "应答结束");
-            self.turns.stage(
-                generation,
-                FinishedTurn {
-                    heard: heard.text.clone(),
-                    reply,
-                },
-            );
         }
         link.push_down(Frame::Custom(Arc::new(AnswerEnd {
             generation,
@@ -1254,19 +1182,14 @@ pub(crate) fn listen(
 
 pub(crate) fn answer(
     complete: Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>,
-    memory: Arc<MemoryStore>,
+    stores: &crate::Stores,
     turns: Arc<TurnSlot>,
     gate: Arc<TurnGate>,
-    tasks: Arc<crate::tasks::TaskStore>,
-    jobs: Arc<crate::jobs::JobStore>,
 ) -> Box<dyn FrameProcessor> {
     Box::new(Answer {
-        complete,
-        memory,
+        answers: Answers::new(complete, stores, Arc::clone(&turns), Arc::clone(&gate)),
         turns,
         gate,
-        tasks,
-        jobs,
     })
 }
 
@@ -1297,101 +1220,4 @@ pub(crate) fn downlink(
     synthesize: Synthesize,
 ) -> Box<dyn FrameProcessor> {
     Box::new(Downlink::new(tx, gate, turns, memory, synthesize))
-}
-
-/// The 应答 tool's writer: stage the text until the client confirms playback.
-pub(crate) fn install_writer(
-    generation: u64,
-    view: PromptView,
-    turns: Arc<TurnSlot>,
-    memory: Arc<MemoryStore>,
-    tasks: Arc<crate::tasks::TaskStore>,
-) -> PromptView {
-    let memory_epoch = view.memory_epoch();
-    turns.begin(
-        generation,
-        view.persona.clone(),
-        view.profile.clone(),
-        tasks.snapshot(),
-        memory_epoch,
-    );
-    let task_turns = turns.clone();
-    let task_memory = memory.clone();
-    let view = view.with_tasks(crate::TaskTools::new(move |args| {
-        if task_memory.epoch() != memory_epoch {
-            return Err("memory changed during this completion; task operation discarded".into());
-        }
-        task_turns.task_call(generation, &tasks, args)
-    }));
-    let refresh_turns = turns.clone();
-    let refresh_memory = memory.clone();
-    view.with_writer(
-        Arc::new(move |target, body| {
-            if memory.epoch() != memory_epoch {
-                return crate::WriteOutcome::Stale;
-            }
-            if body.chars().count() > crate::TEXT_CHAR_LIMIT {
-                let current = turns
-                    .staged_body(generation, target)
-                    .unwrap_or_else(|| memory.contents(target));
-                return crate::WriteOutcome::OverLimit { current };
-            }
-            turns.stage_text(generation, target, body.to_string());
-            crate::WriteOutcome::Staged
-        }),
-        Arc::new(move |previous, current| {
-            if refresh_memory.epoch() != memory_epoch {
-                return Err("memory changed during context preparation".into());
-            }
-            refresh_turns.refresh_profile_origin(generation, previous, current)
-        }),
-    )
-}
-
-/// Letters, numbers, and spoken punctuation. Markdown marks and emoji are not read aloud.
-fn spoken_chars(text: &str) -> String {
-    text.chars()
-        .filter(|ch| {
-            ch.is_alphanumeric()
-                || ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '，' | '。'
-                        | '！'
-                        | '？'
-                        | '、'
-                        | '；'
-                        | '：'
-                        | ','
-                        | '.'
-                        | '!'
-                        | '?'
-                        | '\''
-                        | '"'
-                        | '-'
-                        | '—'
-                        | '…'
-                )
-        })
-        .collect()
-}
-
-fn spoken_reply(text: &str) -> String {
-    spoken_chars(text)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::spoken_reply;
-
-    #[test]
-    fn spoken_reply_drops_markdown_and_emoji() {
-        assert_eq!(spoken_reply("哈喽！👋 你好呀。"), "哈喽！ 你好呀。");
-        assert_eq!(spoken_reply("**Good morning.**"), "Good morning.");
-        assert_eq!(spoken_reply("### 1."), "1.");
-        assert_eq!(spoken_reply("😊"), "");
-    }
 }
