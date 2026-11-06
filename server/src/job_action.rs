@@ -38,37 +38,42 @@ impl JobAction {
     }
 
     pub fn schema() -> Value {
-        let mut schema =
-            serde_json::to_value(schemars::schema_for!(Self)).expect("Job action schema is JSON");
-        // Keep the flat tool-property map expected by the model adapter,
-        // deriving it from the same variants rather than repeating action names.
-        let mut properties = serde_json::Map::new();
-        let mut actions = Vec::new();
-        for variant in schema["oneOf"].as_array().expect("tagged action variants") {
-            for (name, definition) in variant["properties"].as_object().expect("action fields") {
-                if name == "action" {
-                    actions.push(definition["const"].clone());
-                } else {
-                    properties
-                        .entry(name.clone())
-                        .or_insert_with(|| definition.clone());
-                }
-            }
-        }
-        properties.insert(
-            "action".into(),
-            serde_json::json!({"type":"string","enum":actions}),
-        );
-        schema["type"] = Value::String("object".into());
-        schema["properties"] = Value::Object(properties);
-        schema["required"] = serde_json::json!(["action"]);
-        schema["additionalProperties"] = Value::Bool(false);
-        schema
+        action_schema::<Self>()
     }
 
     pub fn is_progress(&self) -> bool {
         matches!(self, Self::Progress { .. })
     }
+}
+
+/// Keep Rig's flat tool-property map and the tagged variants in agreement for
+/// server-owned action tools, without repeating their names or argument shapes.
+pub(crate) fn action_schema<T: schemars::JsonSchema>() -> Value {
+    let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("action schema is JSON");
+    // Keep the flat tool-property map expected by the model adapter,
+    // deriving it from the same variants rather than repeating action names.
+    let mut properties = serde_json::Map::new();
+    let mut actions = Vec::new();
+    for variant in schema["oneOf"].as_array().expect("tagged action variants") {
+        for (name, definition) in variant["properties"].as_object().expect("action fields") {
+            if name == "action" {
+                actions.push(definition["const"].clone());
+            } else {
+                properties
+                    .entry(name.clone())
+                    .or_insert_with(|| definition.clone());
+            }
+        }
+    }
+    properties.insert(
+        "action".into(),
+        serde_json::json!({"type":"string","enum":actions}),
+    );
+    schema["type"] = Value::String("object".into());
+    schema["properties"] = Value::Object(properties);
+    schema["required"] = serde_json::json!(["action"]);
+    schema["additionalProperties"] = Value::Bool(false);
+    schema
 }
 
 #[cfg(test)]

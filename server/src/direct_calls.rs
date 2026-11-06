@@ -10,15 +10,39 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rig::tool::{ToolContext, ToolExecutionError, ToolOutput};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::memory::MemoryStore;
 use crate::turn::TurnGate;
 
-pub(crate) struct DirectCalls(Mutex<State>);
+pub(crate) struct DirectCalls {
+    state: Mutex<State>,
+    changed: Notify,
+}
+
+/// Actions and their model schema share one definition. Continuing is not an
+/// action: only a current dialogue may decide fresh steps using retained facts.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DirectCallAction {
+    List {},
+    Get { id: String },
+    Cancel { id: String },
+}
+
+impl DirectCallAction {
+    pub fn schema() -> Value {
+        crate::job_action::action_schema::<Self>()
+    }
+}
+
+struct RunningCall {
+    task: JoinHandle<()>,
+    abort: futures::future::AbortHandle,
+}
 
 #[derive(Default)]
 struct State {
@@ -26,7 +50,7 @@ struct State {
     next: u64,
     availability: Availability,
     records: BTreeMap<String, Call>,
-    running: BTreeMap<String, JoinHandle<()>>,
+    running: BTreeMap<String, RunningCall>,
 }
 
 #[derive(Default)]
@@ -51,13 +75,18 @@ struct Call {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum CallOutcome {
     Running,
+    Cancelling,
+    Cancelled { external_effects: &'static str },
     Succeeded { result: ToolOutput },
     Failed { error: Value },
 }
 
 impl DirectCalls {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(State::default())))
+        Arc::new(Self {
+            state: Mutex::new(State::default()),
+            changed: Notify::new(),
+        })
     }
 
     pub(crate) fn foreground(
@@ -70,7 +99,7 @@ impl DirectCalls {
     ) -> DirectRun {
         DirectRun(Arc::new(Permit {
             owner: Arc::clone(self),
-            revision: self.0.lock().expect("direct calls").revision,
+            revision: self.state.lock().expect("direct calls").revision,
             memory: Arc::downgrade(memory),
             epoch,
             continuation_epoch: AtomicU64::new(epoch),
@@ -84,44 +113,47 @@ impl DirectCalls {
     /// Fail closed before a validated forget starts mutating stores. Even if a
     /// later persistence step fails, neither old results nor new dispatch escape.
     pub(crate) fn forget(&self) {
-        let mut state = self.0.lock().expect("direct calls");
+        let mut state = self.state.lock().expect("direct calls");
         if matches!(state.availability, Availability::Closed) {
             return;
         }
         state.revision += 1;
         state.availability = Availability::Forgetting;
         state.records.clear();
-        for (_, task) in std::mem::take(&mut state.running) {
-            task.abort();
+        for (_, running) in std::mem::take(&mut state.running) {
+            running.task.abort();
         }
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn forget_completed(&self) {
-        let mut state = self.0.lock().expect("direct calls");
+        let mut state = self.state.lock().expect("direct calls");
         if matches!(state.availability, Availability::Forgetting) {
             state.availability = Availability::Open;
         }
     }
 
     pub(crate) fn close(&self) {
-        let mut state = self.0.lock().expect("direct calls");
+        let mut state = self.state.lock().expect("direct calls");
         state.availability = Availability::Closed;
-        for (_, task) in std::mem::take(&mut state.running) {
-            task.abort();
+        for (_, running) in std::mem::take(&mut state.running) {
+            running.task.abort();
         }
+        self.changed.notify_waiters();
     }
 
     pub(crate) async fn shutdown(&self) {
         let tasks = {
-            let mut state = self.0.lock().expect("direct calls");
+            let mut state = self.state.lock().expect("direct calls");
             state.availability = Availability::Closed;
             std::mem::take(&mut state.running)
         };
-        for task in tasks.values() {
-            task.abort();
+        self.changed.notify_waiters();
+        for running in tasks.values() {
+            running.task.abort();
         }
-        for (_, task) in tasks {
-            let _ = task.await;
+        for (_, running) in tasks {
+            let _ = running.task.await;
         }
     }
 }
@@ -207,7 +239,7 @@ impl DirectRun {
         body: impl Future<Output = ToolAnswer> + Send + 'static,
     ) -> Result<ToolAnswer, ToolExecutionError> {
         let waiting = self.0.gate.commit_if_live(self.0.generation, || {
-            let mut state = self.0.owner.0.lock().expect("direct calls");
+            let mut state = self.0.owner.state.lock().expect("direct calls");
             if !self.valid(&state) {
                 return Err(ToolExecutionError::cancelled("direct execution is no longer authorized"));
             }
@@ -221,63 +253,120 @@ impl DirectRun {
             let owner = Arc::downgrade(&self.0.owner);
             let revision = self.0.revision;
             let task_id = id.clone();
+            let (abort, registration) = futures::future::AbortHandle::new_pair();
             let task = tokio::spawn(async move {
-                // Convert panics into a real failed local outcome, rather than
-                // leaving a call permanently marked running.
-                let answer = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(body)).await;
+                // Cooperative abort stops the body but lets this owner publish
+                // its terminal outcome. Dropping an old model wait cannot abort it.
+                // Catch both polling failures and destruction failures during
+                // abort. A broken adapter's cleanup must not strand a control
+                // waiter or be reported as confirmed local cancellation.
+                let answer = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
+                    let body = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(body));
+                    futures::future::Abortable::new(body, registration).await
+                })).await;
+                let cleanup_failed = answer.is_err();
+                let answer = answer.map_err(|_| ToolExecutionError::other(
+                    "tool cleanup panicked; local cancellation and external effects are unknown",
+                )).and_then(|answer| answer.map_err(|_| ToolExecutionError::cancelled(
+                    "direct call stopped locally; external effects may already have occurred",
+                ))).and_then(|answer| answer.map_err(|_| ToolExecutionError::other(
+                    "tool panicked; external effects may already have occurred",
+                )));
                 if let Some(owner) = owner.upgrade() {
-                    let mut state = owner.0.lock().expect("direct calls");
+                    let mut state = owner.state.lock().expect("direct calls");
                     if state.revision == revision && matches!(state.availability, Availability::Open) {
-                        let outcome = match &answer {
-                            Ok((Ok(output), _)) => CallOutcome::Succeeded { result: output.clone() },
-                            Ok((Err(error), _)) => CallOutcome::Failed { error: json!({
-                                "kind":error.kind(), "output":error.model_output(), "retryable":error.retryable(),
-                            }) },
-                            Err(_) => CallOutcome::Failed { error: json!({"output":"tool panicked; external effects may already have occurred"}) },
-                        };
                         if let Some(record) = state.records.get_mut(&task_id) {
-                            record.outcome = outcome;
+                            // This lock orders completion against cancel. Even a
+                            // body returning in the same poll cannot overwrite a
+                            // winning control with a late success or failure.
+                            record.outcome = if matches!(record.outcome, CallOutcome::Cancelling) && !cleanup_failed {
+                                CallOutcome::Cancelled { external_effects: "unknown; local execution stopped, remote effects cannot be retracted" }
+                            } else {
+                                match &answer {
+                                    Ok((Ok(output), _)) => CallOutcome::Succeeded { result: output.clone() },
+                                    Ok((Err(error), _)) | Err(error) => CallOutcome::Failed { error: json!({
+                                        "kind":error.kind(), "output":error.model_output(), "retryable":error.retryable(),
+                                    }) },
+                                }
+                            };
                         }
                         state.running.remove(&task_id);
+                        owner.changed.notify_waiters();
                     }
                 }
                 let _ = tx.send(answer);
             });
-            state.running.insert(id, task);
+            state.running.insert(id, RunningCall { task, abort });
             Ok(rx)
         });
         let waiting = waiting.ok_or_else(|| {
             ToolExecutionError::cancelled("the old answer may not dispatch tools")
         })??;
-        waiting
-            .await
-            .map_err(|_| {
-                ToolExecutionError::cancelled(
-                    "direct call stopped locally; external effects may already have occurred",
-                )
-            })?
-            .map_err(|_| {
-                ToolExecutionError::other(
-                    "tool panicked; external effects may already have occurred",
-                )
-            })
+        waiting.await.map_err(|_| {
+            ToolExecutionError::cancelled(
+                "direct call stopped locally; external effects may already have occurred",
+            )
+        })?
     }
 
-    pub fn query(&self, args: Value) -> Result<Value, ToolExecutionError> {
-        let state = self.0.owner.0.lock().expect("direct calls");
-        if !self.valid(&state) {
-            return Err(ToolExecutionError::cancelled(
-                "direct results are no longer available to this run",
-            ));
-        }
-        match args["action"].as_str() {
-            Some("list") => Ok(json!({"calls":state.records.values().collect::<Vec<_>>()})),
-            Some("get") => state
-                .records
-                .get(args["id"].as_str().unwrap_or_default())
-                .map(|call| json!(call))
-                .ok_or_else(|| ToolExecutionError::not_found("unknown direct call")),
-            _ => Err(ToolExecutionError::invalid_args("use list or get")),
+    /// Status and immediate control cross the same authority. A control never
+    /// revives the old model, stages a write, or waits for speech playback.
+    pub async fn act(&self, action: DirectCallAction) -> Result<Value, ToolExecutionError> {
+        let cancel = matches!(action, DirectCallAction::Cancel { .. });
+        let id = match action {
+            DirectCallAction::List {} => None,
+            DirectCallAction::Get { id } | DirectCallAction::Cancel { id } => Some(id),
+        };
+        loop {
+            // Register before reading state so completion/invalidation cannot
+            // race between observing `cancelling` and waiting for its outcome.
+            let changed = self.0.owner.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let result = self
+                .0
+                .gate
+                .commit_if_live(self.0.generation, || {
+                    let mut state = self.0.owner.state.lock().expect("direct calls");
+                    if !self.valid(&state) {
+                        return Err(ToolExecutionError::cancelled(
+                            "direct results are no longer available to this run",
+                        ));
+                    }
+                    let Some(id) = &id else {
+                        return Ok(Some(
+                            json!({"calls":state.records.values().collect::<Vec<_>>()}),
+                        ));
+                    };
+                    let call = state.records.get(id).ok_or_else(|| {
+                        ToolExecutionError::not_found("unknown direct call; no work was controlled")
+                    })?;
+                    if cancel && matches!(call.outcome, CallOutcome::Running) {
+                        // Running records always have a body owned by this module.
+                        // Abort leaves its supervisor alive to publish the outcome.
+                        state
+                            .running
+                            .get(id)
+                            .expect("running direct body")
+                            .abort
+                            .abort();
+                        state.records.get_mut(id).expect("direct record").outcome =
+                            CallOutcome::Cancelling;
+                    }
+                    let call = state.records.get(id).expect("direct record");
+                    if cancel && matches!(call.outcome, CallOutcome::Cancelling) {
+                        Ok(None)
+                    } else {
+                        Ok(Some(json!(call)))
+                    }
+                })
+                .ok_or_else(|| {
+                    ToolExecutionError::cancelled("the old answer may not control work")
+                })??;
+            if let Some(result) = result {
+                return Ok(result);
+            }
+            changed.await;
         }
     }
 }
