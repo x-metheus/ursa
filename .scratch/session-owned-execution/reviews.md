@@ -6,9 +6,28 @@ Both fresh native reviewers were assigned the fixed tested checkpoint
 Later parent corrections are identified separately; they do not retroactively
 change what the independent reviewers inspected.
 
-## Standards — pending
+## Standards — completed 2026-11-06T12:59:22Z
 
-Native review remains in progress. No result is inferred from the Spec review.
+Source: <t3-thread://v2/05d7c3f7-81b4-4783-ac4c-5c7c483a1046/thread:delegated-task:command%3Amcp%3Ac0f076db-bc67-4c48-9cc3-c36beb7ea768%3Adelegate-task%3Aa42dbd24-389e-4125-8a9a-ee9416a19abf>
+
+Parent received/checked this report at 13:19:55Z; the native task records its
+actual completion above. It reviewed the pinned checkpoint, not later parent
+corrections. Report preserved separately below.
+
+**No introduced/material findings:** zero HARD documented-standard breaches and zero actionable baseline-smell judgments.
+
+Reviewed the pinned `7f61bbe1...3b01f1c` diff against the supplied rules, reading production owners in full and inspecting callers, changed protocol tests, migration coverage, and live fixtures.
+
+Key checks:
+- `server/src/direct_calls.rs:424–498`: capacity admission precedes identity/body registration; the semaphore permit remains with actual body execution/destruction. `server/src/cloud.rs:842` recognizes the concrete native capacity error, not provider-controlled text.
+- `server/src/jobs.rs:347–369`: the non-Clone reservation transfers ownership and releases once. Durable first offering remains in JobStore; heard facts remain in Confirmations.
+- `server/src/playback.rs:230–306`: ACK-before-cancellation normalization reuses `cleared()`; duplicate clearing preserves remaining attribution rather than creating another lifecycle authority.
+- `server/src/memory/forget.rs:92–121,330–359`: normal execution and recovery share one deletion transformation; paired release requires completed durable deletion/profile recovery.
+- `server/src/session_execution_live.rs:150–170`: observation uses the existing scoped capability before closure; no inspection permit is fabricated.
+
+The new owners pass the deletion test: removing them would redistribute execution, reservation, cancellation, or recovery ordering across callers. I found no material pass-through layering, duplicate authority, or speculative framework.
+
+**Limits:** static read-only review; no Cargo or live-model runs performed. Worktree remained clean. This is only the independent Standards axis—not Spec approval, completion of ticket 08, or a hardware/acoustic guarantee. Missing actual-model acceptance remains an explicitly documented limitation, not a Standards finding.
 
 ## Spec — returned 2026-11-06T12:58:51Z
 
@@ -67,5 +86,6 @@ If the wake loses selection until new markers arrive, it can discard the new ans
   **592 passed, 0 failed, 2 ignored**; build/clippy exit 0; scoped formatting and
   `git diff --check` passed. Logs:
   `/tmp/ursa-ticket08-parent-post-spec-{test,build,clippy}.log`.
-- Standards still pending. No combined/re-ranked cross-axis verdict or complete
-  feature acceptance is claimed.
+- Standards was not yet delivered when the parent made the 13:15:04Z validation
+  record. It has now returned independently with zero material findings, as above.
+  No combined/re-ranked cross-axis verdict or complete feature acceptance is claimed.

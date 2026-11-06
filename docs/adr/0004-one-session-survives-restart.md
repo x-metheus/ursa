@@ -18,7 +18,7 @@ status: accepted
 
 2026-11-06：连接替换与进程内直接调用存续已实施。`Connections` 在新 WebSocket 握手成功后永久撤销旧连接的输入、提交与实际传输权限；旧清理不能释放新归属。`DirectCalls` 持有已经发出的工具 body、真实状态与结果，旧应答的 Rig continuation 仍会结束。返回事实通过当前有效应答处理，不转移旧音频、听写或暂存写入，也不生成跨进程直接调用日志。
 
-真实 WebSocket/Rig 协议回归覆盖失败握手、替换与旧清理竞争、离线返回、重连先后、来源/确认隔离、遗忘和关闭。整体仍在 ticket 08 验收中：已增加跨轮/连接的直接 body 接纳预算，满额明确拒绝新动作而不驱逐旧事实；真实模型样本缺少应用配置而受阻，独立 Standards/Spec 审查尚待完成；不能把主机测试视为板上播放或声学保证。实际命令与限制见[全链路验收记录](../../.scratch/session-owned-execution/verification.md)。
+真实 WebSocket/Rig 协议回归覆盖失败握手、替换与旧清理竞争、离线返回、重连先后、来源/确认隔离、遗忘和关闭。整体仍在 ticket 08 验收中：已增加跨轮/连接的直接 body 接纳预算，满额明确拒绝新动作而不驱逐旧事实；独立 Standards/Spec 审查已完成，确认的关闭监督缺陷已修复；真实模型样本缺少应用配置而受阻，另保留未证实的取消时序疑点，尚未完整验收；不能把主机测试视为板上播放或声学保证。实际命令与限制见[全链路验收记录](../../.scratch/session-owned-execution/verification.md)。
 
 ## Considered Options
 

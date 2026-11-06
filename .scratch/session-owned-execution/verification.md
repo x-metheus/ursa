@@ -7,8 +7,9 @@ understanding remains unverified because application configuration is absent.
 The parent has since added/tested direct-work admission and fixed a reproduced
 late-ACK normalization race (details below).
 The independent Spec review has returned; its confirmed supervision defect was
-reproduced/fixed, and its delayed-wake concern remains unverified. Standards and
-final acceptance remain **pending**. See [separate review axes and parent
+reproduced/fixed, and its delayed-wake concern remains unverified. The independent
+Standards review returned with zero material findings. Final live understanding
+acceptance remains **blocked**. See [separate review axes and parent
 disposition](reviews.md); the integration writer performed self-inspection only.
 
 - Original review base: `7f61bbe1a4dac7d862cefdf69a21ad2d39126954`.
@@ -238,11 +239,12 @@ model. There is no claim that this one scripted path validates them.
    Completed facts remain process-local until forget/shutdown, without arbitrary
    eviction; this does not claim bounded total history storage or non-cooperative
    adapter cleanup time. See parent evidence below.
-3. **Independent review incomplete:** Standards remains pending. Spec returned
-   against `3b01f1c`; its reproduced supervision defect is fixed and verified,
-   while the proposed delayed-wake ordering remains unverified after stress
-   samples. See [reviews.md](reviews.md). Writer self-inspection is not independent
-   review, and complete acceptance/closure remain parent-only.
+3. **Independent reviews complete, acceptance not complete:** both axes reviewed
+   `3b01f1c` independently. Standards reported zero material findings; Spec's
+   supervision defect was reproduced/fixed in `48ed4ea`, while its proposed
+   delayed-wake ordering remains unverified after stress samples. See
+   [reviews.md](reviews.md). This does not waive live acceptance or constitute
+   independent review of a later tree; closure remains parent-only.
 4. Local cooperative cancellation cannot roll back remote effects. Non-yielding
    adapter cleanup can delay cancellation/shutdown; no finite-time guarantee.
    Direct results/IDs are intentionally process-local; restart does not replay
@@ -317,7 +319,8 @@ of refutation was made.
 At **2026-11-06T13:15:04Z**, independent complete tests passed **592/0/2 ignored**;
 build/clippy exit 0, scoped formatting/diff check passed. Logs:
 `/tmp/ursa-ticket08-parent-post-spec-{test,build,clippy}.log`. Live model samples
-remain zero and Standards is pending; ticket 08 is not accepted.
+remain zero; Standards had not yet been delivered at that validation milestone.
+It has since returned with no material findings. Ticket 08 is not accepted.
 
 ## Parent checkpoint and independent-review packet
 
@@ -349,8 +352,9 @@ omits these uncommitted validation changes: also inspect `git diff` and new file
   rustfmt and `git diff --check`. Review checkpoint totals: **590/0/2 ignored**;
   post-Spec parent correction totals: **592/0/2 ignored**.
 - Review results remain separately recorded in [reviews.md](reviews.md):
-  **Standards — pending**; **Spec — returned, confirmed supervision defect fixed,
+  **Standards — zero material findings**; **Spec — returned, confirmed supervision defect fixed,
   live acceptance blocked and delayed-wake concern unverified**.
   Fix confirmed findings and rerun affected/full checks
-  before parent final acceptance/commit. This record does not waive either
-  blocker or declare all eight tickets complete.
+  before parent final acceptance/commit. This record does not waive the live
+  acceptance blocker or dismiss the unverified ordering concern, and does not
+  declare all eight tickets complete.
