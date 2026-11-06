@@ -1,5 +1,5 @@
 //! 应答片段 confirmation, heard-memory recording and final completion.
-//! Effective connection ownership and transport stay with the caller.
+//! Admission transfers a ready presentation here; transport stays with the caller.
 use super::*;
 
 /// Owns the announced fragments, received confirmations, and final completion
@@ -99,7 +99,7 @@ impl Confirmations {
     fn interrupted_prefix(&mut self, id: u64) -> Option<Vec<UnackedSegment>> {
         take_interrupted_confirmation(&mut self.interrupted, &self.pending_heard, id)
     }
-    async fn finish(&mut self, gate: &TurnGate, connection: connections::ConnectionId) -> bool {
+    async fn finish(&mut self, gate: &TurnGate) -> bool {
         finish_confirmed_playback(
             &self.stores.memory,
             &self.stores,
@@ -111,15 +111,10 @@ impl Confirmations {
             &mut self.final_played,
             &mut self.interrupted,
             &mut self.delivery,
-            connection,
         )
         .await
     }
-    pub(super) async fn retry(
-        &mut self,
-        gate: &TurnGate,
-        connection: connections::ConnectionId,
-    ) -> bool {
+    pub(super) async fn retry(&mut self, gate: &TurnGate) -> bool {
         if (self.pending_heard.is_empty() && self.final_played.is_none())
             || self
                 .heard_retry_at
@@ -153,7 +148,7 @@ impl Confirmations {
             && generation == gate.generation()
         {
             let outcome = self.played(id, generation, gate).await;
-            if !outcome.recording_pending && self.finish(gate, connection).await {
+            if !outcome.recording_pending && self.finish(gate).await {
                 return true;
             }
         }
@@ -163,12 +158,7 @@ impl Confirmations {
         }
         false
     }
-    pub(super) fn settle_idle(
-        &mut self,
-        gate: &TurnGate,
-        transport_idle: bool,
-        connection: connections::ConnectionId,
-    ) {
+    pub(super) fn settle_idle(&mut self, gate: &TurnGate, transport_idle: bool) {
         // Keep the old attribution until in-flight confirmations and their
         // recording retries settle. Retiring it never queues another presentation.
         if let Some(active) = self.delivery.as_mut()
@@ -192,9 +182,7 @@ impl Confirmations {
             })
             && gate.is_idle();
         if settle_interrupted && let Some(active) = self.delivery.take() {
-            self.turns.take_deliveries(active.generation);
-            self.stores.jobs.finish_delivery(&active.job);
-            self.stores.connections.end_delivery(connection);
+            self.turns.release_deliveries(active.generation);
         }
         // Inline results retain their old turn identity for the same late ACK
         // window. They release only the claim; the presentation remains ended.
@@ -217,9 +205,7 @@ impl Confirmations {
         });
         if release_stopped_claims {
             let entry = self.stopped_claims.take().expect("未确认的结果");
-            for job in self.turns.take_deliveries_older_than(entry.since) {
-                self.stores.jobs.unclaim_delivery(&job);
-            }
+            self.turns.release_deliveries_older_than(entry.since);
         }
     }
     pub(super) fn invalidate(&mut self, gate: &TurnGate) -> bool {
@@ -232,12 +218,11 @@ impl Confirmations {
             .is_some_and(|active| self.stores.jobs.is_invalid(&active.job))
         {
             let active = self.delivery.take().expect("forgotten delivery");
-            self.turns.take_deliveries(active.generation);
+            self.turns.release_deliveries(active.generation);
             gate.fail(active.generation);
             self.unacked = None;
             self.final_played = None;
             self.segments.clear();
-            self.stores.jobs.release_delivery(&active.job);
             return true;
         }
         false
@@ -282,12 +267,7 @@ impl Confirmations {
             tracing::error!(%error, "打断状态保存失败");
         }
     }
-    pub(super) async fn played_event(
-        &mut self,
-        id: u64,
-        gate: &TurnGate,
-        connection: connections::ConnectionId,
-    ) -> bool {
+    pub(super) async fn played_event(&mut self, id: u64, gate: &TurnGate) -> bool {
         let current = gate.generation();
         let final_match = self
             .unacked
@@ -388,7 +368,7 @@ impl Confirmations {
             // Final completion waits for the heard-memory write.
             return false;
         }
-        if final_match && self.finish(gate, connection).await {
+        if final_match && self.finish(gate).await {
             return true;
         }
         if notice_played {
@@ -423,22 +403,18 @@ impl Confirmations {
             tracing::error!(%error, "打断状态保存失败");
         }
     }
-    pub(super) fn aborted(&mut self, generation: u64, connection: connections::ConnectionId) {
+    pub(super) fn aborted(&mut self, generation: u64) {
         if self
             .delivery
             .as_ref()
             .is_some_and(|active| active.generation == generation)
             && let Some(active) = self.delivery.take()
         {
-            self.turns.take_deliveries(active.generation);
-            self.stores.jobs.release_delivery(&active.job);
-            self.stores.connections.end_delivery(connection);
+            self.turns.release_deliveries(active.generation);
         }
-        for job in self.turns.take_deliveries_older_than(generation) {
-            self.stores.jobs.unclaim_delivery(&job);
-        }
+        self.turns.release_deliveries_older_than(generation);
     }
-    pub(super) fn disconnected(&mut self, connection: connections::ConnectionId) {
+    pub(super) fn disconnected(&mut self) {
         let facts = std::mem::take(&mut self.pending_heard)
             .into_iter()
             .filter_map(|pending| {
@@ -455,19 +431,9 @@ impl Confirmations {
             .collect();
         self.stores.memory.retain_confirmed(facts);
         if let Some(active) = self.delivery.take() {
-            // The dedicated delivery and TurnSlot name the same reservation.
-            // Releasing both could remove a replacement's later reservation.
-            self.turns.take_deliveries(active.generation);
-            if active.interrupted {
-                self.stores.jobs.finish_delivery(&active.job);
-            } else {
-                self.stores.jobs.release_delivery(&active.job);
-            }
-            self.stores.connections.end_delivery(connection);
+            self.turns.release_deliveries(active.generation);
         }
-        for job in self.turns.take_deliveries_older_than(u64::MAX) {
-            self.stores.jobs.unclaim_delivery(&job);
-        }
+        self.turns.release_deliveries_older_than(u64::MAX);
     }
     /// One cumulative played covers every announced fragment through `index`,
     /// even when applying an earlier fragment fails. Keep the whole confirmed
@@ -651,6 +617,8 @@ pub(super) fn take_interrupted_confirmation(
 pub(super) struct ActiveDelivery {
     pub(super) generation: u64,
     pub(super) job: String,
+    /// Held through the late-confirmation window; drop releases only this owner.
+    pub(super) _owner: connections::DeliveryOwner,
     /// Sentences in this speaking attempt, used only to attribute its ACKs.
     pub(super) sentences: Vec<String>,
     /// Segment ids announced for `sentences`, in order. A `played` already on
@@ -807,7 +775,6 @@ pub(super) async fn finish_confirmed_playback(
     final_played: &mut Option<(u64, u64)>,
     interrupted: &mut Vec<UnackedSegment>,
     delivery: &mut Option<ActiveDelivery>,
-    connection: connections::ConnectionId,
 ) -> bool {
     let Some((id, generation)) = *final_played else {
         return false;
@@ -863,18 +830,11 @@ pub(super) async fn finish_confirmed_playback(
     unacked.take();
     gate.end_turn(generation);
     tracing::info!(id, "播放完成");
-    let mut finished = turns.take_deliveries(generation);
+    turns.release_deliveries(generation);
     if delivery.as_ref().is_some_and(|active| {
         active.generation == generation && !stores.jobs.is_invalid(&active.job)
-    }) && let Some(active) = delivery.take()
-    {
-        if !finished.contains(&active.job) {
-            finished.push(active.job);
-        }
-        stores.connections.end_delivery(connection);
-    }
-    for job in finished {
-        stores.jobs.finish_delivery(&job);
+    }) {
+        delivery.take();
     }
     true
 }

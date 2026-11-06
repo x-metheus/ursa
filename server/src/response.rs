@@ -16,7 +16,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::connections::ConnectionId;
 use crate::memory::MemoryStore;
 use crate::playback::Confirmations;
 use crate::turn::TurnGate;
@@ -237,14 +236,10 @@ impl ConnectionRun {
         )
     }
 
-    pub(crate) async fn disconnect(
-        mut self,
-        confirmations: &mut Confirmations,
-        connection: ConnectionId,
-    ) {
+    pub(crate) async fn disconnect(mut self, confirmations: &mut Confirmations) {
         self.gate.retire();
         self.turns.cancel_older_than(u64::MAX);
-        confirmations.disconnected(connection);
+        confirmations.disconnected();
         self.cancel.cancel();
         self.task.abort();
         let _ = (&mut self.task).await;

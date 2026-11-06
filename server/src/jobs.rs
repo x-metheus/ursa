@@ -338,6 +338,33 @@ struct LegacyDelivery {
 pub(crate) struct Delivery {
     pub(crate) job: String,
     pub(crate) text: String,
+    pub(crate) reservation: ResultReservation,
+}
+
+/// Exclusive process-local ownership, not a second result store. Moving this
+/// value transfers the reservation; dropping it releases exactly once without
+/// ever resetting the durable first offering.
+pub(crate) struct ResultReservation {
+    store: Arc<JobStore>,
+    pub(crate) job: String,
+}
+
+impl ResultReservation {
+    /// Both inline and dedicated paths consume the same durable offering before
+    /// handing ownership to the turn. The caller orders this synchronous step
+    /// with its foreground authority; source preparation must already be done.
+    pub(crate) fn offer_to(self, turns: &TurnSlot, generation: u64) -> bool {
+        if !turns.can_claim_delivery(generation) || !self.store.begin_presentation(&self.job) {
+            return false;
+        }
+        turns.claim_delivery(generation, self)
+    }
+}
+
+impl Drop for ResultReservation {
+    fn drop(&mut self) {
+        self.store.release_delivery(&self.job);
+    }
 }
 
 fn load_document(dir: &Path) -> std::io::Result<Document> {
@@ -1227,7 +1254,7 @@ impl JobStore {
     /// A successful cancellation, replacement, or 遗忘 releases the old goal.
     #[cfg(test)]
     async fn call(
-        &self,
+        self: &Arc<Self>,
         started: &mut HashMap<String, StartedJob>,
         turn: Option<&TurnClaim>,
         args: Value,
@@ -1236,7 +1263,7 @@ impl JobStore {
     }
 
     async fn execute(
-        &self,
+        self: &Arc<Self>,
         started: &mut HashMap<String, StartedJob>,
         turn: Option<&TurnClaim>,
         action: JobAction,
@@ -1258,7 +1285,7 @@ impl JobStore {
     }
 
     fn execute_ready(
-        &self,
+        self: &Arc<Self>,
         started: &mut HashMap<String, StartedJob>,
         turn: Option<&TurnClaim>,
         action: JobAction,
@@ -1532,7 +1559,7 @@ impl JobStore {
     /// same reply; the read claims the delivery, so an idle 连接 does not say it
     /// again. When the wait runs out the real status is the answer and the result
     /// stays owed for a later 应答.
-    async fn read(&self, id: &str, turn: Option<&TurnClaim>) -> Result<Value, String> {
+    async fn read(self: &Arc<Self>, id: &str, turn: Option<&TurnClaim>) -> Result<Value, String> {
         let deadline = tokio::time::Instant::now() + READ_WAIT;
         let mut settled = self.settled.subscribe();
         loop {
@@ -1560,7 +1587,7 @@ impl JobStore {
     /// Claim the result for this 应答 when it can speak it. If another 应答
     /// already owns its pending delivery, its caller must not present the result
     /// as this turn's own speech. An already played result remains queryable.
-    fn claim_result(&self, job: &Value, id: &str, turn: &TurnClaim) -> bool {
+    fn claim_result(self: &Arc<Self>, job: &Value, id: &str, turn: &TurnClaim) -> bool {
         if job["status"] != "succeeded"
             || job["result"]
                 .as_str()
@@ -1568,12 +1595,8 @@ impl JobStore {
         {
             return true;
         }
-        if self.claim_delivery_of(id) {
-            if turn.turns.claim_delivery(turn.generation, id) {
-                return self.begin_presentation(id);
-            }
-            self.unclaim_delivery(id);
-            return false;
+        if let Some(reservation) = self.claim_delivery_of(id) {
+            return reservation.offer_to(&turn.turns, turn.generation);
         }
         let owns_result = turn.turns.owns_delivery(turn.generation, id);
         let state = self.state.lock().expect("jobs");
@@ -1581,21 +1604,25 @@ impl JobStore {
     }
 
     /// Reserve a never-offered result while the caller establishes its memory source.
-    fn claim_delivery_of(&self, job: &str) -> bool {
+    fn claim_delivery_of(self: &Arc<Self>, job: &str) -> Option<ResultReservation> {
         let mut state = self.state.lock().expect("jobs");
         if state.error.is_some()
             || !state.doc.jobs.iter().any(|record| {
                 record.id == job && record.presentation == Some(Presentation::NeverOffered)
             })
+            || !state.speaking.insert(job.to_owned())
         {
-            return false;
+            return None;
         }
-        state.speaking.insert(job.to_owned())
+        Some(ResultReservation {
+            store: Arc::clone(self),
+            job: job.to_owned(),
+        })
     }
 
     /// Consume the first offering durably before output can start. A failed write
     /// prevents speech; a visible uncertain write remains consumed and stops writes.
-    pub(crate) fn begin_presentation(&self, job: &str) -> bool {
+    fn begin_presentation(&self, job: &str) -> bool {
         let mut state = self.state.lock().expect("jobs");
         if state.error.is_some() {
             return false;
@@ -1634,7 +1661,7 @@ impl JobStore {
     }
 
     /// Release connection ownership. The durable offering is never reset.
-    pub(crate) fn unclaim_delivery(&self, job: &str) {
+    fn unclaim_delivery(&self, job: &str) {
         let mut state = self.state.lock().expect("jobs");
         state.speaking.remove(job);
         state.speaking_progress.remove(job);
@@ -1876,7 +1903,7 @@ impl JobStore {
     /// The answer or progress the effective 连接 may speak now. A finished
     /// result comes before running progress. Its reservation spans source
     /// preparation, so repeated notifications cannot offer the same work twice.
-    pub(crate) fn claim_delivery(&self) -> Option<Delivery> {
+    pub(crate) fn claim_delivery(self: &Arc<Self>) -> Option<Delivery> {
         let mut state = self.state.lock().expect("jobs");
         if state.error.is_some() {
             return None;
@@ -1889,6 +1916,10 @@ impl JobStore {
             let claim = Delivery {
                 job: record.id.clone(),
                 text: record.answer()?.to_owned(),
+                reservation: ResultReservation {
+                    store: Arc::clone(self),
+                    job: record.id.clone(),
+                },
             };
             state.speaking.insert(claim.job.clone());
             return Some(claim);
@@ -1908,16 +1939,21 @@ impl JobStore {
         let text = state.progress.remove(&job).expect("reported progress");
         state.speaking.insert(job.clone());
         state.speaking_progress.insert(job.clone());
-        Some(Delivery { job, text })
+        Some(Delivery {
+            reservation: ResultReservation {
+                store: Arc::clone(self),
+                job: job.clone(),
+            },
+            job,
+            text,
+        })
     }
 
-    pub(crate) fn release_delivery(&self, job: &str) {
+    fn release_delivery(&self, job: &str) {
         self.unclaim_delivery(job);
+        // In particular, a progress reservation may end after its final result
+        // arrived. A replacement that already saw it busy must wake on release.
         self.deliverable.send_modify(|version| *version += 1);
-    }
-
-    pub(crate) fn finish_delivery(&self, job: &str) {
-        self.unclaim_delivery(job);
     }
 
     /// Accept one goal without a model turn. Tests use this to stage the
@@ -2626,7 +2662,10 @@ mod tests {
         set_before_job_dir_sync(None);
         let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
         assert_eq!(reopened.status("job-1").unwrap()["status"], "succeeded");
-        assert_eq!(reopened.claim_delivery().unwrap().text, "查到了航班");
+        assert_eq!(
+            Arc::new(reopened).claim_delivery().unwrap().text,
+            "查到了航班"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

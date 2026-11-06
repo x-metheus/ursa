@@ -28,6 +28,19 @@ pub(crate) struct Connections {
     state: Mutex<State>,
 }
 
+/// The current presentation's transport reservation. Retirement may replace
+/// its owner, so release always compares connection identity.
+pub(crate) struct DeliveryOwner {
+    connections: Arc<Connections>,
+    id: ConnectionId,
+}
+
+impl Drop for DeliveryOwner {
+    fn drop(&mut self) {
+        self.connections.end_delivery(self.id);
+    }
+}
+
 impl Connections {
     pub(crate) fn new() -> Self {
         Self {
@@ -70,19 +83,20 @@ impl Connections {
     }
 
     /// Reserve first-offering delivery only while the effective owner is idle.
-    pub(crate) fn begin_delivery(&self, id: ConnectionId) -> bool {
+    pub(crate) fn begin_delivery(self: &Arc<Self>, id: ConnectionId) -> Option<DeliveryOwner> {
         let mut state = self.state.lock().expect("连接");
-        let Some(owner) = state.owner.as_mut().filter(|owner| owner.id == id) else {
-            return false;
-        };
+        let owner = state.owner.as_mut().filter(|owner| owner.id == id)?;
         if owner.delivering || !owner.gate.is_idle() {
-            return false;
+            return None;
         }
         owner.delivering = true;
-        true
+        Some(DeliveryOwner {
+            connections: Arc::clone(self),
+            id,
+        })
     }
 
-    pub(crate) fn end_delivery(&self, id: ConnectionId) {
+    fn end_delivery(&self, id: ConnectionId) {
         if let Some(owner) = self.state.lock().expect("连接").owner.as_mut()
             && owner.id == id
         {

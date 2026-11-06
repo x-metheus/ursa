@@ -10755,6 +10755,112 @@ mod tests {
             harness.shutdown().await;
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn user_input_while_saving_a_delivery_source_takes_priority_without_losing_the_result()
+         {
+            source_preparation_loses_authority(true).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn replacement_while_saving_a_delivery_source_transfers_only_the_unoffered_result() {
+            source_preparation_loses_authority(false).await;
+        }
+
+        async fn source_preparation_loses_authority(user_speaks: bool) {
+            let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+            let mut harness = Harness::new(&["查询航班", "现在几点了", "回忆结果来源"]).await;
+            let mut socket = harness.open().await;
+            dispatch_job(&mut socket, &mut harness, "查询航班").await;
+            online(&mut socket).await;
+            let execution = harness.next(true).await;
+            execution.tool("lookup_flights", json!({"destination":"上海"}));
+            harness.wait_calls(1).await;
+            harness.gate.add_permits(1);
+            let finished = harness.next(true).await;
+
+            // Hold the existing file-save seam after the source is visible but
+            // before admission can consume first offering. No store/helper is
+            // called to fabricate dispatch, completion or the result claim.
+            let saved = Arc::new(tokio::sync::Notify::new());
+            let entered = saved.clone();
+            let path = harness.data_dir().join("memory.json");
+            let (release, resume) = std::sync::mpsc::channel();
+            let resume = Mutex::new(resume);
+            let once = std::sync::atomic::AtomicBool::new(false);
+            server::set_after_memory_save(Some(Arc::new(move |written| {
+                if written == path
+                    && !once.load(Ordering::SeqCst)
+                    && serde_json::from_slice::<Value>(&std::fs::read(written).unwrap()).unwrap()
+                        ["sources"].as_array().unwrap().iter().any(|source| {
+                            source["id"] == "source-2" && source["job"] == "job-1"
+                        })
+                    && !once.swap(true, Ordering::SeqCst)
+                {
+                    entered.notify_one();
+                    resume.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            })));
+            struct ResetHook;
+            impl Drop for ResetHook {
+                fn drop(&mut self) {
+                    server::set_after_memory_save(None);
+                }
+            }
+            let _reset = ResetHook;
+            finished.text("明天上午十点有一班 CA1234。");
+            timeout(Duration::from_secs(3), saved.notified())
+                .await
+                .unwrap();
+            let mut current = harness.open().await;
+            online(&mut current).await; // permanent retirement during source save
+            if user_speaks {
+                // Real input on the effective socket reaches Thinking while the
+                // old source is still held. The new turn's source waits on I/O;
+                // result admission must not speak over that foreground turn.
+                say(&mut current).await;
+                wait_state(&mut current, protocol::BusinessState::Thinking, true).await;
+            }
+            release.send(()).unwrap();
+            retired(&mut socket).await;
+            socket = current;
+            if user_speaks {
+                let question = harness.next(false).await;
+                assert!(!harness.spoken().contains("CA1234"));
+                question.text("现在是下午两点。");
+                let end = audio_end(&mut socket).await;
+                played(&mut socket, end).await;
+            }
+            hear_delivery(&mut socket).await;
+            quiet(&mut socket).await;
+            assert_eq!(harness.spoken().matches("CA1234").count(), 1);
+            // Query the actual memory tool through the real model protocol.
+            say(&mut socket).await;
+            harness.next(false).await.tool(
+                "memory",
+                json!({
+                    "action":"recall", "source_ids":["source-2"]
+                }),
+            );
+            let recalled = harness.next(false).await;
+            let source = &job(&recalled)["sources"][0];
+            assert_eq!(source["id"], "source-2");
+            assert_eq!(source["job"], "job-1");
+            assert_eq!(source["state"], "interrupted");
+            assert_eq!(
+                source["reply"], "",
+                "failed preparation cannot acquire heard facts"
+            );
+            recalled.tool("jobs", json!({"action":"get", "id":"job-1"}));
+            let queried = harness.next(false).await;
+            assert_eq!(job(&queried)["result"], "明天上午十点有一班 CA1234。");
+            queried.text("完整结果与原来源都保留了。");
+            let end = audio_end(&mut socket).await;
+            played(&mut socket, end).await;
+            quiet(&mut socket).await;
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+            harness.shutdown().await;
+        }
+
         #[tokio::test]
         async fn a_due_task_waits_for_the_shared_resource_and_merges_its_triggers() {
             const COMMAND: &str = "MORNING_CHECK";

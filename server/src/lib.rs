@@ -17,6 +17,7 @@
 //! ordinary 应答. A successful replacement permanently revokes the old input,
 //! model continuation and delivery authority, not session-owned work.
 
+mod admission;
 pub mod audio;
 mod connections;
 pub mod context;
@@ -39,7 +40,7 @@ pub use job_action::JobAction;
 pub use jobs::{AskUserTools, JobTools};
 pub use memory::set_after_memory_save;
 pub use memory::{MemorySegment, MemorySource, MemoryTools, SourceState};
-use playback::{ActiveDelivery, Confirmations, FailurePlayback, UnackedSegment};
+use playback::{Confirmations, FailurePlayback, UnackedSegment};
 pub use tasks::TaskTools;
 pub mod voice_samples;
 pub mod volcengine;
@@ -82,10 +83,6 @@ pub const STOP_SILENCE: std::time::Duration = std::time::Duration::from_millis(3
 /// 停说 (300 ms). 60 ms was inside the residual and cleared playback after
 /// about half a second of every 应答.
 pub const ONSET_SPEECH: std::time::Duration = std::time::Duration::from_millis(280);
-
-/// A source-write failure must not retire an open 连接. The finished answer stays
-/// owed in the job and is tried again at this interval while the 连接 is idle.
-const DELIVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A future returned by a [`SessionDoubles`] cloud call.
 ///
@@ -456,10 +453,10 @@ struct TurnInner {
     origins: [String; 2],
     memory_epoch: u64,
     source: Option<(u64, String)>,
-    /// Finished 独立任务 answers this 应答 reports, with the turn that reports
-    /// them. A played reply settles them; a turn that stops speaking first gives
-    /// them back, so nobody hears the result twice and nobody loses it.
-    deliveries: Vec<(u64, String)>,
+    /// Sole owners of the Job reservations reported by each turn. Confirmations
+    /// retains/releases these through its late-ACK window; releasing a reservation
+    /// never resets the durable first offering or creates an owed remainder.
+    deliveries: Vec<(u64, jobs::ResultReservation)>,
 }
 
 enum TurnState {
@@ -667,18 +664,20 @@ impl TurnSlot {
 
     /// This 应答 reports the finished answer of `job`. False when the turn it was
     /// read in already ended, so nothing of that 应答 may be said now.
-    pub(crate) fn claim_delivery(&self, generation: u64, job: &str) -> bool {
+    pub(crate) fn can_claim_delivery(&self, generation: u64) -> bool {
+        self.inner.lock().expect("记忆").owner == Some(generation)
+    }
+
+    pub(crate) fn claim_delivery(
+        &self,
+        generation: u64,
+        reservation: jobs::ResultReservation,
+    ) -> bool {
         let mut inner = self.inner.lock().expect("记忆");
         if inner.owner != Some(generation) {
             return false;
         }
-        if !inner
-            .deliveries
-            .iter()
-            .any(|(claimed, claimed_job)| *claimed == generation && claimed_job == job)
-        {
-            inner.deliveries.push((generation, job.to_string()));
-        }
+        inner.deliveries.push((generation, reservation));
         true
     }
 
@@ -689,12 +688,12 @@ impl TurnSlot {
             && inner
                 .deliveries
                 .iter()
-                .any(|(claimed, claimed_job)| *claimed == generation && claimed_job == job)
+                .any(|(claimed, reservation)| *claimed == generation && reservation.job == job)
     }
 
-    /// Take the finished-result identities reported by this reply.
-    pub(crate) fn take_deliveries(&self, generation: u64) -> Vec<String> {
-        self.take_deliveries_where(|claimed| claimed == generation)
+    /// Release this reply's reservations exactly once, not just their identities.
+    pub(crate) fn release_deliveries(&self, generation: u64) {
+        self.release_deliveries_where(|claimed| claimed == generation)
     }
 
     /// The finished results this 应答 reports, so a confirmed 应答片段 of it can
@@ -705,7 +704,7 @@ impl TurnSlot {
             .deliveries
             .iter()
             .filter(|(claimed, _)| *claimed == generation)
-            .map(|(_, job)| job.clone())
+            .map(|(_, reservation)| reservation.job.clone())
             .collect()
     }
 
@@ -718,27 +717,21 @@ impl TurnSlot {
             .deliveries
             .iter()
             .filter(|(claimed, _)| *claimed < live)
-            .map(|(_, job)| job.clone())
+            .map(|(_, reservation)| reservation.job.clone())
             .collect()
     }
 
     /// Release old connection claims after the ordered late-ACK window ends.
-    pub(crate) fn take_deliveries_older_than(&self, live: u64) -> Vec<String> {
-        self.take_deliveries_where(|claimed| claimed < live)
+    pub(crate) fn release_deliveries_older_than(&self, live: u64) {
+        self.release_deliveries_where(|claimed| claimed < live)
     }
 
-    fn take_deliveries_where(&self, drop_claim: impl Fn(u64) -> bool) -> Vec<String> {
-        let mut inner = self.inner.lock().expect("记忆");
-        let mut taken = Vec::new();
-        inner.deliveries.retain(|(generation, job)| {
-            if drop_claim(*generation) {
-                taken.push(job.clone());
-                false
-            } else {
-                true
-            }
-        });
-        taken
+    fn release_deliveries_where(&self, drop_claim: impl Fn(u64) -> bool) {
+        self.inner
+            .lock()
+            .expect("记忆")
+            .deliveries
+            .retain(|(generation, _)| !drop_claim(*generation));
     }
 
     pub(crate) fn source(&self, generation: u64) -> Option<String> {
@@ -1378,9 +1371,7 @@ async fn session(
     let mut hearing = false;
     let mut next_id = 0u64;
     let mut failure_playback: Option<FailurePlayback> = None;
-    // 记忆 could not name a delivery reply; this 连接 tries again after a
-    // short wait rather than retiring while it is still open.
-    let mut delivery_retry_at: Option<tokio::time::Instant> = None;
+    let mut admission = admission::ResultAdmission::new(&stores, Arc::clone(&turns), connection);
     let mut finished_jobs = stores.jobs.delivery_ready();
     // The generation the client has been told to clear. A newer one must not
     // send PCM before its `clear`, even if the wake is still queued.
@@ -1389,15 +1380,11 @@ async fn session(
     // dropping a reserved Job midway through its source write. Its old gate
     // already forbids new input commits, dispatch and actual output polls.
     loop {
-        if confirmations.retry(&gate, connection).await && bot_playback {
+        if confirmations.retry(&gate).await && bot_playback {
             bot_playback = false;
             let _ = queue.send(Frame::BotStoppedSpeaking);
         }
-        confirmations.settle_idle(
-            &gate,
-            failure_playback.is_none() && !bot_playback,
-            connection,
-        );
+        confirmations.settle_idle(&gate, failure_playback.is_none() && !bot_playback);
         if confirmations.invalidate(&gate) {
             failure_playback = None;
             if bot_playback {
@@ -1413,136 +1400,16 @@ async fn session(
             cleared = gate.generation();
             sent_presentation = None;
         }
-        // A finished job result is said as an ordinary 应答 once nothing else is
-        // in flight, so it never talks over the user or joins an older reply.
-        // Only the effective owner can reserve delivery.
+        // The transport supplies only availability. Admission owns reservation,
+        // source preparation, first offering and every pre-output failure.
         if confirmations.can_offer()
-            && delivery_retry_at.is_none()
             && failure_playback.is_none()
             && !bot_playback
-            && gate.is_idle()
-            // A speech onset is already user priority even before VAD ends the
-            // capture and starts the turn. Nothing may start saying a result
-            // into the user's own utterance.
+            // Onset is user priority even before VAD finishes capture.
             && !hearing
-            && stores.connections.begin_delivery(connection)
+            && let Some(active) = admission.offer(&gate, &queue).await
         {
-            match stores.jobs.claim_delivery() {
-                None => stores.connections.end_delivery(connection),
-                Some(claim) => {
-                    let sentences = processors::delivery_sentences(&claim.text);
-                    // 遗忘 already dropped this answer. Finishing the claim keeps
-                    // a played ack or a restart from saying the old text.
-                    if sentences.is_empty() || stores.jobs.is_invalid(&claim.job) {
-                        stores.jobs.finish_delivery(&claim.job);
-                        stores.connections.end_delivery(connection);
-                    } else {
-                        let Some(generation) = gate.begin_turn() else {
-                            stores.jobs.release_delivery(&claim.job);
-                            stores.connections.end_delivery(connection);
-                            break;
-                        };
-                        gate.begin_reply(generation);
-                        turns.begin_delivery(generation, memory.epoch());
-                        match memory.record_delivery(&claim.job).await {
-                            Ok(source_id) => {
-                                turns.set_source(generation, source_id.clone());
-                                if generation != gate.generation() {
-                                    // The user spoke while the source was being
-                                    // saved. The answer stays owed and nothing of
-                                    // it was said yet.
-                                    turns.cancel_older_than(generation + 1);
-                                    if let Some(id) = turns.take_source_older_than(generation + 1)
-                                        && let Err(error) = memory
-                                            .finish_source(&id, SourceState::Interrupted)
-                                            .await
-                                    {
-                                        tracing::error!(%error, "打断状态保存失败");
-                                    }
-                                    gate.end_turn(generation);
-                                    stores.jobs.release_delivery(&claim.job);
-                                    stores.connections.end_delivery(connection);
-                                    continue;
-                                }
-                                if !gate
-                                    .commit_if_live(generation, || {
-                                        turns.claim_delivery(generation, &claim.job)
-                                    })
-                                    .unwrap_or(false)
-                                {
-                                    // Track the original source for this result's heard fragments.
-                                    tracing::warn!(job = %claim.job, "独立任务结果交付已失去轮次归属");
-                                    turns.cancel_older_than(generation + 1);
-                                    if let Some(id) = turns.take_source_older_than(generation + 1)
-                                        && let Err(error) = memory
-                                            .finish_source(&id, SourceState::Interrupted)
-                                            .await
-                                    {
-                                        tracing::error!(%error, "打断状态保存失败");
-                                    }
-                                    gate.end_turn(generation);
-                                    stores.jobs.release_delivery(&claim.job);
-                                    stores.connections.end_delivery(connection);
-                                    continue;
-                                }
-                                if !gate
-                                    .commit_if_live(generation, || {
-                                        stores.jobs.begin_presentation(&claim.job)
-                                    })
-                                    .unwrap_or(false)
-                                {
-                                    // Relinquish this attempt exactly once. Its
-                                    // later teardown must not release a new
-                                    // owner's reservation for the same Job.
-                                    turns.take_deliveries(generation);
-                                    turns.cancel_older_than(generation + 1);
-                                    gate.end_turn(generation);
-                                    stores.jobs.release_delivery(&claim.job);
-                                    stores.connections.end_delivery(connection);
-                                    delivery_retry_at =
-                                        Some(tokio::time::Instant::now() + DELIVERY_RETRY);
-                                    continue;
-                                }
-                                tracing::info!(job = %claim.job, "交付独立任务结果");
-                                for sentence in &sentences {
-                                    let _ =
-                                        queue.send(processors::delivery_text(generation, sentence));
-                                }
-                                let _ = queue
-                                    .send(processors::delivery_end(generation, sentences.join("")));
-                                confirmations.begin_delivery(ActiveDelivery {
-                                    generation,
-                                    job: claim.job,
-                                    sentences,
-                                    announced: Vec::new(),
-                                    played: 0,
-                                    source_id,
-                                    memory_epoch: memory.epoch(),
-                                    interrupted: false,
-                                    interrupted_generation: generation,
-                                    new_turn_seen: true,
-                                });
-                            }
-                            Err(error) => {
-                                // A reply the 记忆 cannot name is not spoken at
-                                // all; it stays in the Job for this owner to
-                                // retry, or a later replacement to offer.
-                                tracing::error!(
-                                    %error,
-                                    job = %claim.job,
-                                    "独立任务结果来源保存失败"
-                                );
-                                delivery_retry_at =
-                                    Some(tokio::time::Instant::now() + DELIVERY_RETRY);
-                                turns.cancel_older_than(generation + 1);
-                                gate.end_turn(generation);
-                                stores.jobs.release_delivery(&claim.job);
-                                stores.connections.end_delivery(connection);
-                            }
-                        }
-                    }
-                }
-            }
+            confirmations.begin_delivery(active);
         }
         // A test holds user-speech onset before the turn is marked. Apply a
         // job edge that is already waiting before that turn can own the gate,
@@ -1556,14 +1423,8 @@ async fn session(
             _ = tokio::time::sleep_until(confirmations.retry_at().unwrap_or_else(tokio::time::Instant::now)), if confirmations.retry_at().is_some() => {
                 confirmations.retry_woke();
             }
-            _ = tokio::time::sleep_until(delivery_retry_at.unwrap_or_else(tokio::time::Instant::now)), if delivery_retry_at.is_some() => {
-                // Retry only at an idle moment; a turn in progress keeps the
-                // answer owed without writing 记忆 mid-utterance.
-                delivery_retry_at = if gate.is_idle() {
-                    None
-                } else {
-                    Some(tokio::time::Instant::now() + DELIVERY_RETRY)
-                };
+            _ = tokio::time::sleep_until(admission.retry_at().unwrap_or_else(tokio::time::Instant::now)), if admission.retry_at().is_some() => {
+                admission.retry_woke(&gate);
             }
             _ = std::future::ready(()), if failure_playback.is_some() => {
                 let notice = failure_playback.as_mut().expect("失败播报");
@@ -1670,7 +1531,7 @@ async fn session(
                                 break;
                             }
                         } else if let Some(id) = protocol::parse_played(trimmed) {
-                            if confirmations.played_event(id, &gate, connection).await && bot_playback {
+                            if confirmations.played_event(id, &gate).await && bot_playback {
                                 bot_playback = false;
                                 let _ = queue.send(Frame::BotStoppedSpeaking);
                             }
@@ -1790,7 +1651,7 @@ async fn session(
                         }
                         // No `audio_end`: there is no complete 应答 to ack.
                         tracing::info!(?peer, "应答没有交付，不提交记忆");
-                        confirmations.aborted(generation, connection);
+                        confirmations.aborted(generation);
                         if bot_playback {
                             bot_playback = false;
                             let _ = queue.send(Frame::BotStoppedSpeaking);
@@ -1803,7 +1664,7 @@ async fn session(
     }
 
     tracing::info!(?peer, "连接结束");
-    run.disconnect(&mut confirmations, connection).await;
+    run.disconnect(&mut confirmations).await;
 }
 
 #[cfg(test)]
@@ -1863,20 +1724,23 @@ mod delivery_stop_tests {
         let claim = jobs.claim_delivery().unwrap();
         assert_eq!(claim.job, id);
         let source = memory.record_delivery(&id).await.unwrap();
-        assert!(jobs.begin_presentation(&id));
         let turns = Arc::new(super::TurnSlot::new());
         turns.begin_delivery(1, memory.epoch());
         turns.set_source(1, source.clone());
-        assert!(turns.claim_delivery(1, &id));
+        assert!(claim.reservation.offer_to(&turns, 1));
         let stores = super::Stores {
             memory: Arc::clone(&memory),
             tasks,
             jobs: Arc::clone(&jobs),
             connections: Arc::new(super::Connections::new()),
         };
-        let mut active = super::ActiveDelivery {
+        let connection = stores
+            .connections
+            .register(Arc::new(super::TurnGate::new()));
+        let mut active = super::playback::ActiveDelivery {
             generation: 1,
             job: id.clone(),
+            _owner: stores.connections.begin_delivery(connection).unwrap(),
             sentences: vec!["第一句。".into(), "第二句。".into(), "第三句。".into()],
             announced: vec![1, 2, 3],
             played: 0,
@@ -1972,7 +1836,7 @@ mod delivery_stop_tests {
             );
             assert_eq!(jobs.list_for_test()[0]["result"], ANSWER);
         }
-        jobs.release_delivery(&id);
+        turns.release_deliveries(1);
         assert!(
             jobs.claim_delivery().is_none(),
             "recording cannot restart ended speech"
