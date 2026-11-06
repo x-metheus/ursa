@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Run only the harmless opt-in dialogue-model Job-control check.
+"""Run harmless opt-in dialogue-model Job/session acceptance checks.
 
-Usage: python3 server/tests/run_job_control_live.py [path/to/.env]
+Usage: python3 server/tests/run_job_control_live.py [path/to/.env] [--suite jobs|session|all]
 Reads literal KEY=value text, never evaluates shell expressions or prints secrets.
 Only text-model routes, their provider keys, and tokenizer/budget settings are
 forwarded from the optional file.
 """
 
+import argparse
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -25,11 +27,16 @@ def allowed(key):
 
 
 def main():
-    if len(sys.argv) > 2:
-        raise SystemExit(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", nargs="?", type=Path)
+    parser.add_argument("--suite", choices=("jobs", "session", "all"), default="jobs")
+    args = parser.parse_args()
     configured = {}
-    if len(sys.argv) == 2:
-        for line in Path(sys.argv[1]).read_text().splitlines():
+    if args.config:
+        if not args.config.is_file():
+            print("Live validation blocked: configuration file is absent", file=sys.stderr)
+            return 2
+        for line in args.config.read_text().splitlines():
             key, separator, value = line.strip().partition("=")
             if separator and allowed(key.strip()):
                 configured[key.strip()] = value.strip().strip("\"'")
@@ -38,20 +45,37 @@ def main():
     environment = {key: value for key, value in os.environ.items() if not key.startswith("URSA_")}
     environment.update(configured)
     environment.update({key: value for key, value in os.environ.items() if allowed(key)})
+    required = ["URSA_TEXT_PROVIDER", "URSA_TEXT_BASE_URL", "URSA_TEXT_MODEL"]
+    provider = environment.get("URSA_TEXT_PROVIDER", "")
+    if provider:
+        required.append(f"URSA_PROVIDER_{provider.upper()}_API_KEY")
+    missing = [key for key in required if not environment.get(key)]
+    if missing:
+        print("Live validation blocked: missing " + ", ".join(missing), file=sys.stderr)
+        return 2
     root = Path(__file__).resolve().parents[2]
     # A worktree shares the main workspace Cargo cache, as required by AGENTS.md.
     common = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=root, text=True).strip()
     environment["CARGO_TARGET_DIR"] = str(Path(common).parent / "target")
-    command = [
-        "flock", "-x", "/tmp/ursa-playback-ticket-cargo.lock",
-        # Shared worktree caches can otherwise reuse a newer executable built
-        # from another worktree. Refresh this source's mtime under the lock.
-        "sh", "-c", 'touch server/src/cloud.rs && exec cargo "$@"', "ursa-job-control-live",
-        "test",
-        "-p", "server", "--bin", "server", "live_conversational_job_control",
-        "--", "--ignored", "--nocapture", "--test-threads=1",
-    ]
-    return subprocess.call(command, cwd=root, env=environment)
+    tests = {
+        "jobs": "live_conversational_job_control",
+        "session": "live_session_owned_execution",
+    }
+    suites = tests if args.suite == "all" else [args.suite]
+    # Python's advisory lock works on macOS too; no external `flock` binary.
+    # Match the existing shared-cache lock, and run Cargo commands serially.
+    with open("/tmp/ursa-playback-ticket-cargo.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Shared caches may contain newer artifacts from another worktree.
+        os.utime(root / "server/src/cloud.rs", None)
+        failed = False
+        for suite in suites:
+            command = [
+                "cargo", "test", "-p", "server", "--bin", "server", tests[suite],
+                "--", "--ignored", "--nocapture", "--test-threads=1",
+            ]
+            failed |= subprocess.call(command, cwd=root, env=environment) != 0
+        return int(failed)
 
 
 if __name__ == "__main__":

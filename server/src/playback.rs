@@ -228,20 +228,22 @@ impl Confirmations {
         false
     }
     pub(super) async fn cleared(&mut self, gate: &TurnGate, cleared: u64) {
-        self.interrupted_final = self.unacked.take().map(|waiting| waiting.id);
+        // An ordered ACK may normalize this transition before the transport's
+        // cancellation wake. Repeating that wake must not erase its remaining
+        // announced prefix or final marker.
+        if self.unacked.is_some() || !self.segments.is_empty() {
+            self.interrupted_final = self.unacked.take().map(|waiting| waiting.id);
+            let delivery_generation = self.delivery.as_ref().map(|active| active.generation);
+            self.interrupted = self
+                .segments
+                .drain(..)
+                .filter(|segment| Some(segment.generation) != delivery_generation)
+                .collect();
+        }
         self.final_played = None;
         for pending in &mut self.pending_heard {
             pending.after_clear = true;
         }
-        // What this 应答 already announced can still be named by a
-        // confirmation the client had on the wire; the delivery's own
-        // 应答片段 are handled with it below.
-        let delivery_generation = self.delivery.as_ref().map(|active| active.generation);
-        self.interrupted = self
-            .segments
-            .drain(..)
-            .filter(|segment| Some(segment.generation) != delivery_generation)
-            .collect();
         if let Some(active) = self.delivery.as_mut() {
             // Keep this attempt's announced ids available for in-flight ACKs.
             // Its remaining sentences will never become another presentation.
@@ -292,6 +294,18 @@ impl Confirmations {
             {
                 return false;
             }
+            if self.segments.iter().any(|segment| segment.id == id)
+                || self
+                    .unacked
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.id == id)
+            {
+                // Gate cancellation and its transport wake are separate select
+                // events. The ACK still names a real announced old fragment if
+                // it is read first; normalize using the same interruption owner.
+                self.cleared(gate, current).await;
+            }
+            let current = gate.generation();
             if !self.interrupted.iter().any(|segment| segment.id == id)
                 && self.interrupted_final != Some(id)
                 && !self

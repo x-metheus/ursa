@@ -839,6 +839,12 @@ impl AgentHook for BudgetHook {
             && let Some(error) = result.error()
         {
             tracing::warn!(tool = event.tool_name(), error = %error, "tool execution failed");
+            if let Some(refusal) = error.downcast_ref::<server::DirectCallCapacity>() {
+                // The owner rejected this attempt before dispatch, so it can be
+                // explained/controlled in the current dialogue without pretending
+                // an external failure or cancelling any admitted work.
+                return OutcomeAction::rewrite_tool_result(&event, refusal.to_string());
+            }
             if self.job {
                 if let Some(action) = self.answer_tool_failure(&event, error) {
                     return action;
@@ -1704,6 +1710,10 @@ pub(crate) fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
 mod job_control_live;
 
 #[cfg(test)]
+#[path = "session_execution_live.rs"]
+mod session_execution_live;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
@@ -2151,6 +2161,79 @@ mod tests {
                     .expect("model request timed out")
                     .expect("fixture stopped")
             }
+        }
+
+        /// Infrastructure check only: validates the opt-in harness against the
+        /// existing local model protocol adapter, NOT language understanding.
+        #[tokio::test]
+        async fn live_session_fixture_reaches_real_body_cancellation_over_websocket() {
+            use super::super::session_execution_live::{Case, Fixture as LiveFixture};
+
+            let mut model = Fixture::new(&[]).await;
+            let mut live = LiveFixture::new(&model.config(), Case::DirectCancel).await;
+            let sample = tokio::spawn(async move {
+                let result = live.sample(Case::DirectCancel).await;
+                live.close().await;
+                result
+            });
+            model.next().await.tool(
+                "lookup_flights",
+                json!({"origin":"上海","destination":"北京","date":"2026-11-12"}),
+            );
+            model
+                .next()
+                .await
+                .tool("direct_calls", json!({"action":"list"}));
+            let listed = model.next().await;
+            let calls: Value = serde_json::from_str(
+                listed.tool_result()["content"]
+                    .as_str()
+                    .expect("direct call facts"),
+            )
+            .unwrap();
+            listed.tool(
+                "direct_calls",
+                json!({"action":"cancel","id":calls["calls"][0]["id"]}),
+            );
+            let cancelled = model.next().await;
+            assert!(cancelled.tool_result().to_string().contains("cancelled"));
+            cancelled.text("本地查询已停止，不能保证撤回远端效果。");
+            timeout(Duration::from_secs(10), sample)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn live_session_fixture_adds_a_second_call_before_ambiguous_control() {
+            use super::super::session_execution_live::{Case, Fixture as LiveFixture};
+
+            let mut model = Fixture::new(&[]).await;
+            let mut live = LiveFixture::new(&model.config(), Case::AmbiguousDirect).await;
+            let sample = tokio::spawn(async move {
+                let result = live.sample(Case::AmbiguousDirect).await;
+                live.close().await;
+                result
+            });
+            model.next().await.tool(
+                "lookup_flights",
+                json!({"origin":"上海","destination":"北京","date":"2026-11-12"}),
+            );
+            let additional = model.next().await;
+            assert!(additional.body.to_string().contains("上海到北京那项继续做"));
+            additional.tool(
+                "lookup_flights",
+                json!({"origin":"北京","destination":"广州","date":"2026-11-12"}),
+            );
+            let ambiguous = model.next().await;
+            assert!(ambiguous.body.to_string().contains("取消刚才那个"));
+            ambiguous.text("你要取消上海到北京，还是北京到广州的查询？");
+            timeout(Duration::from_secs(10), sample)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         }
 
         #[tokio::test]
@@ -5340,6 +5423,131 @@ mod tests {
                 assert!(system(&request).contains(rule), "missing policy: {rule}");
             }
             request.text("你想停止哪个查询？");
+            hear_delivery(&mut socket).await;
+            harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn direct_call_capacity_is_session_owned_and_released_only_after_body_exit() {
+            // The resource budget is sixteen locally outstanding tool bodies,
+            // not sixteen turns, returned facts, seconds, or utterances.
+            let (mut harness, returned) = Harness::returning(&["再查一个航班"; 20]).await;
+            let mut socket = harness.open().await;
+            for count in 1..=16 {
+                if count == 9 {
+                    socket = harness.open().await;
+                    online(&mut socket).await;
+                }
+                say(&mut socket).await;
+                if count != 1 && count != 9 {
+                    socket
+                        .send(Message::Text(protocol::FINISH_TEXT.into()))
+                        .await
+                        .unwrap();
+                }
+                harness.next(false).await.tool(
+                    "lookup_flights",
+                    json!({"destination":format!("城市{count}")}),
+                );
+                harness.wait_calls(count).await;
+                press_and_clear(&mut socket).await;
+            }
+            say(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            harness
+                .next(false)
+                .await
+                .tool("lookup_flights", json!({"destination":"满额时的新查询"}));
+            let refused = timeout(Duration::from_secs(3), harness.next(false))
+                .await
+                .expect("full direct capacity must refuse before issuing another external body");
+            assert!(
+                refused.tool_result().to_string().contains("capacity"),
+                "{}",
+                refused.tool_result()
+            );
+            assert_eq!(harness.calls.load(Ordering::SeqCst), 16);
+            refused.tool("direct_calls", json!({"action":"list"}));
+            let listed = harness.next(false).await;
+            let calls = job(&listed)["calls"].as_array().unwrap().clone();
+            assert_eq!(
+                calls.len(),
+                16,
+                "a rejected attempt creates no phantom work and evicts nothing"
+            );
+            assert!(calls.iter().all(|call| call["status"] == "running"));
+            listed.tool(
+                "direct_calls",
+                json!({"action":"cancel","id":calls[0]["id"]}),
+            );
+            let cancelled = harness.next(false).await;
+            assert_eq!(job(&cancelled)["status"], "cancelled");
+            cancelled.tool(
+                "lookup_flights",
+                json!({"destination":"释放名额后的新查询"}),
+            );
+            harness.wait_calls(17).await;
+            press_and_clear(&mut socket).await;
+            say(&mut socket).await;
+            socket
+                .send(Message::Text(protocol::FINISH_TEXT.into()))
+                .await
+                .unwrap();
+            harness
+                .next(false)
+                .await
+                .tool("direct_calls", json!({"action":"list"}));
+            let retained = harness.next(false).await;
+            let calls = job(&retained)["calls"].as_array().unwrap().clone();
+            assert_eq!(calls.len(), 17, "capacity does not evict retained facts");
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call["status"] == "cancelled")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call["status"] == "running")
+                    .count(),
+                16
+            );
+            assert!(
+                !harness
+                    .queries()
+                    .iter()
+                    .any(|query| query["destination"] == "满额时的新查询")
+            );
+            // Normal return releases capacity too; retained successful facts
+            // must not be mistaken for still-outstanding bodies.
+            harness.gate.add_permits(1);
+            returned.notified().await;
+            retained.tool(
+                "lookup_flights",
+                json!({"destination":"正常完成后的新查询"}),
+            );
+            harness.wait_calls(18).await;
+            let completed = harness.next(false).await;
+            assert!(completed.tool_result().to_string().contains("CA1234"));
+            completed.tool("direct_calls", json!({"action":"list"}));
+            let all = harness.next(false).await;
+            let calls = job(&all)["calls"].as_array().unwrap().clone();
+            assert_eq!(calls.len(), 18);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call["status"] == "succeeded")
+                    .count(),
+                17
+            );
+            all.text(
+                "满额时那次没有发出；停止或正常完成释放名额后，新查询都能发出，旧结果也保留着。",
+            );
             hear_delivery(&mut socket).await;
             harness.shutdown().await;
         }

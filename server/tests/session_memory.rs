@@ -503,14 +503,16 @@ async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
         .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket, FIRST_SAMPLE).await;
-    let mut first_id = None;
+    let mut segments = Vec::new();
     let mut frames = 0;
     timeout(Duration::from_secs(3), async {
-        while frames < 2 || first_id.is_none() {
+        while frames < 2 || segments.len() < 2 {
             match socket.next().await.unwrap().unwrap() {
                 Message::Binary(_) => frames += 1,
-                Message::Text(text) if first_id.is_none() => {
-                    first_id = protocol::parse_segment_end(&text)
+                Message::Text(text) => {
+                    if let Some(id) = protocol::parse_segment_end(&text) {
+                        segments.push(id);
+                    }
                 }
                 _ => {}
             }
@@ -518,7 +520,7 @@ async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
     })
     .await
     .unwrap();
-    let first_id = first_id.unwrap();
+    let first_id = segments[0];
     socket
         .send(Message::Text(protocol::played_text(first_id).into()))
         .await
@@ -527,14 +529,17 @@ async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
         .send(Message::Text(protocol::played_text(first_id).into()))
         .await
         .unwrap();
+    // Both ordered events are readable together: the ACK can win select
+    // before the cancellation wake has moved the already-announced segment.
     socket
-        .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+        .feed(Message::Text(protocol::INTERRUPT_TEXT.into()))
         .await
         .unwrap();
     socket
-        .send(Message::Text(protocol::played_text(first_id + 1).into()))
+        .feed(Message::Text(protocol::played_text(segments[1]).into()))
         .await
         .unwrap();
+    socket.flush().await.unwrap();
     say(&mut socket, SECOND_SAMPLE).await;
     socket
         .send(Message::Text(protocol::FINISH_TEXT.into()))

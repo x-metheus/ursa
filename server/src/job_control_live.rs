@@ -39,13 +39,18 @@ struct Case {
     expected: Expected,
 }
 
-fn config() -> crate::config::Config {
+pub(super) fn config() -> crate::config::Config {
     assert!(
         std::env::var_os("URSA_MCP_URL").is_none(),
         "unset URSA_MCP_URL: this check must not connect business tools"
     );
     let required = |name| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
     let text_provider = required("URSA_TEXT_PROVIDER");
+    let kind_name = format!("URSA_PROVIDER_{}_KIND", text_provider.to_ascii_uppercase());
+    assert!(
+        std::env::var(&kind_name).map_or(true, |kind| kind.trim() == "openai"),
+        "live text validation requires the configured provider to support OpenAI text; no provider fallback"
+    );
     let text = crate::config::Endpoint {
         provider: text_provider.clone(),
         kind: crate::config::ProviderKind::OpenAi,
@@ -68,7 +73,13 @@ fn config() -> crate::config::Config {
         transcribe: unused.clone(),
         synthesize: unused,
         synthesize_voice: None,
-        disable_thinking: true,
+        disable_thinking: matches!(
+            std::env::var("URSA_TEXT_DISABLE_THINKING")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "yes")
+        ),
         bind_addr: "127.0.0.1:0".into(),
         system_prompt_file: prompts::default_path(),
         data_dir: std::path::PathBuf::from("data"),

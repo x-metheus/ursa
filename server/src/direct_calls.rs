@@ -14,20 +14,41 @@ use std::sync::{Arc, Mutex, Weak};
 use rig::tool::{ToolContext, ToolExecutionError, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const PREPARATION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+// Bound live task/connection ownership across interrupted turns and replacement
+// sockets. This is an admission budget, never a time limit or fact eviction.
+const OUTSTANDING_CALLS: usize = 16;
 
 use crate::memory::MemoryStore;
 use crate::turn::TurnGate;
 
 pub(crate) struct DirectCalls {
     state: Mutex<State>,
+    capacity: Arc<Semaphore>,
     changed: Notify,
     ready: watch::Sender<u64>,
 }
+
+/// A local admission refusal, not an external execution failure. The concrete
+/// source lets the model adapter answer it without guessing about remote effects
+/// from an untrusted provider error code or message.
+#[derive(Debug)]
+pub struct DirectCallCapacity(());
+
+impl std::fmt::Display for DirectCallCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "session direct-call capacity is full ({OUTSTANDING_CALLS} outstanding bodies); this attempt was NOT issued; existing work and results are unchanged; wait for actual completion or use another appropriate execution path; cancellation still requires current user authorization"
+        )
+    }
+}
+
+impl std::error::Error for DirectCallCapacity {}
 
 /// Actions and their model schema share one definition. Continuing is not an
 /// action: only a current dialogue may decide fresh steps using retained facts.
@@ -126,6 +147,7 @@ impl DirectCalls {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
+            capacity: Arc::new(Semaphore::new(OUTSTANDING_CALLS)),
             changed: Notify::new(),
             ready: watch::channel(0).0,
         })
@@ -407,6 +429,10 @@ impl DirectRun {
             if !self.valid(&state) {
                 return Err(ToolExecutionError::cancelled("direct execution is no longer authorized"));
             }
+            let capacity = self.0.owner.capacity.clone().try_acquire_owned().map_err(|_| {
+                let refusal = DirectCallCapacity(());
+                ToolExecutionError::rate_limited(refusal.to_string()).with_source(refusal)
+            })?;
             state.next += 1;
             let id = format!("direct-{}", state.next);
             state.records.insert(id.clone(), Call {
@@ -419,6 +445,9 @@ impl DirectRun {
             let task_id = id.clone();
             let (abort, registration) = futures::future::AbortHandle::new_pair();
             let task = tokio::spawn(async move {
+                // Keep the slot through actual body destruction, including
+                // cancellation/forget cleanup; clearing records cannot free it.
+                let _capacity = capacity;
                 // Cooperative abort stops the body but lets this owner publish
                 // its terminal outcome. Dropping an old model wait cannot abort it.
                 // Catch both polling failures and destruction failures during

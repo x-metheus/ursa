@@ -24,7 +24,7 @@ pub mod context;
 mod direct_calls;
 mod durable;
 mod execution;
-pub use direct_calls::{DirectCallAction, DirectRun};
+pub use direct_calls::{DirectCallAction, DirectCallCapacity, DirectRun};
 mod job_action;
 pub mod jobs;
 mod memory;
