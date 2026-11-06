@@ -1439,6 +1439,15 @@ impl JobStore {
         self.memory_commit.lock().await
     }
 
+    /// Restore the paired dispatch latch in the session's direct-call owner on
+    /// bind/reopen, including an invalidation whose memory intent never landed.
+    pub(crate) fn has_incomplete_forget(&self) -> bool {
+        let state = self.state.lock().expect("jobs");
+        state.doc.forget_incomplete.is_some()
+            || state.forget_release_pending
+            || state.forget_release_failed
+    }
+
     /// Hide newly durable forget releases until the related memory transaction
     /// commits. This is process-local and never rolls back the job invalidation.
     pub(crate) fn begin_forget_release_hold(&self) -> Result<HashSet<String>, String> {

@@ -6496,6 +6496,133 @@ mod tests {
             harness.shutdown().await;
         }
 
+        /// Forget after result-only preparation revokes its model capability,
+        /// not just the retained record. Late output, local writers and remote
+        /// follow-ups cannot bring the old body back through a new answer.
+        #[tokio::test]
+        async fn forgetting_a_claimed_direct_prompt_fences_late_text_writers_and_followups() {
+            for late_action in ["text", "write_text", "lookup_flights"] {
+                let mut harness = Harness::new(&[
+                    "QUERY_SHANGHAI_ORIGINAL 查询并修改档案",
+                    "忘掉刚才的查询",
+                    "核对遗忘并查询广州",
+                ])
+                .await;
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                for target in ["人格", "档案"] {
+                    harness.next(false).await.tool(
+                        "write_text",
+                        json!({"target":target,"text":"OLD_STAGED_CHANGE"}),
+                    );
+                }
+                harness.next(false).await.tool(
+                    "scheduled_tasks",
+                    json!({"action":"create","schedule":"in 1h","prompt":"OLD_STAGED_PLAN"}),
+                );
+                harness.next(false).await.action_tool(
+                    "OLD_UNCONFIRMED_TEXT。",
+                    "lookup",
+                    "lookup_flights",
+                    json!({"destination":"上海"}),
+                );
+                harness.wait_calls(1).await;
+                let _unconfirmed = segment_end(&mut socket).await;
+                press_and_clear(&mut socket).await;
+                let mut old = socket;
+                let mut socket = harness.open().await;
+                online(&mut socket).await;
+                retired(&mut old).await;
+                harness.gate.add_permits(1);
+                let claimed = harness.next(false).await;
+                assert!(claimed.body.to_string().contains("CA1234"));
+                // The direct result is now claimed by an unbegun no-input
+                // answer. The new user request must be the only live authority.
+                press_and_clear(&mut socket).await;
+                say(&mut socket).await;
+                socket
+                    .send(Message::Text(protocol::FINISH_TEXT.into()))
+                    .await
+                    .unwrap();
+                harness.next(false).await.tool(
+                    "memory",
+                    json!({"action":"recall","source_ids":["source-1"]}),
+                );
+                let recalled = harness.next(false).await;
+                assert!(
+                    recalled
+                        .tool_result()
+                        .to_string()
+                        .contains("查询并修改档案")
+                );
+                recalled.tool(
+                    "memory",
+                    json!({"action":"forget","source_ids":["source-1"]}),
+                );
+                let forgotten = harness.next(false).await;
+                assert!(forgotten.tool_result().to_string().contains("forgotten"));
+                // Forget already revoked even its caller's original direct
+                // permit, before the explanation is played.
+                forgotten.tool("direct_calls", json!({"action":"list"}));
+                let empty = harness.next(false).await;
+                assert!(
+                    empty
+                        .tool_result()
+                        .to_string()
+                        .contains("no longer available")
+                );
+                match late_action {
+                    "text" => claimed.text("OLD_LATE_MODEL_TEXT CA1234。"),
+                    "write_text" => claimed.action_tool(
+                        "OLD_LATE_WRITER_TEXT。",
+                        "stale-write",
+                        "write_text",
+                        json!({"target":"档案","text":"OLD_LATE_PROFILE CA1234"}),
+                    ),
+                    _ => claimed.action_tool(
+                        "OLD_LATE_FOLLOWUP_TEXT。",
+                        "stale-lookup",
+                        "lookup_flights",
+                        json!({"destination":"北京"}),
+                    ),
+                }
+                empty.text("已遗忘，不能撤回远端效果。");
+                hear_delivery(&mut socket).await;
+                online(&mut socket).await;
+                say(&mut socket).await;
+                let current = harness.next(false).await;
+                let body = current.body.to_string();
+                assert!(!body.contains("CA1234") && !body.contains("OLD_"), "{body}");
+                current.tool("direct_calls", json!({"action":"list"}));
+                let no_results = harness.next(false).await;
+                assert_eq!(job(&no_results), json!({"calls":[]}));
+                no_results.tool(
+                    "memory",
+                    json!({"action":"recall","query":"QUERY_SHANGHAI_ORIGINAL"}),
+                );
+                let absent = harness.next(false).await;
+                assert_eq!(job(&absent)["total_matches"], 0);
+                absent.tool("scheduled_tasks", json!({"action":"list"}));
+                let plans = harness.next(false).await;
+                assert!(!plans.tool_result().to_string().contains("OLD_STAGED_PLAN"));
+                plans.tool("lookup_flights", json!({"destination":"广州"}));
+                harness.wait_calls(2).await;
+                harness.gate.add_permits(1);
+                harness.next(false).await.text("新的广州查询完成。");
+                hear_delivery(&mut socket).await;
+                online(&mut socket).await;
+                harness.no_further_runs().await;
+                // Old text sent before interruption is unconfirmed; no late
+                // model text may reach synthesis after forgetting.
+                assert!(!harness.spoken().contains("OLD_LATE_"));
+                assert_eq!(
+                    harness.queries(),
+                    vec![json!({"destination":"上海"}), json!({"destination":"广州"})]
+                );
+                harness.shutdown().await;
+            }
+        }
+
         #[tokio::test]
         async fn direct_result_shutdown_closes_prepared_explanation_without_a_persistent_call_journal()
          {
@@ -7313,6 +7440,131 @@ mod tests {
                 "unfinished forget cannot authorize new tools"
             );
             harness.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn failed_forget_keeps_direct_dispatch_closed_across_restart_until_paired_retry() {
+            // Both sides of the memory intent: failed invalidation leaves no
+            // intent; failed paired completion leaves a completed memory marker.
+            for fail_completion in [false, true] {
+                let mut harness = Harness::new(&[
+                    "查上海航班",
+                    "忘掉刚才的查询",
+                    "重启后查广州",
+                    "重试刚才的遗忘",
+                    "现在查广州",
+                ])
+                .await;
+                harness.bound.take().unwrap().shutdown().await;
+                let fault = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let fail = fault.clone();
+                let syncs = AtomicUsize::new(0);
+                harness.bound = Some(
+                    harness
+                        .bind_configured(server::SessionOptions {
+                            before_job_dir_sync: Some(Arc::new(move |_| {
+                                if fail.load(Ordering::SeqCst)
+                                    && (!fail_completion
+                                        || syncs.fetch_add(1, Ordering::SeqCst) >= 1)
+                                {
+                                    Err(std::io::Error::other(
+                                        "forget paired directory sync unavailable",
+                                    ))
+                                } else {
+                                    Ok(())
+                                }
+                            })),
+                            ..Default::default()
+                        })
+                        .await,
+                );
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                harness
+                    .next(false)
+                    .await
+                    .tool("lookup_flights", json!({"destination":"上海"}));
+                harness.wait_calls(1).await;
+                press_and_clear(&mut socket).await;
+                say(&mut socket).await;
+                socket
+                    .send(Message::Text(protocol::FINISH_TEXT.into()))
+                    .await
+                    .unwrap();
+                harness
+                    .next(false)
+                    .await
+                    .tool("direct_calls", json!({"action":"list"}));
+                let listed = harness.next(false).await;
+                let source = job(&listed)["calls"][0]["source_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                listed.tool("memory", json!({"action":"recall","source_ids":[source]}));
+                let recalled = harness.next(false).await;
+                fault.store(true, Ordering::SeqCst);
+                recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+                wait_state(&mut socket, protocol::BusinessState::Error, false).await;
+                let notice = segment_end(&mut socket).await;
+                played(&mut socket, notice).await;
+                fault.store(false, Ordering::SeqCst);
+                harness.restart().await;
+                let mut socket = harness.open().await;
+                say(&mut socket).await;
+                harness.gate.add_permits(1);
+                harness
+                    .next(false)
+                    .await
+                    .tool("lookup_flights", json!({"destination":"广州"}));
+                tokio::select! {
+                    _ = wait_state(&mut socket, protocol::BusinessState::Error, false) => {},
+                    result = harness.next(false) => panic!("unfinished forget allowed a new tool result after restart; calls={}: {}", harness.calls.load(Ordering::SeqCst), result.tool_result()),
+                }
+                assert_eq!(
+                    harness.calls.load(Ordering::SeqCst),
+                    1,
+                    "restart cannot bypass the paired forget latch"
+                );
+                let notice = segment_end(&mut socket).await;
+                played(&mut socket, notice).await;
+                online(&mut socket).await;
+                say(&mut socket).await;
+                let retry = harness.next(false).await;
+                if fail_completion {
+                    // Recovery qualifies the completed deletion before rejecting a
+                    // stale source. It must not reinterpret this as a new request.
+                    retry.tool("memory", json!({"action":"forget","source_ids":[source]}));
+                    wait_state(&mut socket, protocol::BusinessState::Error, false).await;
+                    let notice = segment_end(&mut socket).await;
+                    played(&mut socket, notice).await;
+                } else {
+                    retry.tool("memory", json!({"action":"recall","source_ids":[source]}));
+                    let recalled = harness.next(false).await;
+                    assert!(recalled.tool_result().to_string().contains("查上海航班"));
+                    recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+                    let completed = harness.next(false).await;
+                    assert!(completed.tool_result().to_string().contains("forgotten"));
+                    completed.text("同一项遗忘现在已完成。");
+                    hear_delivery(&mut socket).await;
+                }
+                online(&mut socket).await;
+                say(&mut socket).await;
+                let fresh = harness.next(false).await;
+                assert!(!fresh.body.to_string().contains("查上海航班"));
+                fresh.tool("direct_calls", json!({"action":"list"}));
+                let empty = harness.next(false).await;
+                assert_eq!(job(&empty), json!({"calls":[]}));
+                empty.tool("lookup_flights", json!({"destination":"广州"}));
+                harness.wait_calls(2).await;
+                harness.gate.add_permits(1);
+                harness.next(false).await.text("新查询完成。");
+                hear_delivery(&mut socket).await;
+                assert_eq!(
+                    harness.queries(),
+                    vec![json!({"destination":"上海"}), json!({"destination":"广州"})]
+                );
+                harness.shutdown().await;
+            }
         }
 
         #[tokio::test]
