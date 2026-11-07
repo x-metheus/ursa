@@ -597,6 +597,14 @@ pub(crate) struct JobStore {
     /// so acceptance still publishes the face immediately.
     before_start:
         Mutex<Option<std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>>>,
+    /// Test-only fault seams owned by this store. A test installs them through
+    /// `&self` after the store is already shared as an `Arc`, so they sit
+    /// behind their own lock; being per store, tests never serialize on one
+    /// process-wide hook.
+    #[cfg(test)]
+    test_before_dir_sync: Mutex<Option<JobDirectorySyncHook>>,
+    #[cfg(test)]
+    test_after_save: Mutex<Option<JobAfterSaveHook>>,
 }
 
 use crate::durable::SavePhase;
@@ -672,6 +680,10 @@ impl JobStore {
             before_dir_sync: None,
             memory_commit: tokio::sync::Mutex::new(()),
             before_start: Mutex::new(None),
+            #[cfg(test)]
+            test_before_dir_sync: Mutex::new(None),
+            #[cfg(test)]
+            test_after_save: Mutex::new(None),
         };
         {
             let state = store.state.lock().expect("jobs");
@@ -686,6 +698,32 @@ impl JobStore {
 
     pub(crate) fn set_before_dir_sync(&mut self, hook: Option<JobDirectorySyncHook>) {
         self.before_dir_sync = hook;
+    }
+
+    /// Test-only: fail directory sync for saves made by this store.
+    #[cfg(test)]
+    fn set_test_before_dir_sync(&self, hook: Option<JobDirectorySyncHook>) {
+        *self.test_before_dir_sync.lock().expect("job sync hook") = hook;
+    }
+
+    /// Test-only: observe saves made by this store.
+    #[cfg(test)]
+    fn set_test_after_save(&self, hook: Option<JobAfterSaveHook>) {
+        *self.test_after_save.lock().expect("job save hook") = hook;
+    }
+
+    /// Cloned out so the guard covers neither the hook call nor an await.
+    #[cfg(test)]
+    fn test_before_dir_sync_hook(&self) -> Option<JobDirectorySyncHook> {
+        self.test_before_dir_sync
+            .lock()
+            .expect("job sync hook")
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn test_after_save_hook(&self) -> Option<JobAfterSaveHook> {
+        self.test_after_save.lock().expect("job save hook").clone()
     }
 
     /// Publish whether a background execution is running. Called with the
@@ -725,7 +763,7 @@ impl JobStore {
                         hook(&self.path)?;
                     }
                     #[cfg(test)]
-                    if let Some(hook) = BEFORE_JOB_DIR_SYNC.lock().expect("job sync hook").clone() {
+                    if let Some(hook) = self.test_before_dir_sync_hook() {
                         hook(&self.path)?;
                     }
                     Ok(())
@@ -736,7 +774,7 @@ impl JobStore {
             hook(&self.path);
         }
         #[cfg(test)]
-        if let Some(hook) = AFTER_JOB_SAVE.lock().expect("job save hook").clone() {
+        if let Some(hook) = self.test_after_save_hook() {
             hook(&self.path);
         }
         Ok(())
@@ -2153,25 +2191,6 @@ async fn execute(
         // no longer running and drops the rest of the run.
         result = execution => store.finish(&job.id, result, &memory, &tasks).await,
     }
-}
-
-#[cfg(test)]
-static BEFORE_JOB_DIR_SYNC: Mutex<Option<JobDirectorySyncHook>> = Mutex::new(None);
-
-#[cfg(test)]
-pub(crate) fn set_before_job_dir_sync(hook: Option<JobDirectorySyncHook>) {
-    *BEFORE_JOB_DIR_SYNC.lock().expect("job sync hook") = hook;
-}
-
-#[cfg(test)]
-pub(crate) static JOB_SAVE_HOOK_TEST: Mutex<()> = Mutex::new(());
-
-#[cfg(test)]
-static AFTER_JOB_SAVE: Mutex<Option<JobAfterSaveHook>> = Mutex::new(None);
-
-#[cfg(test)]
-pub(crate) fn set_after_job_save(hook: Option<JobAfterSaveHook>) {
-    *AFTER_JOB_SAVE.lock().expect("job save hook") = hook;
 }
 
 #[cfg(test)]
