@@ -2,6 +2,7 @@
 //! 自动加入与配网热点恢复的顺序和节奏。
 
 mod autojoin;
+mod json;
 mod manage;
 mod scan;
 mod server;

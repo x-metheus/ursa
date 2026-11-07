@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use crate::manage::push_json_string;
+use crate::json::push_json_string;
 
 /// 页面可见时的刷新间隔。
 pub const SCAN_INTERVAL: Duration = Duration::from_secs(15);

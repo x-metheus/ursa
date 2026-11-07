@@ -199,13 +199,13 @@ pub fn server_settings_json(saved: Option<&ServerAddress>) -> String {
     match saved {
         Some(saved) => {
             out.push_str("{\"host\":");
-            crate::manage::push_json_string(&mut out, Some(&saved.host));
+            crate::json::push_json_string(&mut out, Some(&saved.host));
             out.push_str(",\"port\":");
-            crate::manage::push_json_string(&mut out, Some(&saved.port));
+            crate::json::push_json_string(&mut out, Some(&saved.port));
             out.push_str(",\"path\":");
-            crate::manage::push_json_string(&mut out, Some(&saved.path));
+            crate::json::push_json_string(&mut out, Some(&saved.path));
             out.push_str(",\"url\":");
-            crate::manage::push_json_string(&mut out, Some(&saved.url));
+            crate::json::push_json_string(&mut out, Some(&saved.url));
         }
         None => {
             out.push_str("{\"host\":\"\",\"port\":\"");
