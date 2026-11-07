@@ -6,11 +6,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::config::Endpoint;
+use server::{Synthesize, Transcribe};
 
-pub(super) fn transcribe(
-    http: reqwest::Client,
-    endpoint: Endpoint,
-) -> Arc<dyn Fn(Arc<[i16]>) -> server::BoxFuture<Result<String, String>> + Send + Sync> {
+pub(super) fn transcribe(http: reqwest::Client, endpoint: Endpoint) -> Transcribe {
     Arc::new(move |pcm| {
         let http = http.clone();
         let endpoint = endpoint.clone();
@@ -36,7 +34,7 @@ pub(super) fn synthesize(
     http: reqwest::Client,
     endpoint: Endpoint,
     voice: Option<String>,
-) -> Arc<dyn Fn(String, String, u64) -> server::BoxFuture<Result<Vec<i16>, String>> + Send + Sync> {
+) -> Synthesize {
     Arc::new(move |text, heard, generation| {
         let http = http.clone();
         let endpoint = endpoint.clone();
@@ -236,7 +234,9 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> Result<(u32, Vec<i16>), String> {
         return Err("合成 WAV has no channels".into());
     }
     let interleaved: Vec<i16> = data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
         .collect();
     let width = channels as usize;

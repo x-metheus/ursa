@@ -20,10 +20,9 @@ use crate::memory::MemoryStore;
 use crate::playback::Confirmations;
 use crate::turn::TurnGate;
 use crate::{
-    CompletionEvent, CompletionStream, FinishedTurn, PendingPlayback, PromptView, Stores, TurnSlot,
+    Complete, CompletionEvent, CompletionStream, FinishedTurn, PendingPlayback, PromptView, Stores,
+    TurnSlot,
 };
-
-type Complete = Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>;
 
 /// Prepares foreground execution with the same source, write and Job ownership.
 /// Processors only translate its spoken output into pipeline frames.

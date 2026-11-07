@@ -977,7 +977,7 @@ fn shuffle_bags_survive_state_exits_and_do_not_repeat_across_refills() {
             }
             selected.push(animation.clip.name);
         }
-        for bag in selected.chunks_exact(3) {
+        for bag in selected.as_chunks::<3>().0 {
             assert!(
                 bag[0] != bag[1] && bag[0] != bag[2] && bag[1] != bag[2],
                 "{state:?}: leaving the state must preserve remaining clips: {selected:?}"

@@ -214,6 +214,12 @@ pub struct ScanSchedule {
     idle: Duration,
 }
 
+impl Default for ScanSchedule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ScanSchedule {
     pub const fn new() -> Self {
         Self {

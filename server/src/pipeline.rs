@@ -253,11 +253,13 @@ pub(crate) fn build_pipeline(
     turns: Arc<TurnSlot>,
     options: SessionOptions,
 ) -> Pipeline {
-    let mut vad_params = VadParams::default();
-    vad_params.start_secs = ONSET_SPEECH.as_secs_f32();
-    vad_params.stop_secs = STOP_SILENCE.as_secs_f32();
     // Amplitude 8000 is speech; a window of zeros is silence.
-    vad_params.min_volume = 0.5;
+    let vad_params = VadParams {
+        start_secs: ONSET_SPEECH.as_secs_f32(),
+        stop_secs: STOP_SILENCE.as_secs_f32(),
+        min_volume: 0.5,
+        ..Default::default()
+    };
     let vad = MockVad::with_params(
         protocol::SAMPLE_RATE_HZ,
         protocol::SAMPLES_PER_FRAME,
@@ -318,7 +320,9 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Option<Vec<i16>> {
     }
     Some(
         bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
             .collect(),
     )

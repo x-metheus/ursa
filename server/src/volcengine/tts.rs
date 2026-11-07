@@ -201,7 +201,9 @@ pub async fn synthesize_volc_ws(
     } else {
         crate::audio::decode_frame(&all_pcm_bytes).unwrap_or_else(|| {
             all_pcm_bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
                 .collect()
         })
@@ -296,7 +298,9 @@ pub async fn synthesize_volc_http(
         match crate::audio::decode_mp3(&all_audio_bytes) {
             Ok((rate, decoded)) => crate::audio::resample(&decoded, rate, protocol::SAMPLE_RATE_HZ),
             Err(_) => all_audio_bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
                 .collect(),
         }

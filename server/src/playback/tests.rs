@@ -870,7 +870,7 @@ async fn repeated_spoken_text_keeps_distinct_confirmed_identities_across_cumulat
 
 #[tokio::test]
 async fn middle_recording_failure_then_interrupt_keeps_the_complete_ack_without_commits() {
-    let _guard = crate::memory::MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    let _guard = crate::memory::MEMORY_SAVE_HOOK_TEST.lock().await;
     let fixture = Fixture::with_recording(true, false, true).await;
     let path = fixture.dir.join("memory.json");
     let blocked = fixture.dir.join("memory.tmp");

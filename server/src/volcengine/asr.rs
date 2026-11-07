@@ -221,10 +221,10 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
                         if let Some(text) = val.pointer("/result/text").and_then(Value::as_str) {
                             extracted_text = Some(text);
                         } else if let Some(arr) = val.get("result").and_then(Value::as_array) {
-                            if let Some(first) = arr.first() {
-                                if let Some(text) = first.get("text").and_then(Value::as_str) {
-                                    extracted_text = Some(text);
-                                }
+                            if let Some(first) = arr.first()
+                                && let Some(text) = first.get("text").and_then(Value::as_str)
+                            {
+                                extracted_text = Some(text);
                             }
                         } else if let Some(text) = val
                             .pointer("/result/utterances/0/text")
@@ -235,10 +235,10 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
                             extracted_text = Some(text);
                         }
 
-                        if let Some(t) = extracted_text {
-                            if !t.trim().is_empty() {
-                                final_text = t.trim().to_string();
-                            }
+                        if let Some(t) = extracted_text
+                            && !t.trim().is_empty()
+                        {
+                            final_text = t.trim().to_string();
                         }
 
                         // The terminal bit is independent of the optional sequence bit.

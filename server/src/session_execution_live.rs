@@ -475,15 +475,16 @@ async fn live_session_owned_execution() {
             .await
             .unwrap_or_else(|_| Err("sample timed out (no semantic retry performed)".into()));
         let states = fixture.states().await;
-        let effects = fixture.flights.effects.lock().unwrap();
-        eprintln!(
-            "LIVE_SESSION END case={case:?} result={result:?} states={states:?} issued={} returned={:?} stopped={:?} replies={}",
-            json!(effects.issued),
-            effects.returned,
-            effects.stopped,
-            json!(*fixture.spoken.lock().unwrap())
-        );
-        drop(effects);
+        {
+            let effects = fixture.flights.effects.lock().unwrap();
+            eprintln!(
+                "LIVE_SESSION END case={case:?} result={result:?} states={states:?} issued={} returned={:?} stopped={:?} replies={}",
+                json!(effects.issued),
+                effects.returned,
+                effects.stopped,
+                json!(*fixture.spoken.lock().unwrap())
+            );
+        }
         if result.is_err() {
             failures.push(case);
         }

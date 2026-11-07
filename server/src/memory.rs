@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::context::{ContextBudget, estimate_tokens, validate_tokenizer};
-use crate::{BoxFuture, FinishedTurn, PromptView, TextTarget};
+use crate::{BoxFuture, FinishedTurn, PromptView, Summarize, TextTarget};
 
 mod forget;
 use forget::PendingForget;
@@ -83,10 +83,10 @@ impl MemorySource {
         if self.reports(job) && self.jobs.iter().any(|id| id == job) {
             return false;
         }
-        if let Some(existing) = &self.job {
-            if !self.jobs.iter().any(|id| id == existing) {
-                self.jobs.push(existing.clone());
-            }
+        if let Some(existing) = &self.job
+            && !self.jobs.iter().any(|id| id == existing)
+        {
+            self.jobs.push(existing.clone());
         }
         if !self.jobs.iter().any(|id| id == job) {
             self.jobs.push(job.to_owned());
@@ -196,12 +196,6 @@ impl MemoryTools {
         (self.0)(args).await
     }
 }
-
-type Summarize = Arc<
-    dyn Fn(Option<String>, Vec<FinishedTurn>, String, String) -> BoxFuture<Result<String, String>>
-        + Send
-        + Sync,
->;
 
 #[derive(Default)]
 struct MaintenanceJob {
@@ -904,11 +898,7 @@ impl MemoryStore {
                     }
                     match memory.record_confirmed(&fact).await {
                         Ok(()) => {
-                            if memory
-                                .finish_source(&fact.source_id, state.clone())
-                                .await
-                                .is_ok()
-                            {
+                            if memory.finish_source(&fact.source_id, state).await.is_ok() {
                                 break;
                             }
                         }
@@ -1314,13 +1304,12 @@ impl MemoryStore {
             let _ = tokio::time::timeout(QUIESCE_BOUND, &mut task).await;
         }
         let task = self.folding.lock().expect("memory maintenance").task.take();
-        if let Some(mut task) = task {
-            if tokio::time::timeout(QUIESCE_BOUND, &mut task)
+        if let Some(mut task) = task
+            && tokio::time::timeout(QUIESCE_BOUND, &mut task)
                 .await
                 .is_err()
-            {
-                task.abort();
-            }
+        {
+            task.abort();
         }
     }
 }
@@ -1483,7 +1472,7 @@ pub(crate) fn compatibility_sources(dir: &Path) -> std::io::Result<Vec<MemorySou
 }
 
 fn decode_document(bytes: &[u8]) -> std::io::Result<Document> {
-    let mut value: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let mut value: Value = serde_json::from_slice(bytes).map_err(invalid)?;
     match value.get("schema_version").and_then(Value::as_u64) {
         Some(2) => {
             let sources = value["sources"]
@@ -1636,16 +1625,17 @@ fn after_save_hook(path: &Path) {
     }
 }
 
-static AFTER_SAVE: StdMutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>> = StdMutex::new(None);
+type AfterSaveHook = Arc<dyn Fn(&Path) + Send + Sync>;
+static AFTER_SAVE: StdMutex<Option<AfterSaveHook>> = StdMutex::new(None);
 #[cfg(test)]
-pub(crate) static MEMORY_SAVE_HOOK_TEST: StdMutex<()> = StdMutex::new(());
+pub(crate) static MEMORY_SAVE_HOOK_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Run after every successful 记忆 save. Tests use this to make a later write
 /// fail only once the sentence it would remove is already durable. The saved
 /// path is the file that just committed, so a hook installed for one store
 /// ignores another test's save. The hook stays installed until cleared, and
 /// production never sets one.
-pub fn set_after_memory_save(hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
+pub fn set_after_memory_save(hook: Option<AfterSaveHook>) {
     *AFTER_SAVE.lock().expect("memory save hook") = hook;
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

@@ -54,12 +54,14 @@ pub fn encode_pcm(samples: &[i16]) -> Vec<u8> {
 }
 
 pub fn decode_pcm(bytes: &[u8]) -> Option<Vec<i16>> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     Some(
         bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
             .collect(),
     )

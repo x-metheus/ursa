@@ -17,13 +17,11 @@ const REPLY: &str = "Yes.";
 fn observation_refuses() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.iter().any(|sample| *sample != 0) {
-                    "hello".to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.iter().any(|sample| *sample != 0) {
+                "hello".to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(|_transcript, _view| {
             Box::pin(futures::stream::iter(std::iter::once(Ok(REPLY
@@ -31,13 +29,11 @@ fn observation_refuses() -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
-                if text == REPLY {
-                    vec![0x5A5A; 320]
-                } else {
-                    vec![1; 320]
-                }
-            })())
+            Ok(if text == REPLY {
+                vec![0x5A5A; 320]
+            } else {
+                vec![1; 320]
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Err("observation provider unavailable".to_string())

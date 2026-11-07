@@ -63,19 +63,53 @@ impl Confirmations {
             pending,
         });
     }
+    /// Apply a `played` to the live segment queue and record heard facts.
     async fn played(&mut self, id: u64, generation: u64, gate: &TurnGate) -> PlayedSegments {
-        record_played_segments(
+        let notice_played = self.segments.iter().any(|segment| {
+            segment.id <= id && segment.generation == generation && segment.failure_notice
+        });
+        // Accept the complete cumulative range before attempting any I/O. Once
+        // accepted, only this queue owns retries, including duplicates and clear.
+        gate.commit_if_live(generation, || {
+            while self
+                .segments
+                .front()
+                .is_some_and(|segment| segment.id <= id && segment.generation == generation)
+            {
+                let segment = self.segments.pop_front().expect("片段");
+                let mut reported = if segment.failure_notice {
+                    Vec::new()
+                } else {
+                    self.turns.deliveries_of(segment.generation)
+                };
+                if let Some(active) = self.delivery.as_ref()
+                    && active.generation == segment.generation
+                    && !reported.contains(&active.job)
+                {
+                    reported.push(active.job.clone());
+                }
+                self.pending_heard.push(PendingHeard {
+                    segment,
+                    jobs: reported,
+                    after_clear: false,
+                });
+            }
+        });
+        retry_heard_segments(
             &self.stores.memory,
             &self.stores.jobs,
             &self.turns,
-            &mut self.segments,
             &mut self.pending_heard,
+            &mut self.segments,
             &mut self.delivery,
-            id,
-            generation,
-            gate,
         )
-        .await
+        .await;
+        PlayedSegments {
+            notice_played,
+            recording_pending: self.pending_heard.iter().any(|pending| {
+                pending.segment.generation == generation && pending.segment.id <= id
+            }),
+        }
     }
     async fn after_clear(&mut self, segment: &UnackedSegment) {
         if segment.failure_notice {
@@ -99,20 +133,74 @@ impl Confirmations {
     fn interrupted_prefix(&mut self, id: u64) -> Option<Vec<UnackedSegment>> {
         take_interrupted_confirmation(&mut self.interrupted, &self.pending_heard, id)
     }
+    /// Consume a final played only after its heard facts are saved.
     async fn finish(&mut self, gate: &TurnGate) -> bool {
-        finish_confirmed_playback(
-            &self.stores.memory,
-            &self.stores,
-            &self.turns,
-            gate,
-            &mut self.unacked,
-            &self.segments,
-            &self.pending_heard,
-            &mut self.final_played,
-            &mut self.interrupted,
-            &mut self.delivery,
-        )
-        .await
+        let Some((id, generation)) = self.final_played else {
+            return false;
+        };
+        if gate.generation() != generation || !gate.interruptible() {
+            self.final_played = None;
+            return false;
+        }
+        if self
+            .unacked
+            .as_ref()
+            .is_none_or(|waiting| waiting.id != id || waiting.generation != generation)
+            || self
+                .pending_heard
+                .iter()
+                .any(|pending| pending.segment.generation == generation && pending.segment.id <= id)
+            || self
+                .segments
+                .iter()
+                .any(|segment| segment.generation == generation && segment.id <= id)
+        {
+            return false;
+        }
+        let pending = &mut self.unacked.as_mut().expect("应答").pending;
+        match self
+            .stores
+            .memory
+            .commit_playback_at(
+                pending.memory_epoch,
+                pending.source_id.as_deref(),
+                &mut pending.texts,
+                Some((gate, generation)),
+            )
+            .await
+        {
+            Ok(()) => {
+                if pending.memory_epoch == self.stores.memory.epoch()
+                    && let Some(Err(error)) = gate.commit_if_live(generation, || {
+                        self.stores.tasks.commit_pending(&mut pending.tasks)
+                    })
+                {
+                    tracing::error!(%error, "定时任务变更等待重试");
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                // A newer text version wins; discard this reply's task changes as
+                // before, while preserving its successfully recorded heard facts.
+                tracing::error!(%error, "播放文本提交版本冲突");
+            }
+            Err(error) => {
+                tracing::error!(%error, "播放记录或文本提交等待重试");
+                return false;
+            }
+        }
+        self.final_played = None;
+        self.interrupted.clear();
+        self.unacked.take();
+        gate.end_turn(generation);
+        tracing::info!(id, "播放完成");
+        self.turns.release_deliveries(generation);
+        if self.delivery.as_ref().is_some_and(|active| {
+            active.generation == generation && !self.stores.jobs.is_invalid(&active.job)
+        }) {
+            self.delivery.take();
+        }
+        true
     }
     pub(super) async fn retry(&mut self, gate: &TurnGate) -> bool {
         if (self.pending_heard.is_empty() && self.final_played.is_none())
@@ -673,56 +761,6 @@ pub(super) struct PlayedSegments {
     pub(super) recording_pending: bool,
 }
 
-/// Apply a `played` to the live segment queue and record heard facts.
-pub(super) async fn record_played_segments(
-    memory: &Arc<memory::MemoryStore>,
-    jobs: &jobs::JobStore,
-    turns: &TurnSlot,
-    segments: &mut std::collections::VecDeque<UnackedSegment>,
-    pending_heard: &mut Vec<PendingHeard>,
-    delivery: &mut Option<ActiveDelivery>,
-    id: u64,
-    current: u64,
-    gate: &TurnGate,
-) -> PlayedSegments {
-    let notice_played = segments
-        .iter()
-        .any(|segment| segment.id <= id && segment.generation == current && segment.failure_notice);
-    // Accept the complete cumulative range before attempting any I/O. Once
-    // accepted, only this queue owns retries, including duplicates and clear.
-    gate.commit_if_live(current, || {
-        while segments
-            .front()
-            .is_some_and(|segment| segment.id <= id && segment.generation == current)
-        {
-            let segment = segments.pop_front().expect("片段");
-            let mut reported = if segment.failure_notice {
-                Vec::new()
-            } else {
-                turns.deliveries_of(segment.generation)
-            };
-            if let Some(active) = delivery.as_ref()
-                && active.generation == segment.generation
-                && !reported.contains(&active.job)
-            {
-                reported.push(active.job.clone());
-            }
-            pending_heard.push(PendingHeard {
-                segment,
-                jobs: reported,
-                after_clear: false,
-            });
-        }
-    });
-    retry_heard_segments(memory, jobs, turns, pending_heard, segments, delivery).await;
-    PlayedSegments {
-        notice_played,
-        recording_pending: pending_heard
-            .iter()
-            .any(|pending| pending.segment.generation == current && pending.segment.id <= id),
-    }
-}
-
 pub(super) async fn retry_heard_segments(
     memory: &Arc<memory::MemoryStore>,
     jobs: &jobs::JobStore,
@@ -775,82 +813,6 @@ pub(super) async fn retry_heard_segments(
             active.played = index + 1;
         }
     }
-}
-
-/// Consume a final played only after its heard facts are saved.
-pub(super) async fn finish_confirmed_playback(
-    memory: &Arc<memory::MemoryStore>,
-    stores: &Stores,
-    turns: &TurnSlot,
-    gate: &TurnGate,
-    unacked: &mut Option<Unacked>,
-    segments: &std::collections::VecDeque<UnackedSegment>,
-    pending_heard: &[PendingHeard],
-    final_played: &mut Option<(u64, u64)>,
-    interrupted: &mut Vec<UnackedSegment>,
-    delivery: &mut Option<ActiveDelivery>,
-) -> bool {
-    let Some((id, generation)) = *final_played else {
-        return false;
-    };
-    if gate.generation() != generation || !gate.interruptible() {
-        *final_played = None;
-        return false;
-    }
-    if unacked
-        .as_ref()
-        .is_none_or(|waiting| waiting.id != id || waiting.generation != generation)
-        || pending_heard
-            .iter()
-            .any(|pending| pending.segment.generation == generation && pending.segment.id <= id)
-        || segments
-            .iter()
-            .any(|segment| segment.generation == generation && segment.id <= id)
-    {
-        return false;
-    }
-    let pending = &mut unacked.as_mut().expect("应答").pending;
-    match memory
-        .commit_playback_at(
-            pending.memory_epoch,
-            pending.source_id.as_deref(),
-            &mut pending.texts,
-            Some((gate, generation)),
-        )
-        .await
-    {
-        Ok(()) => {
-            if pending.memory_epoch == memory.epoch()
-                && let Some(Err(error)) = gate.commit_if_live(generation, || {
-                    stores.tasks.commit_pending(&mut pending.tasks)
-                })
-            {
-                tracing::error!(%error, "定时任务变更等待重试");
-                return false;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-            // A newer text version wins; discard this reply's task changes as
-            // before, while preserving its successfully recorded heard facts.
-            tracing::error!(%error, "播放文本提交版本冲突");
-        }
-        Err(error) => {
-            tracing::error!(%error, "播放记录或文本提交等待重试");
-            return false;
-        }
-    }
-    *final_played = None;
-    interrupted.clear();
-    unacked.take();
-    gate.end_turn(generation);
-    tracing::info!(id, "播放完成");
-    turns.release_deliveries(generation);
-    if delivery.as_ref().is_some_and(|active| {
-        active.generation == generation && !stores.jobs.is_invalid(&active.job)
-    }) {
-        delivery.take();
-    }
-    true
 }
 
 #[cfg(test)]

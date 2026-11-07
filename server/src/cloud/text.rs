@@ -19,8 +19,8 @@ use tokio::task::JoinHandle;
 
 use server::context::{ContextBudget, tokenizer_name};
 use server::{
-    AskUserTools, BackgroundRun, CompletionEvent, CompletionStream, FinishedTurn, JobTools,
-    MemoryTools, PromptView, TaskTools, TextWriter,
+    AskUserTools, BackgroundRun, Complete, CompletionEvent, CompletionStream, JobTools,
+    MemoryTools, PromptView, Summarize, TaskTools, TextWriter,
 };
 
 use super::budget::{BudgetHook, RequestTokenCounter, log_budget_parts, request_estimate};
@@ -28,9 +28,7 @@ use super::prompts;
 use super::session::AgentSession;
 use super::tools::{ChannelPolicy, CompletionNotifications, RetryLimit};
 
-pub(super) fn complete(
-    session: Arc<AgentSession>,
-) -> Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync> {
+pub(super) fn complete(session: Arc<AgentSession>) -> Complete {
     Arc::new(move |transcript, view| {
         CompletionExecution::start(Arc::clone(&session), transcript, view)
     })
@@ -101,7 +99,7 @@ async fn prepare_completion(
                 messages
             })
             .collect();
-        history.insert(0, persona_profile_message(&view));
+        history.insert(0, persona_profile_message(view));
         let metadata = serde_json::json!({
             "reflection":view.summary, "recalled_context":view.retrieved,
             "recent_sources":view.recent_sources.iter().map(|source| serde_json::json!({"id":source.id,"at_ms":source.at_ms,"state":source.state,"revision":source.revision})).collect::<Vec<_>>()
@@ -147,18 +145,7 @@ fn persona_profile_message(view: &PromptView) -> Message {
     ))
 }
 
-pub(super) fn summarize(
-    session: Arc<AgentSession>,
-) -> Arc<
-    dyn Fn(
-            Option<String>,
-            Vec<FinishedTurn>,
-            String,
-            String,
-        ) -> server::BoxFuture<Result<String, String>>
-        + Send
-        + Sync,
-> {
+pub(super) fn summarize(session: Arc<AgentSession>) -> Summarize {
     Arc::new(move |previous, _fallen, _persona, profile| {
         let session = Arc::clone(&session);
         Box::pin(async move {
@@ -178,17 +165,14 @@ pub(super) fn summarize(
     })
 }
 
+/// Effect id → the writer still waiting on that effect's dispatch.
+pub(super) type RetryDispatchMap = std::collections::HashMap<
+    rig::effect::EffectId,
+    tokio::sync::mpsc::WeakUnboundedSender<Result<CompletionEvent, String>>,
+>;
+
 #[derive(Clone, Default)]
-pub(super) struct RetryDispatches(
-    pub(super)  Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                rig::effect::EffectId,
-                tokio::sync::mpsc::WeakUnboundedSender<Result<CompletionEvent, String>>,
-            >,
-        >,
-    >,
-);
+pub(super) struct RetryDispatches(pub(super) Arc<std::sync::Mutex<RetryDispatchMap>>);
 
 pub(super) struct RecoverModel {
     pub(super) model: rig::DynModel<rig::operation::Completion>,
@@ -307,24 +291,42 @@ impl Serve for RecoverModel {
     }
 }
 
+/// One streamed 应答: the prompt Rig runs, and the seams its tools call.
+pub(super) struct CompletionRun {
+    pub(super) prompt: String,
+    pub(super) history: Vec<Message>,
+    pub(super) preamble: String,
+    pub(super) writer: TextWriter,
+    pub(super) tasks: TaskTools,
+    pub(super) jobs: JobTools,
+    pub(super) ask: AskUserTools,
+    pub(super) memory: MemoryTools,
+    pub(super) background: Option<BackgroundRun>,
+    pub(super) direct: Option<server::DirectRun>,
+    pub(super) budget: ContextBudget,
+    pub(super) retries: Option<RetryDispatches>,
+    pub(super) max_retries: usize,
+    pub(super) tx: tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>,
+}
+
 /// Stream one 应答. A provider error is sent to the caller and the task returns.
-pub(super) async fn push_completion(
-    agent: &Agent,
-    prompt: String,
-    history: Vec<Message>,
-    preamble: String,
-    writer: TextWriter,
-    tasks: TaskTools,
-    jobs: JobTools,
-    ask: AskUserTools,
-    memory: MemoryTools,
-    background: Option<BackgroundRun>,
-    direct: Option<server::DirectRun>,
-    budget: ContextBudget,
-    retries: Option<RetryDispatches>,
-    max_retries: usize,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>,
-) {
+pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
+    let CompletionRun {
+        prompt,
+        history,
+        preamble,
+        writer,
+        tasks,
+        jobs,
+        ask,
+        memory,
+        background,
+        direct,
+        budget,
+        retries,
+        max_retries,
+        tx,
+    } = run;
     let job = background == Some(BackgroundRun::Job);
     let background = background.is_some();
     let mut context = ToolContext::new()
@@ -482,20 +484,22 @@ impl CompletionExecution {
                 Ok((prompt, history, preamble, view)) => {
                     push_completion(
                         &session.reply,
-                        prompt,
-                        history,
-                        preamble,
-                        view.writer(),
-                        view.tasks(),
-                        view.jobs(),
-                        view.ask(),
-                        view.memory(),
-                        view.background,
-                        view.direct(),
-                        session.budget,
-                        Some(session.retries.clone()),
-                        session.max_retries,
-                        tx,
+                        CompletionRun {
+                            prompt,
+                            history,
+                            preamble,
+                            writer: view.writer(),
+                            tasks: view.tasks(),
+                            jobs: view.jobs(),
+                            ask: view.ask(),
+                            memory: view.memory(),
+                            background: view.background,
+                            direct: view.direct(),
+                            budget: session.budget,
+                            retries: Some(session.retries.clone()),
+                            max_retries: session.max_retries,
+                            tx,
+                        },
                     )
                     .await;
                 }

@@ -50,9 +50,10 @@ use playback::{Confirmations, FailurePlayback, UnackedSegment};
 pub use tasks::TaskTools;
 pub use test_support::{ready, sync1, sync3, sync4};
 pub use types::{
-    BackgroundRun, BoxFuture, CompletionEvent, CompletionStream, CorrectTranscript, FinishedTurn,
-    JobAfterSaveHook, JobDirectorySyncHook, ONSET_SPEECH, PromptView, STOP_SILENCE, SessionDoubles,
-    SessionOptions, TEXT_CHAR_LIMIT, TextTarget, TextWriter, WriteOutcome,
+    BackgroundRun, BoxFuture, Complete, CompletionEvent, CompletionStream, CorrectTranscript,
+    FinishedTurn, JobAfterSaveHook, JobDirectorySyncHook, ONSET_SPEECH, ProfileRefresh, PromptView,
+    STOP_SILENCE, SessionDoubles, SessionOptions, Summarize, Synthesize, TEXT_CHAR_LIMIT,
+    TextTarget, TextWrite, TextWriter, Transcribe, WriteOutcome,
 };
 pub mod voice_samples;
 pub mod volcengine;
@@ -168,12 +169,10 @@ async fn session(
             && !bot_playback
             // Onset is user priority even before VAD finishes capture.
             && !hearing
+            && !admission.offer_direct(&gate, &queue).await
+            && let Some(active) = admission.offer(&gate, &queue).await
         {
-            if !admission.offer_direct(&gate, &queue).await
-                && let Some(active) = admission.offer(&gate, &queue).await
-            {
-                confirmations.begin_delivery(active);
-            }
+            confirmations.begin_delivery(active);
         }
         let direct_retry = stores.memory.direct.retry_at();
         // A test holds user-speech onset before the turn is marked. Apply a
@@ -839,7 +838,7 @@ mod delivery_stop_tests {
 
     #[tokio::test]
     async fn normal_played_commits_result_attribution_with_the_confirmed_sentence() {
-        let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+        let _hook_guard = MEMORY_HOOK_TEST.lock().await;
         let dir = std::env::temp_dir().join(format!(
             "ursa-normal-result-{}-{}",
             std::process::id(),

@@ -152,7 +152,7 @@ impl<S: CredentialStore> Provision<S> {
         let mut networks: Vec<SavedNetwork> = Vec::with_capacity(stored.networks.len());
         // 先按最近成功排序；同身份重复只保留最近的一条。
         let mut loaded = stored.networks;
-        loaded.sort_by(|a, b| b.last_success.cmp(&a.last_success));
+        loaded.sort_by_key(|a| std::cmp::Reverse(a.last_success));
         for network in loaded {
             if networks.len() >= MAX_SAVED_NETWORKS {
                 break;
@@ -821,7 +821,7 @@ impl<S: CredentialStore> Provision<S> {
                 candidate.push(SavedNetwork::new(&record, true, self.next_success));
             }
         }
-        candidate.sort_by(|a, b| b.last_success.cmp(&a.last_success));
+        candidate.sort_by_key(|a| std::cmp::Reverse(a.last_success));
         match self.store.save(&candidate) {
             Ok(()) => {
                 self.networks = candidate;

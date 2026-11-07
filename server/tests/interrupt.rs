@@ -33,16 +33,14 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(move |pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.iter().all(|sample| *sample == 0) {
-                    return String::new();
-                }
-                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    FIRST_TRANSCRIPT.to_string()
-                } else {
-                    NEXT_TRANSCRIPT.to_string()
-                }
-            })())
+            if pcm.iter().all(|sample| *sample == 0) {
+                return Ok(String::new());
+            }
+            Ok(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                FIRST_TRANSCRIPT.to_string()
+            } else {
+                NEXT_TRANSCRIPT.to_string()
+            })
         }),
         complete: Arc::new(move |transcript, view| {
             let kept_cancelled = view.recent.iter().any(|turn| {
@@ -76,13 +74,13 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
             Box::pin(stream) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| match text.as_str() {
+            Ok(match text.as_str() {
                 PLAYING_REPLY => vec![0x1E61; 320],
                 CANCELLED_REPLY => vec![0x2B2B; 320],
                 FRESH_REPLY => vec![0x3C3C; 320],
                 REMEMBERED_REPLY => vec![0x4D4D; 320],
                 _ => Vec::new(),
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -275,16 +273,14 @@ fn finished_text(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(move |pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.iter().all(|sample| *sample == 0) {
-                    return String::new();
-                }
-                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    FIRST_TRANSCRIPT.to_string()
-                } else {
-                    NEXT_TRANSCRIPT.to_string()
-                }
-            })())
+            if pcm.iter().all(|sample| *sample == 0) {
+                return Ok(String::new());
+            }
+            Ok(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                FIRST_TRANSCRIPT.to_string()
+            } else {
+                NEXT_TRANSCRIPT.to_string()
+            })
         }),
         complete: Arc::new(move |transcript, view| {
             let kept_cancelled = view
@@ -399,17 +395,15 @@ async fn interrupted_reply_stays_absent_after_the_server_restarts() {
 fn absent_after_restart(release: Arc<Notify>) -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&FIRST_SAMPLE) {
-                    FIRST_TRANSCRIPT.to_string()
-                } else if pcm.contains(&NEXT_SAMPLE) {
-                    NEXT_TRANSCRIPT.to_string()
-                } else if pcm.contains(&LATER_SAMPLE) {
-                    LATER_TRANSCRIPT.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&FIRST_SAMPLE) {
+                FIRST_TRANSCRIPT.to_string()
+            } else if pcm.contains(&NEXT_SAMPLE) {
+                NEXT_TRANSCRIPT.to_string()
+            } else if pcm.contains(&LATER_SAMPLE) {
+                LATER_TRANSCRIPT.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(|transcript, view| {
             let kept_interrupted = view
@@ -458,17 +452,15 @@ const PLAYBACK_FRAMES: usize = 50;
 fn already_sent() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&FIRST_SAMPLE) {
-                    FIRST_TRANSCRIPT.to_string()
-                } else if pcm.contains(&NEXT_SAMPLE) {
-                    NEXT_TRANSCRIPT.to_string()
-                } else if pcm.contains(&LATER_SAMPLE) {
-                    LATER_TRANSCRIPT.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&FIRST_SAMPLE) {
+                FIRST_TRANSCRIPT.to_string()
+            } else if pcm.contains(&NEXT_SAMPLE) {
+                NEXT_TRANSCRIPT.to_string()
+            } else if pcm.contains(&LATER_SAMPLE) {
+                LATER_TRANSCRIPT.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(|transcript, view| {
             let kept_interrupted = view
@@ -487,13 +479,13 @@ fn already_sent() -> SessionDoubles {
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply.into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| match text.as_str() {
+            Ok(match text.as_str() {
                 PLAYING_REPLY => vec![0x1E61; 320 * PLAYBACK_FRAMES],
                 FRESH_REPLY => vec![0x3C3C; 320],
                 REMEMBERED_REPLY => vec![0x4D4D; 320],
                 LATER_REPLY => vec![0x5E5E; 320],
                 _ => Vec::new(),
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -600,16 +592,16 @@ async fn next_reply(socket: &mut Socket) -> Message {
             .await
             .expect("timed out waiting for the reply after 停说")
             .expect("session closed before the next reply");
-        if let Message::Text(text) = &message {
-            // Neither a clear nor the previous 应答's end marker is a reply.
-            if text.as_str() == r#"{"type":"clear"}"# || protocol::parse_audio_end(text).is_some() {
-                continue;
-            }
+        // Neither a clear nor the previous 应答's end marker is a reply.
+        if let Message::Text(text) = &message
+            && (text.as_str() == r#"{"type":"clear"}"# || protocol::parse_audio_end(text).is_some())
+        {
+            continue;
         }
-        if let Message::Binary(payload) = &message {
-            if payload.as_ref() == playing_pcm().as_slice() {
-                continue;
-            }
+        if let Message::Binary(payload) = &message
+            && payload.as_ref() == playing_pcm().as_slice()
+        {
+            continue;
         }
         return message;
     }

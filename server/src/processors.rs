@@ -30,24 +30,32 @@ use crate::memory::MemoryStore;
 use crate::response::{AnswerOutput, Answers, spoken_chars, spoken_reply};
 use crate::turn::TurnGate;
 use crate::{
-    BoxFuture, CompletionStream, FinishedTurn, PendingPlayback, PromptView, TurnSlot,
+    CompletionStream, FinishedTurn, PendingPlayback, PromptView, Synthesize, Transcribe, TurnSlot,
     protocol_frame,
 };
 
-type Synthesize = Arc<
-    dyn Fn(String, String, u64) -> BoxFuture<std::result::Result<Vec<i16>, String>> + Send + Sync,
->;
+/// One failure notice the client hears instead of an 应答.
+struct FailureNotice<'a> {
+    generation: u64,
+    text: &'a str,
+    heard: &'a str,
+    source_id: Option<String>,
+    memory_epoch: u64,
+}
 
 async fn announce_failure(
     gate: &TurnGate,
-    generation: u64,
     synthesize: &Synthesize,
     tx: &mpsc::UnboundedSender<DownlinkMessage>,
-    source_id: Option<String>,
-    memory_epoch: u64,
-    text: &str,
-    heard: &str,
+    notice: FailureNotice<'_>,
 ) {
+    let FailureNotice {
+        generation,
+        text,
+        heard,
+        source_id,
+        memory_epoch,
+    } = notice;
     if !gate.begin_failure_notice(generation) {
         return;
     }
@@ -476,8 +484,7 @@ impl FrameProcessor for UtteranceGate {
 
 /// 听写 one utterance, cancellable while the provider is still working.
 struct Listen {
-    transcribe:
-        Arc<dyn Fn(Arc<[i16]>) -> BoxFuture<std::result::Result<String, String>> + Send + Sync>,
+    transcribe: Transcribe,
     gate: Arc<TurnGate>,
     memory: Arc<MemoryStore>,
     turns: Arc<TurnSlot>,
@@ -563,13 +570,15 @@ impl FrameProcessor for Listen {
                 self.gate.fail(generation);
                 announce_failure(
                     &self.gate,
-                    generation + 1,
                     &self.synthesize,
                     &self.tx,
-                    None,
-                    self.memory.epoch(),
-                    "刚才没能听清，请再说一次。",
-                    "",
+                    FailureNotice {
+                        generation: generation + 1,
+                        text: "刚才没能听清，请再说一次。",
+                        heard: "",
+                        source_id: None,
+                        memory_epoch: self.memory.epoch(),
+                    },
                 )
                 .await;
                 return Ok(());
@@ -597,16 +606,15 @@ impl FrameProcessor for Listen {
         if generation != self.gate.generation() {
             return Ok(());
         }
-        if let Some(id) = self.turns.take_source_older_than(generation) {
-            if let Err(error) = self
+        if let Some(id) = self.turns.take_source_older_than(generation)
+            && let Err(error) = self
                 .memory
                 .finish_source(&id, crate::SourceState::Interrupted)
                 .await
-            {
-                link.push_error(format!("memory: {error}"), false).await;
-                self.gate.end_turn(generation);
-                return Ok(());
-            }
+        {
+            link.push_error(format!("memory: {error}"), false).await;
+            self.gate.end_turn(generation);
+            return Ok(());
         }
         let source_id = match self
             .memory
@@ -777,11 +785,7 @@ impl FrameProcessor for Answer {
 /// only the wait is cancellable.
 struct SpeakSentences {
     aggregate: SimpleTextAggregator,
-    synthesize: Arc<
-        dyn Fn(String, String, u64) -> BoxFuture<std::result::Result<Vec<i16>, String>>
-            + Send
-            + Sync,
-    >,
+    synthesize: Synthesize,
     gate: Arc<TurnGate>,
     /// The 应答 whose text is arriving, and whether it already failed. A text
     /// from another turn starts a new buffer, so an unfinished sentence of a
@@ -1061,13 +1065,15 @@ impl Downlink {
         if announce {
             announce_failure(
                 &self.gate,
-                generation + 1,
                 &self.synthesize,
                 &self.tx,
-                source_id,
-                memory_epoch,
-                "刚才处理没能完成，请再试一次。",
-                "",
+                FailureNotice {
+                    generation: generation + 1,
+                    text: "刚才处理没能完成，请再试一次。",
+                    heard: "",
+                    source_id,
+                    memory_epoch,
+                },
             )
             .await;
         }
@@ -1172,9 +1178,7 @@ pub(crate) fn utterance_gate(gate: Arc<TurnGate>) -> Box<dyn FrameProcessor> {
 }
 
 pub(crate) fn listen(
-    transcribe: Arc<
-        dyn Fn(Arc<[i16]>) -> BoxFuture<std::result::Result<String, String>> + Send + Sync,
-    >,
+    transcribe: Transcribe,
     gate: Arc<TurnGate>,
     memory: Arc<MemoryStore>,
     turns: Arc<TurnSlot>,
@@ -1207,11 +1211,7 @@ pub(crate) fn answer(
 }
 
 pub(crate) fn speak_sentences(
-    synthesize: Arc<
-        dyn Fn(String, String, u64) -> BoxFuture<std::result::Result<Vec<i16>, String>>
-            + Send
-            + Sync,
-    >,
+    synthesize: Synthesize,
     gate: Arc<TurnGate>,
     max_retries: usize,
 ) -> Box<dyn FrameProcessor> {

@@ -1093,7 +1093,7 @@ mod tests {
                 .request(Credentials::new("Network-3", "new-pass")),
             Ok(())
         );
-        assert_eq!(board.provision.next_request().is_some(), true);
+        assert!(board.provision.next_request().is_some());
         board.waiting = true;
         board.link_up();
         board.advance(Duration::from_millis(1));
@@ -1772,7 +1772,7 @@ mod tests {
         succeed(&mut board, "Home", "home-pass");
         board.address = None;
         succeed(&mut board, "Cafe", "cafe-pass");
-        let home = NetworkId::new("Home", Security::Wpa2Personal);
+        let _home = NetworkId::new("Home", Security::Wpa2Personal);
         let cafe = NetworkId::new("Cafe", Security::Wpa2Personal);
         board.provision.forget(&cafe).expect("当前网络也能忘记");
         assert_eq!(

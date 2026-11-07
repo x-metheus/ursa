@@ -175,20 +175,22 @@ async fn completion_http_error_is_a_stream_item() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     super::text::push_completion(
         &agent,
-        "hello".into(),
-        Vec::new(),
-        "Developer rules".into(),
-        TextWriter::default(),
-        TaskTools::default(),
-        JobTools::default(),
-        server::AskUserTools::default(),
-        server::MemoryTools::default(),
-        None,
-        None,
-        Default::default(),
-        None,
-        server::retry::MAX_RETRIES,
-        tx,
+        super::text::CompletionRun {
+            prompt: "hello".into(),
+            history: Vec::new(),
+            preamble: "Developer rules".into(),
+            writer: TextWriter::default(),
+            tasks: TaskTools::default(),
+            jobs: JobTools::default(),
+            ask: server::AskUserTools::default(),
+            memory: server::MemoryTools::default(),
+            background: None,
+            direct: None,
+            budget: Default::default(),
+            retries: None,
+            max_retries: server::retry::MAX_RETRIES,
+            tx,
+        },
     )
     .await;
     let err = rx.recv().await.expect("a chunk").expect_err("cloud error");

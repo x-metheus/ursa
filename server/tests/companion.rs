@@ -28,13 +28,11 @@ const SPEECH: i16 = 7_000;
 fn doubles() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(|_transcript, view| {
             let reply = if view.profile == "喜欢短句" {
@@ -49,14 +47,14 @@ fn doubles() -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = match text.as_str() {
                     WITH_PERSONA => 0x5A5A,
                     WITH_PROFILE => 0x3C3C,
                     _ => 0x1111,
                 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -191,13 +189,11 @@ async fn planted_profile_changes_playback() {
 fn writing() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(|_transcript, view| {
             let reply = if view.persona == "新的人格" {
@@ -211,10 +207,10 @@ fn writing() -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = if text == "kept" { 0x7777 } else { 0x2222 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -242,13 +238,11 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(move |_transcript, view| {
             if view.persona == "新的人格" {
@@ -280,7 +274,7 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
             Box::pin(stream) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = match text.as_str() {
                     "kept" => 0x7777,
                     "Hold." => 0x1E61,
@@ -288,7 +282,7 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
                     _ => 0x3333,
                 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -348,13 +342,11 @@ fn over_limit() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(move |_transcript, view| {
             let reply = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -372,14 +364,14 @@ fn over_limit() -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = match text.as_str() {
                     "returned" => 0x5A5A,
                     "kept" => 0x3C3C,
                     _ => 0x1111,
                 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -413,13 +405,11 @@ fn clearing() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(move |_transcript, view| {
             let reply = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -435,10 +425,10 @@ fn clearing() -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = if text == "empty" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -468,13 +458,11 @@ async fn empty_write_clears_persona_for_the_next_playback() {
 fn profile_write() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(|_transcript, view| {
             let reply = if view.profile == "新的档案" {
@@ -488,10 +476,10 @@ fn profile_write() -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = if text == "kept" { 0x7777 } else { 0x2222 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -520,13 +508,11 @@ fn last_write() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(move |_transcript, view| {
             let reply = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -543,10 +529,10 @@ fn last_write() -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = if text == "last" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -575,13 +561,11 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(move |_transcript, view| {
             let reply = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -597,14 +581,14 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(move |text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 if text == "speaking" {
                     std::fs::write(dir.join("人格"), "人改的").unwrap();
-                    return vec![0x1E61; 16_000];
+                    return Ok(vec![0x1E61; 16_000]);
                 }
                 let sample = if text == "user" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -642,13 +626,11 @@ fn write_without_speech() -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(move |_transcript, view| {
             let reply = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -662,10 +644,10 @@ fn write_without_speech() -> SessionDoubles {
             Box::pin(futures::stream::iter(std::iter::once(Ok(reply.into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = if text == "kept" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -718,13 +700,11 @@ fn edit_before_write(dir: PathBuf) -> SessionDoubles {
     let calls = Arc::new(AtomicUsize::new(0));
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&SPEECH) {
-                    HEARD.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&SPEECH) {
+                HEARD.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(move |_transcript, view| {
             let reply = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -741,10 +721,10 @@ fn edit_before_write(dir: PathBuf) -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
+            Ok({
                 let sample = if text == "user" { 0x5A5A } else { 0x1111 };
                 vec![sample; 320]
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())

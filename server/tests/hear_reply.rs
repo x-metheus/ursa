@@ -13,20 +13,18 @@ use tokio_tungstenite::{WebSocketStream, connect_async, tungstenite::Message};
 
 fn answering() -> SessionDoubles {
     SessionDoubles {
-        transcribe: sync1(|_: Arc<[i16]>| Ok((|| "hello".to_string())())),
+        transcribe: sync1(|_: Arc<[i16]>| Ok("hello".to_string())),
         complete: Arc::new(|_: String, _| {
             Box::pin(futures::stream::iter(std::iter::once(Ok("Yes."
                 .to_string()
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
-                if text == "Yes." {
-                    vec![0x1E61; 320]
-                } else {
-                    vec![1; 320]
-                }
-            })())
+            Ok(if text == "Yes." {
+                vec![0x1E61; 320]
+            } else {
+                vec![1; 320]
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
@@ -40,7 +38,7 @@ fn answering() -> SessionDoubles {
 fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
     let wait = Arc::clone(&release);
     SessionDoubles {
-        transcribe: sync1(|_: Arc<[i16]>| Ok((|| "hello".to_string())())),
+        transcribe: sync1(|_: Arc<[i16]>| Ok("hello".to_string())),
         complete: Arc::new(move |_: String, _| {
             let wait = Arc::clone(&wait);
             let stream = futures::stream::unfold(0u8, move |step| {
@@ -60,13 +58,11 @@ fn withheld_second_sentence(release: Arc<Notify>) -> SessionDoubles {
             Box::pin(stream) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| {
-                if text == "Yes." {
-                    vec![0x1E61; 320]
-                } else {
-                    vec![1; 320]
-                }
-            })())
+            Ok(if text == "Yes." {
+                vec![0x1E61; 320]
+            } else {
+                vec![1; 320]
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())

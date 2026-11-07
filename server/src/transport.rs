@@ -11,6 +11,10 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::turn;
 use crate::turn::TurnGate;
 
+/// A write that failed. Boxed so the `Err` arm of this module's results stays
+/// small; every caller only asks whether the write failed.
+pub(crate) type SendError = Box<tokio_tungstenite::tungstenite::Error>;
+
 /// Actual socket polls cross the same revocable authority as tool/input
 /// commits, not a check before an await. Guard reads as well: tungstenite can
 /// flush automatic control replies while reading. Bytes written before
@@ -55,9 +59,12 @@ impl futures::Sink<Message> for ConnectionSocket {
         let this = self.get_mut();
         this.gate
             .commit_if_live(this.gate.generation(), || {
-                Pin::new(&mut this.socket).start_send(item)
+                Pin::new(&mut this.socket)
+                    .start_send(item)
+                    .map_err(Box::new)
             })
-            .unwrap_or(Err(Self::Error::ConnectionClosed))
+            .unwrap_or_else(|| Err(Box::new(Self::Error::ConnectionClosed)))
+            .map_err(|error| *error)
     }
 
     fn poll_flush(
@@ -91,7 +98,7 @@ pub(crate) async fn send_presentation(
     presentation: &mut tokio::sync::mpsc::UnboundedReceiver<turn::Presentation>,
     first: Option<turn::Presentation>,
     sent: &mut Option<turn::Presentation>,
-) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+) -> Result<(), SendError> {
     let queued = std::iter::from_fn(|| presentation.try_recv().ok());
     for current in first.into_iter().chain(queued) {
         if current.generation != gate.generation() || *sent == Some(current) {
@@ -106,7 +113,8 @@ pub(crate) async fn send_presentation(
             .send(Message::Text(
                 protocol::state_text(current.generation, current.state, current.active).into(),
             ))
-            .await?;
+            .await
+            .map_err(Box::new)?;
         if let (protocol::BusinessState::Error, false, Some(baseline)) =
             (current.state, current.active, current.error_baseline)
             && baseline != current.state
@@ -115,7 +123,8 @@ pub(crate) async fn send_presentation(
                 .send(Message::Text(
                     protocol::state_text(current.generation, baseline, false).into(),
                 ))
-                .await?;
+                .await
+                .map_err(Box::new)?;
         }
         *sent = Some(current);
     }

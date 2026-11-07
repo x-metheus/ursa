@@ -672,7 +672,7 @@ async fn failed_memory_intent_keeps_dispatch_closed_after_restart_until_retry() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_job_release_marker_clear_remains_closed_after_restart() {
-    let _memory_hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    let _memory_hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
     let (dir, memory, jobs) = open_pair("forget-job-marker-clear-restart");
@@ -806,7 +806,7 @@ async fn failed_job_release_marker_clear_remains_closed_after_restart() {
 
 #[tokio::test]
 async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
-    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
     let (dir, memory, jobs) = open_pair("forget-unrelated-profile-recovery");
@@ -976,7 +976,7 @@ async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
 
 #[tokio::test]
 async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
-    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
     let (dir, memory, jobs) = open_pair("forget-pending-delete-failure");
@@ -1112,7 +1112,7 @@ async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
 
 #[tokio::test]
 async fn failed_profile_recovery_keeps_cross_completion_dispatch_closed_without_goal_staging() {
-    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
     let (dir, memory, jobs) = open_pair("forget-profile-recovery-failure");

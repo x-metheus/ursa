@@ -24,15 +24,13 @@ const SECOND_SAMPLE: i16 = 12_000;
 fn remembering() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
-            Ok((|| {
-                if pcm.contains(&FIRST_SAMPLE) {
-                    FIRST_TRANSCRIPT.to_string()
-                } else if pcm.contains(&SECOND_SAMPLE) {
-                    SECOND_TRANSCRIPT.to_string()
-                } else {
-                    String::new()
-                }
-            })())
+            Ok(if pcm.contains(&FIRST_SAMPLE) {
+                FIRST_TRANSCRIPT.to_string()
+            } else if pcm.contains(&SECOND_SAMPLE) {
+                SECOND_TRANSCRIPT.to_string()
+            } else {
+                String::new()
+            })
         }),
         complete: Arc::new(|transcript, view| {
             let reply = if view
@@ -52,11 +50,11 @@ fn remembering() -> SessionDoubles {
                 .into())))) as CompletionStream
         }),
         synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok((|| match text.as_str() {
+            Ok(match text.as_str() {
                 MEMORY_REPLY => vec![0x5A5A; 320],
                 NO_MEMORY_REPLY => vec![0x1111; 320],
                 _ => vec![0x2222; 320],
-            })())
+            })
         }),
         summarize: sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())

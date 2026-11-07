@@ -1440,20 +1440,22 @@ async fn real_rig_read_retry_recovers_and_is_bounded() {
         let response = tokio::spawn(async move {
             super::super::text::push_completion(
                 &agent,
-                "Recall plans".into(),
-                Vec::new(),
-                "Developer rules".into(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                memory,
-                None,
-                None,
-                Default::default(),
-                None,
-                server::retry::MAX_RETRIES,
-                tx,
+                super::super::text::CompletionRun {
+                    prompt: "Recall plans".into(),
+                    history: Vec::new(),
+                    preamble: "Developer rules".into(),
+                    writer: Default::default(),
+                    tasks: Default::default(),
+                    jobs: Default::default(),
+                    ask: Default::default(),
+                    memory,
+                    background: None,
+                    direct: None,
+                    budget: Default::default(),
+                    retries: None,
+                    max_retries: server::retry::MAX_RETRIES,
+                    tx,
+                },
             )
             .await;
         });
@@ -1522,20 +1524,22 @@ async fn real_rig_unsafe_tool_error_never_repeats_external_effect() {
     let response = tokio::spawn(async move {
         super::super::text::push_completion(
             &agent,
-            "Write record".into(),
-            Vec::new(),
-            "Developer rules".into(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Some(server::BackgroundRun::Scheduled),
-            None,
-            Default::default(),
-            None,
-            server::retry::MAX_RETRIES,
-            tx,
+            super::super::text::CompletionRun {
+                prompt: "Write record".into(),
+                history: Vec::new(),
+                preamble: "Developer rules".into(),
+                writer: Default::default(),
+                tasks: Default::default(),
+                jobs: Default::default(),
+                ask: Default::default(),
+                memory: Default::default(),
+                background: Some(server::BackgroundRun::Scheduled),
+                direct: None,
+                budget: Default::default(),
+                retries: None,
+                max_retries: server::retry::MAX_RETRIES,
+                tx,
+            },
         )
         .await;
     });

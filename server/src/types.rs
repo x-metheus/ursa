@@ -49,6 +49,31 @@ pub type JobAfterSaveHook = Arc<dyn Fn(&std::path::Path) + Send + Sync>;
 /// Test seam called before syncing the directory containing the job document.
 pub type JobDirectorySyncHook = Arc<dyn Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync>;
 
+/// 听写 seam: one utterance's PCM → text, or the cloud error.
+pub type Transcribe = Arc<dyn Fn(Arc<[i16]>) -> BoxFuture<Result<String, String>> + Send + Sync>;
+
+/// 应答 seam: new 听写 and the prompt view → the streamed 应答 chunks.
+pub type Complete = Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>;
+
+/// 合成 seam: one 应答 sentence, the 听写 it answers, and the turn number → PCM,
+/// or the cloud error.
+pub type Synthesize =
+    Arc<dyn Fn(String, String, u64) -> BoxFuture<Result<Vec<i16>, String>> + Send + Sync>;
+
+/// 记忆 maintenance seam: the previous envelope, the acknowledged turns, current
+/// 人格 and 档案 → the structured observation and profile extraction.
+pub type Summarize = Arc<
+    dyn Fn(Option<String>, Vec<FinishedTurn>, String, String) -> BoxFuture<Result<String, String>>
+        + Send
+        + Sync,
+>;
+
+/// 人格 or 档案 seam: the target and the whole new text → what became of it.
+pub type TextWrite = Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>;
+
+/// 档案 seam: the staged 人格 or 档案 text → the refreshed 档案.
+pub type ProfileRefresh = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
 /// Startup-only optional processing. Existing session callers stay disabled.
 #[derive(Clone, Default)]
 pub struct SessionOptions {
@@ -162,8 +187,8 @@ pub enum WriteOutcome {
 /// Handle the 应答 tool uses to replace 人格 or 档案.
 #[derive(Clone)]
 pub struct TextWriter {
-    write: Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>,
-    refresh_profile: Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
+    write: TextWrite,
+    refresh_profile: ProfileRefresh,
 }
 
 impl Default for TextWriter {
@@ -248,29 +273,19 @@ pub struct PromptView {
 #[derive(Clone)]
 pub struct SessionDoubles {
     /// PCM of one utterance → 听写 text, or the cloud error. Does not stop the process.
-    pub transcribe: Arc<dyn Fn(Arc<[i16]>) -> BoxFuture<Result<String, String>> + Send + Sync>,
+    pub transcribe: Transcribe,
     /// New 听写 and the loaded 记忆 → streamed 应答. Does not write 记忆.
     /// A chunk `Err` is a cloud failure.
-    pub complete: Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>,
+    pub complete: Complete,
     /// One sentence of the 应答, and the 听写 it answers, → 16 kHz mono PCM,
     /// or the cloud error. Does not stop the process. The 听写 is not spoken;
     /// a 火山引擎 合成 request sends it as `context_texts`. The `u64` is the
     /// turn number, sent as `section_id` so the sentences of one 应答 stay together.
-    pub synthesize:
-        Arc<dyn Fn(String, String, u64) -> BoxFuture<Result<Vec<i16>, String>> + Send + Sync>,
+    pub synthesize: Synthesize,
     /// Previous structured observations/source envelope, newly acknowledged
     /// turns, current 人格 and 档案 -> structured observation/profile extraction.
     /// Background failure retains raw sources for a later retry.
-    pub summarize: Arc<
-        dyn Fn(
-                Option<String>,
-                Vec<FinishedTurn>,
-                String,
-                String,
-            ) -> BoxFuture<Result<String, String>>
-            + Send
-            + Sync,
-    >,
+    pub summarize: Summarize,
 }
 
 impl PromptView {
@@ -332,8 +347,8 @@ impl PromptView {
 
     pub(crate) fn with_writer(
         mut self,
-        writer: Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>,
-        refresh_profile: Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>,
+        writer: TextWrite,
+        refresh_profile: ProfileRefresh,
     ) -> Self {
         self.writer = TextWriter {
             write: writer,

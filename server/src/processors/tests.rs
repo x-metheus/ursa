@@ -15,9 +15,7 @@ use std::time::Duration;
 use flowcat_core::pipeline::{Pipeline, PipelineTask, PipelineTaskParams};
 use flowcat_core::processor::frame::AudioFrame;
 
-type Transcribe =
-    Arc<dyn Fn(Arc<[i16]>) -> BoxFuture<std::result::Result<String, String>> + Send + Sync>;
-type Complete = Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + Sync>;
+use crate::Complete;
 
 /// The far end of a test pipeline: records every frame that arrives.
 struct Tail {

@@ -1,4 +1,4 @@
-static MEMORY_HOOK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static MEMORY_HOOK_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -136,29 +136,44 @@ struct Harness {
     spoken: Arc<Mutex<Vec<String>>>,
 }
 
+/// The external tool's handles, kept by the harness so the test can read what
+/// the tool was asked and hold it from the outside.
+#[derive(Clone)]
+struct ToolHandles {
+    calls: Arc<AtomicUsize>,
+    queries: Arc<Mutex<Vec<Value>>>,
+    gate: Arc<Semaphore>,
+}
+
+impl Default for ToolHandles {
+    fn default() -> Self {
+        Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+            queries: Arc::new(Mutex::new(Vec::new())),
+            gate: Arc::new(Semaphore::new(0)),
+        }
+    }
+}
+
 impl Harness {
     async fn new(transcripts: &[&str]) -> Self {
         Self::build(transcripts, None).await
     }
 
     async fn returning(transcripts: &[&str]) -> (Self, Arc<tokio::sync::Notify>) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let queries = Arc::new(Mutex::new(Vec::new()));
-        let gate = Arc::new(Semaphore::new(0));
+        let handles = ToolHandles::default();
         let returned = Arc::new(tokio::sync::Notify::new());
         let harness = Self::with_tool(
             transcripts,
             ReturnedFlights {
                 inner: LookupFlights {
-                    calls: calls.clone(),
-                    queries: queries.clone(),
-                    gate: gate.clone(),
+                    calls: Arc::clone(&handles.calls),
+                    queries: Arc::clone(&handles.queries),
+                    gate: Arc::clone(&handles.gate),
                 },
                 returned: returned.clone(),
             },
-            calls,
-            queries,
-            gate,
+            handles,
             None,
         )
         .await;
@@ -227,19 +242,15 @@ impl Harness {
     }
 
     async fn build(transcripts: &[&str], start: Option<u64>) -> Self {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let queries = Arc::new(Mutex::new(Vec::new()));
-        let gate = Arc::new(Semaphore::new(0));
+        let handles = ToolHandles::default();
         Self::with_tool(
             transcripts,
             LookupFlights {
-                calls: Arc::clone(&calls),
-                queries: Arc::clone(&queries),
-                gate: Arc::clone(&gate),
+                calls: Arc::clone(&handles.calls),
+                queries: Arc::clone(&handles.queries),
+                gate: Arc::clone(&handles.gate),
             },
-            calls,
-            queries,
-            gate,
+            handles,
             start,
         )
         .await
@@ -258,9 +269,10 @@ impl Harness {
                 attempts: Arc::clone(&calls),
                 refuse: Box::new(refuse),
             },
-            calls,
-            Arc::new(Mutex::new(Vec::new())),
-            Arc::new(Semaphore::new(0)),
+            ToolHandles {
+                calls,
+                ..Default::default()
+            },
             None,
         )
         .await
@@ -271,15 +283,10 @@ impl Harness {
     async fn with_tool(
         transcripts: &[&str],
         tool: impl Tool + Send + Sync + 'static,
-        calls: Arc<AtomicUsize>,
-        queries: Arc<Mutex<Vec<Value>>>,
-        gate: Arc<Semaphore>,
+        handles: ToolHandles,
         start: Option<u64>,
     ) -> Self {
-        Self::with_tool_and_synth(transcripts, tool, calls, queries, gate, start, |_| {
-            Ok(vec![4000; 320])
-        })
-        .await
+        Self::with_tool_and_synth(transcripts, tool, handles, start, |_| Ok(vec![4000; 320])).await
     }
 
     /// A harness whose 合成 substitute answers through `synth`, so one
@@ -287,18 +294,14 @@ impl Harness {
     async fn with_tool_and_synth(
         transcripts: &[&str],
         tool: impl Tool + Send + Sync + 'static,
-        calls: Arc<AtomicUsize>,
-        queries: Arc<Mutex<Vec<Value>>>,
-        gate: Arc<Semaphore>,
+        handles: ToolHandles,
         start: Option<u64>,
         synth: impl Fn(String) -> Result<Vec<i16>, String> + Send + Sync + 'static,
     ) -> Self {
         Self::with_options(
             transcripts,
             tool,
-            calls,
-            queries,
-            gate,
+            handles,
             start,
             synth,
             server::SessionOptions::default(),
@@ -311,13 +314,16 @@ impl Harness {
     async fn with_options(
         transcripts: &[&str],
         tool: impl Tool + Send + Sync + 'static,
-        calls: Arc<AtomicUsize>,
-        queries: Arc<Mutex<Vec<Value>>>,
-        gate: Arc<Semaphore>,
+        handles: ToolHandles,
         start: Option<u64>,
         synth: impl Fn(String) -> Result<Vec<i16>, String> + Send + Sync + 'static,
         options: server::SessionOptions,
     ) -> Self {
+        let ToolHandles {
+            calls,
+            queries,
+            gate,
+        } = handles;
         let fixture = Fixture::new(&[]).await;
         let session = Arc::new(
             super::super::session::agent_session(&fixture.config())
@@ -1048,9 +1054,11 @@ async fn a_job_edge_does_not_cover_a_turn_that_starts_before_it_presents() {
             queries: Arc::new(Mutex::new(Vec::new())),
             gate: Arc::clone(&tool_gate),
         },
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::clone(&tool_gate),
+        ToolHandles {
+            calls: Arc::new(AtomicUsize::new(0)),
+            queries: Arc::new(Mutex::new(Vec::new())),
+            gate: Arc::clone(&tool_gate),
+        },
         None,
         |_| Ok(vec![4000; 320]),
         options,
@@ -1148,9 +1156,11 @@ async fn an_error_falls_back_to_the_running_job_baseline_and_a_new_turn_clears_i
             queries: Arc::new(Mutex::new(Vec::new())),
             gate: Arc::clone(&gate),
         },
-        calls,
-        Arc::new(Mutex::new(Vec::new())),
-        gate,
+        ToolHandles {
+            calls,
+            queries: Arc::new(Mutex::new(Vec::new())),
+            gate,
+        },
         None,
         |text| {
             if text.contains("刚才处理没能完成") {
@@ -1298,9 +1308,11 @@ async fn a_job_that_ends_during_failure_does_not_show_before_error() {
             queries: Arc::new(Mutex::new(Vec::new())),
             gate: Arc::clone(&gate),
         },
-        calls,
-        Arc::new(Mutex::new(Vec::new())),
-        gate,
+        ToolHandles {
+            calls,
+            queries: Arc::new(Mutex::new(Vec::new())),
+            gate,
+        },
         None,
         |text| {
             if text.contains("刚才处理没能完成") {
@@ -1749,9 +1761,10 @@ async fn direct_call_cancel_stops_the_body_before_reply_playback_and_stays_termi
             calls: calls.clone(),
             stopped: stopped.clone(),
         },
-        calls,
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Semaphore::new(0)),
+        ToolHandles {
+            calls,
+            ..Default::default()
+        },
         None,
     )
     .await;
@@ -1853,9 +1866,10 @@ async fn direct_call_cancel_cleanup_failure_reports_uncertainty_not_success() {
     let mut harness = Harness::with_tool(
         &["查航班", "不查了"],
         BrokenCleanup(calls.clone()),
-        calls,
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Semaphore::new(0)),
+        ToolHandles {
+            calls,
+            ..Default::default()
+        },
         None,
     )
     .await;
@@ -2245,9 +2259,10 @@ async fn direct_call_late_result_cannot_overwrite_a_winning_cancel() {
             stopping: stopping.clone(),
             effects: effects.clone(),
         },
-        calls,
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Semaphore::new(0)),
+        ToolHandles {
+            calls,
+            ..Default::default()
+        },
         None,
     )
     .await;
@@ -2691,7 +2706,7 @@ async fn direct_result_source_failure_retries_without_losing_facts_or_reissuing(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_result_source_preparation_replacement_and_input_keep_current_authority() {
-    let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+    let _hook_guard = MEMORY_HOOK_TEST.lock().await;
     for user_speaks in [false, true] {
         let mut harness =
             Harness::new(&["查航班", "按我这次的问题处理结果", "回忆未开始说明的来源"]).await;
@@ -4069,9 +4084,10 @@ async fn forgotten_direct_body_remains_owned_until_shutdown_joins_its_cleanup() 
             exited: exited.clone(),
             release: Arc::new(Mutex::new(receiver)),
         },
-        calls,
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Semaphore::new(0)),
+        ToolHandles {
+            calls,
+            ..Default::default()
+        },
         None,
     )
     .await;
@@ -4166,9 +4182,10 @@ async fn direct_call_shutdown_cancels_and_joins_the_owned_tool_body() {
             calls: calls.clone(),
             dropped: dropped.clone(),
         },
-        calls,
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Semaphore::new(0)),
+        ToolHandles {
+            calls,
+            ..Default::default()
+        },
         None,
     )
     .await;
@@ -4801,9 +4818,11 @@ async fn local_commit_terminal_save_failures_are_queryable_without_repeating_ext
                 queries: Arc::clone(&queries),
                 gate: Arc::clone(&gate),
             },
-            calls,
-            queries,
-            gate,
+            ToolHandles {
+                calls,
+                queries,
+                gate,
+            },
             None,
             |_| Ok(vec![4000; 320]),
             options,
@@ -6615,7 +6634,7 @@ async fn a_fast_result_is_said_in_the_same_reply_and_never_twice() {
 
 #[tokio::test]
 async fn a_fast_result_after_a_preface_survives_a_played_crash_and_reconnect() {
-    let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+    let _hook_guard = MEMORY_HOOK_TEST.lock().await;
     const GOAL: &str = "查询明天上午上海到北京的航班";
     const FIRST: &str = "查到了。";
     const REST: &str = "明天上午十点有一班 CA1234。";
@@ -8249,7 +8268,7 @@ async fn replacement_while_saving_a_delivery_source_transfers_only_the_unoffered
 }
 
 async fn source_preparation_loses_authority(user_speaks: bool) {
-    let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+    let _hook_guard = MEMORY_HOOK_TEST.lock().await;
     let mut harness = Harness::new(&["查询航班", "现在几点了", "回忆结果来源"]).await;
     let mut socket = harness.open().await;
     dispatch_job(&mut socket, &mut harness, "查询航班").await;
@@ -10098,9 +10117,11 @@ async fn replacement_stops_foreground_job_speech_and_keeps_single_connection_pri
             queries: Arc::clone(&queries),
             gate: Arc::clone(&gate),
         },
-        calls,
-        queries,
-        gate,
+        ToolHandles {
+            calls,
+            queries,
+            gate,
+        },
         None,
     )
     .await;
@@ -11436,7 +11457,7 @@ async fn a_confirmed_sentence_is_not_retired_when_memory_cannot_save_it() {
 /// restart preserves the complete result without speaking its tail.
 #[tokio::test]
 async fn a_played_sentence_before_interrupt_survives_job_write_failure_and_restart() {
-    let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+    let _hook_guard = MEMORY_HOOK_TEST.lock().await;
     const GOAL: &str = "查询明天上午上海到北京的航班";
     const FIRST: &str = "查到了。";
     const REST: &str = "明天上午十点有一班 CA1234。";
@@ -11553,7 +11574,7 @@ async fn a_played_sentence_before_interrupt_survives_job_write_failure_and_resta
 /// the whole answer again.
 #[tokio::test]
 async fn a_confirmed_sentence_stays_heard_when_retracting_it_also_fails() {
-    let _hook_guard = MEMORY_HOOK_TEST.lock().unwrap();
+    let _hook_guard = MEMORY_HOOK_TEST.lock().await;
     const GOAL: &str = "查询明天上午上海到北京的航班";
     const FIRST: &str = "查到了。";
     const REST: &str = "明天上午十点有一班 CA1234。";

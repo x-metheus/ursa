@@ -1252,7 +1252,7 @@ mod tests {
         let mut queue = JitterBuffer::new();
         // 15 帧开播 + 100 采样零头
         queue.enqueue(&frames(AMP, 15));
-        queue.enqueue(&vec![AMP; 100]);
+        queue.enqueue(&[AMP; 100]);
         for _ in 0..15 {
             queue.pull_frame(SAMPLES_PER_FRAME);
         }
