@@ -381,13 +381,17 @@ impl UtteranceGate {
         }
     }
 
-    async fn onset(&mut self, link: &Link) {
+    /// 打断 is a generation advance, not a frame. Broadcasting `Interruption` here
+    /// would race this utterance downstream: a barge-in interruption is delivered
+    /// while the words that caused it are still queued, and the drain drops them.
+    /// Every processor already scopes its work by generation, and the transport
+    /// loop clears the client on the cancel wake.
+    async fn onset(&mut self) {
         if self.button_mode || self.turn_open {
             return;
         }
         if self.gate.interruptible() && self.gate.cancel() {
             tracing::info!("生成中的应答被打断");
-            link.broadcast(Frame::Interruption).await;
         }
         // This utterance is a new turn, with its own number.
         let Some(generation) = self.gate.begin_turn() else {
@@ -428,7 +432,7 @@ impl FrameProcessor for UtteranceGate {
         }
         let forward = match &env.frame {
             Frame::UserStartedSpeaking => {
-                self.onset(link).await;
+                self.onset().await;
                 self.speaking = true;
                 true
             }

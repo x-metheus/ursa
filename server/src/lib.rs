@@ -1154,7 +1154,13 @@ fn build_pipeline(
     );
     let max_retries = options.max_retries.unwrap_or(retry::MAX_RETRIES);
     let processors: Vec<Box<dyn FrameProcessor>> = vec![
-        Box::new(VadProcessor::new(vad, protocol::SAMPLES_PER_FRAME)),
+        // 打断 is a generation advance owned by the turn gate. flowcat's VAD
+        // default also broadcasts `Interruption` on barge-in; that second copy
+        // arrives while the words that caused it are still queued downstream,
+        // and the drain it triggers drops them (speech with no reply at all).
+        Box::new(
+            VadProcessor::new(vad, protocol::SAMPLES_PER_FRAME).without_barge_in_interruption(),
+        ),
         processors::utterance_gate(Arc::clone(&gate)),
         processors::listen(
             Arc::clone(&doubles.transcribe),
