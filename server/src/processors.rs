@@ -1234,3 +1234,6 @@ pub(crate) fn downlink(
 ) -> Box<dyn FrameProcessor> {
     Box::new(Downlink::new(tx, gate, turns, memory, synthesize))
 }
+
+#[cfg(test)]
+mod tests;
