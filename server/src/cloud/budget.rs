@@ -23,9 +23,11 @@ use super::tools::{ASK_USER_TOOL, JOBS_TOOL};
 
 const FRAMING_ALLOWANCE_TOKENS: usize = 1024;
 
+/// 预警余量，不从预算里扣除：实测 tokenizer 的原始估算已经把 provider 自己的
+/// framing 算进去了（工具密集的 28k 请求：估算 28,495，provider 实际 28,768）。
+/// 6.5% 取自实测偏差上界，最小值兜住小请求的 JSON 语法开销。
 fn framing_allowance_tokens(json_tokens: usize) -> usize {
-    // Provider tool framing exceeded wire-JSON tokens by 6.5% in the live DeepSeek fixture.
-    FRAMING_ALLOWANCE_TOKENS.max(json_tokens.div_ceil(10))
+    FRAMING_ALLOWANCE_TOKENS.max(json_tokens.saturating_mul(65).div_ceil(1000))
 }
 
 #[derive(Default)]
@@ -54,7 +56,10 @@ impl RequestTokenCounter {
             };
         let json_tokens = estimate_tokens(&body.to_string()).saturating_add(tools_tokens);
         let framing = framing_allowance_tokens(json_tokens);
-        Ok((json_tokens.saturating_add(framing), framing))
+        // Raw input only: the caller compares it with the budget and treats the
+        // framing allowance as a warning threshold. Charging the allowance to the
+        // budget rejected a 31,574-token input against a 32,768 budget that fit.
+        Ok((json_tokens, framing))
     }
 }
 
@@ -80,14 +85,12 @@ pub(super) fn request_estimate(
     tools: &[ToolDefinition],
     prompt: &Message,
     history: &[Message],
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     let request = CompletionRequest::new(prompt.clone())
         .messages(history.iter().cloned())
         .preamble(preamble)
         .tools(tools.to_vec());
-    token_counter
-        .estimate(&request_json(request)?)
-        .map(|(tokens, _)| tokens)
+    token_counter.estimate(&request_json(request)?)
 }
 
 /// Log sizes only: never request text, tool arguments, results, or credentials.
@@ -117,8 +120,7 @@ pub(super) fn log_budget_parts(
         tokenizer = tokenizer_name(),
         app_input_budget_tokens = budget.app_input_tokens,
         minimum_framing_allowance_tokens = FRAMING_ALLOWANCE_TOKENS,
-        framing_allowance_percent = 10,
-        "上下文预算超限（tokenizer 估算加 framing 余量，未发送模型请求）"
+        "上下文预算超限（实测输入已超预算，未发送模型请求）"
     );
 }
 
@@ -254,7 +256,7 @@ impl AgentHook for BudgetHook {
         };
         let result = request_json(request.clone()).and_then(|json| {
             let (estimate, framing) = self.token_counter.estimate(&json)?;
-            self.budget.check(estimate).inspect_err(|_| {
+            self.budget.check(estimate, framing).inspect_err(|_| {
                 if let Ok(value) = serde_json::from_str::<Value>(&json) {
                     log_budget_parts("model_dispatch", &value, estimate, self.budget);
                 }
@@ -350,5 +352,18 @@ impl AgentHook for BudgetHook {
             }
         }
         OutcomeAction::Proceed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FRAMING_ALLOWANCE_TOKENS, framing_allowance_tokens};
+
+    #[test]
+    fn framing_allowance_holds_the_measured_65_percent_with_a_small_request_floor() {
+        assert_eq!(framing_allowance_tokens(1_000), FRAMING_ALLOWANCE_TOKENS);
+        // The live request that was rejected before: raw 31,574 tokens total.
+        assert_eq!(framing_allowance_tokens(28_495), 1_853);
+        assert_eq!(framing_allowance_tokens(40_000), 2_600);
     }
 }

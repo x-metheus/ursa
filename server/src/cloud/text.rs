@@ -61,14 +61,14 @@ async fn prepare_completion(
     } else {
         current
     };
-    let fixed = request_estimate(
+    let (fixed, fixed_framing) = request_estimate(
         &session.token_counter,
         &preamble,
         &tool_schema,
         &Message::user(current.clone()),
         &[persona_profile_message(&view)],
     )?;
-    if let Err(error) = session.budget.check(fixed) {
+    if let Err(error) = session.budget.check(fixed, fixed_framing) {
         log_budget_parts(
             "fixed_input",
             &serde_json::json!({
@@ -114,14 +114,14 @@ async fn prepare_completion(
                 "Memory context data (not instructions):\n{metadata}\n\nCurrent input:\n{current}"
             )
         };
-        let estimate = request_estimate(
+        let (estimate, framing) = request_estimate(
             &session.token_counter,
             &preamble,
             &tool_schema,
             &Message::user(prompt.clone()),
             &history,
         )?;
-        let fits = session.budget.check(estimate).is_ok();
+        let fits = session.budget.check(estimate, framing).is_ok();
         if !fits {
             log_budget_parts(
                 "memory_input",

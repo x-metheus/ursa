@@ -91,13 +91,25 @@ impl ContextBudget {
         Ok(())
     }
 
-    pub fn check(self, input_estimate: usize) -> Result<(), String> {
+    /// `input_estimate` counts the wire JSON the provider receives and tracks its
+    /// `prompt_tokens` within a few percent, so the measured input is the limit.
+    /// `framing_allowance` only warns: charging it to the budget rejected an input
+    /// of 31,574 tokens against a 32,768 budget that the provider accepts.
+    pub fn check(self, input_estimate: usize, framing_allowance: usize) -> Result<(), String> {
         self.validate()?;
         if input_estimate > self.app_input_tokens {
             return Err(format!(
                 "context budget exceeded: tokenizer input estimate {input_estimate} > app input budget {} (model window {}, output reserve {}). Reduce recalled/context data or raise URSA_APP_INPUT_TOKENS within the verified provider window; current input and developer rules are never truncated.",
                 self.app_input_tokens, self.model_context_tokens, self.output_tokens
             ));
+        }
+        if input_estimate.saturating_add(framing_allowance) > self.app_input_tokens {
+            tracing::warn!(
+                estimated_input_tokens = input_estimate,
+                framing_allowance_tokens = framing_allowance,
+                app_input_budget_tokens = self.app_input_tokens,
+                "模型请求接近上下文预算：实测输入未超限，加上 framing 余量会触及上限"
+            );
         }
         Ok(())
     }
@@ -117,7 +129,28 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::estimate_tokens;
+    use super::{ContextBudget, estimate_tokens};
+
+    fn budget() -> ContextBudget {
+        ContextBudget {
+            app_input_tokens: 32_768,
+            model_context_tokens: 65_536,
+            output_tokens: 4_096,
+        }
+    }
+
+    #[test]
+    fn an_input_that_fits_is_not_rejected_for_its_framing_allowance() {
+        // The live request that failed: raw input 31,574, allowance 3,173, budget 32,768.
+        assert!(budget().check(31_574, 3_173).is_ok());
+    }
+
+    #[test]
+    fn an_input_over_the_budget_is_rejected() {
+        let error = budget().check(32_769, 0).unwrap_err();
+        assert!(error.contains("32769"), "{error}");
+        assert!(error.contains("32768"), "{error}");
+    }
 
     #[test]
     fn text_estimates_match_official_deepseek_v4_tokenizer() {
