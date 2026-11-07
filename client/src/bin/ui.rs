@@ -9,7 +9,12 @@ slint::include_modules!();
 
 #[path = "../face_ui.rs"]
 mod face_ui;
+
+#[path = "../ui_settings.rs"]
+mod ui_settings;
+
 use protocol::BusinessState;
+use ui_settings::{set_setting_detail, toggle_setting_detail};
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -357,34 +362,4 @@ fn poll_idle(ui: &AppWindow) {
         ui.set_screen_asleep(true);
         eprintln!("闲置熄屏");
     }
-}
-
-fn set_setting_detail(ui: &AppWindow, title: &str, detail: &str) {
-    use slint::Model;
-
-    let mut items: Vec<SettingItem> = ui.get_settings().iter().collect();
-    let mut changed = false;
-    for item in &mut items {
-        if item.title.as_str() == title && item.detail.as_str() != detail {
-            item.detail = detail.into();
-            changed = true;
-        }
-    }
-    if changed {
-        ui.set_settings(slint::ModelRc::new(slint::VecModel::from(items)));
-    }
-}
-
-/// 在两种 detail 之间来回。
-fn toggle_setting_detail(ui: &AppWindow, title: &str, first: &str, second: &str) {
-    use slint::Model;
-
-    let current = ui
-        .get_settings()
-        .iter()
-        .find(|item| item.title.as_str() == title)
-        .map(|item| item.detail.to_string())
-        .unwrap_or_default();
-    let next = if current == first { second } else { first };
-    set_setting_detail(ui, title, next);
 }
