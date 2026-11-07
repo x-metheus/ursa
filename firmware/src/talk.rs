@@ -4,7 +4,7 @@
 //!
 //! - `talk-playback` 每 20 ms 从 `OUTPUT` 取一帧 320 采样写进喇叭 I2S。
 //!   写满一整帧是必须的：I2S 驱动在 DMA 满时阻塞，循环因此按硬件时间推进。
-//!   [`protocol::JitterBuffer`] 在缺包时补软静音，底层 FIFO 永不断水。
+//!   [`ursa_loopback::JitterBuffer`] 在缺包时补软静音，底层 FIFO 永不断水。
 //!   开播与断流的淡入淡出也全部由它完成，这里不再自己削波形。
 //! - `talk-capture` 读麦克风、喂板级 AEC、取消掉回声的单路上行。
 //!   它读 `PLAYING` 做声学保护门禁，不会被喇叭写入拖住。
@@ -60,7 +60,7 @@ enum UplinkItem {
 /// 上行还带连接代数：服务端每个连接从 1 重新编号，旧连接留下的确认不能落到新
 /// 连接上（那个编号可能正好是新连接正在等的应答）。代数只由连接线程改。
 struct Output {
-    playback: protocol::JitterBuffer,
+    playback: ursa_loopback::JitterBuffer,
     epoch: u64,
     items: VecDeque<(u64, UplinkItem)>,
     /// 喇叭写失败过：这条连接不再回播完确认，因为音频没有真正放出来。
@@ -69,7 +69,7 @@ struct Output {
 }
 
 static OUTPUT: Mutex<Output> = Mutex::new(Output {
-    playback: protocol::JitterBuffer::new(),
+    playback: ursa_loopback::JitterBuffer::new(),
     epoch: 0,
     items: VecDeque::new(),
     faulted: false,

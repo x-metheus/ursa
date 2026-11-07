@@ -3,6 +3,13 @@
 //! 「环回」是把录进来的样本原样放回去的那条测试路径，不是声学上的回声。
 //! 声学回声由板级 AEC 消掉，见 `firmware/components/afe/`。
 
+mod jitter;
+
+pub use jitter::{
+    DRAIN_TIMEOUT_FRAMES, FADE_IN_SAMPLES, FADE_OUT_SAMPLES, HIGH_WATERMARK_SAMPLES, JitterBuffer,
+    OPEN_TIMEOUT_FRAMES, PlaybackQueue,
+};
+
 use std::collections::VecDeque;
 
 /// 正式采集走板级 AEC，一次读四路（参考 / 麦克风 / 空 / 麦克风）。

@@ -1,0 +1,742 @@
+//! 流式播放的抖动缓冲：开播门限、欠载补音、排空判定与淡入淡出。
+//!
+//! 它属于板端播放路径，但不碰板子：缓冲、补音和淡入淡出都能在主机上验证，
+//! 所以放在这里，`protocol` 只留客户端与服务端共用的协议本身。
+
+use std::collections::VecDeque;
+
+/// Default high watermark: 300 ms (15 frames = 4,800 samples at 16 kHz).
+pub const HIGH_WATERMARK_SAMPLES: usize = 4_800;
+
+/// Default drain timeout: 500 ms (25 frames of 20 ms).
+pub const DRAIN_TIMEOUT_FRAMES: usize = 25;
+
+/// 未达高水位时的开播超时: 300 ms (15 frames of 20 ms).
+/// 有数据但迟迟攒不够 [`HIGH_WATERMARK_SAMPLES`] 时, 连续这么多帧没有新数据
+/// 就先用已有音频开播, 免得短促的应答一直憋着。
+pub const OPEN_TIMEOUT_FRAMES: usize = 15;
+
+/// Default linear fade-in duration: 25 ms (400 samples at 16 kHz).
+pub const FADE_IN_SAMPLES: usize = 400;
+
+/// Default linear fade-out duration: 15 ms (240 samples at 16 kHz).
+pub const FADE_OUT_SAMPLES: usize = 240;
+
+/// 流式防抖音频队列 (JitterBuffer)
+///
+/// 具备高水位开播门限、欠载平滑（Packet Loss Concealment / Soft Zero）、
+/// 连续排空判定 (Drain Timeout) 以及全程波形连续性平滑（Fade In / Fade Out 防爆破音）。
+#[derive(Debug, Clone)]
+pub struct JitterBuffer {
+    samples: VecDeque<i16>,
+    primed: bool,
+    empty_frames: usize,
+    idle_unprimed_frames: usize,
+    starved: bool,
+    fade_in_remaining: usize,
+    fade_in_total: usize,
+    last_sample: i16,
+    clear_fade_sample: i16,
+    high_watermark: usize,
+    drain_timeout_frames: usize,
+    fade_in_samples: usize,
+    fade_out_samples: usize,
+    /// Marker endpoints in cumulative received PCM samples.
+    pending_ends: VecDeque<(u64, u64)>,
+    /// Endpoints in the output stream, including startup/underrun silence.
+    output_ends: VecDeque<(u64, u64)>,
+    received_samples: u64,
+    consumed_samples: u64,
+    output_samples: u64,
+    /// Invalidates any frame pulled before a clear.
+    clear_serial: u64,
+}
+
+/// Backward-compatible alias for [`JitterBuffer`].
+pub type PlaybackQueue = JitterBuffer;
+
+impl JitterBuffer {
+    pub const fn new() -> Self {
+        Self::with_config(
+            HIGH_WATERMARK_SAMPLES,
+            DRAIN_TIMEOUT_FRAMES,
+            FADE_IN_SAMPLES,
+            FADE_OUT_SAMPLES,
+        )
+    }
+
+    pub const fn with_config(
+        high_watermark: usize,
+        drain_timeout_frames: usize,
+        fade_in_samples: usize,
+        fade_out_samples: usize,
+    ) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            primed: false,
+            empty_frames: 0,
+            idle_unprimed_frames: 0,
+            starved: false,
+            fade_in_remaining: 0,
+            fade_in_total: 0,
+            last_sample: 0,
+            clear_fade_sample: 0,
+            high_watermark,
+            drain_timeout_frames,
+            fade_in_samples,
+            fade_out_samples,
+            pending_ends: VecDeque::new(),
+            output_ends: VecDeque::new(),
+            received_samples: 0,
+            consumed_samples: 0,
+            output_samples: 0,
+            clear_serial: 0,
+        }
+    }
+
+    pub fn enqueue(&mut self, pcm: &[i16]) {
+        self.received_samples += pcm.len() as u64;
+        self.samples.extend(pcm);
+        self.idle_unprimed_frames = 0;
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.primed = false;
+        self.empty_frames = 0;
+        self.idle_unprimed_frames = 0;
+        self.starved = false;
+        self.fade_in_remaining = 0;
+        self.clear_fade_sample = self.last_sample;
+        // 打断作废这条应答的播完确认：没播完的，和已放完但还没上行的，都不再送。
+        self.pending_ends.clear();
+        self.output_ends.clear();
+        self.received_samples = 0;
+        self.consumed_samples = 0;
+        // 已经取走、还没写进喇叭的那一帧也作废（见 [`clear_serial`]）。
+        self.clear_serial = self.clear_serial.wrapping_add(1);
+    }
+
+    /// 当前的打断代数。取帧时记下，写喇叭前再比一次：变了就说明这中间来了
+    /// clear，手里那一帧不该再响。
+    pub fn clear_serial(&self) -> u64 {
+        self.clear_serial
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.primed
+    }
+
+    /// Take the next `count` samples, or leave the queue untouched.
+    pub fn pop_exact(&mut self, count: usize) -> Option<Vec<i16>> {
+        if self.samples.len() < count {
+            return None;
+        }
+        Some(self.samples.drain(..count).collect())
+    }
+
+    /// Take up to `count` samples, or return None if empty.
+    pub fn pop_up_to(&mut self, count: usize) -> Option<Vec<i16>> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let take = count.min(self.samples.len());
+        Some(self.samples.drain(..take).collect())
+    }
+
+    /// Record the PCM endpoint. The output driver must still prove consumption.
+    pub fn mark_end(&mut self, id: u64) {
+        if self.consumed_samples >= self.received_samples {
+            self.output_ends.push_back((id, self.output_samples));
+        } else {
+            self.pending_ends.push_back((id, self.received_samples));
+        }
+    }
+
+    /// Marker and stream sample position to await in the real output driver.
+    pub fn poll_output_end(&mut self) -> Option<(u64, u64)> {
+        self.output_ends.pop_front()
+    }
+
+    pub fn output_samples(&self) -> u64 {
+        self.output_samples
+    }
+
+    /// Pull one playback frame with jitter buffering and anti-pop smoothing.
+    pub fn pull_frame(&mut self, frame_samples: usize) -> Vec<i16> {
+        let output_start = self.output_samples;
+        self.output_samples += frame_samples as u64;
+        let mut out = vec![0i16; frame_samples];
+
+        if !self.primed {
+            let should_prime = if self.samples.len() >= self.high_watermark {
+                true
+            } else if !self.samples.is_empty() {
+                self.idle_unprimed_frames += 1;
+                // 有数据但不到高水位: 连续 300ms 没有新数据就先用现有音频开播.
+                self.idle_unprimed_frames >= OPEN_TIMEOUT_FRAMES
+            } else {
+                self.idle_unprimed_frames = 0;
+                false
+            };
+
+            if should_prime {
+                self.primed = true;
+                self.empty_frames = 0;
+                self.starved = false;
+                self.idle_unprimed_frames = 0;
+                self.fade_in_remaining = self.fade_in_samples;
+                self.fade_in_total = self.fade_in_samples;
+            } else {
+                let fade_val = if self.clear_fade_sample != 0 {
+                    let v = self.clear_fade_sample;
+                    self.clear_fade_sample = 0;
+                    v
+                } else if self.last_sample != 0 {
+                    let v = self.last_sample;
+                    self.last_sample = 0;
+                    v
+                } else {
+                    0
+                };
+                if fade_val != 0 {
+                    let fade_len = self.fade_out_samples.min(frame_samples);
+                    let start = fade_val as f32;
+                    for (i, item) in out.iter_mut().take(fade_len).enumerate() {
+                        let factor = (fade_len - 1 - i) as f32 / fade_len as f32;
+                        *item = (start * factor) as i16;
+                    }
+                    self.last_sample = 0;
+                }
+                return out;
+            }
+        }
+
+        // We are primed (in active playback)
+        if self.samples.is_empty() {
+            self.empty_frames += 1;
+            self.starved = true;
+            if self.empty_frames >= self.drain_timeout_frames {
+                // Utterance truly finished!
+                self.primed = false;
+                self.empty_frames = 0;
+                self.starved = false;
+                self.fade_in_remaining = 0;
+                // This only changes playback activity; output markers follow samples.
+            }
+            // Soft Zero / PLC: fade down last_sample if it was non-zero
+            let fade_val = if self.clear_fade_sample != 0 {
+                let v = self.clear_fade_sample;
+                self.clear_fade_sample = 0;
+                v
+            } else if self.last_sample != 0 {
+                let v = self.last_sample;
+                self.last_sample = 0;
+                v
+            } else {
+                0
+            };
+            if fade_val != 0 {
+                let fade_len = self.fade_out_samples.min(frame_samples);
+                let start = fade_val as f32;
+                for (i, item) in out.iter_mut().take(fade_len).enumerate() {
+                    let factor = (fade_len - 1 - i) as f32 / fade_len as f32;
+                    *item = (start * factor) as i16;
+                }
+                self.last_sample = 0;
+            }
+            return out;
+        }
+
+        // Samples available!
+        let was_starved = self.starved || self.empty_frames > 0;
+        self.empty_frames = 0;
+        self.starved = false;
+        if was_starved && self.last_sample == 0 && self.clear_fade_sample == 0 {
+            // Resuming from starvation: apply a smooth fade-in to avoid pop
+            self.fade_in_remaining = self.fade_out_samples;
+            self.fade_in_total = self.fade_out_samples;
+        }
+
+        let available = self.samples.len().min(frame_samples);
+        for sample in out.iter_mut().take(available) {
+            *sample = self.samples.pop_front().unwrap_or(0);
+        }
+        let consumed_before = self.consumed_samples;
+        self.consumed_samples += available as u64;
+        while let Some(&(id, end)) = self.pending_ends.front() {
+            if end > self.consumed_samples {
+                break;
+            }
+            self.pending_ends.pop_front();
+            self.output_ends
+                .push_back((id, output_start + end - consumed_before));
+        }
+
+        // If we ran out of samples mid-frame:
+        if available < frame_samples {
+            self.starved = true;
+            if available > 0 {
+                let tail_start = out[available - 1];
+                let tail_len = self.fade_out_samples.min(frame_samples - available);
+                for step in 0..tail_len {
+                    let factor = (tail_len - 1 - step) as f32 / tail_len as f32;
+                    out[available + step] = (tail_start as f32 * factor) as i16;
+                }
+            }
+        }
+
+        // Apply Fade In if in fade-in window
+        if self.fade_in_remaining > 0 {
+            let ramp_samples = self.fade_in_remaining.min(frame_samples);
+            let start_step = self.fade_in_total - self.fade_in_remaining;
+            for (step, item) in out.iter_mut().take(ramp_samples).enumerate() {
+                let current_step = start_step + step;
+                let factor = current_step as f32 / self.fade_in_total as f32;
+                *item = (*item as f32 * factor) as i16;
+            }
+            self.fade_in_remaining -= ramp_samples;
+        }
+
+        // Blend previous pending clear/interrupt fade-out if clear_fade_sample was non-zero
+        if self.clear_fade_sample != 0 {
+            let fade_len = self.fade_out_samples.min(frame_samples);
+            let start = self.clear_fade_sample as f32;
+            for (i, item) in out.iter_mut().take(fade_len).enumerate() {
+                let factor = (fade_len - 1 - i) as f32 / fade_len as f32;
+                let decay = (start * factor) as i16;
+                *item = item.saturating_add(decay);
+            }
+            self.clear_fade_sample = 0;
+        }
+
+        // Record the actual emitted endpoint AFTER all fades/blends
+        self.last_sample = out[frame_samples - 1];
+
+        out
+    }
+}
+
+impl Default for JitterBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::SAMPLES_PER_FRAME;
+
+    #[test]
+    fn clear_drops_audio_not_yet_played() {
+        let mut queue = PlaybackQueue::default();
+        queue.enqueue(&[9, 8, 7]);
+        queue.enqueue(&[1, 2]);
+        assert_eq!(queue.pop_exact(2), Some(vec![9, 8]));
+        queue.clear();
+        assert!(queue.is_empty());
+        assert_eq!(queue.pop_exact(1), None);
+    }
+
+    // ---- JitterBuffer: 开播门限 / 欠载平滑 / 排空判定 / 淡入淡出 ----
+
+    /// 测试用固定幅度. 10,000 除以 400 和 240 都是整数, 斜坡期望值好算.
+    const AMP: i16 = 10_000;
+
+    fn frames(value: i16, count: usize) -> Vec<i16> {
+        vec![value; SAMPLES_PER_FRAME * count]
+    }
+
+    fn assert_frame_len(frame: &[i16]) {
+        assert_eq!(frame.len(), SAMPLES_PER_FRAME, "pull_frame 必须给满一帧");
+    }
+
+    /// 线性斜坡第 `step` 步的期望幅度.
+    fn ramp(amplitude: i16, step: usize, total: usize) -> i32 {
+        (amplitude as f32 * step as f32 / total as f32) as i32
+    }
+
+    /// f32 乘加后按 `as i16` 截断, 末位允许 ±1.
+    fn assert_near(actual: i16, expected: i32, what: &str) {
+        assert!(
+            (actual as i32 - expected).abs() <= 1,
+            "{what}: 实际 {actual}, 期望约 {expected}"
+        );
+    }
+
+    fn max_step(samples: &[i16]) -> i32 {
+        samples
+            .windows(2)
+            .map(|pair| (pair[1] as i32 - pair[0] as i32).abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn cold_start_below_high_watermark_stays_silent() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 14)); // 4,480 采样 < 4,800 高水位
+        assert_eq!(queue.len(), 14 * SAMPLES_PER_FRAME);
+        assert!(!queue.is_playing());
+
+        let frame = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_frame_len(&frame);
+        assert!(frame.iter().all(|&s| s == 0), "蓄水不足时只补静音");
+        assert!(!queue.is_playing());
+        // 未开播时样本留在队列里, 不会被悄悄丢掉.
+        assert_eq!(queue.len(), 14 * SAMPLES_PER_FRAME);
+    }
+
+    #[test]
+    fn high_watermark_4800_samples_primes_playback() {
+        let mut queue = JitterBuffer::new();
+        let almost = vec![AMP; HIGH_WATERMARK_SAMPLES - 1];
+        queue.enqueue(&almost);
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(!queue.is_playing(), "差一个采样也不得开播");
+
+        queue.enqueue(&[AMP]); // 累计 4,800 = HIGH_WATERMARK_SAMPLES
+        assert_eq!(queue.len(), HIGH_WATERMARK_SAMPLES);
+        let frame = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(queue.is_playing(), "高水位到齐立即开播");
+        assert_eq!(queue.len(), HIGH_WATERMARK_SAMPLES - SAMPLES_PER_FRAME);
+        assert!(frame[1..].iter().any(|&s| s != 0), "开播第一帧应带真实音频");
+    }
+
+    #[test]
+    fn underrun_soft_zero_keeps_playing_and_always_returns_a_full_frame() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        for _ in 0..15 {
+            assert_frame_len(&queue.pull_frame(SAMPLES_PER_FRAME));
+        }
+        assert!(queue.is_empty());
+        assert!(queue.is_playing());
+
+        // 第一个空帧把 last_sample 用 15ms 软淡出收掉, 不是垂直切零.
+        let fade = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_frame_len(&fade);
+        assert!(fade[0] > 0, "欠载首帧从 last_sample 平滑收尾");
+        assert_eq!(fade[FADE_OUT_SAMPLES - 1], 0);
+
+        // 之后补静音, 开播状态保持到排空判定为止.
+        for _ in 0..(DRAIN_TIMEOUT_FRAMES - 2) {
+            let silent = queue.pull_frame(SAMPLES_PER_FRAME);
+            assert_frame_len(&silent);
+            assert!(silent.iter().all(|&s| s == 0), "缺包补软静音");
+            assert!(queue.is_playing(), "未到 500ms 不得退播");
+        }
+    }
+
+    #[test]
+    fn drain_timeout_exits_after_25_empty_frames() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        for _ in 0..15 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        for _ in 0..(DRAIN_TIMEOUT_FRAMES - 1) {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+            assert!(queue.is_playing(), "第 24 个空帧仍算在播");
+        }
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(!queue.is_playing(), "连续 25 帧 (500ms) 无数据必须退播");
+
+        let after = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_frame_len(&after);
+        assert!(after.iter().all(|&s| s == 0));
+        assert!(!queue.is_playing(), "退播后不得自己再开播");
+    }
+
+    #[test]
+    fn data_before_the_drain_timeout_resets_the_empty_counter() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        for _ in 0..15 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        for _ in 0..10 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        assert!(queue.is_playing(), "才 10 帧空数据, 仍在播");
+
+        queue.enqueue(&frames(AMP, 1));
+        let resumed = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_eq!(resumed[0], 0, "欠载恢复用 15ms 淡入衔接");
+        assert_eq!(resumed[FADE_OUT_SAMPLES], AMP, "淡入结束后回到满幅");
+        assert!(queue.is_playing());
+
+        for _ in 0..(DRAIN_TIMEOUT_FRAMES - 1) {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+            assert!(queue.is_playing(), "空计数已清零, 不得提前退播");
+        }
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(!queue.is_playing());
+    }
+
+    #[test]
+    fn segment_endpoint_is_available_while_later_audio_remains_queued() {
+        let mut queue = JitterBuffer::with_config(1, DRAIN_TIMEOUT_FRAMES, 0, 0);
+        queue.enqueue(&[1000; SAMPLES_PER_FRAME]);
+        queue.mark_end(1);
+        queue.enqueue(&[2000; SAMPLES_PER_FRAME]);
+        assert_eq!(queue.poll_output_end(), None);
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_eq!(queue.poll_output_end(), Some((1, SAMPLES_PER_FRAME as u64)));
+        assert_eq!(queue.len(), SAMPLES_PER_FRAME);
+        assert_eq!(queue.poll_output_end(), None);
+    }
+
+    #[test]
+    fn zero_audio_endpoint_does_not_require_a_playback_frame() {
+        let mut queue = JitterBuffer::new();
+        queue.mark_end(4);
+        assert_eq!(queue.poll_output_end(), Some((4, 0)));
+    }
+
+    #[test]
+    fn clear_bumps_the_serial_so_a_pulled_frame_is_dropped() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        let pulled = queue.clear_serial();
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_eq!(queue.clear_serial(), pulled, "没打断时取帧前后代数不变");
+        queue.clear();
+        assert_ne!(
+            queue.clear_serial(),
+            pulled,
+            "打断后代数必须变, 播放线程据此丢掉手里那一帧"
+        );
+    }
+
+    #[test]
+    fn clear_discards_the_pending_end_marker() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        for _ in 0..15 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        queue.mark_end(2);
+        queue.clear();
+        for _ in 0..DRAIN_TIMEOUT_FRAMES {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        assert_eq!(
+            queue.poll_output_end(),
+            None,
+            "被打断的片段不得交给输出确认"
+        );
+    }
+
+    #[test]
+    fn fade_in_is_a_linear_400_sample_ramp_from_silence() {
+        let mut queue = JitterBuffer::new();
+        let silence = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(silence.iter().all(|&s| s == 0), "开播前是纯静音");
+
+        queue.enqueue(&frames(AMP, 15));
+        let first = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(queue.is_playing());
+        // 25ms = 400 采样线性淡入: 第一个样本正好是 0, 没有垂直阶跃.
+        assert_eq!(first[0], 0);
+        for (i, &sample) in first.iter().enumerate() {
+            assert_near(sample, ramp(AMP, i, FADE_IN_SAMPLES), "淡入第一帧");
+        }
+
+        // 斜坡跨帧: 第二帧补完剩余 80 个采样后回到满幅.
+        let second = queue.pull_frame(SAMPLES_PER_FRAME);
+        let carried = FADE_IN_SAMPLES - SAMPLES_PER_FRAME;
+        for (step, &sample) in second[..carried].iter().enumerate() {
+            assert_near(
+                sample,
+                ramp(AMP, SAMPLES_PER_FRAME + step, FADE_IN_SAMPLES),
+                "淡入第二帧",
+            );
+        }
+        assert!(second[carried..].iter().all(|&s| s == AMP));
+
+        let mut joined = first;
+        joined.extend_from_slice(&second);
+        let slope = AMP as i32 / FADE_IN_SAMPLES as i32;
+        assert!(
+            max_step(&joined) <= slope + 1,
+            "淡入的最大相邻步进应只有一个斜坡步长"
+        );
+    }
+
+    #[test]
+    fn underrun_fade_out_is_a_240_sample_ramp_not_a_cliff() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        for _ in 0..15 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        assert!(queue.is_empty() && queue.is_playing());
+
+        let fade = queue.pull_frame(SAMPLES_PER_FRAME);
+        // 15ms = 240 采样软淡出: 从 last_sample 一路收到 0.
+        assert!(
+            fade[0] >= AMP - AMP / FADE_OUT_SAMPLES as i16 - 1,
+            "淡出起点必须紧接上一帧的 last_sample"
+        );
+        for (i, &sample) in fade[..FADE_OUT_SAMPLES].iter().enumerate() {
+            assert_near(
+                sample,
+                ramp(AMP, FADE_OUT_SAMPLES - 1 - i, FADE_OUT_SAMPLES),
+                "欠载淡出",
+            );
+        }
+        assert_eq!(fade[FADE_OUT_SAMPLES - 1], 0);
+        assert!(fade[FADE_OUT_SAMPLES..].iter().all(|&s| s == 0));
+        let slope = AMP as i32 / FADE_OUT_SAMPLES as i32;
+        assert!(
+            max_step(&fade[..FADE_OUT_SAMPLES]) <= slope + 2,
+            "淡出是斜坡, 不是断崖"
+        );
+        assert!(queue.is_playing(), "软淡出期间仍算在播");
+    }
+
+    #[test]
+    fn clear_fades_out_instead_of_cutting_to_zero() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        let mut last = 0;
+        for _ in 0..15 {
+            let frame = queue.pull_frame(SAMPLES_PER_FRAME);
+            last = frame[SAMPLES_PER_FRAME - 1];
+        }
+        assert_eq!(last, AMP);
+        assert!(queue.is_playing());
+
+        queue.clear();
+        assert!(queue.is_empty());
+        assert!(!queue.is_playing());
+
+        let fade = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(fade[0] > 0, "clear 后第一帧要软淡出, 不能直接切零");
+        assert!(
+            (fade[0] as i32 - last as i32).abs() <= AMP as i32 / FADE_OUT_SAMPLES as i32 + 1,
+            "淡出起点紧接 last_sample"
+        );
+        assert_eq!(fade[FADE_OUT_SAMPLES - 1], 0);
+        assert!(fade[FADE_OUT_SAMPLES..].iter().all(|&s| s == 0));
+
+        // last_sample 已经归零, 不会重复淡出.
+        let after = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(after.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn short_audio_opens_after_the_no_new_data_timeout() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 5)); // 1,600 采样, 够不着 4,800 高水位
+        assert!(!queue.is_playing());
+
+        for _ in 0..(OPEN_TIMEOUT_FRAMES - 1) {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+            assert!(!queue.is_playing(), "不到 300ms 不得提前开播");
+        }
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(queue.is_playing(), "短音频在 15 帧无新数据后开播");
+        assert_eq!(queue.len(), 4 * SAMPLES_PER_FRAME);
+
+        // 短音频也要能正常播完, 再由排空判定退播.
+        for _ in 0..4 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        assert!(queue.is_empty());
+        for _ in 0..DRAIN_TIMEOUT_FRAMES {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        assert!(!queue.is_playing());
+    }
+
+    #[test]
+    fn new_data_resets_the_unprimed_open_timeout() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 5));
+        for _ in 0..(OPEN_TIMEOUT_FRAMES - 1) {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        assert!(!queue.is_playing());
+
+        // 第 15 帧之前又来了一帧: 300ms 计时重来, 不能靠老数据开播.
+        queue.enqueue(&frames(AMP, 1));
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(!queue.is_playing(), "enqueue 应清零无新数据计数");
+
+        for _ in 0..(OPEN_TIMEOUT_FRAMES - 2) {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+            assert!(!queue.is_playing());
+        }
+        queue.pull_frame(SAMPLES_PER_FRAME);
+        assert!(queue.is_playing());
+    }
+
+    #[test]
+    fn last_sample_is_attenuated_by_fade_in() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        let frame = queue.pull_frame(SAMPLES_PER_FRAME);
+        // 第一帧末尾处于淡入区间内 (319/400)，last_sample 应与实际输出帧的最后一个采样一致
+        assert_eq!(queue.last_sample, frame[SAMPLES_PER_FRAME - 1]);
+        assert!(
+            queue.last_sample < AMP,
+            "淡入区间末尾采样应被衰减，不可为原始满幅"
+        );
+    }
+
+    #[test]
+    fn partial_frame_fades_out_and_resumes_with_fade_in() {
+        let mut queue = JitterBuffer::new();
+        // 15 帧开播 + 100 采样零头
+        queue.enqueue(&frames(AMP, 15));
+        queue.enqueue(&[AMP; 100]);
+        for _ in 0..15 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        // 接下来这一帧只有 100 采样可用，剩余 220 采样应平滑淡出到 0
+        let partial = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_eq!(partial[99], AMP);
+        assert_eq!(partial[SAMPLES_PER_FRAME - 1], 0);
+        assert!(queue.starved, "残帧应记录欠载状态");
+
+        // 下一帧新数据到达时，必须重新走平滑淡入，不得以满幅起跳
+        queue.enqueue(&frames(AMP, 1));
+        let resumed = queue.pull_frame(SAMPLES_PER_FRAME);
+        assert_eq!(resumed[0], 0, "欠载恢复首个采样必须平滑为零起音");
+        assert!(resumed[SAMPLES_PER_FRAME - 1] > 0);
+    }
+
+    #[test]
+    fn clear_followed_immediately_by_replacement_stream_blends_smoothly() {
+        let mut queue = JitterBuffer::new();
+        queue.enqueue(&frames(AMP, 15));
+        for _ in 0..15 {
+            queue.pull_frame(SAMPLES_PER_FRAME);
+        }
+        // 当前处于稳态满幅播放
+        assert_eq!(queue.last_sample, AMP);
+
+        // 收到 clear，且在下一次 pull_frame 之前新音频立刻送达并达到高水位开播
+        queue.clear();
+        queue.enqueue(&frames(AMP, 15));
+
+        let blended = queue.pull_frame(SAMPLES_PER_FRAME);
+        // 混合了上一轮残留的 last_sample 衰减与新一轮从零淡入，起点必须接住上一轮终点，不得跳崖
+        assert!(
+            (blended[0] as i32 - AMP as i32).abs() <= AMP as i32 / FADE_OUT_SAMPLES as i32 + 2,
+            "新流开播时必须平滑承接 clear 遗留的 last_sample: 实际 {}",
+            blended[0]
+        );
+    }
+}
