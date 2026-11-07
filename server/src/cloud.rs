@@ -2079,7 +2079,12 @@ mod tests {
                                 let transcripts = Arc::clone(&transcripts);
                                 let spoken = Arc::clone(&spoken_requests);
                                 connections.spawn(async move {
-                                    let (path, body) = read_request(&socket).await;
+                                    // A retired connection drops its in-flight request
+                                    // before sending it: that is a legitimate cancel,
+                                    // not a fixture failure.
+                                    let Some((path, body)) = read_request(&socket).await else {
+                                        return;
+                                    };
                                     let (content_type, response) = if path.ends_with("/chat/completions") {
                                         let body: Value = serde_json::from_slice(&body).unwrap();
                                         let correction = body["model"] == "correction-model";
@@ -3066,16 +3071,16 @@ mod tests {
             bound.shutdown().await;
         }
 
-        async fn read_request(socket: &tokio::net::TcpStream) -> (String, Vec<u8>) {
+        async fn read_request(socket: &tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
             let mut bytes = Vec::new();
             let mut chunk = [0; 4096];
             loop {
-                socket.readable().await.unwrap();
+                socket.readable().await.ok()?;
                 match socket.try_read(&mut chunk) {
-                    Ok(0) => panic!("HTTP connection ended before the request"),
+                    Ok(0) => return None,
                     Ok(n) => bytes.extend_from_slice(&chunk[..n]),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Err(error) => panic!("HTTP read: {error}"),
+                    Err(_) => return None,
                 }
                 if let Some(end) = bytes.windows(4).position(|mark| mark == b"\r\n\r\n") {
                     let headers = String::from_utf8_lossy(&bytes[..end]);
@@ -3096,7 +3101,7 @@ mod tests {
                             .nth(1)
                             .unwrap()
                             .to_string();
-                        return (path, bytes[end + 4..end + 4 + length].to_vec());
+                        return Some((path, bytes[end + 4..end + 4 + length].to_vec()));
                     }
                 }
             }
