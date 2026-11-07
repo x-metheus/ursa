@@ -1,0 +1,1292 @@
+use super::*;
+use crate::execution::ExecutionSlots;
+use crate::jobs::JobStore;
+use std::sync::atomic::AtomicU64;
+
+fn clock_at(now: u64) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+    let now = Arc::new(AtomicU64::new(now));
+    Arc::new(move || now.load(Ordering::SeqCst))
+}
+
+fn summarize() -> Summarize {
+    Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        })
+    })
+}
+
+fn open_pair(name: &str) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-memory-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let memory =
+        Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9_000)).expect("memory opens"));
+    let jobs =
+        Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).expect("jobs open"));
+    memory.attach_jobs(Arc::clone(&jobs));
+    (dir, memory, jobs)
+}
+
+/// The deletion rename is visible, but neither its directory sync nor the
+/// profile replacement has completed. A paired Job must not be admitted.
+#[tokio::test]
+async fn uncertain_forget_deletion_keeps_dispatch_closed_until_profile_recovery() {
+    let (dir, memory, jobs) = open_pair("forget-deletion-unsynced");
+    let source = memory
+        .record_input("需要遗忘的原话", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    fs::write(dir.join("档案"), "旧信息；无关信息").unwrap();
+    let tools = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 1,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    tools
+        .call(json!({"action":"start","goal":"旧目标"}))
+        .await
+        .unwrap();
+    let syncs = Arc::new(AtomicU64::new(0));
+    let attempts = Arc::clone(&syncs);
+    memory.file.set_before_sync(Some(Arc::new(move |_| {
+        // The first sync makes the authorized intent durable. Only the
+        // subsequent deletion and all attempts to qualify it fail.
+        if attempts.fetch_add(1, Ordering::SeqCst) >= 1 {
+            Err(std::io::Error::other("deletion directory sync unavailable"))
+        } else {
+            Ok(())
+        }
+    })));
+    let failed = memory
+        .forget(&json!({"source_ids":[source],"expected_profile":"旧信息；无关信息","profile":"无关信息"}), None)
+        .await
+        .expect_err("uncertain deletion is not success");
+    assert!(failed.contains("memory persistence failed"), "{failed}");
+    assert_eq!(memory.contents(TextTarget::Profile), "旧信息；无关信息");
+    let admission = tools.call(json!({"action":"start","goal":"新目标"})).await;
+    // Remove the fault before assertions/cleanup, including on the RED run.
+    memory.file.set_before_sync(None);
+    assert!(
+        admission.is_err(),
+        "uncertain deletion reopened dispatch: {admission:?}"
+    );
+
+    // Retry finishes this deletion, never reinterprets the now-stale source.
+    let retry = memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .unwrap_err();
+    assert!(retry.contains("unknown source ID"), "{retry}");
+    assert_eq!(memory.contents(TextTarget::Profile), "无关信息");
+    let recalled = memory
+        .call(json!({"action":"recall","query":"需要遗忘的原话"}), None)
+        .await
+        .unwrap();
+    assert_eq!(recalled["total_matches"], 0);
+    tools
+        .call(json!({"action":"start","goal":"恢复后的新目标"}))
+        .await
+        .unwrap();
+    memory.quiesce().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn proof_repeated_finish_must_not_report_unsynced_memory_as_saved() {
+    let (dir, memory, jobs) = open_pair("proof-repeated-finish");
+    let source = memory
+        .record_input("请保留这句话", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempts = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&attempts);
+    memory.file.set_before_sync(Some(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::other("directory sync is still unavailable"))
+    })));
+    let first = memory
+        .finish_source(&source, SourceState::Interrupted)
+        .await;
+    assert!(
+        first.is_err(),
+        "the first finish must expose its failed sync"
+    );
+    let second = memory
+        .finish_source(&source, SourceState::Interrupted)
+        .await;
+    let sync_attempts = attempts.load(Ordering::SeqCst);
+    let still_pending = memory.file.has_pending();
+    memory.file.set_before_sync(None);
+    let recovered = memory
+        .finish_source(&source, SourceState::Interrupted)
+        .await;
+    let pending_after_recovery = memory.file.has_pending();
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        second.is_err(),
+        "finish_source reported {second:?} while directory sync still fails; attempts={sync_attempts}, pending={still_pending}"
+    );
+    assert!(
+        recovered.is_ok(),
+        "the same finish succeeds after sync recovers"
+    );
+    assert!(
+        !pending_after_recovery,
+        "success means the earlier write is now durable"
+    );
+}
+
+#[tokio::test]
+async fn confirmed_identity_retry_requires_sync_and_preserves_identical_distinct_sentences() {
+    let (dir, memory, _jobs) = open_pair("confirmed-visible-sync");
+    let source = memory
+        .record_input("保留两句相同原话", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut fact = ConfirmedFragment {
+        epoch: memory.epoch(),
+        source_id: source.clone(),
+        playback_id: 1,
+        text: "好的。".into(),
+        jobs: Vec::new(),
+        failure_notice: false,
+    };
+    memory.file.set_before_sync(Some(Arc::new(|_| {
+        Err(std::io::Error::other("heard directory sync unavailable"))
+    })));
+    for _ in 0..3 {
+        assert!(
+            memory.record_confirmed(&fact).await.is_err(),
+            "a visible identical fact is not yet durable"
+        );
+    }
+    memory.file.set_before_sync(None);
+    memory.record_confirmed(&fact).await.unwrap();
+    memory.record_confirmed(&fact).await.unwrap();
+    fact.playback_id = 2;
+    memory.record_confirmed(&fact).await.unwrap();
+    memory.record_confirmed(&fact).await.unwrap();
+    let doc = memory.doc.lock().await;
+    assert_eq!(doc.sources[0].reply, "好的。好的。");
+    assert_eq!(doc.sources[0].segments.len(), 2);
+    drop(doc);
+    memory.quiesce().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn final_completion_retries_visible_sync_failure_before_committing_staged_texts() {
+    let (dir, memory, _jobs) = open_pair("final-visible-sync");
+    let gate = crate::turn::TurnGate::new();
+    let source = memory
+        .record_input("正常完成后修改", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let turns = crate::TurnSlot::new();
+    turns.begin(
+        0,
+        String::new(),
+        String::new(),
+        crate::tasks::StagedTasks::default(),
+        memory.epoch(),
+    );
+    turns.stage_text(0, TextTarget::Persona, "确认后的人格".into());
+    turns.stage_text(0, TextTarget::Profile, "确认后的档案".into());
+    let mut pending = turns.take(0).unwrap();
+    memory.file.set_before_sync(Some(Arc::new(|_| {
+        Err(std::io::Error::other(
+            "completion directory sync unavailable",
+        ))
+    })));
+    for _ in 0..3 {
+        assert!(
+            memory
+                .commit_playback_at(memory.epoch(), Some(&source), &mut pending.texts, None)
+                .await
+                .is_err()
+        );
+        assert!(memory.file.has_pending());
+        assert!(!dir.join("人格").exists());
+        assert!(!dir.join("档案").exists());
+    }
+    let visible: Value =
+        serde_json::from_slice(&fs::read(dir.join("memory.json")).unwrap()).unwrap();
+    assert_eq!(visible["sources"][0]["state"], "completed");
+    memory.file.set_before_sync(None);
+    memory
+        .commit_playback_at(memory.epoch(), Some(&source), &mut pending.texts, None)
+        .await
+        .unwrap();
+    assert!(!memory.file.has_pending());
+    assert_eq!(
+        fs::read_to_string(dir.join("人格")).unwrap(),
+        "确认后的人格"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("档案")).unwrap(),
+        "确认后的档案"
+    );
+    fs::write(dir.join("人格"), "后来人工修改").unwrap();
+    memory
+        .commit_playback_at(memory.epoch(), Some(&source), &mut pending.texts, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("人格")).unwrap(),
+        "后来人工修改"
+    );
+    memory.quiesce().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_visible_input_survives_sync_failure_and_the_next_input() {
+    let (dir, memory, _jobs) = open_pair("visible-input");
+    memory.file.set_before_sync(Some(Arc::new(|_| {
+        Err(std::io::Error::other("directory sync unavailable"))
+    })));
+    let gate = crate::turn::TurnGate::new();
+    assert!(memory.record_input("第一句原话", &gate, 0).await.is_err());
+    assert!(memory.view("原话").await.error.is_some());
+    memory.file.set_before_sync(None);
+    memory.record_input("第二句原话", &gate, 0).await.unwrap();
+    let view = memory.view("原话").await;
+    assert!(view.error.is_none());
+    assert_eq!(
+        view.recent
+            .iter()
+            .map(|turn| turn.heard.as_str())
+            .collect::<Vec<_>>(),
+        ["第一句原话", "第二句原话"]
+    );
+    memory.quiesce().await;
+    drop(memory);
+    let reopened = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9_000)).unwrap());
+    let view = reopened.view("原话").await;
+    assert_eq!(
+        view.recent
+            .iter()
+            .map(|turn| turn.heard.as_str())
+            .collect::<Vec<_>>(),
+        ["第一句原话", "第二句原话"]
+    );
+    reopened.quiesce().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forget_and_finish_serialize_without_memory_jobs_lock_inversion() {
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    const GOAL: &str = "查询明天上海到北京的航班";
+    let (dir, memory, jobs) = open_pair("forget-finish-lock-order");
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("source");
+    jobs.start_running_for_test(GOAL);
+    let tasks =
+        crate::tasks::TaskStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap();
+    let turns = crate::TurnSlot::new();
+    turns.begin(
+        1,
+        String::new(),
+        String::new(),
+        Default::default(),
+        memory.epoch(),
+    );
+    turns.stage_text(1, crate::TextTarget::Profile, "仅由旧任务暂存".into());
+    let pending = turns.take(1);
+
+    let (reached_invalidation, resume_forget) = memory.pause_after_job_invalidation();
+    let forgetting = {
+        let memory = Arc::clone(&memory);
+        tokio::spawn(async move { memory.forget(&json!({"source_ids":[source]}), None).await })
+    };
+    reached_invalidation
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("forget is paused after invalidation while holding its commit gate");
+
+    // Poll finish until it waits at the same gate. Resuming forget then
+    // proves it can release memory locks without a jobs.state cycle.
+    let finish = jobs.finish("job-1", Ok(("旧结果".into(), pending)), &memory, &tasks);
+    tokio::pin!(finish);
+    tokio::select! {
+        biased;
+        _ = &mut finish => panic!("finish must wait behind the forget commit gate"),
+        _ = tokio::task::yield_now() => {},
+    }
+    resume_forget.send(()).unwrap();
+    forgetting
+        .await
+        .unwrap()
+        .expect("the memory forget completes");
+    finish.await;
+
+    let listed = jobs.list_for_test();
+    assert_eq!(listed[0]["forgotten"], true, "{listed}");
+    assert_eq!(listed[0]["status"], "cancelled", "{listed}");
+    assert!(
+        !dir.join("档案").exists(),
+        "finish must not commit a local change after forget invalidates the job"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Jobs already invalidated, memory text not yet deleted: the crash window
+/// between the two files. Opening again must not hand the old 听写, 应答 or
+/// job goal back through recall, the next prompt, or a job query.
+#[tokio::test]
+async fn restart_after_persisted_job_invalidation_does_not_recall_undeleted_text() {
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    const REPLY: &str = "记下了，明天上午十点有一班 CA1234。";
+    const GOAL: &str = "查询明天上海到北京的航班";
+    const RESULT: &str = "明天上午十点有一班 CA1234。";
+
+    let (dir, memory, jobs) = open_pair("forget-crash");
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("the source is recorded");
+    memory
+        .append_segment(memory.epoch(), &source, REPLY)
+        .await
+        .unwrap();
+    jobs.start_for_test(GOAL);
+    jobs.finish_for_test("job-1", RESULT);
+
+    // Jobs invalidate, then the deletion intent lands, then the process
+    // stops before the sources are removed. The tool itself fails.
+    memory.pause_after_forget_intent();
+    let failed = memory
+        .call(json!({"action":"forget","source_ids":[source]}), None)
+        .await
+        .expect_err("the crash is not a successful forget");
+    assert!(
+        failed.contains("did not succeed"),
+        "the user must hear that the forget failed: {failed}"
+    );
+    drop(memory);
+    drop(jobs);
+
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(10_000), ExecutionSlots::new()).unwrap());
+    let memory =
+        Arc::new(MemoryStore::open(&dir, summarize(), clock_at(10_000)).expect("restart opens"));
+    memory.attach_jobs(Arc::clone(&jobs));
+
+    let recalled = memory
+        .call(json!({"action":"recall","query":"上海北京"}), None)
+        .await
+        .unwrap_or_else(|error| json!({"error":error}))
+        .to_string();
+    assert!(
+        !recalled.contains(HEARD) && !recalled.contains("CA1234") && !recalled.contains(REPLY),
+        "recall must not return text whose deletion was already authorized: {recalled}"
+    );
+
+    let view = memory.view("还记得上海到北京吗").await;
+    let context = format!(
+        "{:?} {} {}",
+        view.recent,
+        view.retrieved.join(" "),
+        view.summary.unwrap_or_default()
+    );
+    assert!(
+        !context.contains(HEARD) && !context.contains("CA1234") && !context.contains("上海到北京"),
+        "the next prompt must not carry the undeleted text: {context}"
+    );
+
+    let listed = jobs.list_for_test().to_string();
+    assert!(
+        !listed.contains(GOAL) && !listed.contains(RESULT) && !listed.contains("CA1234"),
+        "a job query must not restore the forgotten goal or result: {listed}"
+    );
+    assert!(
+        jobs.claim_delivery().is_none(),
+        "the owed answer must not be said"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The job invalidation is durable before the memory intent is written. If
+/// that second write fails, this process must not treat the old dispatch as
+/// released while its source text remains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    const GOAL: &str = "查询明天上海到北京的航班";
+    let (dir, memory, jobs) = open_pair("forget-memory-intent-write");
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("source");
+    let previous_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 0,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    let accepted = previous_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(accepted["id"], "job-1");
+    let job_tools = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 1,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+
+    // Only the memory intent write fails. Job invalidation can still commit.
+    let blocked = dir.join("memory.tmp");
+    fs::create_dir(&blocked).unwrap();
+    let (reached_invalidation, resume_forget) = memory.pause_after_job_invalidation();
+    let forgetting = {
+        let memory = Arc::clone(&memory);
+        let source = source.clone();
+        tokio::spawn(async move { memory.forget(&json!({"source_ids":[source]}), None).await })
+    };
+    reached_invalidation
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("forget reaches the interval after job invalidation");
+    let during_forget = job_tools
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .expect_err("a new completion cannot dispatch during the forget hold");
+    assert!(during_forget.contains("completing"), "{during_forget}");
+    let old_completion_repeat = previous_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(
+        old_completion_repeat["id"], "job-1",
+        "{old_completion_repeat}"
+    );
+    resume_forget.send(()).unwrap();
+    let failed = forgetting
+        .await
+        .unwrap()
+        .expect_err("a blocked memory intent is not a successful forget");
+    assert!(failed.contains("old text was not deleted"), "{failed}");
+    assert!(
+        memory
+            .doc
+            .lock()
+            .await
+            .sources
+            .iter()
+            .any(|s| s.heard == HEARD)
+    );
+
+    let blocked_repeat = job_tools
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .expect_err("an incomplete forget remains fail-closed for a new completion");
+    assert!(
+        blocked_repeat.contains("did not complete"),
+        "{blocked_repeat}"
+    );
+    let blocked_replace = job_tools
+        .call(json!({"action":"replace","id":"job-1","goal":"新目标"}))
+        .await
+        .expect_err("replace cannot bypass the failed-forget dispatch hold");
+    assert!(
+        blocked_replace.contains("did not complete"),
+        "{blocked_replace}"
+    );
+    let repeated = previous_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(repeated["id"], "job-1", "{repeated}");
+    assert_eq!(repeated["forgotten"], true, "{repeated}");
+
+    fs::remove_dir(&blocked).unwrap();
+    memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .expect("a complete memory forget releases the repeated dispatch");
+    let released = job_tools
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(released["id"], "job-2", "{released}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_memory_intent_keeps_dispatch_closed_after_restart_until_retry() {
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    const GOAL: &str = "查询明天上海到北京的航班";
+    let (dir, memory, jobs) = open_pair("forget-intent-restart-latch");
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("source");
+    let other_source = memory
+        .record_input("帮我查广州天气", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("unrelated source");
+    let previous_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 0,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    assert_eq!(
+        previous_completion
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .unwrap()["id"],
+        "job-1"
+    );
+
+    let blocked = dir.join("memory.tmp");
+    fs::create_dir(&blocked).unwrap();
+    let failure = memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .expect_err("the blocked intent save must not report a completed forget");
+    assert!(failure.contains("old text was not deleted"), "{failure}");
+    let persisted_jobs = fs::read_to_string(dir.join("jobs.json")).unwrap();
+    let job_document: Value = serde_json::from_str(&persisted_jobs).unwrap();
+    assert!(
+        job_document["forget_incomplete"].is_array(),
+        "{job_document}"
+    );
+    assert!(
+        !persisted_jobs.contains(GOAL),
+        "no goal is retained in the marker: {persisted_jobs}"
+    );
+    let persisted_memory = fs::read_to_string(dir.join("memory.json")).unwrap();
+    assert!(
+        persisted_memory.contains(HEARD),
+        "the old source remains: {persisted_memory}"
+    );
+    assert!(
+        !persisted_memory.contains("pending_forget"),
+        "intent rename failed: {persisted_memory}"
+    );
+    fs::remove_dir(&blocked).unwrap();
+    drop(previous_completion);
+    drop(memory);
+    drop(jobs);
+
+    // Match production startup order: recover/open memory before opening jobs.
+    let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(10_000)).unwrap());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(10_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let next_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 1,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    for goal in [GOAL, "查询其他城市天气"] {
+        let blocked_start = next_completion
+            .call(json!({"action":"start","goal":goal}))
+            .await
+            .expect_err("the persistent forget marker blocks all new goals after reopen");
+        assert!(
+            blocked_start.contains("did not complete"),
+            "{blocked_start}"
+        );
+    }
+    let recalled = memory
+        .call(json!({"action":"recall","query":"上海北京"}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        recalled.contains(HEARD),
+        "intent failure leaves old source intact: {recalled}"
+    );
+    assert_eq!(jobs.list_for_test().as_array().unwrap().len(), 1);
+    assert!(!jobs.list_for_test().to_string().contains(GOAL));
+
+    let different_forget = memory
+        .forget(&json!({"source_ids":[other_source]}), None)
+        .await
+        .expect_err("a different source selection cannot clear the paired forget marker");
+    assert!(
+        different_forget.contains("same recalled sources"),
+        "{different_forget}"
+    );
+    let still_blocked = next_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .expect_err("a mismatched forget retry leaves dispatch closed");
+    assert!(
+        still_blocked.contains("did not complete"),
+        "{still_blocked}"
+    );
+
+    memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .expect("explicit retry completes the same authorized deletion");
+    let accepted = next_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(accepted["id"], "job-2", "{accepted}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_job_release_marker_clear_remains_closed_after_restart() {
+    let _memory_hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    let _job_hook_guard = crate::jobs::JOB_SAVE_HOOK_TEST.lock().unwrap();
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    const GOAL: &str = "查询明天上海到北京的航班";
+    let (dir, memory, jobs) = open_pair("forget-job-marker-clear-restart");
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("source");
+    let previous_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 0,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    assert_eq!(
+        previous_completion
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .unwrap()["id"],
+        "job-1"
+    );
+    let next_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 1,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+
+    // The intent save is followed by a successful memory deletion. Create a
+    // Job temp-file obstruction only after invalidation has durably landed.
+    let job_tmp = dir.join("jobs.json.tmp");
+    let job_tmp_for_hook = job_tmp.clone();
+    let memory_path = dir.join("memory.json");
+    let block_release = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let block = Arc::clone(&block_release);
+    set_after_memory_save(Some(Arc::new(move |path| {
+        if path == memory_path && block.swap(false, Ordering::SeqCst) {
+            fs::create_dir(&job_tmp_for_hook).unwrap();
+        }
+    })));
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            set_after_memory_save(None);
+        }
+    }
+    let _reset = ResetHook;
+    let failed = memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .expect_err("a failed Job marker clear keeps dispatch closed");
+    assert!(failed.contains("dispatch remains paused"), "{failed}");
+    let jobs_file = fs::read_to_string(dir.join("jobs.json")).unwrap();
+    let job_document: Value = serde_json::from_str(&jobs_file).unwrap();
+    assert!(
+        job_document["forget_incomplete"].is_array(),
+        "{job_document}"
+    );
+    let memory_file = fs::read_to_string(dir.join("memory.json")).unwrap();
+    assert!(
+        memory_file.contains("forget_recovery_marker"),
+        "{memory_file}"
+    );
+    assert!(
+        !memory
+            .doc
+            .lock()
+            .await
+            .sources
+            .iter()
+            .any(|saved| saved.heard == HEARD),
+        "the deletion is durable even though the paired Job marker clear failed"
+    );
+    let blocked_start = next_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .expect_err("the in-process latch remains closed after the marker write failure");
+    assert!(
+        blocked_start.contains("did not complete"),
+        "{blocked_start}"
+    );
+    set_after_memory_save(None);
+    fs::remove_dir(&job_tmp).unwrap();
+    drop(previous_completion);
+    drop(next_completion);
+    drop(memory);
+    drop(jobs);
+
+    // The persisted Job marker also blocks a fresh process. The memory
+    // recovery marker then authorizes an explicit retry to clear it.
+    let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(10_000)).unwrap());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(10_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let reopened_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 2,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    for goal in [GOAL, "查询其他城市天气"] {
+        let blocked_start = reopened_completion
+            .call(json!({"action":"start","goal":goal}))
+            .await
+            .expect_err("the durable marker blocks all goals after restart");
+        assert!(
+            blocked_start.contains("did not complete"),
+            "{blocked_start}"
+        );
+    }
+    let recovered = memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .expect_err("recovery clears the completed forget before rejecting the stale source");
+    assert!(recovered.contains("unknown source ID"), "{recovered}");
+    let accepted = reopened_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(accepted["id"], "job-2", "{accepted}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
+    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    const GOAL: &str = "查询明天上海到北京的航班";
+    let (dir, memory, jobs) = open_pair("forget-unrelated-profile-recovery");
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("source");
+    let previous_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 0,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    previous_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    let next_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 1,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+
+    let blocked = dir.join("memory.tmp");
+    fs::create_dir(&blocked).unwrap();
+    let failed = memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .expect_err("intent save failure must leave the source and dispatch hold");
+    assert!(failed.contains("old text was not deleted"), "{failed}");
+    fs::remove_dir(&blocked).unwrap();
+
+    // A normal foreground profile write can leave its own unrelated marker
+    // if recovery conflicts. Resolving it must not count as forget recovery.
+    let turns = crate::TurnSlot::new();
+    turns.begin(
+        2,
+        String::new(),
+        String::new(),
+        Default::default(),
+        memory.epoch(),
+    );
+    turns.stage_text(2, crate::TextTarget::Profile, "前台档案更新".into());
+    let mut pending = turns.take(2).expect("foreground staged profile");
+    let profile = dir.join("档案");
+    let profile_for_hook = profile.clone();
+    let memory_path = dir.join("memory.json");
+    set_after_memory_save(Some(Arc::new(move |path| {
+        if path == memory_path {
+            fs::write(&profile_for_hook, "冲突的外部档案").unwrap();
+        }
+    })));
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            set_after_memory_save(None);
+        }
+    }
+    let _reset = ResetHook;
+    let failed_profile_commit = memory
+        .commit_playback_at(memory.epoch(), None, &mut pending.texts, None)
+        .await
+        .expect_err("the ordinary foreground profile marker conflicts on recovery");
+    assert!(
+        failed_profile_commit
+            .to_string()
+            .contains("pending memory profile update conflicts"),
+        "{failed_profile_commit}"
+    );
+    set_after_memory_save(None);
+    fs::remove_file(&profile).unwrap();
+
+    let failed_retry = memory
+        .forget(
+            &json!({
+                "source_ids":[source],
+                "expected_profile":"not the foreground profile",
+                "profile":"replacement"
+            }),
+            None,
+        )
+        .await
+        .expect_err("the unrelated recovery is followed by a parameter-validation failure");
+    assert!(
+        failed_retry.contains("forget requires profile"),
+        "{failed_retry}"
+    );
+    assert!(
+        memory
+            .doc
+            .lock()
+            .await
+            .sources
+            .iter()
+            .any(|saved| saved.heard == HEARD),
+        "the failed forget did not remove the source"
+    );
+    let blocked_start = next_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .expect_err("unrelated profile recovery must not release the old goal");
+    assert!(
+        blocked_start.contains("did not complete"),
+        "{blocked_start}"
+    );
+    assert_eq!(jobs.list_for_test().as_array().unwrap().len(), 1);
+    let different_profile = memory
+        .forget(
+            &json!({
+                "source_ids":[source],
+                "expected_profile":"前台档案更新",
+                "profile":"保留一部分旧资料"
+            }),
+            None,
+        )
+        .await
+        .expect_err("the same sources with a different profile edit are not the same forget");
+    assert!(
+        different_profile.contains("same recalled sources"),
+        "{different_profile}"
+    );
+    let still_blocked = next_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .expect_err("a changed profile target cannot release the original forget latch");
+    assert!(
+        still_blocked.contains("did not complete"),
+        "{still_blocked}"
+    );
+    memory
+        .forget(
+            &json!({
+                "source_ids":[source],
+                "expected_profile":"前台档案更新",
+                "profile":"前台档案更新"
+            }),
+            None,
+        )
+        .await
+        .expect("a no-op profile retry completes the same source deletion");
+    assert_eq!(fs::read_to_string(&profile).unwrap(), "前台档案更新");
+    assert!(
+        !memory
+            .doc
+            .lock()
+            .await
+            .sources
+            .iter()
+            .any(|saved| saved.heard == HEARD),
+        "source A was deleted while preserving the unrelated profile"
+    );
+    let accepted = next_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(accepted["id"], "job-2", "{accepted}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
+    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    const GOAL: &str = "查询明天上海到北京的航班";
+    let (dir, memory, jobs) = open_pair("forget-pending-delete-failure");
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("source");
+    let previous_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 0,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    assert_eq!(
+        previous_completion
+            .call(json!({"action":"start","goal":GOAL}))
+            .await
+            .unwrap()["id"],
+        "job-1"
+    );
+    let next_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 1,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+
+    // Let the deletion intent save, then block both its final save and the
+    // recovery retry. This is the reachable pending-deletion failure branch.
+    let memory_tmp = dir.join("memory.tmp");
+    let memory_tmp_for_hook = memory_tmp.clone();
+    let memory_path = dir.join("memory.json");
+    let fail_after_intent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail = Arc::clone(&fail_after_intent);
+    set_after_memory_save(Some(Arc::new(move |path| {
+        if path == memory_path && fail.swap(false, Ordering::SeqCst) {
+            fs::create_dir(&memory_tmp_for_hook).unwrap();
+        }
+    })));
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            set_after_memory_save(None);
+        }
+    }
+    let _reset = ResetHook;
+    let failed = memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .expect_err("a deletion that cannot finish must not count as forgotten");
+    assert!(failed.contains("retry also failed"), "{failed}");
+    let blocked = next_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .expect_err("a pending deletion closes dispatch in a later completion");
+    assert!(blocked.contains("did not complete"), "{blocked}");
+    let jobs_file = fs::read_to_string(dir.join("jobs.json")).unwrap();
+    assert!(
+        !jobs_file.contains(GOAL),
+        "invalidated goal must not remain: {jobs_file}"
+    );
+    let memory_file = fs::read_to_string(dir.join("memory.json")).unwrap();
+    assert!(memory_file.contains("pending_forget"), "{memory_file}");
+    let view = memory.view("上海到北京").await;
+    let prompt = format!("{:?} {:?} {:?}", view.recent, view.retrieved, view.summary);
+    assert!(
+        !prompt.contains(HEARD) && !prompt.contains(GOAL),
+        "a pending deletion hides the old memory text from prompts: {prompt}"
+    );
+    assert!(
+        !jobs_file.contains("job-2"),
+        "no replacement was accepted: {jobs_file}"
+    );
+
+    fs::remove_dir(&memory_tmp).unwrap();
+    set_after_memory_save(None);
+    drop(previous_completion);
+    drop(next_completion);
+    drop(memory);
+    drop(jobs);
+
+    // Memory open finishes the durable pending deletion before JobStore opens.
+    let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(10_000)).unwrap());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(10_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let reopened_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 2,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    for goal in [GOAL, "查询其他城市天气"] {
+        let blocked_start = reopened_completion
+            .call(json!({"action":"start","goal":goal}))
+            .await
+            .expect_err("pending-deletion recovery still blocks all goals after restart");
+        assert!(
+            blocked_start.contains("did not complete"),
+            "{blocked_start}"
+        );
+    }
+    let recovered = memory
+        .call(json!({"action":"recall","query":"上海北京"}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        !recovered.contains(HEARD),
+        "the pending deletion completed on open: {recovered}"
+    );
+    let retry = memory
+        .forget(&json!({"source_ids":[source]}), None)
+        .await
+        .expect_err("recovery publishes the release before rejecting the stale source ID");
+    assert!(retry.contains("unknown source ID"), "{retry}");
+    let accepted = reopened_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(accepted["id"], "job-2", "{accepted}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failed_profile_recovery_keeps_cross_completion_dispatch_closed_without_goal_staging() {
+    let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    const GOAL: &str = "查询明天上海到北京的航班";
+    let (dir, memory, jobs) = open_pair("forget-profile-recovery-failure");
+    fs::write(dir.join("档案"), "原档案").unwrap();
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("source");
+    let previous_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 0,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    previous_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    let next_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 1,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+
+    // The first save is the intent; after the second (final deletion) save,
+    // simulate a concurrent profile edit that makes recover_profile fail.
+    let profile = dir.join("档案");
+    let profile_for_hook = profile.clone();
+    let memory_path = dir.join("memory.json");
+    let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&saves);
+    set_after_memory_save(Some(Arc::new(move |path| {
+        if path == memory_path && count.fetch_add(1, Ordering::SeqCst) == 1 {
+            fs::write(&profile_for_hook, "并发档案编辑").unwrap();
+        }
+    })));
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            set_after_memory_save(None);
+        }
+    }
+    let _reset = ResetHook;
+    let outcome = memory
+        .forget(
+            &json!({
+                "source_ids":[source],
+                "expected_profile":"原档案",
+                "profile":"已移除旧资料"
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(saves.load(Ordering::SeqCst), 2);
+    assert_eq!(fs::read_to_string(&profile).unwrap(), "并发档案编辑");
+    let failed =
+        outcome.expect_err("conflicting profile recovery must not count as a completed forget");
+    assert!(
+        failed.contains("pending memory profile update conflicts"),
+        "{failed}"
+    );
+    assert_eq!(fs::read_to_string(&profile).unwrap(), "并发档案编辑");
+    let blocked = next_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .expect_err("failed profile recovery must close new dispatch");
+    assert!(blocked.contains("did not complete"), "{blocked}");
+    let jobs_file = fs::read_to_string(dir.join("jobs.json")).unwrap();
+    let memory_file = fs::read_to_string(dir.join("memory.json")).unwrap();
+    assert!(!jobs_file.contains(GOAL), "{jobs_file}");
+    assert!(
+        !memory_file.contains(GOAL),
+        "no goal is staged in memory: {memory_file}"
+    );
+    assert!(!jobs_file.contains("job-2"), "{jobs_file}");
+
+    set_after_memory_save(None);
+    fs::write(&profile, "原档案").unwrap();
+    drop(previous_completion);
+    drop(next_completion);
+    drop(memory);
+    drop(jobs);
+
+    // MemoryStore::open recovers the forget-generated profile commit before
+    // JobStore opens; the durable Job marker must still fence dispatch.
+    let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(10_000)).unwrap());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(10_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    assert_eq!(fs::read_to_string(&profile).unwrap(), "已移除旧资料");
+    let reopened_completion = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 2,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    for goal in [GOAL, "查询其他城市天气"] {
+        let blocked_start = reopened_completion
+            .call(json!({"action":"start","goal":goal}))
+            .await
+            .expect_err("forget profile recovery keeps all goals closed after restart");
+        assert!(
+            blocked_start.contains("did not complete"),
+            "{blocked_start}"
+        );
+    }
+    let recovery = memory
+        .forget(
+            &json!({
+                "source_ids":[source],
+                "expected_profile":"原档案",
+                "profile":"已移除旧资料"
+            }),
+            None,
+        )
+        .await
+        .expect_err("profile recovery completes the prior forget but this stale source is gone");
+    assert!(recovery.contains("unknown source ID"), "{recovery}");
+    let accepted_after_recovery = reopened_completion
+        .call(json!({"action":"start","goal":GOAL}))
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted_after_recovery["id"], "job-2",
+        "{accepted_after_recovery}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The job invalidation is the first write. If it cannot land, the 记忆 text
+/// stays and the tool says the forget failed.
+#[tokio::test]
+async fn a_failed_job_write_leaves_memory_unchanged_and_reports_failure() {
+    const HEARD: &str = "帮我查明天上海到北京的航班";
+    let (dir, memory, jobs) = open_pair("forget-job-write");
+    let source = memory
+        .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .expect("source");
+    jobs.start_for_test("查询明天上海到北京的航班");
+    let blocked = dir.join("jobs.json.tmp");
+    fs::create_dir(&blocked).unwrap();
+    let failed = memory
+        .call(json!({"action":"forget","source_ids":[source]}), None)
+        .await
+        .expect_err("a blocked job write is not a successful forget");
+    assert!(
+        failed.contains("nothing was forgotten") || failed.contains("unchanged"),
+        "the user must hear the failure: {failed}"
+    );
+    fs::remove_dir(&blocked).unwrap();
+
+    let recalled = memory
+        .call(json!({"action":"recall","query":"上海北京"}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(recalled.contains(HEARD), "the text stays: {recalled}");
+    let listed = jobs.list_for_test().to_string();
+    assert!(
+        listed.contains("查询明天上海到北京的航班"),
+        "the job stays when its write failed: {listed}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
