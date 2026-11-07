@@ -6,18 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 /// current process and a reopened process must agree about the accepted job.
 #[tokio::test]
 async fn start_after_rename_sync_failure_keeps_the_visible_job() {
-    let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
     let (dir, store) = open_dir("start-dir-sync");
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_before_job_dir_sync(None);
-        }
-    }
-    let _reset = Reset;
     let target = dir.join("jobs.json");
     let fail = Arc::new(AtomicBool::new(true));
-    set_before_job_dir_sync(Some(Arc::new(move |path| {
+    store.set_test_before_dir_sync(Some(Arc::new(move |path| {
         if path == target && fail.swap(false, Ordering::SeqCst) {
             return Err(std::io::Error::other("injected directory sync failure"));
         }
@@ -85,20 +77,12 @@ async fn start_after_rename_sync_failure_keeps_the_visible_job() {
 
 #[tokio::test]
 async fn replacement_after_rename_sync_failure_fences_old_completion() {
-    let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
     let (dir, store) = open_dir("replace-dir-sync");
     store.start("旧航班").unwrap();
     let (_job, token) = store.queued_for_start().unwrap().unwrap();
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_before_job_dir_sync(None);
-        }
-    }
-    let _reset = Reset;
     let target = dir.join("jobs.json");
     let fail = Arc::new(AtomicBool::new(true));
-    set_before_job_dir_sync(Some(Arc::new(move |path| {
+    store.set_test_before_dir_sync(Some(Arc::new(move |path| {
         if path == target && fail.swap(false, Ordering::SeqCst) {
             return Err(std::io::Error::other("injected directory sync failure"));
         }
@@ -150,7 +134,6 @@ async fn replacement_after_rename_sync_failure_fences_old_completion() {
 
 #[tokio::test]
 async fn uncertain_cancel_does_not_release_the_goal_in_the_same_completion() {
-    let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
     let (dir, store) = open_dir("cancel-unsynced-repeat");
     let goal = "查航班";
     let mut previous_completion = HashMap::new();
@@ -163,16 +146,9 @@ async fn uncertain_cancel_does_not_release_the_goal_in_the_same_completion() {
         .await
         .unwrap();
     let mut started = HashMap::new();
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_before_job_dir_sync(None);
-        }
-    }
-    let _reset = Reset;
     let target = dir.join("jobs.json");
     let fail = Arc::new(AtomicBool::new(true));
-    set_before_job_dir_sync(Some(Arc::new(move |path| {
+    store.set_test_before_dir_sync(Some(Arc::new(move |path| {
         if path == target && fail.swap(false, Ordering::SeqCst) {
             return Err(std::io::Error::other("injected directory sync failure"));
         }
@@ -228,7 +204,6 @@ async fn uncertain_cancel_does_not_release_the_goal_in_the_same_completion() {
 
 #[tokio::test]
 async fn uncertain_replace_keeps_the_previous_goal_in_the_new_completion() {
-    let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
     let (dir, store) = open_dir("replace-unsynced-cross-completion");
     let old_goal = "查航班";
     let new_goal = "查周五航班";
@@ -242,16 +217,9 @@ async fn uncertain_replace_keeps_the_previous_goal_in_the_new_completion() {
         .await
         .unwrap();
     let mut started = HashMap::new();
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_before_job_dir_sync(None);
-        }
-    }
-    let _reset = Reset;
     let target = dir.join("jobs.json");
     let fail = Arc::new(AtomicBool::new(true));
-    set_before_job_dir_sync(Some(Arc::new(move |path| {
+    store.set_test_before_dir_sync(Some(Arc::new(move |path| {
         if path == target && fail.swap(false, Ordering::SeqCst) {
             return Err(std::io::Error::other("injected directory sync failure"));
         }
@@ -362,7 +330,6 @@ async fn successful_replace_releases_the_old_goal_for_an_explicit_new_start() {
 
 #[tokio::test]
 async fn uncertain_forget_does_not_release_the_goal_in_the_same_completion() {
-    let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
     let (dir, store) = open_dir("forget-unsynced-repeat");
     let goal = "查航班";
     let mut previous_completion = HashMap::new();
@@ -375,16 +342,9 @@ async fn uncertain_forget_does_not_release_the_goal_in_the_same_completion() {
         .await
         .unwrap();
     let mut started = HashMap::new();
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_before_job_dir_sync(None);
-        }
-    }
-    let _reset = Reset;
     let target = dir.join("jobs.json");
     let fail = Arc::new(AtomicBool::new(true));
-    set_before_job_dir_sync(Some(Arc::new(move |path| {
+    store.set_test_before_dir_sync(Some(Arc::new(move |path| {
         if path == target && fail.swap(false, Ordering::SeqCst) {
             return Err(std::io::Error::other("injected directory sync failure"));
         }
@@ -434,7 +394,6 @@ async fn successful_cancel_releases_the_goal_in_the_same_completion() {
 
 #[tokio::test]
 async fn terminal_dir_sync_failure_blocks_result_until_reopen() {
-    let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
     let (dir, store) = open_dir("terminal-unsynced");
     store.start("查航班并记录座位偏好").unwrap();
     store.queued_for_start().unwrap().unwrap();
@@ -454,15 +413,8 @@ async fn terminal_dir_sync_failure_blocks_result_until_reopen() {
         memory.epoch(),
     );
     turns.stage_text(1, crate::TextTarget::Profile, "靠窗座位".into());
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_before_job_dir_sync(None);
-        }
-    }
-    let _reset = Reset;
     let target = dir.join("jobs.json");
-    set_before_job_dir_sync(Some(Arc::new(move |path| {
+    store.set_test_before_dir_sync(Some(Arc::new(move |path| {
         if path == target {
             let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             if file["jobs"][0]["status"] == "succeeded" {
@@ -488,7 +440,6 @@ async fn terminal_dir_sync_failure_blocks_result_until_reopen() {
     );
     assert!(store.claim_delivery().is_none());
     assert!(store.start("再查航班").is_err());
-    set_before_job_dir_sync(None);
     let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
     assert_eq!(reopened.status("job-1").unwrap()["status"], "succeeded");
     assert_eq!(
@@ -500,19 +451,11 @@ async fn terminal_dir_sync_failure_blocks_result_until_reopen() {
 
 #[tokio::test]
 async fn unverified_rename_stops_all_job_writes_and_old_worker() {
-    let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
     let (dir, store) = open_dir("unverified-dir-sync");
     store.start("旧航班").unwrap();
     let (_job, token) = store.queued_for_start().unwrap().unwrap();
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_before_job_dir_sync(None);
-        }
-    }
-    let _reset = Reset;
     let target = dir.join("jobs.json");
-    set_before_job_dir_sync(Some(Arc::new(move |path| {
+    store.set_test_before_dir_sync(Some(Arc::new(move |path| {
         if path == target {
             fs::write(path, b"{unverifiable").unwrap();
             return Err(std::io::Error::other("injected failure after rename"));
@@ -549,7 +492,6 @@ async fn unverified_rename_stops_all_job_writes_and_old_worker() {
 /// 档案 to this job without claiming the final answer was saved.
 #[tokio::test]
 async fn restart_after_local_commit_and_failed_terminal_save_names_the_local_change() {
-    let _hook_guard = JOB_SAVE_HOOK_TEST.lock().unwrap();
     let (dir, store) = open_dir("local-commit-terminal-failure");
     store.start("查航班并记录座位偏好").unwrap();
     let (_job, _) = store.queued_for_start().unwrap().unwrap();
@@ -570,15 +512,8 @@ async fn restart_after_local_commit_and_failed_terminal_save_names_the_local_cha
     );
     turns.stage_text(1, crate::TextTarget::Profile, "靠窗座位".into());
     let pending = turns.take(1).expect("staged change");
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            set_after_job_save(None);
-        }
-    }
-    let _reset = Reset;
     let target = dir.join("jobs.json");
-    set_after_job_save(Some(Arc::new(move |path| {
+    store.set_test_after_save(Some(Arc::new(move |path| {
         if path == target {
             let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             if file["jobs"][0]["local_commit"].is_array() {
@@ -608,7 +543,6 @@ async fn restart_after_local_commit_and_failed_terminal_save_names_the_local_cha
         assert!(error.contains("当前") && error.contains("可能"), "{error}");
     }
     fs::remove_dir(dir.join("jobs.json.tmp")).unwrap();
-    set_after_job_save(None);
     let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
     let job = reopened.status("job-1").unwrap();
     assert_eq!(job["status"], "interrupted");

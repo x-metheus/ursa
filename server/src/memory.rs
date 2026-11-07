@@ -2006,7 +2006,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_job_release_marker_clear_remains_closed_after_restart() {
         let _memory_hook_guard = MEMORY_SAVE_HOOK_TEST.lock().unwrap();
-        let _job_hook_guard = crate::jobs::JOB_SAVE_HOOK_TEST.lock().unwrap();
         const HEARD: &str = "帮我查明天上海到北京的航班";
         const GOAL: &str = "查询明天上海到北京的航班";
         let (dir, memory, jobs) = open_pair("forget-job-marker-clear-restart");
