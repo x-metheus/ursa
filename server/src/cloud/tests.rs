@@ -5,7 +5,8 @@ use rig::agent::AgentBuilder;
 use rig::providers::openai::wire::OpenAIConfig;
 use server::{JobTools, TaskTools, TextWriter};
 
-use super::{Endpoint, synthesize, synthesize_http, transcribe, transcribe_http};
+use super::speech::{synthesize, synthesize_http, transcribe, transcribe_http};
+use crate::config::Endpoint;
 
 fn endpoint(addr: std::net::SocketAddr) -> Endpoint {
     Endpoint {
@@ -172,7 +173,7 @@ async fn completion_http_error_is_a_stream_item() {
     let addr = answer("500 Internal Server Error", r#"{"error":"down"}"#).await;
     let agent = text_agent(format!("http://{addr}/v1"));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    super::push_completion(
+    super::text::push_completion(
         &agent,
         "hello".into(),
         Vec::new(),
@@ -199,7 +200,7 @@ async fn completion_http_error_is_a_stream_item() {
 async fn summary_http_error_is_a_result() {
     let addr = answer("503 Service Unavailable", r#"{"error":"down"}"#).await;
     let agent = text_agent(format!("http://{addr}/v1"));
-    let err = super::collect_summary(
+    let err = super::text::collect_summary(
         &agent,
         "fold this".into(),
         "Extract observations".into(),
@@ -209,7 +210,7 @@ async fn summary_http_error_is_a_result() {
     .expect_err("cloud error");
     assert!(err.contains("text model refused the summary"), "{err}");
     // The same agent can fail again. Nothing called process::exit.
-    let again = super::collect_summary(
+    let again = super::text::collect_summary(
         &agent,
         "fold again".into(),
         "Extract observations".into(),

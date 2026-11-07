@@ -163,7 +163,7 @@ impl Fixture {
                             } else if path.ends_with("/audio/speech") {
                                 let body: Value = serde_json::from_slice(&body).unwrap();
                                 spoken.lock().unwrap().push(body["input"].as_str().unwrap().to_string());
-                                ("audio/wav", super::super::wav_bytes(&[4000; 640], protocol::SAMPLE_RATE_HZ))
+                                ("audio/wav", super::super::speech::wav_bytes(&[4000; 640], protocol::SAMPLE_RATE_HZ))
                             } else {
                                 panic!("unexpected fixture path: {path}")
                             };
@@ -773,7 +773,7 @@ async fn voice_samples_capture_button_and_realtime_before_correction_and_stop_wi
         let row = rows.last().unwrap();
         assert_eq!(row["mode"], if button { "button" } else { "realtime" });
         let bytes = std::fs::read(sample_dir.join(row["audio"].as_str().unwrap())).unwrap();
-        let (rate, pcm) = super::super::decode_wav(&bytes).unwrap();
+        let (rate, pcm) = super::super::speech::decode_wav(&bytes).unwrap();
         assert_eq!(rate, 16000);
         assert_eq!(pcm.len() as u64, row["samples"].as_u64().unwrap());
         assert!(pcm.contains(&8000));
@@ -916,9 +916,9 @@ async fn repetitive_tool_schema_reaches_provider_within_token_budget() {
     let mut config = fixture.config();
     config.context_budget.app_input_tokens = 64_000;
     config.context_budget.model_context_tokens = 131_072;
-    let session = Arc::new(super::super::agent_session(&config).await.unwrap());
+    let session = Arc::new(super::super::session::agent_session(&config).await.unwrap());
     session.tools.add_tool(RepetitiveTool);
-    let stream = super::super::complete(session)("你好".into(), Default::default());
+    let stream = super::super::text::complete(session)("你好".into(), Default::default());
     let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
     let request = fixture.next().await;
     let tools = request.body["tools"].as_array().unwrap();
@@ -968,11 +968,12 @@ async fn live_tool_registration_is_budgeted_before_next_http_request() {
     }
     let mut fixture = Fixture::new(&[]).await;
     let session = Arc::new(
-        super::super::agent_session(&fixture.config())
+        super::super::session::agent_session(&fixture.config())
             .await
             .unwrap(),
     );
-    let stream = super::super::complete(Arc::clone(&session))("查任务".into(), Default::default());
+    let stream =
+        super::super::text::complete(Arc::clone(&session))("查任务".into(), Default::default());
     let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
     let first = fixture.next().await;
     session.tools.add_tool(AddedTool);
@@ -1423,7 +1424,7 @@ async fn real_rig_read_retry_recovers_and_is_bounded() {
                 .client()
                 .chat("test-model"),
         )
-        .tool(super::super::Memory)
+        .tool(super::super::tools::Memory)
         .build();
         let attempts = Arc::new(AtomicU64::new(0));
         let calls = attempts.clone();
@@ -1437,7 +1438,7 @@ async fn real_rig_read_retry_recovers_and_is_bounded() {
         });
         let (tx, mut rx) = mpsc::unbounded_channel();
         let response = tokio::spawn(async move {
-            super::super::push_completion(
+            super::super::text::push_completion(
                 &agent,
                 "Recall plans".into(),
                 Vec::new(),
@@ -1519,7 +1520,7 @@ async fn real_rig_unsafe_tool_error_never_repeats_external_effect() {
     .build();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let response = tokio::spawn(async move {
-        super::super::push_completion(
+        super::super::text::push_completion(
             &agent,
             "Write record".into(),
             Vec::new(),

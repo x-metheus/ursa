@@ -11,7 +11,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use server::{CompletionEvent, CompletionStream, FinishedTurn, JobTools, PromptView};
 
-use super::{agent_session, complete, prompts};
+use super::prompts;
+use super::session::agent_session;
+use super::text::complete;
 
 struct FixtureDir(std::path::PathBuf);
 

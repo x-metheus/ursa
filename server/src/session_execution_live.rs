@@ -117,19 +117,21 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) async fn new(config: &crate::config::Config, case: Case) -> Self {
-        let session = Arc::new(super::agent_session(config).await.expect("live text setup"));
+        let session = Arc::new(
+            super::session::agent_session(config)
+                .await
+                .expect("live text setup"),
+        );
         let (started, events) = mpsc::unbounded_channel();
         let flights = Flights {
             effects: Arc::new(Mutex::new(Effects::default())),
             release: Arc::new(Semaphore::new(0)),
             started,
         };
-        session
-            .tools
-            .add_dynamic_tool(super::owned_tool(rig::tool::RegisteredTool::from_tool(
-                flights.clone(),
-            )));
-        let actual = super::complete(session);
+        session.tools.add_dynamic_tool(super::session::owned_tool(
+            rig::tool::RegisteredTool::from_tool(flights.clone()),
+        ));
+        let actual = super::text::complete(session);
         let input = Arc::new(Mutex::new(VecDeque::<String>::new()));
         let heard = input.clone();
         let tools = Arc::new(Mutex::new(None));
