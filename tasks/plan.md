@@ -249,8 +249,8 @@ release-pushed gen=3                       ← push_down 已返回
 
 - ✅ **S8b 已完成（`b4735dc`）**：jobs 的两个故障注入点挂到 store 实例上，删除全局 `JOB_SAVE_HOOK_TEST` 与 `Reset` 守卫，钩子先 clone 再调用；clippy 116 → 107。测试断言与用例名零改动。
 - ✅ **S8d 已完成（`11b3460`）**：107 条 clippy warning 全部真修，**未新增任何 `#[allow]`/`#[expect]`/crate 级屏蔽**，clippy 现在 **0 条**；唯一改写的断言是 `assert_eq!(x.is_some(), true)` → `assert!(x.is_some())`（等价）。614 测试通过、`--list` 一致。
-- ❌ **S8a 未做**：`client/src/bin/ui.rs` 与 `firmware/src/main.rs` 的 `set_setting_detail`/`toggle_setting_detail` 去重需要一个新的共享抽象（两边各自编译 Slint 生成的 `AppWindow`，`client` 是主机专用 crate，`protocol` 塞 Slint 类型不对）。这是结构决策，需要先定放哪一层。
-- ❌ **S8c 未做**：`JitterBuffer` 只被 `firmware/src/talk.rs` 使用，下沉到 `loopback/` 会影响固件编译；本机有 `esp` 工具链但没有 ESP-IDF 环境（`~/.espressif` 不存在），无法按 `firmware/AGENTS.md` 要求验证固件编译。
+- ✅ **S8a 已完成（`187faec`）**：`client/src/ui_settings.rs` 用 `#[path]` 被两边分别包含（与仓库已有的 `face_ui.rs` 同一套做法），逻辑一份、类型各解析到本 crate 生成的 `AppWindow`。主机侧 `--features ui` 构建通过、614 测试通过、clippy 0；固件未编译验证。
+- ✅ **S8c 已完成（`6d039af`）**：`JitterBuffer`（325 行 + 18 个测试）从 `protocol` 搬到 `ursa-loopback`；`protocol` 73 → 55 个用例，`ursa-loopback` 7 → 25，总数 614 不变。固件本来就依赖 `ursa-loopback`，依赖图未变，`talk.rs` 只改两处路径。固件编译未验证（本机无 ESP-IDF）。
 
 - `processors.rs` 的 4 个 `on_interruption` 实现（`UtteranceGate`/`Listen`/`SpeakSentences`/`Downlink`）在 §1.3 之后收不到打断帧。保留还是删除，需与“打断 = generation 推进”的约定一并决定；若删除，`Downlink` 里的 `turns.cancel_older_than` 需要改用其他入口。
 
