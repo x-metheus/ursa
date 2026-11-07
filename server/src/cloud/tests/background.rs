@@ -320,13 +320,15 @@ impl Harness {
     ) -> Self {
         let fixture = Fixture::new(&[]).await;
         let session = Arc::new(
-            super::super::agent_session(&fixture.config())
+            super::super::session::agent_session(&fixture.config())
                 .await
                 .unwrap(),
         );
-        session.tools.add_dynamic_tool(super::super::owned_tool(
-            rig::tool::RegisteredTool::from_tool(tool),
-        ));
+        session
+            .tools
+            .add_dynamic_tool(super::super::session::owned_tool(
+                rig::tool::RegisteredTool::from_tool(tool),
+            ));
         let spoken = Arc::new(Mutex::new(Vec::new()));
         let voice = Arc::clone(&spoken);
         let queue = Arc::new(Mutex::new(
@@ -348,7 +350,7 @@ impl Harness {
                 }
                 Ok(last.clone())
             }),
-            complete: super::super::complete(session),
+            complete: super::super::text::complete(session),
             synthesize: sync3(move |text: String, _: String, _: u64| {
                 voice.lock().unwrap().push(text.clone());
                 synth.as_ref()(text)
@@ -5040,7 +5042,7 @@ async fn a_permanent_or_uncertain_failure_ends_the_job_with_its_reason() {
 #[tokio::test]
 async fn repeated_temporary_failures_end_the_job_instead_of_retrying_forever() {
     const GOAL: &str = "查询明天上午上海到北京的航班";
-    const BOUND: usize = super::super::RECOVERABLE_TOOL_FAILURES;
+    const BOUND: usize = super::super::budget::RECOVERABLE_TOOL_FAILURES;
 
     let mut harness =
         Harness::refusing(&["帮我查一下明天的航班", "查到了吗"], |_| {
