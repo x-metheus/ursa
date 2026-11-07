@@ -173,12 +173,7 @@ impl<S: ServerStore> ServerSettings<S> {
     ///
     /// 地址成立且写进存放才算成功。失败时已保存的地址原样保留：无效输入和
     /// 写不进去都不能顶掉原来能用的值。
-    pub fn save(
-        &mut self,
-        host: &str,
-        port: &str,
-        path: &str,
-    ) -> Result<(), SaveServerError> {
+    pub fn save(&mut self, host: &str, port: &str, path: &str) -> Result<(), SaveServerError> {
         let address = parse_server(host, port, path).map_err(SaveServerError::Invalid)?;
         if let Err(err) = self.store.save(&address.raw) {
             eprintln!("服务端地址没能保存: {err}");
@@ -348,7 +343,10 @@ mod tests {
             reloaded.saved().map(|saved| saved.host.as_str()),
             Some(long_host.as_str())
         );
-        assert_eq!(server.store.0.as_deref(), reloaded.saved().map(|s| s.raw.as_str()));
+        assert_eq!(
+            server.store.0.as_deref(),
+            reloaded.saved().map(|s| s.raw.as_str())
+        );
     }
 
     #[test]
@@ -410,17 +408,18 @@ mod tests {
     fn a_legacy_path_stays_part_of_the_loaded_address() {
         let mut server = settings(Some("192.168.1.10:9000/session"));
         assert_eq!(
-            server.saved().map(|saved| (saved.path.as_str(), saved.url.as_str())),
+            server
+                .saved()
+                .map(|saved| (saved.path.as_str(), saved.url.as_str())),
             Some(("/session", "ws://192.168.1.10:9000/session"))
         );
         assert!(server.json().contains(r#""path":"/session""#));
 
-        server.save("192.168.1.11", "9000", "/session").expect("地址成立");
+        server
+            .save("192.168.1.11", "9000", "/session")
+            .expect("地址成立");
         assert_eq!(server.url(), Some("ws://192.168.1.11:9000/session"));
-        assert_eq!(
-            server.store.0.as_deref(),
-            Some("192.168.1.11:9000/session")
-        );
+        assert_eq!(server.store.0.as_deref(), Some("192.168.1.11:9000/session"));
 
         let reloaded = settings(server.store.0.as_deref());
         assert_eq!(reloaded.url(), Some("ws://192.168.1.11:9000/session"));

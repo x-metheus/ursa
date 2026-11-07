@@ -311,7 +311,11 @@ impl Recovery {
             self.forced = None;
         }
         self.tried.retain(|tried| tried != id);
-        if self.attempt.as_ref().is_some_and(|attempt| attempt.id() == *id) {
+        if self
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.id() == *id)
+        {
             self.attempt = None;
             self.attempt_elapsed = Duration::ZERO;
         }
@@ -435,9 +439,7 @@ impl Recovery {
             self.prefer_current = false;
             if let Some(current) = &self.current {
                 if let Some(network) = input.networks.iter().find(|network| {
-                    network.autojoin()
-                        && network.id() == *current
-                        && self.eligible(network, input)
+                    network.autojoin() && network.id() == *current && self.eligible(network, input)
                 }) {
                     return Some(network.credentials());
                 }
@@ -458,8 +460,7 @@ impl Recovery {
             let tried = self.tried.contains(&legacy.id());
             let visible = legacy.hidden
                 || input.visible.iter().any(|seen| {
-                    seen.ssid == legacy.ssid
-                        && compatible_security(legacy.security, seen.security)
+                    seen.ssid == legacy.ssid && compatible_security(legacy.security, seen.security)
                 });
             if !duplicate && !tried && visible {
                 return Some(legacy.clone());
@@ -686,14 +687,23 @@ mod tests {
         assert_eq!(
             board.step(Duration::ZERO),
             Action::Connect(Credentials::with_security(
-                "Cafe", "pass", Security::Wpa2Personal, false
+                "Cafe",
+                "pass",
+                Security::Wpa2Personal,
+                false
             ))
         );
         // 每次最多等 30 秒；还没到就继续等同一个候选。
         assert_eq!(board.step(CONNECT_WAIT / 2), Action::None);
-        assert_eq!(board.step(CONNECT_WAIT / 2), Action::Connect(
-            Credentials::with_security("Home", "pass", Security::Wpa2Personal, false)
-        ));
+        assert_eq!(
+            board.step(CONNECT_WAIT / 2),
+            Action::Connect(Credentials::with_security(
+                "Home",
+                "pass",
+                Security::Wpa2Personal,
+                false
+            ))
+        );
         assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
         assert!(board.recovery.wants_hotspot());
         board.ap_started();
@@ -713,7 +723,10 @@ mod tests {
         assert_eq!(
             board.step(Duration::ZERO),
             Action::Connect(Credentials::with_security(
-                "Hidden", "pass", Security::Wpa2Personal, true
+                "Hidden",
+                "pass",
+                Security::Wpa2Personal,
+                true
             ))
         );
         assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
@@ -762,7 +775,10 @@ mod tests {
         assert_eq!(
             board.step(Duration::ZERO),
             Action::Connect(Credentials::with_security(
-                "Home", "pass", Security::Wpa2Personal, false
+                "Home",
+                "pass",
+                Security::Wpa2Personal,
+                false
             ))
         );
     }
@@ -810,13 +826,19 @@ mod tests {
         );
         // Home 关闭了自动加入，但手动换网失败后允许本次恢复用它。
         board.recovery.restore_first(Credentials::with_security(
-            "Home", "pass", Security::Wpa2Personal, false
+            "Home",
+            "pass",
+            Security::Wpa2Personal,
+            false,
         ));
         // 恢复目标不要求扫描可见：先直接试它。
         assert_eq!(
             board.step(Duration::ZERO),
             Action::Connect(Credentials::with_security(
-                "Home", "pass", Security::Wpa2Personal, false
+                "Home",
+                "pass",
+                Security::Wpa2Personal,
+                false
             ))
         );
         // 恢复也失败：之后要扫描，再按普通规则只试允许自动加入的 Cafe。
@@ -825,7 +847,10 @@ mod tests {
         assert_eq!(
             board.step(CONNECT_WAIT),
             Action::Connect(Credentials::with_security(
-                "Cafe", "pass", Security::Wpa2Personal, false
+                "Cafe",
+                "pass",
+                Security::Wpa2Personal,
+                false
             ))
         );
         assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
@@ -912,9 +937,12 @@ mod tests {
     #[test]
     fn a_forgotten_restore_target_is_not_tried() {
         let mut board = Board::new(vec![network("Cafe", false, true, 9)], &["Cafe"]);
-        board
-            .recovery
-            .restore_first(Credentials::with_security("Home", "pass", Security::Wpa2Personal, false));
+        board.recovery.restore_first(Credentials::with_security(
+            "Home",
+            "pass",
+            Security::Wpa2Personal,
+            false,
+        ));
         board
             .recovery
             .forget(&NetworkId::new("Home", Security::WpaWpa2Personal), false);
@@ -924,7 +952,10 @@ mod tests {
         assert_eq!(
             board.step(Duration::ZERO),
             Action::Connect(Credentials::with_security(
-                "Cafe", "pass", Security::Wpa2Personal, false
+                "Cafe",
+                "pass",
+                Security::Wpa2Personal,
+                false
             ))
         );
     }

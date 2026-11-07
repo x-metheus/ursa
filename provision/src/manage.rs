@@ -261,10 +261,7 @@ pub enum SavedEncodeError {
 
 /// 把记录编码成存放里的字节。格式有版本头、条数和每条的长度前缀；读取时
 /// 任何截断或坏字段都让整份记录作废，不会读出一条拼错的凭据。
-pub fn encode_saved(
-    networks: &[SavedNetwork],
-    out: &mut [u8],
-) -> Result<usize, SavedEncodeError> {
+pub fn encode_saved(networks: &[SavedNetwork], out: &mut [u8]) -> Result<usize, SavedEncodeError> {
     if networks.len() > MAX_SAVED_NETWORKS {
         return Err(SavedEncodeError::TooMany);
     }
@@ -327,10 +324,7 @@ pub fn decode_saved(bytes: &[u8]) -> Option<Vec<SavedNetwork>> {
         let credentials = Credentials::with_security(ssid, password, security, flags & 1 == 1);
         let network = SavedNetwork::new(&credentials, flags & 2 == 2, last_success);
         // 同身份重复只保留最近成功的那条，重复迁移不会多占位置。
-        match networks
-            .iter_mut()
-            .find(|seen| seen.id() == network.id())
-        {
+        match networks.iter_mut().find(|seen| seen.id() == network.id()) {
             Some(seen) if seen.last_success < network.last_success => *seen = network,
             Some(_) => {}
             None => networks.push(network),
@@ -590,9 +584,10 @@ impl<S: CredentialStore> Provision<S> {
         }
         // 旧键还在就记着，哪怕同名记录已经取代它：忘记那条记录时要把
         // 过时键一并退掉。能不能参与接入另算——同名记录存在时它只等清理。
-        let legacy_active = stored.legacy.as_ref().is_some_and(|legacy| {
-            !networks.iter().any(|network| network.ssid == legacy.ssid)
-        });
+        let legacy_active = stored
+            .legacy
+            .as_ref()
+            .is_some_and(|legacy| !networks.iter().any(|network| network.ssid == legacy.ssid));
         let legacy = stored.legacy;
         let next_success = networks
             .iter()
@@ -726,11 +721,7 @@ impl<S: CredentialStore> Provision<S> {
 
     /// 更新一条记录的密码。新密码要等接入并取得可用地址才替换旧值；失败时
     /// 记录原样保留。
-    pub fn request_password(
-        &mut self,
-        id: &NetworkId,
-        password: &str,
-    ) -> Result<(), RequestError> {
+    pub fn request_password(&mut self, id: &NetworkId, password: &str) -> Result<(), RequestError> {
         let network = self.saved_network(id).ok_or(RequestError::Missing)?;
         let credentials = Credentials::with_security(
             network.ssid(),
@@ -744,11 +735,7 @@ impl<S: CredentialStore> Provision<S> {
     }
 
     /// 打开或关闭一条记录的自动加入。关闭当前网络的自动加入不会断开链路。
-    pub fn set_autojoin(
-        &mut self,
-        id: &NetworkId,
-        autojoin: bool,
-    ) -> Result<(), SavedError> {
+    pub fn set_autojoin(&mut self, id: &NetworkId, autojoin: bool) -> Result<(), SavedError> {
         if !self.store_ok {
             return Err(SavedError::Store);
         }
@@ -1417,7 +1404,13 @@ pub(crate) fn push_json_string(out: &mut String, value: Option<&str>) {
 mod tests {
     use super::*;
 
-    fn network(ssid: &str, password: &str, security: Security, hidden: bool, autojoin: bool) -> SavedNetwork {
+    fn network(
+        ssid: &str,
+        password: &str,
+        security: Security,
+        hidden: bool,
+        autojoin: bool,
+    ) -> SavedNetwork {
         SavedNetwork::new(
             &Credentials::with_security(ssid, password, security, hidden),
             autojoin,
@@ -1484,6 +1477,9 @@ mod tests {
             })
             .collect();
         let mut buf = [0u8; MAX_SAVED_BYTES];
-        assert_eq!(encode_saved(&records, &mut buf), Err(SavedEncodeError::TooMany));
+        assert_eq!(
+            encode_saved(&records, &mut buf),
+            Err(SavedEncodeError::TooMany)
+        );
     }
 }

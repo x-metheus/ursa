@@ -359,23 +359,34 @@ mod tests {
     // 管理页第一次配网：凭据只在拿到可用地址之后才提交保存，失败不动旧值。
     #[test]
     fn a_fresh_attempt_does_not_touch_the_saved_record_until_an_ip_arrives() {
-        let mut board = Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
+        let mut board =
+            Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
         board.start("Home", "new-pass");
         board.advance(CONNECT_WAIT / 2);
-        assert_eq!(board.networks()[0].credentials(), Credentials::new("Home", "old-pass"));
+        assert_eq!(
+            board.networks()[0].credentials(),
+            Credentials::new("Home", "old-pass")
+        );
         assert_eq!(board.status().link, Link::Connecting);
         board.link_up();
         board.advance(Duration::from_millis(1));
-        assert_eq!(board.networks()[0].credentials(), Credentials::new("Home", "new-pass"));
+        assert_eq!(
+            board.networks()[0].credentials(),
+            Credentials::new("Home", "new-pass")
+        );
         assert_eq!(board.status().link, Link::Online);
     }
 
     #[test]
     fn a_failed_attempt_keeps_the_previous_credentials() {
-        let mut board = Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
+        let mut board =
+            Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
         board.start("Home", "wrong-pass");
         board.advance(CONNECT_WAIT);
-        assert_eq!(board.networks()[0].credentials(), Credentials::new("Home", "old-pass"));
+        assert_eq!(
+            board.networks()[0].credentials(),
+            Credentials::new("Home", "old-pass")
+        );
         assert_eq!(
             board.last_attempt(),
             Some(&LastAttempt {
@@ -565,7 +576,9 @@ mod tests {
                 board.provision.request(Credentials::with_security(
                     "Office", "pass", security, false
                 )),
-                Err(RequestError::Invalid(InvalidCredentials::UnsupportedSecurity)),
+                Err(RequestError::Invalid(
+                    InvalidCredentials::UnsupportedSecurity
+                )),
                 "{security:?}"
             );
         }
@@ -575,7 +588,8 @@ mod tests {
     #[test]
     fn a_manual_hidden_network_keeps_its_flag_through_saving() {
         let mut board = Board::new();
-        let credentials = Credentials::with_security("Hidden", "pass", Security::Wpa2Personal, true);
+        let credentials =
+            Credentials::with_security("Hidden", "pass", Security::Wpa2Personal, true);
         assert_eq!(board.provision.request(credentials.clone()), Ok(()));
         board.provision.next_request().expect("待配置的凭据");
         board.link_up();
@@ -630,7 +644,10 @@ mod tests {
         board.address = Some(Ipv4Addr::new(192, 168, 10, 58));
         board.advance(Duration::from_millis(1));
         let home = NetworkId::new("Home", Security::Wpa2Personal);
-        board.provision.set_autojoin(&home, false).expect("关闭自动加入");
+        board
+            .provision
+            .set_autojoin(&home, false)
+            .expect("关闭自动加入");
         board.address = None;
         board.start("Away", "typo");
         board.advance(CONNECT_WAIT);
@@ -643,7 +660,10 @@ mod tests {
     fn a_failed_manual_switch_hands_back_the_previous_credentials_once() {
         let mut board = a_failed_switch_away_from_home();
         assert_eq!(board.networks().len(), 2);
-        assert!(!board.networks().iter().any(|network| network.ssid() == "Away"));
+        assert!(!board
+            .networks()
+            .iter()
+            .any(|network| network.ssid() == "Away"));
         assert_eq!(
             board.provision.take_restore(),
             Some(Credentials::new("Home", "home-pass"))
@@ -729,12 +749,8 @@ mod tests {
     // 驱动拒绝目标同样撤回；没有在线过的原网络就没什么可恢复的。
     #[test]
     fn a_rejected_target_restores_the_previous_and_an_offline_board_restores_nothing() {
-        let mut board = Board::with_networks(vec![record(
-            "Home",
-            "home-pass",
-            Security::Wpa2Personal,
-            4,
-        )]);
+        let mut board =
+            Board::with_networks(vec![record("Home", "home-pass", Security::Wpa2Personal, 4)]);
         board
             .provision
             .note_connected(&Credentials::new("Home", "home-pass"));
@@ -797,12 +813,8 @@ mod tests {
     // 新密码；写盘失败不影响这条链路算当前网络。
     #[test]
     fn a_failed_save_still_restores_the_password_that_actually_connected() {
-        let mut board = Board::with_networks(vec![record(
-            "Home",
-            "old-pass",
-            Security::Wpa2Personal,
-            1,
-        )]);
+        let mut board =
+            Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
         board
             .provision
             .note_connected(&Credentials::new("Home", "old-pass"));
@@ -811,7 +823,10 @@ mod tests {
         let home = NetworkId::new("Home", Security::Wpa2Personal);
         // 存放从这一刻起写不进去：新密码能连上，但替换不了旧记录。
         board.provision.store_mut().refuses = true;
-        board.provision.request_password(&home, "new-pass").expect("排队");
+        board
+            .provision
+            .request_password(&home, "new-pass")
+            .expect("排队");
         board.provision.next_request().expect("待配置的凭据");
         board.waiting = true;
         board.link_up();
@@ -862,7 +877,8 @@ mod tests {
 
     #[test]
     fn the_driver_rejecting_a_configuration_does_not_save_it() {
-        let mut board = Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
+        let mut board =
+            Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
         assert_eq!(
             board.provision.request(Credentials::new("Away", "pass")),
             Ok(())
@@ -910,7 +926,8 @@ mod tests {
     // 状态 JSON 是网页的接口：字段固定，密码不出现在里面。
     #[test]
     fn the_status_json_carries_structured_fields_and_no_password() {
-        let mut board = Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
+        let mut board =
+            Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
         board.start("Home", "new-pass");
         board.link_up();
         board.advance(Duration::from_millis(1));
@@ -925,7 +942,8 @@ mod tests {
 
     #[test]
     fn the_status_json_keeps_the_failed_attempt_after_the_link_returns() {
-        let mut board = Board::with_networks(vec![record("Home", "pass", Security::Wpa2Personal, 1)]);
+        let mut board =
+            Board::with_networks(vec![record("Home", "pass", Security::Wpa2Personal, 1)]);
         board.start("Away", "typo");
         board.advance(CONNECT_WAIT);
         board.link_up();
@@ -1014,7 +1032,12 @@ mod tests {
         let mut board = Board::new();
         board
             .provision
-            .request(Credentials::with_security("Home", "pass", Security::Wpa2Personal, false))
+            .request(Credentials::with_security(
+                "Home",
+                "pass",
+                Security::Wpa2Personal,
+                false,
+            ))
             .expect("个人网络");
         board.provision.next_request().expect("待配置的凭据");
         board.waiting = true;
@@ -1023,7 +1046,12 @@ mod tests {
         board.address = None;
         board
             .provision
-            .request(Credentials::with_security("Home", "pass", Security::Open, false))
+            .request(Credentials::with_security(
+                "Home",
+                "pass",
+                Security::Open,
+                false,
+            ))
             .expect("开放网络");
         board.provision.next_request().expect("待配置的凭据");
         board.waiting = true;
@@ -1043,7 +1071,14 @@ mod tests {
     #[test]
     fn the_saved_list_is_capped_at_ten_without_eviction() {
         let records: Vec<SavedNetwork> = (0..MAX_SAVED_NETWORKS)
-            .map(|index| record(&format!("Network-{index}"), "pass", Security::Wpa2Personal, index as u64 + 1))
+            .map(|index| {
+                record(
+                    &format!("Network-{index}"),
+                    "pass",
+                    Security::Wpa2Personal,
+                    index as u64 + 1,
+                )
+            })
             .collect();
         let mut board = Board::with_networks(records);
         assert_eq!(
@@ -1052,7 +1087,9 @@ mod tests {
         );
         // 已有身份还能更新，不占新名额。
         assert_eq!(
-            board.provision.request(Credentials::new("Network-3", "new-pass")),
+            board
+                .provision
+                .request(Credentials::new("Network-3", "new-pass")),
             Ok(())
         );
         assert_eq!(board.provision.next_request().is_some(), true);
@@ -1086,7 +1123,10 @@ mod tests {
             vec!["Cafe", "Home"]
         );
         assert_eq!(
-            board.provision.startup_credentials().map(|saved| saved.ssid),
+            board
+                .provision
+                .startup_credentials()
+                .map(|saved| saved.ssid),
             Some("Cafe".to_string())
         );
     }
@@ -1099,7 +1139,10 @@ mod tests {
         assert!(board.networks()[0].autojoin());
         assert_eq!(board.status().link, Link::Online);
         let id = NetworkId::new("Home", Security::Wpa2Personal);
-        board.provision.set_autojoin(&id, false).expect("关闭自动加入");
+        board
+            .provision
+            .set_autojoin(&id, false)
+            .expect("关闭自动加入");
         assert!(!board.networks()[0].autojoin());
         // 关掉自动加入不会立即断开当前连接。
         assert_eq!(board.status().link, Link::Online);
@@ -1117,7 +1160,10 @@ mod tests {
         let mut board = Board::new();
         succeed(&mut board, "Home", "pass");
         let id = NetworkId::new("Home", Security::Wpa2Personal);
-        board.provision.set_autojoin(&id, false).expect("关闭自动加入");
+        board
+            .provision
+            .set_autojoin(&id, false)
+            .expect("关闭自动加入");
         let store = board.provision.store_mut().clone();
         let reloaded = Provision::new(store);
         assert!(!reloaded.saved_networks()[0].autojoin());
@@ -1249,7 +1295,10 @@ mod tests {
         let startup = board.provision.startup_credentials().expect("旧凭据");
         assert!(!board.provision.note_connected(&startup));
         assert!(board.status().save_failed);
-        assert_eq!(board.provision.store_mut().legacy, Some(Credentials::new("Home", "old-pass")));
+        assert_eq!(
+            board.provision.store_mut().legacy,
+            Some(Credentials::new("Home", "old-pass"))
+        );
         assert_eq!(
             board.provision.startup_credentials(),
             Some(Credentials::new("Home", "old-pass"))
@@ -1262,9 +1311,14 @@ mod tests {
     fn migration_reconciles_the_legacy_security_with_the_negotiated_type() {
         let mut board = Board::with_legacy("Home", "old-pass");
         let startup = board.provision.startup_credentials().expect("旧凭据");
-        board.provision.note_negotiated_security(Some(Security::WpaWpa2Personal));
+        board
+            .provision
+            .note_negotiated_security(Some(Security::WpaWpa2Personal));
         assert!(board.provision.note_connected(&startup));
-        assert_eq!(board.ids(), vec![NetworkId::new("Home", Security::WpaWpa2Personal)]);
+        assert_eq!(
+            board.ids(),
+            vec![NetworkId::new("Home", Security::WpaWpa2Personal)]
+        );
         assert_eq!(board.status().security, Some(Security::WpaWpa2Personal));
     }
 
@@ -1276,7 +1330,10 @@ mod tests {
             .note_negotiated_security(Some(Security::WpaWpa2Personal));
         succeed(&mut board, "Home", "pass");
         // 普通连接的身份仍按请求里的安全类型。
-        assert_eq!(board.ids(), vec![NetworkId::new("Home", Security::Wpa2Personal)]);
+        assert_eq!(
+            board.ids(),
+            vec![NetworkId::new("Home", Security::Wpa2Personal)]
+        );
     }
 
     // 已保存列表跨重启保留：记录、自动加入和最近成功顺序都读回来。
@@ -1289,7 +1346,11 @@ mod tests {
         ];
         let board = Board::with_networks(records);
         assert_eq!(
-            board.networks().iter().map(SavedNetwork::ssid).collect::<Vec<_>>(),
+            board
+                .networks()
+                .iter()
+                .map(SavedNetwork::ssid)
+                .collect::<Vec<_>>(),
             vec!["Cafe", "Office", "Home"]
         );
         assert_eq!(board.provision.saved_revision(), 0);
@@ -1327,10 +1388,7 @@ mod tests {
         }
 
         let mut provision = Provision::new(BrokenStore);
-        assert_eq!(
-            provision.request(Credentials::new("Home", "pass")),
-            Ok(())
-        );
+        assert_eq!(provision.request(Credentials::new("Home", "pass")), Ok(()));
         provision.next_request().expect("交给驱动的凭据");
         provision.tick(Some(Ipv4Addr::new(192, 168, 10, 58)), true, Duration::ZERO);
         assert!(provision.status().save_failed);
@@ -1405,7 +1463,10 @@ mod tests {
             Some(Credentials::new("Home", "old-pass"))
         );
         let id = NetworkId::new("Home", Security::WpaWpa2Personal);
-        board.provision.set_autojoin(&id, false).expect("关闭自动加入");
+        board
+            .provision
+            .set_autojoin(&id, false)
+            .expect("关闭自动加入");
         // 重启：读回混合模式的记录和没删掉的旧键。
         let store = board.provision.store_mut().clone();
         let reloaded = Provision::new(store);
@@ -1425,20 +1486,17 @@ mod tests {
         board.provision.store_mut().refuses_cleanup = true;
         board.address = None;
         let id = NetworkId::new("Home", Security::Wpa2Personal);
-        assert_eq!(
-            board.provision.request_password(&id, "new-pass"),
-            Ok(())
-        );
+        assert_eq!(board.provision.request_password(&id, "new-pass"), Ok(()));
         board.provision.next_request().expect("待配置的凭据");
         board.waiting = true;
         board.link_up();
         board.advance(Duration::from_millis(1));
-        assert_eq!(
-            board.networks()[0].credentials().password,
-            "new-pass"
-        );
+        assert_eq!(board.networks()[0].credentials().password, "new-pass");
         // 旧键没删掉：读回时同名记录压掉它。
-        board.provision.set_autojoin(&id, false).expect("关闭自动加入");
+        board
+            .provision
+            .set_autojoin(&id, false)
+            .expect("关闭自动加入");
         let store = board.provision.store_mut().clone();
         let reloaded = Provision::new(store);
         assert_eq!(reloaded.saved_networks().len(), 1);
@@ -1607,7 +1665,6 @@ mod tests {
         assert_eq!(portal_caption(portal), "打开 192.168.71.1");
     }
 
-
     #[test]
     fn signal_stays_connecting_until_the_station_has_an_ip() {
         let phase = link_phase(false, Duration::from_secs(1));
@@ -1755,7 +1812,10 @@ mod tests {
             reloaded.saved_ids().collect::<Vec<_>>(),
             vec![NetworkId::new("Home", Security::Wpa2Personal)]
         );
-        assert_eq!(reloaded.startup_credentials().map(|saved| saved.ssid), Some("Home".to_string()));
+        assert_eq!(
+            reloaded.startup_credentials().map(|saved| saved.ssid),
+            Some("Home".to_string())
+        );
     }
 
     // 取消忘记不改变记录或连接：什么都不调用就是原样，这里断言取消前后一致，
@@ -1921,12 +1981,8 @@ mod tests {
     // 收掉：没有当前网络，就没有没保存的凭据可报。
     #[test]
     fn forgetting_the_current_network_clears_the_save_failure() {
-        let mut board = Board::with_networks(vec![record(
-            "Home",
-            "old-pass",
-            Security::Wpa2Personal,
-            1,
-        )]);
+        let mut board =
+            Board::with_networks(vec![record("Home", "old-pass", Security::Wpa2Personal, 1)]);
         board
             .provision
             .note_connected(&Credentials::new("Home", "old-pass"));
@@ -1934,7 +1990,10 @@ mod tests {
         board.advance(Duration::from_millis(1));
         let home = NetworkId::new("Home", Security::Wpa2Personal);
         board.provision.store_mut().refuses = true;
-        board.provision.request_password(&home, "new-pass").expect("排队");
+        board
+            .provision
+            .request_password(&home, "new-pass")
+            .expect("排队");
         board.provision.next_request().expect("待配置的凭据");
         board.waiting = true;
         board.advance(Duration::from_millis(1));
@@ -1974,7 +2033,10 @@ mod tests {
         let mut board = Board::new();
         succeed(&mut board, "Home", "pass");
         let home = NetworkId::new("Home", Security::Wpa2Personal);
-        board.provision.set_autojoin(&home, false).expect("关闭自动加入");
+        board
+            .provision
+            .set_autojoin(&home, false)
+            .expect("关闭自动加入");
         assert_eq!(board.status().link, Link::Online);
         assert_eq!(board.provision.current_id(), Some(home));
         assert!(board.provision.take_forgotten().is_empty());
