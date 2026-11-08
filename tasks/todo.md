@@ -136,7 +136,7 @@
 证据：T8 证据；SQLite 契约测试与真实会话夹具分别覆盖事务、重复提交、可见未同步、重启、已确认片段、遗忘和准备代次；带 `memory.json` 的目录继续走 JSON 后端并有既有故障注入测试（`memory/tests.rs` 的 `open_pair_json`/`open_chunked_*_json`、`playback/tests.rs`、`cloud/tests` 的 `DataDir`）。双库目录明确报错且两边文件均不修改；两个后端在同一串变更后读回同一份文档（`memory::store::tests::both_backends_keep_the_same_document_through_a_session`），自相矛盾的 SQLite 文档在打开时被拒绝且保留原行（`memory::store::tests::a_stored_document_that_contradicts_itself_is_refused_on_load`）。`cargo test`、`cargo test -p server`、`cargo fmt --all -- --check`、`cargo clippy` 通过；基线日志只记录大小、次数和耗时。T9 仍未开始、未勾选，不作为本轮阻塞。
 ## T10：评估并校准参数
 
-- [x] 用同一组隔离样本覆盖事实、否定、数字、故事续接、跨天更正、打断和遗忘（本地记忆层，确定性维护 double；不经语音、不联系真实模型）。
+- [x] 用同一组隔离样本覆盖事实、否定、数字、故事续接、跨天更正、打断和遗忘（本地记忆层，确定性维护 double；打断来源结束为 `Interrupted`，遗忘后逐项核对保留来源 ID；不经语音、不联系真实模型）。
 - [x] 记录维护调用量、前台等待、准备与激活 token 数、压缩比（观察/原话 token 比）、失败次数；实际 provider usage 在本地明确记为不可用，用户原话不入诊断日志。
 - [x] 把 30k/40k 基线与较小预算对照，报告本地质量与延迟结果；未启用空闲触发，也不据此调整默认预算。
 - [ ] 用同一组样本在隔离 provider 上记录真实 usage、延迟和语言理解质量：本轮没有可用的隔离 provider 凭据，未执行，也不以本地数字代替。

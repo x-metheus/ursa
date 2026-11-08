@@ -1273,6 +1273,11 @@ async fn scenario_quality_samples(backend: Backend) -> Result<ScenarioReport, St
         .await
         .map_err(|error| format!("record interrupted input: {error}"))?
         .ok_or_else(|| "the interrupted input was not committed".to_owned())?;
+    fixture
+        .memory
+        .finish_source(&interrupted, SourceState::Interrupted)
+        .await
+        .map_err(|error| format!("finish interrupted input: {error}"))?;
     let view = fixture.memory.view_for("", None).await;
     let interrupted_doc = {
         let doc = fixture.memory.doc.lock().await;
@@ -1281,12 +1286,12 @@ async fn scenario_quality_samples(backend: Backend) -> Result<ScenarioReport, St
             doc.sources
                 .iter()
                 .find(|source| source.id == interrupted)
-                .is_some_and(|source| source.state == SourceState::InProgress),
+                .is_some_and(|source| source.state == SourceState::Interrupted),
         )
     };
     report.check(
         !interrupted_doc.0 && interrupted_doc.1,
-        "an interrupted turn stays pending and unobserved",
+        "a finished interrupted turn stays pending and unobserved",
     );
     report.check(
         view.recent_sources
@@ -1296,6 +1301,13 @@ async fn scenario_quality_samples(backend: Backend) -> Result<ScenarioReport, St
     );
 
     // 遗忘 removes the source, the 观察 that cites it, and nothing else.
+    let mut expected_sources: Vec<_> = ids
+        .iter()
+        .filter(|id| *id != &ids[1])
+        .cloned()
+        .chain(std::iter::once(interrupted.clone()))
+        .collect();
+    expected_sources.sort();
     let forgotten = fixture
         .memory
         .call(json!({"action":"forget","source_ids":[ids[1]]}), None)
@@ -1313,6 +1325,16 @@ async fn scenario_quality_samples(backend: Backend) -> Result<ScenarioReport, St
     report.check(
         after_forget.sources == samples.len(),
         "遗忘 removes exactly the named source",
+    );
+    report.check(
+        {
+            let doc = fixture.memory.doc.lock().await;
+            let mut actual_sources: Vec<_> =
+                doc.sources.iter().map(|source| source.id.clone()).collect();
+            actual_sources.sort();
+            actual_sources == expected_sources
+        },
+        "遗忘 keeps exactly the unrelated and interrupted source identities",
     );
     report.check(
         forgotten["forgotten"] == json!([ids[1]]),
