@@ -1402,6 +1402,310 @@ async fn budget_rejects_current_input_before_http_and_checks_tool_results() {
     bound.shutdown().await;
 }
 
+/// Rows a real MCP-shaped tool returns: far more than one model-visible field.
+fn flight_rows(origin: &Value) -> Value {
+    json!({
+        "origin": origin,
+        "rows": (0..4_000)
+            .map(|row| format!("标记符-{row:05} 航班 CY{row} 价格 800 CNY 航站楼 2 到达 12:{:02}", row % 60))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// One large MCP body never reaches the model whole. The answer that issued it
+/// still continues: the retained result enters the next request as a reference
+/// and one page, and `direct_calls get` reads the same retained body by offset.
+#[tokio::test]
+async fn an_oversized_direct_result_reaches_the_model_as_a_reference_page() {
+    struct BigLookup;
+    impl rig::tool::Tool for BigLookup {
+        const NAME: &'static str = "big_lookup";
+        type Args = Value;
+        type Output = Value;
+        type Error = rig::tool::ToolExecutionError;
+
+        fn description(&self) -> String {
+            "查询全部航班记录。只读查询，不订票、不付款、不发消息。".into()
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{"origin":{"type":"string"}},"required":["origin"],"additionalProperties":false})
+        }
+
+        async fn call(
+            &self,
+            _: &mut rig::tool::ToolContext,
+            args: Value,
+        ) -> Result<Value, Self::Error> {
+            Ok(flight_rows(&args["origin"]))
+        }
+    }
+
+    let expected = flight_rows(&json!("上海")).to_string();
+    let characters: Vec<char> = expected.chars().collect();
+    let mut fixture = Fixture::new(&[]).await;
+    let dir = DataDir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut config = fixture.config();
+    // The whole body is far larger than this boundary, so an unbounded tool
+    // result would be rejected before the next request instead of answered.
+    config.context_budget.app_input_tokens = 32_768;
+    let session = Arc::new(
+        super::super::session::agent_session(&config)
+            .await
+            .expect("live text setup"),
+    );
+    session
+        .tools
+        .add_dynamic_tool(super::super::session::owned_tool(
+            rig::tool::RegisteredTool::from_tool(BigLookup),
+        ));
+    let spoken = Arc::clone(&fixture.spoken);
+    let doubles = server::SessionDoubles {
+        transcribe: Arc::new(|_| Box::pin(async { Ok("告诉我全部航班".to_string()) })),
+        complete: super::super::text::complete(Arc::clone(&session)),
+        synthesize: Arc::new(move |text, _, _| {
+            spoken.lock().unwrap().push(text);
+            Box::pin(async { Ok(vec![4000; 320]) })
+        }),
+        summarize: super::super::text::summarize(Arc::clone(&session)),
+    };
+    let bound = server::bind(doubles, &dir.0, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket).await;
+    fixture
+        .next()
+        .await
+        .tool("big_lookup", json!({"origin":"上海"}));
+
+    let next = fixture.next().await;
+    let notice = next.tool_result()["content"]
+        .as_str()
+        .expect("the tool result the model sees")
+        .to_string();
+    assert!(notice.contains("引用 `direct-1`"), "{notice}");
+    assert!(notice.contains("page_offset"), "{notice}");
+    assert!(
+        !notice.contains("标记符-03999"),
+        "the last row is not in the model-visible result: {notice}"
+    );
+    assert!(
+        next.body.to_string().len() < 60_000,
+        "the request stays bounded instead of carrying {} characters",
+        expected.len()
+    );
+
+    // The reference addresses the body this session still holds: the first page
+    // starts at character 0 and the tail page ends it.
+    next.tool(
+        "direct_calls",
+        json!({"action":"get","id":"direct-1","page_offset":0}),
+    );
+    let paged = fixture.next().await;
+    let record: Value =
+        serde_json::from_str(paged.tool_result()["content"].as_str().expect("page")).unwrap();
+    assert_eq!(record["status"], "succeeded");
+    let first = record["result"]["text"].as_str().expect("first page");
+    let taken = first.chars().count();
+    assert_eq!(
+        first,
+        characters[..taken].iter().collect::<String>(),
+        "the first page is the start of the retained result"
+    );
+    let next_offset = record["result"]["next_page_offset"]
+        .as_u64()
+        .expect("a 4,000-row body needs another page") as usize;
+    assert_eq!(next_offset, taken);
+
+    paged.tool(
+        "direct_calls",
+        json!({"action":"get","id":"direct-1","page_offset":(characters.len() - 40)}),
+    );
+    let tail_request = fixture.next().await;
+    let tail: Value = serde_json::from_str(
+        tail_request.tool_result()["content"]
+            .as_str()
+            .expect("tail page"),
+    )
+    .unwrap();
+    assert_eq!(
+        tail["result"]["text"].as_str().expect("tail text"),
+        characters[characters.len() - 40..]
+            .iter()
+            .collect::<String>(),
+        "the reference still reaches the end of the retained result"
+    );
+    assert!(tail["result"]["next_page_offset"].is_null());
+    assert_eq!(tail["result"]["complete"], true);
+
+    tail_request.text("航班很多，先看前面这些。");
+    let spoken_id = audio_end(&mut socket).await;
+    played(&mut socket, spoken_id).await;
+    assert!(
+        fixture
+            .spoken
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|said| said.contains("先看前面这些")),
+        "the answer continues after a bounded tool result"
+    );
+    bound.shutdown().await;
+}
+
+/// The arguments a model just generated belong to the next request's input, so an
+/// oversized 工具 call is counted there too instead of only the 听写 or 记忆.
+#[tokio::test]
+async fn an_oversized_tool_argument_is_budgeted_before_the_next_request() {
+    struct Echo;
+    impl rig::tool::Tool for Echo {
+        const NAME: &'static str = "echo";
+        type Args = Value;
+        type Output = Value;
+        type Error = std::io::Error;
+
+        fn description(&self) -> String {
+            "回显收到的文档，只读。".into()
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{"document":{"type":"string"}},"required":["document"]})
+        }
+
+        async fn call(
+            &self,
+            _: &mut rig::tool::ToolContext,
+            _: Value,
+        ) -> Result<Value, Self::Error> {
+            Ok(json!({"ok":true}))
+        }
+    }
+    let mut fixture = Fixture::new(&[]).await;
+    let mut config = fixture.config();
+    config.context_budget.app_input_tokens = 32_768;
+    let session = Arc::new(super::super::session::agent_session(&config).await.unwrap());
+    session.tools.add_tool(Echo);
+    let stream = super::super::text::complete(session)("读一下这份文档".into(), Default::default());
+    let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+    fixture
+        .next()
+        .await
+        .tool("echo", json!({"document":"中文".repeat(40_000)}));
+    let chunks = timeout(Duration::from_secs(10), response)
+        .await
+        .expect("the budget error must end the run instead of waiting for a provider")
+        .unwrap();
+    assert!(
+        chunks
+            .iter()
+            .any(|item| item.as_ref().err().is_some_and(|e| e.contains("budget"))),
+        "a tool argument is counted before the next provider request"
+    );
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "the oversized argument stopped the run before any HTTP request"
+    );
+}
+
+/// Raw tool definitions, arguments and results never become 观察 inputs: only the
+/// final 听写 and the acknowledged 应答 reach 记忆, so a tool body cannot move the
+/// 观察 thresholds. The reply that says the found fact is ordinary 记忆.
+#[tokio::test]
+async fn raw_tool_history_never_becomes_observation_input() {
+    const ARGUMENT_MARKER: &str = "工具参数标记ARGS";
+    const RESULT_MARKER: &str = "工具结果标记RESULT";
+    let mut fixture = Fixture::new(&["查一下今天的安排"]).await;
+    let dir = DataDir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join("tasks.json"),
+        json!({"next_id":2,"tasks":[{
+            "id":"task-1","revision":0,"prompt":format!("{RESULT_MARKER} 每天提醒喝水"),
+            "schedule":"every 1h","next_run":null,"cancelled":false,"latest":null
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let config = fixture.config();
+    let bound = server::bind(
+        super::super::doubles(&config).await.unwrap(),
+        &dir.0,
+        "127.0.0.1:0",
+    )
+    .await
+    .unwrap();
+    let mut socket = open(bound.local_addr).await;
+
+    say(&mut socket).await;
+    fixture
+        .next()
+        .await
+        .tool("scheduled_tasks", json!({"action":"list"}));
+    let listed = fixture.next().await;
+    assert!(
+        listed.tool_result().to_string().contains(RESULT_MARKER),
+        "the tool really returned the marker to the model"
+    );
+    listed.tool("memory", json!({"action":"recall","query":ARGUMENT_MARKER}));
+    let recalled = fixture.next().await;
+    assert!(
+        recalled.body.to_string().contains(ARGUMENT_MARKER),
+        "the tool really received the marker as an argument"
+    );
+    recalled.text("每天喝水这件事我记下了。");
+    let spoken_id = audio_end(&mut socket).await;
+    played(&mut socket, spoken_id).await;
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if !fixture.observations.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the acknowledged turn is observed");
+
+    let observations = fixture.observations.lock().unwrap().clone();
+    for request in &observations {
+        let body = request.to_string();
+        assert!(
+            !body.contains(RESULT_MARKER) && !body.contains(ARGUMENT_MARKER),
+            "no observation request carries raw tool material: {body}"
+        );
+        let payload = observation_payload(request);
+        for source in payload["previous_and_sources"]["sources"]
+            .as_array()
+            .expect("observation sources")
+        {
+            for side in ["heard", "reply"] {
+                let text = source[side].as_str().unwrap_or_default();
+                assert!(
+                    !text.contains(RESULT_MARKER) && !text.contains(ARGUMENT_MARKER),
+                    "a source carries only the final 听写 and acknowledged 应答: {source}"
+                );
+            }
+        }
+        assert!(
+            body.contains("每天喝水这件事我记下了。"),
+            "the acknowledged reply is the ordinary 记忆 input: {body}"
+        );
+    }
+
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(dir.0.join("memory.json")).unwrap()).unwrap();
+    let sources = saved["sources"].as_array().expect("sources");
+    assert_eq!(
+        sources.len(),
+        1,
+        "one turn is one source; a tool call adds none: {saved}"
+    );
+    assert_eq!(sources[0]["heard"], "查一下今天的安排");
+    assert_eq!(sources[0]["reply"], "每天喝水这件事我记下了。");
+    bound.shutdown().await;
+}
+
 async fn read_request(socket: &tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
