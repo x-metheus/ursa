@@ -11,7 +11,7 @@ tools/memory-baseline.sh
 脚本做的事：
 
 - 用 `flock` 串行化共享 Cargo 缓存构建；
-- 清掉 `URSA_APP_INPUT_TOKENS`、`URSA_MODEL_CONTEXT_TOKENS`、`URSA_OUTPUT_TOKENS` 和 `URSA_TOKENIZER_FILE` 的外部覆盖，固定使用默认预算（应用输入 32768，模型窗口 262144，输出预留 4096）；
+- 清掉 `URSA_APP_INPUT_TOKENS`、`URSA_MODEL_CONTEXT_TOKENS`、`URSA_OUTPUT_TOKENS`、`URSA_MAINTENANCE_OUTPUT_TOKENS`、`URSA_MEMORY_*` 和 `URSA_TOKENIZER_FILE` 的外部覆盖，固定使用默认预算（T4 起：应用输入 131072，模型窗口 262144，业务输出预留 4096，维护输出预留 32768）；T0–T3 的旧日志记录的是当时的应用输入 32768，前后不能直接比较；
 - 运行 `cargo test -p server --lib memory::baseline::reports -- --ignored --nocapture --test-threads=1`；
 - 把 JSON 日志写到仓库外：
   `${XDG_CACHE_HOME:-$HOME/.cache}/ursa/memory-baseline/<UTC 时间>.json`。

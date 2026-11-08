@@ -70,7 +70,15 @@ async fn run(config: config::Config) -> Result<(), String> {
         app_input_budget_tokens = config.context_budget.app_input_tokens,
         configured_model_window_tokens = config.context_budget.model_context_tokens,
         output_reserve_tokens = config.context_budget.output_tokens,
-        "上下文预算（tokenizer 估算，模型窗口由配置提供）"
+        maintenance_output_reserve_tokens = config.context_budget.maintenance_output_tokens,
+        raw_activation_tokens = config.memory_budget.raw_activation_tokens,
+        observation_interval_tokens = config.memory_budget.observation_interval_tokens,
+        retained_raw_tokens = config.memory_budget.retained_raw_tokens,
+        observation_batch_tokens = config.memory_budget.observation_batch_tokens,
+        reflection_precompute_tokens = config.memory_budget.reflection_precompute_tokens,
+        reflection_activation_tokens = config.memory_budget.reflection_activation_tokens,
+        reflection_body_tokens = config.memory_budget.reflection_body_tokens,
+        "上下文与记忆预算（tokenizer 估算，模型窗口由配置提供）"
     );
     tracing::info!(
         provider = %config.synthesize.provider,
@@ -90,6 +98,7 @@ async fn run(config: config::Config) -> Result<(), String> {
         voice_samples: samples,
         max_retries: Some(config.max_retries),
         before_job_start: None,
+        memory_budget: Some(config.memory_budget),
         ..Default::default()
     };
     let memory_dir = config.data_dir.clone();

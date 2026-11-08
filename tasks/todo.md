@@ -45,11 +45,12 @@
 
 ## T4：接入统一配置与维护输出预算
 
-- [ ] 从启动入口向模型和记忆传递同一份已解析预算，覆盖普通启动与测试/嵌入启动路径。
-- [ ] 维护输出预算与业务应答输出分开；完整请求继续包含规则、工具、当前输入和输出预留的校验。
-- [ ] 应用输入建议默认 128k；已有显式覆盖不被静默改写，配置不足时明确指出需要调整的项目。
+- [x] 从启动入口向模型和记忆传递同一份已解析预算，覆盖普通启动与测试/嵌入启动路径。
+- [x] 维护输出预算与业务应答输出分开；完整请求继续包含规则、工具、当前输入和输出预留的校验。
+- [x] 应用输入建议默认 128k；已有显式覆盖不被静默改写，配置不足时明确指出需要调整的项目。
 
 验证：配置和隔离启动测试；`cargo test -p server`；构建服务端。
+证据：`config::load` 用 `ContextBudget::resolve`/`MemoryBudget::resolve` 各解析一次，`main` 把同一份 `config.memory_budget` 经 `SessionOptions` 交给 `MemoryStore::open_with_budget`（测试 `memory/tests.rs::memory_uses_the_budget_it_was_opened_with`），模型侧仍只从 `config.context_budget` 取（`cloud/tests/real_rig.rs::maintenance_requests_use_the_maintenance_output_reserve` 断言业务应答用 4096、观察/反思用 12000）。`ContextBudget` 新增 `maintenance_output_tokens`（默认 32768）并按 `max(URSA_OUTPUT_TOKENS, URSA_MAINTENANCE_OUTPUT_TOKENS)` 校验模型窗口；`text.rs` 的 `maintenance_fits` 与 `collect_summary` 用维护预留。应用输入默认改为 131072（`context/tests::the_default_input_budget_is_128k_and_keeps_room_for_the_output_reserves`）；显式覆盖保留原名原值并列出要调整的变量（`context/tests::an_explicit_override_is_kept_and_checked_against_the_window`、`memory/budget/tests::a_threshold_that_cannot_fit_the_complete_input_budget_names_both_settings`）。`server/AGENTS.md`、`.env.example`、`docs/memory-baseline.md` 同步默认值；原按 32768 设定的超限/工具预算测试改为显式固定该边界，默认值本身由 `context` 测试覆盖。
 依赖：T3。预计范围：M；`server/src/config.rs`、`server/src/pipeline.rs`、`server/src/lib.rs`、`server/src/cloud/session.rs`、`server/src/cloud/text.rs`。
 
 ## T4a：约束工具执行历史

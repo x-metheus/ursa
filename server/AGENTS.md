@@ -26,7 +26,8 @@
 
 - `URSA_TEXT_DISABLE_THINKING` 为 `1`、`true` 或 `yes` 时，请求文本模型不要写隐藏的思考过程。
 - `URSA_SYSTEM_PROMPT_FILE` 覆盖开发者默认提示词；`URSA_TOKENIZER_FILE` 用于非内置 DeepSeek v4 系列模型。
-- 上下文预算：`URSA_APP_INPUT_TOKENS`（默认 32768）、`URSA_MODEL_CONTEXT_TOKENS`（默认 65536）、`URSA_OUTPUT_TOKENS`（默认 4096）。
+- 上下文预算：`URSA_APP_INPUT_TOKENS`（默认 131072）、`URSA_MODEL_CONTEXT_TOKENS`（默认 262144）、`URSA_OUTPUT_TOKENS`（默认 4096）、`URSA_MAINTENANCE_OUTPUT_TOKENS`（观察/反思输出，默认 32768）。完整输入加上较大的输出预留必须装进模型窗口。
+- 记忆预算：`URSA_MEMORY_*` 定义未激活原话阈值、观察间隔、原话保留、观察批次、反思预生成/激活阈值和反思正文上限，默认值见 `.env.example`；组合不相容时启动报错并列出要调整的变量。
 - 可选 `URSA_CORRECTION_MODEL` 启用听写纠错；`URSA_CORRECTION_PROVIDER` 不设置时沿用文本路由，`URSA_CORRECTION_BASE_URL` 也默认沿用文本路由；密钥来自所选 provider。其余纠错变量见 [听写纠错运行说明](../docs/transcript-correction.md)。
 
 运行与服务：

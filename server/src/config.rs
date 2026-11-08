@@ -118,6 +118,8 @@ pub struct Config {
     /// Bearer token for the MCP gateway. Unset means no auth header.
     pub mcp_token: Option<String>,
     pub context_budget: server::context::ContextBudget,
+    /// 记忆 thresholds resolved against `context_budget.app_input_tokens`.
+    pub memory_budget: server::MemoryBudget,
     pub correction: Option<Correction>,
 }
 
@@ -192,6 +194,8 @@ pub fn load() -> Result<Config, String> {
     let mcp_url = optional_trimmed(env::var("URSA_MCP_URL").ok());
     let mcp_token = optional_trimmed(env::var("URSA_MCP_TOKEN").ok());
     let correction = load_correction(&text, get)?;
+    let context_budget = server::context::ContextBudget::resolve(&get)?;
+    let memory_budget = server::MemoryBudget::resolve(&get, context_budget.app_input_tokens)?;
     Ok(Config {
         transcribe,
         text,
@@ -205,7 +209,8 @@ pub fn load() -> Result<Config, String> {
         max_retries,
         mcp_url,
         mcp_token,
-        context_budget: server::context::ContextBudget::from_env()?,
+        context_budget,
+        memory_budget,
         correction,
     })
 }

@@ -1955,6 +1955,46 @@ async fn confirm_reply(memory: &Arc<MemoryStore>, id: &str, text: &str) {
 }
 
 #[tokio::test]
+async fn memory_uses_the_budget_it_was_opened_with() {
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-memory-passed-budget-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let budget = MemoryBudget {
+        app_input_tokens: 9_000,
+        ..MemoryBudget::for_app_input(9_000)
+    };
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, summarize(), clock_at(9_000), budget)
+            .expect("memory opens with the passed budget"),
+    );
+    assert_eq!(memory.budget, budget);
+    assert_eq!(
+        memory.recent_budget(),
+        3_000,
+        "the ordinary view is sized from the passed complete input budget"
+    );
+    let envelope: Value =
+        serde_json::from_str(&memory.envelope(&Document::default(), Vec::new(), true)).unwrap();
+    assert_eq!(
+        envelope["observation_token_budget"],
+        json!(budget.reflection_target_tokens)
+    );
+    assert_eq!(
+        envelope["reflection_token_budget"],
+        json!(budget.reflection_body_tokens)
+    );
+    assert_eq!(envelope["observation_limit"], json!(80));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn accumulated_observations_do_not_start_a_reflection_before_their_activation_budget() {
     let (_dir, memory, _jobs) = open_pair("observation-count-is-not-a-trigger");
     let mut doc = Document::default();

@@ -220,6 +220,7 @@ impl Fixture {
             mcp_url: None,
             mcp_token: None,
             context_budget: Default::default(),
+            memory_budget: Default::default(),
             correction: None,
         }
     }
@@ -974,18 +975,21 @@ async fn live_tool_registration_is_budgeted_before_next_http_request() {
         }
     }
     let mut fixture = Fixture::new(&[]).await;
-    let session = Arc::new(
-        super::super::session::agent_session(&fixture.config())
-            .await
-            .unwrap(),
-    );
+    let mut config = fixture.config();
+    // The added schema is oversized against this boundary. The default complete
+    // input budget is larger now, so the test pins the budget it proves.
+    config.context_budget.app_input_tokens = 32_768;
+    let session = Arc::new(super::super::session::agent_session(&config).await.unwrap());
     let stream =
         super::super::text::complete(Arc::clone(&session))("查任务".into(), Default::default());
     let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
     let first = fixture.next().await;
     session.tools.add_tool(AddedTool);
     first.tool("scheduled_tasks", json!({"action":"list"}));
-    let chunks = response.await.unwrap();
+    let chunks = timeout(Duration::from_secs(10), response)
+        .await
+        .expect("the budget error must end the run instead of waiting for a provider")
+        .unwrap();
     assert!(chunks.iter().any(|item| {
         item.as_ref()
             .err()
@@ -1096,7 +1100,12 @@ async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
     let total = huge.chars().count();
     let mut fixture = Fixture::new(&[&huge, "你好", "你好"]).await;
     let dir = DataDir::new();
-    let config = fixture.config();
+    let mut config = fixture.config();
+    // The sample is oversized against this boundary, so the test pins the budget
+    // it describes instead of following the default. The 记忆 budget keeps its
+    // larger default, which leaves the adapter's admission test responsible for
+    // bounding each observation fragment.
+    config.context_budget.app_input_tokens = 32_768;
     let bound = server::bind(
         super::super::doubles(&config).await.unwrap(),
         &dir.0,
@@ -1228,6 +1237,10 @@ async fn a_long_maintenance_preamble_bounds_each_observation_request() {
     .unwrap();
     let mut config = fixture.config();
     config.system_prompt_file = path;
+    // Just under this boundary: the sample reaches it whatever the default is.
+    // The 记忆 fragment budget stays at its default, so only the adapter's own
+    // sizing keeps the long preamble inside the observation request.
+    config.context_budget.app_input_tokens = 32_768;
     let bound = server::bind(
         super::super::doubles(&config).await.unwrap(),
         &dir.0,
@@ -1267,6 +1280,56 @@ async fn a_long_maintenance_preamble_bounds_each_observation_request() {
     assert!(
         !fixture.observations.lock().unwrap().is_empty(),
         "the observation reached the model through the dispatch budget"
+    );
+    bound.shutdown().await;
+}
+
+#[tokio::test]
+async fn maintenance_requests_use_the_maintenance_output_reserve() {
+    let mut fixture = Fixture::new(&["我喜欢蓝色"]).await;
+    let dir = DataDir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut config = fixture.config();
+    config.context_budget.output_tokens = 4_096;
+    config.context_budget.maintenance_output_tokens = 12_000;
+    let bound = server::bind_with_options(
+        super::super::doubles(&config).await.unwrap(),
+        &dir.0,
+        "127.0.0.1:0",
+        server::SessionOptions {
+            memory_budget: Some(config.memory_budget),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut socket = open(bound.local_addr).await;
+
+    say(&mut socket).await;
+    let answer = fixture.next().await;
+    assert_eq!(
+        answer.body["max_tokens"],
+        json!(config.context_budget.output_tokens),
+        "a spoken 应答 reserves its own output budget"
+    );
+    answer.text("记住了。");
+    let id = audio_end(&mut socket).await;
+    played(&mut socket, id).await;
+
+    let observed = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(request) = fixture.observations.lock().unwrap().first().cloned() {
+                return request;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an observation request");
+    assert_eq!(
+        observed["max_tokens"],
+        json!(config.context_budget.maintenance_output_tokens),
+        "观察 and 反思 replies reserve the maintenance output budget"
     );
     bound.shutdown().await;
 }

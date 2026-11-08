@@ -70,6 +70,13 @@ pub(super) fn config() -> crate::config::Config {
         api_key: "unused".into(),
         model: "unused".into(),
     };
+    let context_budget =
+        server::context::ContextBudget::resolve(&|name| std::env::var(name).ok()).unwrap();
+    let memory_budget = server::MemoryBudget::resolve(
+        &|name| std::env::var(name).ok(),
+        context_budget.app_input_tokens,
+    )
+    .unwrap();
     crate::config::Config {
         text,
         transcribe: unused.clone(),
@@ -89,7 +96,8 @@ pub(super) fn config() -> crate::config::Config {
         max_retries: server::retry::MAX_RETRIES,
         mcp_url: None,
         mcp_token: None,
-        context_budget: server::context::ContextBudget::from_env().unwrap(),
+        context_budget,
+        memory_budget,
         correction: None,
     }
 }

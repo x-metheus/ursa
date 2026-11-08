@@ -105,12 +105,6 @@ impl MemoryBudget {
         Ok(budget)
     }
 
-    /// Resolve the thresholds for the complete input this process runs with.
-    pub fn from_env() -> Result<Self, String> {
-        let app_input_tokens = ContextBudget::from_env()?.app_input_tokens;
-        Self::resolve(&|name| std::env::var(name).ok(), app_input_tokens)
-    }
-
     /// Reject thresholds that cannot hold together. Every problem names the
     /// setting to change, so an explicit override is refused instead of being
     /// quietly rewritten.
@@ -150,6 +144,30 @@ impl MemoryBudget {
             if value == 0 {
                 problems.push(format!("{name} must be a positive integer"));
             }
+        }
+        if self.observation_batch_tokens >= self.app_input_tokens {
+            problems.push(format!(
+                "URSA_MEMORY_OBSERVATION_BATCH_TOKENS ({}) must stay below URSA_APP_INPUT_TOKENS ({}); one 观察 request also carries rules, 档案 and the 观察 envelope",
+                self.observation_batch_tokens, self.app_input_tokens
+            ));
+        }
+        if self.raw_activation_tokens > self.app_input_tokens {
+            problems.push(format!(
+                "URSA_MEMORY_RAW_ACTIVATION_TOKENS ({}) must not exceed URSA_APP_INPUT_TOKENS ({}); the 原话 waiting for 观察 could never fit one complete request",
+                self.raw_activation_tokens, self.app_input_tokens
+            ));
+        }
+        if self.retained_raw_tokens >= self.app_input_tokens {
+            problems.push(format!(
+                "URSA_MEMORY_RETAINED_RAW_TOKENS ({}) must stay below URSA_APP_INPUT_TOKENS ({}); 原话 kept next to 观察 still shares the request with rules and the current input",
+                self.retained_raw_tokens, self.app_input_tokens
+            ));
+        }
+        if self.reflection_activation_tokens >= self.app_input_tokens {
+            problems.push(format!(
+                "URSA_MEMORY_REFLECTION_ACTIVATION_TOKENS ({}) must stay below URSA_APP_INPUT_TOKENS ({}); the active 观察 log that triggers 反思 must fit one complete request",
+                self.reflection_activation_tokens, self.app_input_tokens
+            ));
         }
         if self.reflection_precompute_tokens >= self.reflection_activation_tokens {
             problems.push(format!(
@@ -239,6 +257,20 @@ mod tests {
             .unwrap_err();
             assert!(error.contains("URSA_MEMORY_RETAINED_RAW_TOKENS"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_threshold_that_cannot_fit_the_complete_input_budget_names_both_settings() {
+        let error = MemoryBudget::resolve(&env(&[]), 20_000).unwrap_err();
+        assert!(error.contains("URSA_APP_INPUT_TOKENS"), "{error}");
+        assert!(
+            error.contains("URSA_MEMORY_RAW_ACTIVATION_TOKENS"),
+            "{error}"
+        );
+        assert!(
+            error.contains("URSA_MEMORY_REFLECTION_ACTIVATION_TOKENS"),
+            "{error}"
+        );
     }
 
     #[test]

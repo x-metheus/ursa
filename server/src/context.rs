@@ -41,15 +41,19 @@ pub fn tokenizer_name() -> &'static str {
 pub struct ContextBudget {
     pub app_input_tokens: usize,
     pub model_context_tokens: usize,
+    /// Reserve for a spoken 应答.
     pub output_tokens: usize,
+    /// Reserve for one 观察/反思 reply, separate from spoken output.
+    pub maintenance_output_tokens: usize,
 }
 
 impl Default for ContextBudget {
     fn default() -> Self {
         Self {
-            app_input_tokens: 32_768,
+            app_input_tokens: 131_072,
             model_context_tokens: 262_144,
             output_tokens: 4_096,
+            maintenance_output_tokens: 32_768,
         }
     }
 }
@@ -74,34 +78,61 @@ pub(crate) fn positive_budget(
 
 impl ContextBudget {
     pub fn from_env() -> Result<Self, String> {
+        Self::resolve(&|name| std::env::var(name).ok())
+    }
+
+    /// Resolve every limit from one source, so the startup entry and a test
+    /// read the same values once instead of each parsing the environment.
+    pub fn resolve(get: &impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let defaults = Self::default();
-        let get = |name: &str| std::env::var(name).ok();
         let limits = Self {
             app_input_tokens: positive_budget(
-                &get,
+                get,
                 "URSA_APP_INPUT_TOKENS",
                 defaults.app_input_tokens,
             )?,
             model_context_tokens: positive_budget(
-                &get,
+                get,
                 "URSA_MODEL_CONTEXT_TOKENS",
                 defaults.model_context_tokens,
             )?,
-            output_tokens: positive_budget(&get, "URSA_OUTPUT_TOKENS", defaults.output_tokens)?,
+            output_tokens: positive_budget(get, "URSA_OUTPUT_TOKENS", defaults.output_tokens)?,
+            maintenance_output_tokens: positive_budget(
+                get,
+                "URSA_MAINTENANCE_OUTPUT_TOKENS",
+                defaults.maintenance_output_tokens,
+            )?,
         };
         limits.validate()?;
         Ok(limits)
     }
 
+    /// Every request keeps room for its own output reserve, so the window must
+    /// hold the complete input plus the larger of the spoken and 观察/反思
+    /// reserves. A rejected combination names every setting to adjust.
     pub fn validate(self) -> Result<(), String> {
         if self.app_input_tokens == 0
             || self.output_tokens == 0
-            || self
-                .app_input_tokens
-                .checked_add(self.output_tokens)
-                .is_none_or(|total| total > self.model_context_tokens)
+            || self.maintenance_output_tokens == 0
         {
-            return Err("context budget: URSA_APP_INPUT_TOKENS + URSA_OUTPUT_TOKENS must fit URSA_MODEL_CONTEXT_TOKENS; all must be positive".into());
+            return Err(
+                "context budget: URSA_APP_INPUT_TOKENS, URSA_OUTPUT_TOKENS and URSA_MAINTENANCE_OUTPUT_TOKENS must be positive"
+                    .into(),
+            );
+        }
+        let reserve = self.output_tokens.max(self.maintenance_output_tokens);
+        if self
+            .app_input_tokens
+            .checked_add(reserve)
+            .is_none_or(|total| total > self.model_context_tokens)
+        {
+            return Err(format!(
+                "context budget: URSA_APP_INPUT_TOKENS ({}) + the larger output reserve (URSA_OUTPUT_TOKENS {} or URSA_MAINTENANCE_OUTPUT_TOKENS {}) must fit URSA_MODEL_CONTEXT_TOKENS ({}); lower a reserve or raise the model window",
+                self.app_input_tokens,
+                self.output_tokens,
+                self.maintenance_output_tokens,
+                self.model_context_tokens
+            ));
         }
         Ok(())
     }
@@ -114,8 +145,11 @@ impl ContextBudget {
         self.validate()?;
         if input_estimate > self.app_input_tokens {
             return Err(format!(
-                "context budget exceeded: tokenizer input estimate {input_estimate} > app input budget {} (model window {}, output reserve {}). Reduce recalled/context data or raise URSA_APP_INPUT_TOKENS within the verified provider window; current input and developer rules are never truncated.",
-                self.app_input_tokens, self.model_context_tokens, self.output_tokens
+                "context budget exceeded: tokenizer input estimate {input_estimate} > app input budget {} (model window {}, spoken output reserve {}, maintenance output reserve {}). Reduce recalled/context data or raise URSA_APP_INPUT_TOKENS within the verified provider window; current input and developer rules are never truncated.",
+                self.app_input_tokens,
+                self.model_context_tokens,
+                self.output_tokens,
+                self.maintenance_output_tokens
             ));
         }
         if input_estimate.saturating_add(framing_allowance) > self.app_input_tokens {
@@ -151,7 +185,68 @@ mod tests {
             app_input_tokens: 32_768,
             model_context_tokens: 65_536,
             output_tokens: 4_096,
+            maintenance_output_tokens: 4_096,
         }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn the_default_input_budget_is_128k_and_keeps_room_for_the_output_reserves() {
+        let budget = ContextBudget::default();
+        assert_eq!(budget.app_input_tokens, 131_072);
+        assert_eq!(budget.model_context_tokens, 262_144);
+        assert_eq!(budget.maintenance_output_tokens, 32_768);
+        assert!(budget.validate().is_ok(), "{budget:?}");
+    }
+
+    #[test]
+    fn an_explicit_override_is_kept_and_checked_against_the_window() {
+        let kept = ContextBudget::resolve(&env(&[("URSA_APP_INPUT_TOKENS", "49152")]))
+            .expect("an app input override that fits the default window");
+        assert_eq!(kept.app_input_tokens, 49_152);
+
+        // The same override with a smaller window: the error names what to adjust
+        // instead of rewriting either explicit value.
+        let error = ContextBudget::resolve(&env(&[
+            ("URSA_APP_INPUT_TOKENS", "49152"),
+            ("URSA_MODEL_CONTEXT_TOKENS", "65536"),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("49152"), "{error}");
+        assert!(error.contains("65536"), "{error}");
+        assert!(error.contains("URSA_MAINTENANCE_OUTPUT_TOKENS"), "{error}");
+        assert!(error.contains("URSA_APP_INPUT_TOKENS"), "{error}");
+    }
+
+    #[test]
+    fn the_maintenance_output_reserve_is_resolved_and_must_fit_the_window() {
+        let resolved = ContextBudget::resolve(&env(&[("URSA_MAINTENANCE_OUTPUT_TOKENS", "12000")]))
+            .expect("a maintenance reserve that fits");
+        assert_eq!(resolved.maintenance_output_tokens, 12_000);
+
+        let error = ContextBudget::resolve(&env(&[
+            ("URSA_APP_INPUT_TOKENS", "131072"),
+            ("URSA_MAINTENANCE_OUTPUT_TOKENS", "140000"),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("URSA_MAINTENANCE_OUTPUT_TOKENS"), "{error}");
+        assert!(error.contains("140000"), "{error}");
+
+        let error =
+            ContextBudget::resolve(&env(&[("URSA_MAINTENANCE_OUTPUT_TOKENS", "0")])).unwrap_err();
+        assert!(error.contains("URSA_MAINTENANCE_OUTPUT_TOKENS"), "{error}");
     }
 
     #[test]

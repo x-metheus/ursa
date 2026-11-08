@@ -182,7 +182,7 @@ fn maintenance_fits(session: &Arc<AgentSession>) -> server::MaintenanceFits {
             let (preamble, prompt) = maintenance_input(&defaults, Some(previous), profile)?;
             let mut request = CompletionRequest::new(Message::user(prompt))
                 .preamble(preamble)
-                .max_tokens(session.budget.output_tokens as u64);
+                .max_tokens(session.budget.maintenance_output_tokens as u64);
             request.additional_params = maintenance_params.clone();
             let (estimate, framing) = session.token_counter.estimate(&request_json(request)?)?;
             session.budget.check(estimate, framing)
@@ -446,7 +446,7 @@ pub(super) async fn collect_summary(
         .prompt(prompt)
         .max_turns(1)
         .preamble(preamble.clone())
-        .max_tokens(budget.output_tokens as u64)
+        .max_tokens(budget.maintenance_output_tokens as u64)
         .add_hook(BudgetHook {
             budget,
             token_counter: RequestTokenCounter::default(),

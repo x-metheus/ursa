@@ -148,10 +148,7 @@ async fn bind_configured(
     options: SessionOptions,
 ) -> std::io::Result<BoundSession> {
     jobs::validate_legacy_presentations(memory_dir)?;
-    let memory_budget = match options.memory_budget {
-        Some(budget) => budget,
-        None => memory::MemoryBudget::from_env().map_err(std::io::Error::other)?,
-    };
+    let memory_budget = options.memory_budget.unwrap_or_default();
     let memory = Arc::new(memory::MemoryStore::open_with_budget(
         memory_dir,
         doubles.summarize.clone(),

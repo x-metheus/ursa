@@ -16,7 +16,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use super::{ConfirmedFragment, MemoryStore, SourceState};
+use super::{ConfirmedFragment, MemoryBudget, MemoryStore, SourceState};
 use crate::context::{ContextBudget, estimate_tokens};
 use crate::{PromptView, Summarize};
 
@@ -196,6 +196,8 @@ fn open_at(
     per_turn_token_limit: Option<usize>,
 ) -> Result<(Arc<MemoryStore>, Arc<Maintenance>, ContextBudget), String> {
     let budget = ContextBudget::from_env()?;
+    let memory_budget =
+        MemoryBudget::resolve(&|name| std::env::var(name).ok(), budget.app_input_tokens)?;
     fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let maintenance = Arc::new(Maintenance::new(per_turn_token_limit));
     let now = Arc::new(AtomicU64::new(0));
@@ -203,7 +205,7 @@ fn open_at(
         let now = Arc::clone(&now);
         Arc::new(move || now.fetch_add(clock_step_ms, Ordering::SeqCst))
     };
-    let memory = MemoryStore::open(dir, maintenance.summarize(), clock)
+    let memory = MemoryStore::open_with_budget(dir, maintenance.summarize(), clock, memory_budget)
         .map_err(|error| format!("open memory: {error}"))?;
     Ok((Arc::new(memory), maintenance, budget))
 }
@@ -841,10 +843,13 @@ async fn scenario_tool_result_boundary() -> Result<ScenarioReport, String> {
     let mut report = ScenarioReport::new("tool_result_boundary");
     // This payload models a raw MCP result. It is deliberately never passed to
     // the memory store, and must not appear in memory or maintenance inputs.
-    let tool_payload = format!(
-        "TOOL_RESULT_MUST_NOT_BE_MEMORY {}",
-        "{\"tool\":\"weather\",\"result\":\"晴\"}".repeat(6_000)
-    );
+    // Sized against the current complete input budget, because the sample must
+    // stay larger than one complete request as that budget changes.
+    let tool_chunk = "{\"tool\":\"weather\",\"result\":\"晴\"}";
+    let mut tool_payload = String::from("TOOL_RESULT_MUST_NOT_BE_MEMORY ");
+    while estimate_tokens(&tool_payload) <= fixture.budget.app_input_tokens {
+        tool_payload.push_str(&tool_chunk.repeat(1_000));
+    }
     let turns = [
         ("帮我查一下天气", "工具查到明天是晴天。"),
         ("那带伞吗", "不用带伞。"),
@@ -1066,8 +1071,8 @@ async fn reports_current_memory_baseline() {
             "the default model window remains 262144 tokens",
         );
         report.check(
-            budget.app_input_tokens == 32_768,
-            "the default app input budget remains 32768 tokens",
+            budget.app_input_tokens == 131_072,
+            "the default app input budget remains 131072 tokens",
         );
         reports.push(report);
     }
