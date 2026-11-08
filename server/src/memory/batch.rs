@@ -107,7 +107,7 @@ impl PreparedBatch {
     }
 
     /// The document after activation, or why this candidate must be discarded.
-    fn apply(self, store: &MemoryStore, doc: &Document) -> Result<Document, String> {
+    fn apply(self, memory: &MemoryStore, doc: &Document) -> Result<Document, String> {
         if doc.generation != self.epoch {
             return Err("the 遗忘代次 changed after the batch was prepared".into());
         }
@@ -147,7 +147,7 @@ impl PreparedBatch {
             }
         }
         if let Some(profile) = self.profile {
-            let current = read_text(&store.text_path(TextTarget::Profile))
+            let current = read_text(&memory.text_path(TextTarget::Profile))
                 .map_err(|error| error.to_string())?;
             // 档案 changed while the batch was pending: keep the current text
             // and drop the replacement instead of overwriting an edit.
@@ -170,20 +170,20 @@ impl PreparedBatch {
 /// Returns `false` when the 遗忘代次 it was generated under no longer holds: a
 /// 遗忘 landed while the model ran, so its result describes text that is gone.
 pub(super) async fn prepare(
-    store: &MemoryStore,
+    memory: &MemoryStore,
     epoch: u64,
     chunks: &[Chunk],
     extraction: super::Extraction,
     profile: &str,
 ) -> Result<bool, String> {
-    let mut doc = store.doc.lock().await;
+    let mut doc = memory.doc.lock().await;
     if doc.generation != epoch {
         return Ok(false);
     }
     let candidate = PreparedBatch::new(&doc, chunks, extraction, profile)?;
     let mut next = doc.clone();
     next.prepared = Some(candidate);
-    commit(&store.file, &mut doc, next).map_err(|error| {
+    commit(&memory.store, &mut doc, next).map_err(|error| {
         format!(
             "memory persistence failed: {error}; the 观察 batch was not prepared and no 原话 was marked covered"
         )
@@ -210,19 +210,19 @@ pub(super) enum Activation {
 /// it would have seen stays pending for the next attempt. Its 观察 cites every
 /// source of the batch at once, so a batch with one changed range is replaced
 /// as a whole rather than half-applied.
-pub(super) async fn activate(store: &MemoryStore, due: bool) -> Result<Activation, String> {
-    let mut doc = store.doc.lock().await;
+pub(super) async fn activate(memory: &MemoryStore, due: bool) -> Result<Activation, String> {
+    let mut doc = memory.doc.lock().await;
     let Some(candidate) = doc.prepared.clone().filter(|_| due) else {
         return Ok(Activation::Waiting);
     };
-    let _guard = store.text_commit.lock().expect("memory text");
-    let next = match candidate.apply(store, &doc) {
+    let _guard = memory.text_commit.lock().expect("memory text");
+    let next = match candidate.apply(memory, &doc) {
         Ok(next) => next,
         Err(reason) => {
             tracing::info!(%reason, "prepared 观察 batch discarded; its 原话 stays pending");
             let mut discard = doc.clone();
             discard.prepared = None;
-            commit(&store.file, &mut doc, discard).map_err(|error| {
+            commit(&memory.store, &mut doc, discard).map_err(|error| {
                 format!(
                     "memory persistence failed: {error}; the discarded 观察 batch is still prepared and no 原话 was marked covered"
                 )
@@ -230,12 +230,12 @@ pub(super) async fn activate(store: &MemoryStore, due: bool) -> Result<Activatio
             return Ok(Activation::Discarded);
         }
     };
-    commit(&store.file, &mut doc, next).map_err(|error| {
+    commit(&memory.store, &mut doc, next).map_err(|error| {
         format!(
             "memory persistence failed: {error}; the 观察 batch is still prepared and no 原话 was marked covered"
         )
     })?;
-    recover_profile(&store.file, &mut doc).map_err(|error| error.to_string())?;
+    recover_profile(&memory.store, &mut doc).map_err(|error| error.to_string())?;
     Ok(Activation::Activated)
 }
 

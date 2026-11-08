@@ -19,6 +19,8 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+mod support;
+
 const FIRST_TRANSCRIPT: &str = "first";
 const SECOND_TRANSCRIPT: &str = "second";
 const FIRST_REPLY: &str = "Alpha.";
@@ -134,31 +136,7 @@ async fn ack(socket: &mut Socket, id: u64) {
 }
 
 fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
-    let Ok(bytes) = std::fs::read(dir.join("memory.json")) else {
-        return Vec::new();
-    };
-    let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Vec::new();
-    };
-    document["sources"]
-        .as_array()
-        .map(|turns| {
-            turns
-                .iter()
-                .filter(|source| {
-                    source["reply"]
-                        .as_str()
-                        .is_some_and(|reply| !reply.is_empty())
-                })
-                .map(|turn| {
-                    (
-                        turn["heard"].as_str().unwrap_or_default().to_string(),
-                        turn["reply"].as_str().unwrap_or_default().to_string(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    support::replied_turns(dir)
 }
 
 /// A 听写 that never answers until released. Dropping the future is the only
@@ -623,9 +601,7 @@ async fn an_ordered_late_ack_records_the_interrupted_source_without_completing_i
         turns_on_disk(&dir),
         vec![(FIRST_TRANSCRIPT.to_string(), FIRST_REPLY.to_string())]
     );
-    let memory: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
-    assert_eq!(memory["sources"][0]["state"], "interrupted");
+    assert_eq!(support::turns(&dir)[0].state, "interrupted");
 
     // The next turn still works and commits on its own ack.
     send_frames(&mut socket, 0, stop_frames()).await;

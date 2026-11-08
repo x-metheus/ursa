@@ -1,4 +1,4 @@
-//! Cross-store explicit forgetting. Single-file durability stays in DurableFile.
+//! Cross-store explicit forgetting. Each store commits on its own, in order.
 //!
 //! The persisted intent is the already-authorized deletion, not another request
 //! to interpret on recovery. Reads/open may finish its memory/profile writes;
@@ -146,21 +146,18 @@ fn hash_part(hasher: &mut blake3::Hasher, value: &[u8]) {
 
 /// Finish memory/profile writes, never publish dispatch permission. In particular,
 /// no pending intent does NOT prove completion: a visible deletion may still need
-/// directory sync and a profile commit. DurableFile alone verifies/retries it.
-pub(super) fn recover_document(
-    file: &crate::durable::DurableFile,
-    doc: &mut Document,
-) -> std::io::Result<()> {
-    file.retry()?;
+/// directory sync and a profile commit. Only the store verifies/retries it.
+pub(super) fn recover_document(store: &Store, doc: &mut Document) -> std::io::Result<()> {
+    store.retry()?;
     if let Some(pending) = doc.pending_forget.clone() {
         let next = pending.apply(doc)?;
-        commit(file, doc, next)?;
+        commit(store, doc, next)?;
     }
-    recover_profile(file, doc)
+    recover_profile(store, doc)
 }
 
 pub(super) fn recover(memory: &MemoryStore, doc: &mut Document) -> std::io::Result<()> {
-    let result = recover_document(&memory.file, doc);
+    let result = recover_document(&memory.store, doc);
     // Visible writes advance the fence even when durability/profile recovery fails.
     memory.epoch.store(doc.generation, Ordering::Release);
     result
@@ -300,7 +297,7 @@ impl<'a> Transaction<'a> {
         // any text; a failure here cannot be presented as successful forgetting.
         let mut intent = doc.clone();
         intent.pending_forget = Some(deletion);
-        commit(&self.memory.file, doc, intent).map_err(|error| format!(
+        commit(&self.memory.store, doc, intent).map_err(|error| format!(
             "memory persistence failed: {error}; the old text was not deleted and the forget did not succeed. Old jobs were already invalidated and that is not undone; already happened external effects stand"
         ))?;
         #[cfg(test)]
@@ -352,7 +349,7 @@ impl<'a> Transaction<'a> {
             );
         }
         self.memory
-            .file
+            .store
             .retry()
             .map_err(|error| error.to_string())?;
         match hold {
@@ -364,7 +361,7 @@ impl<'a> Transaction<'a> {
         }.map_err(|error| format!("the memory deletion and profile recovery completed but Job dispatch remains paused: {error}"))?;
         let mut next = doc.clone();
         next.forget_recovery_marker = false;
-        commit(&self.memory.file, doc, next).map_err(|error| {
+        commit(&self.memory.store, doc, next).map_err(|error| {
             format!(
                 "the forget completed but its memory recovery marker could not be saved: {error}"
             )

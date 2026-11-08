@@ -19,6 +19,8 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+mod support;
+
 const FIRST_TRANSCRIPT: &str = "first question";
 const NEXT_TRANSCRIPT: &str = "second question";
 const PLAYING_REPLY: &str = "Alpha.";
@@ -107,28 +109,9 @@ async fn ack_playback(socket: &mut Socket) {
 }
 
 fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
-    let path = dir.join("memory.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let Some(turns) = value.get("sources").and_then(|t| t.as_array()) else {
-        return Vec::new();
-    };
-    turns
-        .iter()
-        .map(|t| {
-            (
-                t.get("heard")
-                    .and_then(|h| h.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                t.get("reply")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            )
-        })
+    support::turns(dir)
+        .into_iter()
+        .map(|turn| (turn.heard, turn.reply))
         .collect()
 }
 

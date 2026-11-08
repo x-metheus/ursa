@@ -1758,11 +1758,32 @@ pub(super) struct DataDir(pub(super) PathBuf);
 impl DataDir {
     pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "ursa-rig-tasks-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        )))
+        ));
+        // The cloud session proofs observe `memory.json` directly (and several
+        // block its temporary file), so these fixtures start on the legacy
+        // backend. New session fixtures elsewhere exercise the SQLite store.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("memory.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 6,
+                "next_id": 1,
+                "generation": 0,
+                "sources": [],
+                "observed": [],
+                "observations": [],
+                "reflection": "",
+                "profile_sources": [],
+                "profile_commit": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Self(dir)
     }
 }
 

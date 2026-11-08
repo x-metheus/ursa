@@ -774,9 +774,9 @@ async fn job_dispatch_after_failed_profile_replacement_stays_paused_and_hides_ol
         !failed.contains("forgotten"),
         "the forget must report failure, not success: {failed}"
     );
-    let stored = fs::read_to_string(dir.join("memory.json")).unwrap();
+    let stored = crate::memory::stored_document(&dir).unwrap();
     assert!(
-        !stored.contains("pending_forget") && stored.contains("profile_commit"),
+        stored["pending_forget"].is_null() && stored["profile_commit"].is_object(),
         "the deletion save landed and the profile replacement is still pending: {stored}"
     );
     let on_disk = fs::read_to_string(dir.join("档案")).unwrap();

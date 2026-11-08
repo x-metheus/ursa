@@ -172,12 +172,59 @@ struct Timings {
     recall_page: Timing,
 }
 
+/// Which 记忆 backend a sample runs against. T0 measured the JSON file; the
+/// same samples run through SQLite so the numbers are comparable instead of
+/// assumed. Each run starts from a fresh directory and a fresh store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Json,
+    Sqlite,
+}
+
+impl Backend {
+    const ALL: [Backend; 2] = [Backend::Json, Backend::Sqlite];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Sqlite => "sqlite",
+        }
+    }
+
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::Json => super::store::JSON_FILE,
+            Self::Sqlite => super::store::SQLITE_FILE,
+        }
+    }
+
+    /// A fresh directory selects SQLite; the JSON sample keeps the file backend
+    /// T0 measured by writing its empty document first. An existing document is
+    /// left alone, so a sample's own restart reads what it stored.
+    fn prepare(self, dir: &Path) -> Result<(), String> {
+        let path = dir.join(self.file_name());
+        if self == Self::Json && !path.exists() {
+            let bytes = serde_json::to_vec(&super::Document::default())
+                .map_err(|error| format!("serialize empty document: {error}"))?;
+            fs::write(&path, bytes).map_err(|error| format!("seed {}: {error}", path.display()))?;
+        }
+        Ok(())
+    }
+}
+
 struct Fixture {
     dir: PathBuf,
+    backend: Backend,
     memory: Arc<MemoryStore>,
     maintenance: Arc<Maintenance>,
     budget: ContextBudget,
     memory_budget: MemoryBudget,
+}
+
+impl Fixture {
+    fn store_path(&self) -> PathBuf {
+        self.dir.join(self.backend.file_name())
+    }
 }
 
 fn unique_dir(name: &str) -> PathBuf {
@@ -193,6 +240,7 @@ fn unique_dir(name: &str) -> PathBuf {
 
 fn open_at(
     dir: &Path,
+    backend: Backend,
     clock_step_ms: u64,
     per_turn_token_limit: Option<usize>,
     override_budget: Option<MemoryBudget>,
@@ -203,6 +251,7 @@ fn open_at(
         None => MemoryBudget::resolve(&|name| std::env::var(name).ok(), budget.app_input_tokens)?,
     };
     fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+    backend.prepare(dir)?;
     let maintenance = Arc::new(Maintenance::new(per_turn_token_limit));
     let now = Arc::new(AtomicU64::new(0));
     let clock = {
@@ -216,23 +265,22 @@ fn open_at(
 
 fn fixture(
     name: &str,
-    clock_step_ms: u64,
-    per_turn_token_limit: Option<usize>,
-) -> Result<Fixture, String> {
-    fixture_with_budget(name, clock_step_ms, per_turn_token_limit, None)
-}
-
-fn fixture_with_budget(
-    name: &str,
+    backend: Backend,
     clock_step_ms: u64,
     per_turn_token_limit: Option<usize>,
     override_budget: Option<MemoryBudget>,
 ) -> Result<Fixture, String> {
-    let dir = unique_dir(name);
-    let (memory, maintenance, budget) =
-        open_at(&dir, clock_step_ms, per_turn_token_limit, override_budget)?;
+    let dir = unique_dir(&format!("{}-{}", name, backend.label()));
+    let (memory, maintenance, budget) = open_at(
+        &dir,
+        backend,
+        clock_step_ms,
+        per_turn_token_limit,
+        override_budget,
+    )?;
     Ok(Fixture {
         dir,
+        backend,
         memory_budget: memory.budget,
         memory,
         maintenance,
@@ -253,7 +301,7 @@ struct Snapshot {
     observations: usize,
     observed_sources: usize,
     reflection_chars: usize,
-    memory_json_bytes: u64,
+    store_bytes: u64,
 }
 
 async fn snapshot(fixture: &Fixture) -> Result<Snapshot, String> {
@@ -266,8 +314,8 @@ async fn snapshot(fixture: &Fixture) -> Result<Snapshot, String> {
             doc.reflection.chars().count(),
         )
     };
-    let path = fixture.dir.join("memory.json");
-    let memory_json_bytes = fs::metadata(&path)
+    let path = fixture.store_path();
+    let store_bytes = fs::metadata(&path)
         .map_err(|error| format!("stat {}: {error}", path.display()))?
         .len();
     Ok(Snapshot {
@@ -275,7 +323,7 @@ async fn snapshot(fixture: &Fixture) -> Result<Snapshot, String> {
         observations,
         observed_sources,
         reflection_chars,
-        memory_json_bytes,
+        store_bytes,
     })
 }
 
@@ -480,7 +528,7 @@ fn scenario_metrics(
         "observations": snapshot.observations,
         "observed_sources": snapshot.observed_sources,
         "reflection_chars": snapshot.reflection_chars,
-        "memory_json_bytes": snapshot.memory_json_bytes,
+        "store_bytes": snapshot.store_bytes,
         "maintenance": {
             "calls": calls,
             "failures": failures,
@@ -505,8 +553,8 @@ fn scenario_metrics(
     metrics
 }
 
-async fn scenario_short_turns() -> Result<ScenarioReport, String> {
-    let fixture = fixture("short-turns", 1_000, None)?;
+async fn scenario_short_turns(backend: Backend) -> Result<ScenarioReport, String> {
+    let fixture = fixture("short-turns", backend, 1_000, None, None)?;
     let gate = crate::turn::TurnGate::new();
     let mut timings = Timings::default();
     let mut report = ScenarioReport::new("short_turns");
@@ -579,8 +627,8 @@ fn story_turn(index: usize) -> (String, String) {
     )
 }
 
-async fn scenario_long_story() -> Result<ScenarioReport, String> {
-    let fixture = fixture("long-story", 1_000, None)?;
+async fn scenario_long_story(backend: Backend) -> Result<ScenarioReport, String> {
+    let fixture = fixture("long-story", backend, 1_000, None, None)?;
     let gate = crate::turn::TurnGate::new();
     let mut timings = Timings::default();
     let mut report = ScenarioReport::new("long_story");
@@ -642,7 +690,7 @@ async fn scenario_long_story() -> Result<ScenarioReport, String> {
     Ok(report)
 }
 
-async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
+async fn scenario_oversized_source(backend: Backend) -> Result<ScenarioReport, String> {
     let limit = ContextBudget::from_env()?.app_input_tokens;
     let resolved = MemoryBudget::resolve(&|name| std::env::var(name).ok(), limit)
         .map_err(|error| format!("memory budget: {error}"))?;
@@ -656,7 +704,13 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
         retained_raw_tokens: resolved.retained_raw_tokens.min(2_000),
         ..resolved
     };
-    let fixture = fixture_with_budget("oversized-source", 1_000, Some(limit), Some(memory_budget))?;
+    let fixture = fixture(
+        "oversized-source",
+        backend,
+        1_000,
+        Some(limit),
+        Some(memory_budget),
+    )?;
     let gate = crate::turn::TurnGate::new();
     let mut timings = Timings::default();
     let mut report = ScenarioReport::new("oversized_source");
@@ -801,6 +855,7 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
     drop(fixture.memory);
     let (reopened, maintenance, budget) = open_at(
         &fixture.dir,
+        backend,
         1_000,
         Some(limit),
         Some(fixture.memory_budget),
@@ -832,11 +887,12 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
     timings.foreground.record(foreground);
     report.check(
         restarted_ok,
-        "the same short input still works after reopening the JSON store",
+        "the same short input still works after reopening the store",
     );
     let (restart_calls, restart_failures, _) = maintenance.snapshot();
     let snapshot = snapshot(&Fixture {
         dir: fixture.dir.clone(),
+        backend,
         memory: Arc::clone(&reopened),
         maintenance: Arc::clone(&maintenance),
         budget,
@@ -871,8 +927,8 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
     Ok(report)
 }
 
-async fn scenario_tool_result_boundary() -> Result<ScenarioReport, String> {
-    let fixture = fixture("tool-boundary", 1_000, None)?;
+async fn scenario_tool_result_boundary(backend: Backend) -> Result<ScenarioReport, String> {
+    let fixture = fixture("tool-boundary", backend, 1_000, None, None)?;
     let gate = crate::turn::TurnGate::new();
     let mut timings = Timings::default();
     let mut report = ScenarioReport::new("tool_result_boundary");
@@ -902,8 +958,9 @@ async fn scenario_tool_result_boundary() -> Result<ScenarioReport, String> {
         .map_err(|error| format!("tool turn {}: {error}", index + 1))?;
     }
     let snapshot = snapshot(&fixture).await?;
-    let bytes = fs::read(fixture.dir.join("memory.json"))
-        .map_err(|error| format!("read memory.json: {error}"))?;
+    let store_path = fixture.store_path();
+    let bytes =
+        fs::read(&store_path).map_err(|error| format!("read {}: {error}", store_path.display()))?;
     let memory_text = String::from_utf8_lossy(&bytes);
     let inputs = fixture.maintenance.inputs();
     report.check(
@@ -912,7 +969,7 @@ async fn scenario_tool_result_boundary() -> Result<ScenarioReport, String> {
     );
     report.check(
         !memory_text.contains("TOOL_RESULT_MUST_NOT_BE_MEMORY"),
-        "the raw tool result never entered memory.json",
+        "the raw tool result never entered the memory store",
     );
     report.check(
         inputs
@@ -929,8 +986,8 @@ async fn scenario_tool_result_boundary() -> Result<ScenarioReport, String> {
         "the raw tool result and the short turns added no maintenance call",
     );
     report.check(
-        snapshot.memory_json_bytes < tool_payload.len() as u64,
-        "the raw tool result does not dominate memory.json",
+        snapshot.store_bytes < tool_payload.len() as u64,
+        "the raw tool result does not dominate the memory store",
     );
     report.check(
         !tool_payload.is_empty(),
@@ -968,9 +1025,9 @@ async fn scenario_tool_result_boundary() -> Result<ScenarioReport, String> {
     Ok(report)
 }
 
-async fn scenario_corrections() -> Result<ScenarioReport, String> {
+async fn scenario_corrections(backend: Backend) -> Result<ScenarioReport, String> {
     let day_ms = 86_400_000u64;
-    let fixture = fixture("corrections", day_ms, None)?;
+    let fixture = fixture("corrections", backend, day_ms, None, None)?;
     let gate = crate::turn::TurnGate::new();
     let mut timings = Timings::default();
     let mut report = ScenarioReport::new("corrections");
@@ -1093,45 +1150,57 @@ fn write_log(report: &Value) -> Result<(), String> {
     Ok(())
 }
 
+async fn run_scenarios(backend: Backend) -> Vec<ScenarioReport> {
+    vec![
+        match scenario_short_turns(backend).await {
+            Ok(report) => report,
+            Err(error) => failed("short_turns", error),
+        },
+        match scenario_long_story(backend).await {
+            Ok(report) => report,
+            Err(error) => failed("long_story", error),
+        },
+        match scenario_oversized_source(backend).await {
+            Ok(report) => report,
+            Err(error) => failed("oversized_source", error),
+        },
+        match scenario_tool_result_boundary(backend).await {
+            Ok(report) => report,
+            Err(error) => failed("tool_result_boundary", error),
+        },
+        match scenario_corrections(backend).await {
+            Ok(report) => report,
+            Err(error) => failed("corrections", error),
+        },
+    ]
+}
+
 #[tokio::test]
 #[ignore = "T0 baseline harness; run explicitly with --ignored --test-threads=1"]
 async fn reports_current_memory_baseline() {
     let budget = ContextBudget::from_env().expect("baseline context budget");
-    let mut reports = vec![
-        match scenario_short_turns().await {
-            Ok(report) => report,
-            Err(error) => failed("short_turns", error),
-        },
-        match scenario_long_story().await {
-            Ok(report) => report,
-            Err(error) => failed("long_story", error),
-        },
-        match scenario_oversized_source().await {
-            Ok(report) => report,
-            Err(error) => failed("oversized_source", error),
-        },
-        match scenario_tool_result_boundary().await {
-            Ok(report) => report,
-            Err(error) => failed("tool_result_boundary", error),
-        },
-        match scenario_corrections().await {
-            Ok(report) => report,
-            Err(error) => failed("corrections", error),
-        },
-    ];
+    // The same samples run against both backends so the local numbers compare
+    // like for like instead of assuming the new store is faster.
+    let mut runs = Vec::new();
+    for backend in Backend::ALL {
+        let reports = run_scenarios(backend).await;
+        runs.push(json!({
+            "backend": backend.label(),
+            "scenarios": reports.iter().map(ScenarioReport::json).collect::<Vec<_>>(),
+        }));
+    }
+    let mut window = ScenarioReport::new("default_model_window");
     if std::env::var_os("URSA_MODEL_CONTEXT_TOKENS").is_none()
         && std::env::var_os("URSA_APP_INPUT_TOKENS").is_none()
     {
-        let mut report = ScenarioReport::new("default_model_window");
-        report.check(
+        window.check(
             budget.model_context_tokens == 262_144,
             "the default model window remains 262144 tokens",
         );
-        report.check(
+        window.check(
             budget.app_input_tokens == 131_072,
             "the default app input budget remains 131072 tokens",
         );
-        reports.push(report);
     }
     let log = json!({
         "kind": "ursa-memory-baseline",
@@ -1148,13 +1217,26 @@ async fn reports_current_memory_baseline() {
             "model_context_tokens": budget.model_context_tokens,
             "output_tokens": budget.output_tokens,
         },
-        "scenarios": reports.iter().map(ScenarioReport::json).collect::<Vec<_>>() ,
+        "runs": runs,
+        "default_model_window": window.json(),
     });
     write_log(&log).expect("baseline log");
-    let failures: Vec<_> = reports
+    let failures: Vec<_> = runs
         .iter()
-        .filter(|report| !report.passed)
-        .map(|report| format!("{}: {}", report.name, report.assertions.join("; ")))
+        .flat_map(|run| {
+            let backend = run["backend"].as_str().unwrap_or("unknown").to_owned();
+            run["scenarios"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|report| report["passed"] != json!(true))
+                .map(move |report| format!("{backend}/{}: {report}", report["name"]))
+        })
+        .chain(
+            (!window.passed)
+                .then(|| format!("default_model_window: {}", window.assertions.join("; "))),
+        )
         .collect();
     assert!(
         failures.is_empty(),
@@ -1165,14 +1247,30 @@ async fn reports_current_memory_baseline() {
 
 #[tokio::test]
 async fn baseline_tool_result_boundary_is_not_memory_input() {
-    let report = scenario_tool_result_boundary()
-        .await
-        .expect("tool boundary scenario");
-    assert!(report.passed, "{}", report.assertions.join("\n"));
+    for backend in Backend::ALL {
+        let report = scenario_tool_result_boundary(backend)
+            .await
+            .expect("tool boundary scenario");
+        assert!(
+            report.passed,
+            "{}: {}",
+            backend.label(),
+            report.assertions.join("\n")
+        );
+    }
 }
 
 #[tokio::test]
 async fn baseline_correction_keeps_both_original_sources() {
-    let report = scenario_corrections().await.expect("correction scenario");
-    assert!(report.passed, "{}", report.assertions.join("\n"));
+    for backend in Backend::ALL {
+        let report = scenario_corrections(backend)
+            .await
+            .expect("correction scenario");
+        assert!(
+            report.passed,
+            "{}: {}",
+            backend.label(),
+            report.assertions.join("\n")
+        );
+    }
 }

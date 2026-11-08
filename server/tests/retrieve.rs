@@ -13,6 +13,8 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+mod support;
+
 const FACT: &str = "My cat is Miso.";
 const ASK: &str = "What is my cat's name?";
 const FORGET: &str = "Forget my cat's name.";
@@ -270,13 +272,14 @@ async fn short_turns_wait_for_the_observation_interval_instead_of_calling_per_tu
         0,
         "short acknowledged turns spend no 观察 call"
     );
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
-    assert_eq!(saved["observed"], json!([]), "{saved}");
+    assert!(
+        support::observed_source_ids(&dir).is_empty(),
+        "both short turns still wait for 观察"
+    );
     assert_eq!(
-        saved["sources"].as_array().unwrap().len(),
+        support::source_count(&dir),
         2,
-        "both turns stay stored exactly once: {saved}"
+        "both turns stay stored exactly once"
     );
     socket.close(None).await.unwrap();
     bound.shutdown().await;
@@ -695,11 +698,9 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
         serde_json::from_str(compacted["summary"].as_str().unwrap()).unwrap();
     assert_eq!(summary["observations"].as_array().unwrap().len(), 80);
     assert_eq!(summary["reflection"], "");
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
     assert!(
-        saved["prepared_reflection"].is_object(),
-        "the 反思 candidate is prepared before the activation budget: {saved}"
+        support::prepared_reflection_stored(&dir),
+        "the 反思 candidate is prepared before the activation budget"
     );
     assert_eq!(
         *phases.lock().unwrap(),

@@ -156,6 +156,9 @@ impl Fixture {
                 Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
             })),
         };
+        // This fixture blocks `memory.tmp` and reads `memory.json` to observe
+        // the legacy file backend, so it starts on that backend explicitly.
+        crate::memory::seed_json_store(&dir).unwrap();
         let bound = crate::bind(doubles.clone(), &dir, "127.0.0.1:0")
             .await
             .unwrap();

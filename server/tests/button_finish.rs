@@ -17,6 +17,8 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+mod support;
+
 const HEARD: &str = "hello";
 const REPLY: &str = "Yes.";
 const SPEECH: i16 = 7_000;
@@ -142,31 +144,7 @@ async fn ack_playback(socket: &mut Socket) {
 
 /// Confirmed assistant replies already written to 记忆, as `(听写, 应答)`.
 fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
-    let Ok(bytes) = std::fs::read(dir.join("memory.json")) else {
-        return Vec::new();
-    };
-    let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Vec::new();
-    };
-    document["sources"]
-        .as_array()
-        .map(|turns| {
-            turns
-                .iter()
-                .filter(|source| {
-                    source["reply"]
-                        .as_str()
-                        .is_some_and(|reply| !reply.is_empty())
-                })
-                .map(|turn| {
-                    (
-                        turn["heard"].as_str().unwrap_or_default().to_string(),
-                        turn["reply"].as_str().unwrap_or_default().to_string(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    support::replied_turns(dir)
 }
 
 #[tokio::test]

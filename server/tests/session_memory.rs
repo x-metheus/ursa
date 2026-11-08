@@ -14,6 +14,8 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+mod support;
+
 const FIRST_TRANSCRIPT: &str = "gate seven";
 const FIRST_REPLY: &str = "Walk south.";
 const SECOND_TRANSCRIPT: &str = "which bus";
@@ -237,6 +239,76 @@ async fn restarted_server_still_remembers_the_previous_session() {
     assert_eq!(fresh, memory_pcm());
 
     bound.shutdown().await;
+}
+
+/// A new data directory gets the SQLite store, and a restart reads the same
+/// acknowledged turn back before an explicit 遗忘 removes every row.
+#[tokio::test]
+async fn a_new_session_store_is_sqlite_and_a_restart_keeps_the_confirmed_turn() {
+    let dir = memory_dir();
+    let bound = server::bind(remembering(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut first = open(bound.local_addr).await;
+    say(&mut first, FIRST_SAMPLE).await;
+    let _ = playback(&mut first).await;
+    // The ACK commit is asynchronous; give it the same bound other tests use.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bound.shutdown().await;
+
+    assert!(
+        dir.join("memory.sqlite3").is_file(),
+        "a fresh directory stores memory as SQLite"
+    );
+    assert!(
+        !dir.join("memory.json").exists(),
+        "no JSON document shadows the SQLite store"
+    );
+    let stored = support::turns(&dir);
+    assert_eq!(stored.len(), 1, "the acknowledged turn is stored once");
+    assert_eq!(stored[0].heard, FIRST_TRANSCRIPT);
+    assert_eq!(stored[0].reply, FIRST_REPLY);
+
+    // The restarted server answers from the stored source; then an explicit
+    // 遗忘 removes it from the same store.
+    let mut forgetting = remembering();
+    forgetting.complete = Arc::new(|transcript, view| {
+        let memory = view.memory();
+        Box::pin(futures::stream::once(async move {
+            if transcript == SECOND_TRANSCRIPT
+                && view
+                    .recent
+                    .iter()
+                    .any(|turn| turn.heard == FIRST_TRANSCRIPT && turn.reply == FIRST_REPLY)
+            {
+                memory
+                    .call(serde_json::json!({"action":"forget","source_ids":["source-1"]}))
+                    .await?;
+            }
+            Ok(MEMORY_REPLY.to_owned().into())
+        })) as CompletionStream
+    });
+    let bound = server::bind(forgetting, &dir, "127.0.0.1:0").await.unwrap();
+    let mut second = open(bound.local_addr).await;
+    say(&mut second, SECOND_SAMPLE).await;
+    assert_eq!(playback(&mut second).await, memory_pcm());
+    bound.shutdown().await;
+    let remaining = support::turns(&dir);
+    assert!(
+        remaining.iter().all(|turn| turn.heard != FIRST_TRANSCRIPT),
+        "the forgotten source and its segments are gone: {remaining:?}"
+    );
+    assert!(
+        !remaining
+            .iter()
+            .any(|turn| turn.reply.contains(FIRST_REPLY)),
+        "no reply from the forgotten source survives: {remaining:?}"
+    );
+    assert!(
+        support::observed_source_ids(&dir).is_empty(),
+        "nothing still claims the forgotten source"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn memory_dir() -> PathBuf {

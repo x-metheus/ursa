@@ -63,7 +63,7 @@ fn replacement(
     doc: &Document,
     covered: &[Observation],
     entries: Vec<ExtractedObservation>,
-) -> Result<Vec<Observation>, String> {
+) -> Result<(Vec<Observation>, u64), String> {
     if entries.is_empty() {
         return Err("reflection discarded every observation; previous log retained".into());
     }
@@ -78,7 +78,9 @@ fn replacement(
     if !reduces(covered, &replaced.observations) {
         return Err("reflection did not reduce the observation log; previous log retained".into());
     }
-    Ok(replaced.observations)
+    // The next identity counter moves with the replacement, so its new 观察
+    // identities stay below the stored counter.
+    Ok((replaced.observations, replaced.next_id))
 }
 
 impl PreparedReflection {
@@ -122,12 +124,15 @@ impl PreparedReflection {
         // shown to the model, so it cannot be the entry this reply keeps.
         let mut snapshot = doc.clone();
         snapshot.observations = covered.to_vec();
-        let replacement = replacement(&snapshot, covered, self.observations)?;
+        let (replacement, allocated) = replacement(&snapshot, covered, self.observations)?;
         let kept: HashSet<&str> = replacement
             .iter()
             .map(|observation| observation.id.as_str())
             .collect();
         let mut next = doc.clone();
+        // The stored counter must pass every identity the replacement allocated,
+        // or the document cannot be reopened.
+        next.next_id = next.next_id.max(allocated);
         // The covered 观察 leave the model log but not the store: recall and
         // forgetting still reach them, while the active log stays bounded.
         next.archived.extend(
@@ -146,18 +151,14 @@ impl PreparedReflection {
     }
 }
 
-fn note_failure(
-    file: &crate::durable::DurableFile,
-    doc: &mut Document,
-    covered: Vec<String>,
-) -> Result<(), String> {
+fn note_failure(store: &Store, doc: &mut Document, covered: Vec<String>) -> Result<(), String> {
     let attempts = match &doc.reflection_attempt {
         Some(attempt) if attempt.covered == covered => attempt.attempts.saturating_add(1),
         _ => 1,
     };
     let mut next = doc.clone();
     next.reflection_attempt = Some(Attempt { covered, attempts });
-    commit(file, doc, next).map_err(|error| {
+    commit(store, doc, next).map_err(|error| {
         format!("memory persistence failed: {error}; the 反思 attempt was not recorded")
     })
 }
@@ -170,11 +171,11 @@ fn note_failure(
 /// holds: a 遗忘 landed while the model ran, so its result describes text that
 /// is gone.
 pub(super) async fn prepare(
-    store: &MemoryStore,
+    memory: &MemoryStore,
     epoch: u64,
     extraction: Result<Extraction, String>,
 ) -> Result<bool, String> {
-    let mut doc = store.doc.lock().await;
+    let mut doc = memory.doc.lock().await;
     if doc.generation != epoch {
         return Ok(false);
     }
@@ -186,14 +187,14 @@ pub(super) async fn prepare(
         match extraction.and_then(|extraction| PreparedReflection::new(&doc, extraction)) {
             Ok(candidate) => candidate,
             Err(reason) => {
-                note_failure(&store.file, &mut doc, covered)?;
+                note_failure(&memory.store, &mut doc, covered)?;
                 return Err(reason);
             }
         };
     let mut next = doc.clone();
     next.prepared_reflection = Some(candidate);
     next.reflection_attempt = None;
-    commit(&store.file, &mut doc, next).map_err(|error| {
+    commit(&memory.store, &mut doc, next).map_err(|error| {
         format!("memory persistence failed: {error}; the 反思 candidate was not prepared")
     })?;
     Ok(true)
@@ -216,15 +217,15 @@ pub(super) enum Activation {
 /// snapshot is replaced and the appended tail stays. A candidate whose covered
 /// prefix changed (a correction, a 遗忘, or replaced entries) is discarded in
 /// its own commit, so no observation is lost or duplicated.
-pub(super) async fn activate(store: &MemoryStore, due: bool) -> Result<Activation, String> {
-    let mut doc = store.doc.lock().await;
+pub(super) async fn activate(memory: &MemoryStore, due: bool) -> Result<Activation, String> {
+    let mut doc = memory.doc.lock().await;
     let Some(candidate) = doc.prepared_reflection.clone().filter(|_| due) else {
         return Ok(Activation::Waiting);
     };
-    let _guard = store.text_commit.lock().expect("memory text");
+    let _guard = memory.text_commit.lock().expect("memory text");
     match candidate.apply(&doc) {
         Ok(next) => {
-            commit(&store.file, &mut doc, next).map_err(|error| {
+            commit(&memory.store, &mut doc, next).map_err(|error| {
                 format!(
                     "memory persistence failed: {error}; the 反思 candidate is still prepared and the previous log is retained"
                 )
@@ -235,7 +236,7 @@ pub(super) async fn activate(store: &MemoryStore, due: bool) -> Result<Activatio
             tracing::info!(%reason, "prepared 反思 discarded; the previous log is retained");
             let mut discard = doc.clone();
             discard.prepared_reflection = None;
-            commit(&store.file, &mut doc, discard).map_err(|error| {
+            commit(&memory.store, &mut doc, discard).map_err(|error| {
                 format!(
                     "memory persistence failed: {error}; the discarded 反思 candidate is still prepared"
                 )

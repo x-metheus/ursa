@@ -20,9 +20,11 @@ mod budget;
 mod chunk;
 mod forget;
 mod reflect;
+mod store;
 pub use budget::MemoryBudget;
 use chunk::Coverage;
 use forget::PendingForget;
+use store::Store;
 
 const SCHEMA: u32 = 6;
 const MAX_RECALLED: usize = 5;
@@ -276,8 +278,7 @@ pub(crate) struct ConfirmedFragment {
 }
 
 pub(crate) struct MemoryStore {
-    path: PathBuf,
-    file: crate::durable::DurableFile,
+    store: Store,
     doc: Mutex<Document>,
     summarize: Summarize,
     budget: MemoryBudget,
@@ -319,38 +320,33 @@ impl MemoryStore {
     ) -> std::io::Result<Self> {
         validate_tokenizer().map_err(invalid)?;
         fs::create_dir_all(dir)?;
-        let path = dir.join("memory.json");
-        let file = crate::durable::DurableFile::new(path.clone(), path.with_extension("tmp"));
-        let doc = match fs::read(&path) {
-            Ok(bytes) => {
-                let mut loaded = decode_document(&bytes)?;
-                // Only the 观察 activation commit that carried the text advances
-                // 覆盖: a stored prefix is where the next request starts, and an
-                // 观察 mark still covers its whole source. Rebuilding either here
-                // would move the request cursor outside such a commit.
-                for source in &mut loaded.sources {
-                    if source.state != SourceState::InProgress {
-                        continue;
-                    }
-                    source.state = SourceState::Restarted;
-                    source.revision = source
-                        .revision
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("source revision exhausted"))?;
-                }
-                // A crash after the job invalidation left the deletion unfinished.
-                // Finish it before anything can recall or prompt with the old text.
-                // A failed write keeps the intent, so the next open tries again.
-                forget::recover_document(&file, &mut loaded)?;
-                save(&file, &loaded)?;
-                loaded
+        let store = Store::open(dir)?;
+        let stored = store.load()?.unwrap_or_default();
+        let mut marked = stored.clone();
+        // Only the 观察 activation commit that carried the text advances
+        // 覆盖: a stored prefix is where the next request starts, and an
+        // 观察 mark still covers its whole source. Rebuilding either here
+        // would move the request cursor outside such a commit.
+        for source in &mut marked.sources {
+            if source.state != SourceState::InProgress {
+                continue;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Document::default(),
-            Err(error) => return Err(error),
-        };
+            source.state = SourceState::Restarted;
+            source.revision = source
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| invalid("source revision exhausted"))?;
+        }
+        store
+            .write(&stored, &marked)
+            .map_err(crate::durable::WriteFailure::into_io)?;
+        let mut doc = marked;
+        // A crash after the job invalidation left the deletion unfinished.
+        // Finish it before anything can recall or prompt with the old text.
+        // A failed write keeps the intent, so the next open tries again.
+        forget::recover_document(&store, &mut doc)?;
         Ok(Self {
-            path,
-            file,
+            store,
             epoch: AtomicU64::new(doc.generation),
             direct: forget::open_direct(&doc),
             doc: Mutex::new(doc),
@@ -420,7 +416,7 @@ impl MemoryStore {
         self.budget.retained_raw_tokens
     }
     fn text_path(&self, target: TextTarget) -> PathBuf {
-        self.path.with_file_name(target.name())
+        self.store.path().with_file_name(target.name())
     }
     pub(crate) fn contents(&self, target: TextTarget) -> String {
         match read_text(&self.text_path(target)) {
@@ -441,7 +437,7 @@ impl MemoryStore {
         heard: &str,
         current_source_id: Option<&str>,
     ) -> PromptView {
-        let mut error = self.file.retry().err().map(|error| error.to_string());
+        let mut error = self.store.retry().err().map(|error| error.to_string());
         let mut doc = self.doc.lock().await;
         {
             let _guard = self.text_commit.lock().expect("memory text");
@@ -852,25 +848,16 @@ impl MemoryStore {
             job: None,
             jobs: Vec::new(),
         });
-        let bytes = serde_json::to_vec_pretty(&next).map_err(invalid)?;
-        let saved = self.file.replace_guarded(
-            &bytes,
-            |tmp, path| match gate.commit_if_live(generation, || fs::rename(tmp, path)) {
+        let saved = self.store.commit_guarded(&mut doc, next, || {
+            match gate.commit_if_live(generation, || Ok(())) {
                 Some(result) => result.map(|()| true),
                 None => Ok(false),
-            },
-            |_| Ok(()),
-        );
-        if saved
-            .as_ref()
-            .map_or_else(|error| error.visible(), |renamed| *renamed)
-        {
-            *doc = next;
-        }
+            }
+        });
         if !saved.map_err(crate::durable::WriteFailure::into_io)? {
             return Ok(None);
         }
-        after_save_hook(self.file.path());
+        after_save_hook(self.store.path());
         drop(doc);
         Ok(Some(id))
     }
@@ -902,7 +889,7 @@ impl MemoryStore {
             job: Some(job.to_owned()),
             jobs: vec![job.to_owned()],
         });
-        commit(&self.file, &mut doc, next)?;
+        commit(&self.store, &mut doc, next)?;
         drop(doc);
         Ok(id)
     }
@@ -915,7 +902,7 @@ impl MemoryStore {
         let mut doc = self.doc.lock().await;
         // A previous finish may be visible in this document without being
         // durable. Even an idempotent return must complete that write first.
-        self.file.retry()?;
+        self.store.retry()?;
         let mut next = doc.clone();
         let Some(source) = next.sources.iter_mut().find(|source| source.id == id) else {
             return Ok(());
@@ -929,7 +916,7 @@ impl MemoryStore {
             .checked_add(1)
             .ok_or_else(|| invalid("source revision exhausted"))?;
         unobserve(&mut next, id);
-        commit(&self.file, &mut doc, next)?;
+        commit(&self.store, &mut doc, next)?;
         drop(doc);
         self.spawn_maintenance();
         Ok(())
@@ -1043,7 +1030,7 @@ impl MemoryStore {
         jobs: &[String],
         playback_id: Option<u64>,
     ) -> std::io::Result<()> {
-        self.file.retry()?;
+        self.store.retry()?;
         let mut doc = self.doc.lock().await;
         if doc.generation != epoch {
             return if jobs.is_empty() {
@@ -1122,7 +1109,7 @@ impl MemoryStore {
             };
             next.coverage.insert(id.to_owned(), covered);
         }
-        commit(&self.file, &mut doc, next)?;
+        commit(&self.store, &mut doc, next)?;
         drop(doc);
         if ended {
             self.spawn_maintenance();
@@ -1142,12 +1129,12 @@ impl MemoryStore {
             let mut commit_playback = || {
                 let _guard = self.text_commit.lock().expect("memory text");
                 // Idempotent completion still verifies any visible unsynced file.
-                self.file.retry()?;
+                self.store.retry()?;
                 if self.epoch() != epoch {
                     *texts = crate::StagedTexts::default();
                     return Ok(());
                 }
-                recover_profile(&self.file, &mut doc)?;
+                recover_profile(&self.store, &mut doc)?;
                 let mut conflicts = Vec::new();
                 let mut accepted = [None, None];
                 for target in [TextTarget::Persona, TextTarget::Profile] {
@@ -1189,8 +1176,8 @@ impl MemoryStore {
                         body: profile.body,
                     });
                 }
-                commit(&self.file, &mut doc, next)?;
-                recover_profile(&self.file, &mut doc)?;
+                commit(&self.store, &mut doc, next)?;
+                recover_profile(&self.store, &mut doc)?;
                 if accepted_profile {
                     texts.take(TextTarget::Profile);
                 }
@@ -1260,7 +1247,7 @@ impl MemoryStore {
         args: Value,
         authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
     ) -> Result<Value, String> {
-        self.file.retry().map_err(|error| error.to_string())?;
+        self.store.retry().map_err(|error| error.to_string())?;
         match args.get("action").and_then(Value::as_str) {
             Some("recall") => self.recall(&args).await,
             Some("forget") => self.forget(&args, authority).await,
@@ -1781,11 +1768,15 @@ fn decode_document(bytes: &[u8]) -> std::io::Result<Document> {
         }
     }
     let loaded: Document = serde_json::from_value(value).map_err(invalid)?;
-    validate_document(&loaded)?;
+    validate_document(&loaded).map_err(|reason| {
+        invalid(format!(
+            "{reason}; restore a valid memory.json without deleting existing data"
+        ))
+    })?;
     Ok(loaded)
 }
 
-fn validate_document(doc: &Document) -> std::io::Result<()> {
+fn validate_document(doc: &Document) -> Result<(), String> {
     let ids: HashSet<_> = doc.sources.iter().map(|s| s.id.as_str()).collect();
     let valid_counter = |id: &str, prefix: &str| {
         id.strip_prefix(prefix)
@@ -1849,23 +1840,21 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
             o.source_ids.is_empty() || o.source_ids.iter().any(|id| !ids.contains(id.as_str()))
         })
     {
-        return Err(invalid(
-            "invalid memory source references/counter; restore a valid memory.json without deleting existing data",
-        ));
+        return Err("invalid memory source references/counter".to_owned());
     }
     Ok(())
 }
-fn recover_profile(file: &crate::durable::DurableFile, doc: &mut Document) -> std::io::Result<()> {
-    file.retry()?;
+fn recover_profile(store: &Store, doc: &mut Document) -> std::io::Result<()> {
+    store.retry()?;
     let Some(update) = doc.profile_commit.clone() else {
         return Ok(());
     };
-    let profile = file.path().with_file_name(TextTarget::Profile.name());
+    let profile = store.path().with_file_name(TextTarget::Profile.name());
     let current = read_text(&profile)?;
     if current != update.body {
         if current != update.origin {
             return Err(std::io::Error::other(
-                "pending memory profile update conflicts with a file edit; reconcile 档案 with memory.json profile_commit before restarting",
+                "pending memory profile update conflicts with a file edit; reconcile 档案 with the stored profile_commit before restarting",
             ));
         }
         atomic_write(&profile, update.body.as_bytes())?;
@@ -1874,7 +1863,7 @@ fn recover_profile(file: &crate::durable::DurableFile, doc: &mut Document) -> st
     }
     let mut next = doc.clone();
     next.profile_commit = None;
-    commit(file, doc, next)
+    commit(store, doc, next)
 }
 fn read_text(path: &Path) -> std::io::Result<String> {
     match fs::read_to_string(path) {
@@ -1885,24 +1874,10 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 fn invalid(error: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
 }
-fn save(file: &crate::durable::DurableFile, doc: &Document) -> std::io::Result<()> {
-    let saved = file
-        .replace(&serde_json::to_vec_pretty(doc).map_err(invalid)?)
-        .map_err(crate::durable::WriteFailure::into_io);
+fn commit(store: &Store, doc: &mut Document, next: Document) -> std::io::Result<()> {
+    let saved = store.commit(doc, next);
     if saved.is_ok() {
-        after_save_hook(file.path());
-    }
-    saved
-}
-
-fn commit(
-    file: &crate::durable::DurableFile,
-    doc: &mut Document,
-    next: Document,
-) -> std::io::Result<()> {
-    let saved = file.commit(doc, next);
-    if saved.is_ok() {
-        after_save_hook(file.path());
+        after_save_hook(store.path());
     }
     saved
 }
@@ -1931,6 +1906,25 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::durable::DurableFile::new(path.to_path_buf(), path.with_extension("tmp"))
         .replace(bytes)
         .map_err(crate::durable::WriteFailure::into_io)
+}
+
+/// Test-only: create the JSON backend's empty document, which keeps a
+/// directory on the legacy backend.
+#[cfg(test)]
+pub(crate) fn seed_json_store(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::write(
+        dir.join(store::JSON_FILE),
+        serde_json::to_vec(&Document::default()).map_err(invalid)?,
+    )
+}
+
+/// Test-only: what the directory durably holds, read back through the store it
+/// uses, without relying on the in-memory copy or on a JSON-only file name.
+#[cfg(test)]
+pub(crate) fn stored_document(dir: &Path) -> std::io::Result<Value> {
+    let store = Store::open(dir)?;
+    serde_json::to_value(store.load()?.unwrap_or_default()).map_err(invalid)
 }
 
 #[cfg(test)]

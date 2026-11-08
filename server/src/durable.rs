@@ -21,6 +21,14 @@ pub(crate) struct WriteFailure {
     visible: bool,
 }
 impl WriteFailure {
+    pub(crate) fn new(phase: SavePhase, error: io::Error, visible: bool) -> Self {
+        Self {
+            phase,
+            error,
+            visible,
+        }
+    }
+
     pub(crate) fn visible(&self) -> bool {
         self.visible
     }

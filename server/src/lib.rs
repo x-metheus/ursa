@@ -474,6 +474,10 @@ mod delivery_stop_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        if blocked_file == "memory.tmp" {
+            // This proof blocks the legacy backend's temporary file.
+            crate::memory::seed_json_store(&dir).unwrap();
+        }
         let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
         let slots = super::execution::ExecutionSlots::new();
         let jobs = Arc::new(JobStore::open(&dir, Arc::clone(&clock), Arc::clone(&slots)).unwrap());
@@ -862,14 +866,12 @@ mod delivery_stop_tests {
         );
         let source = memory.record_delivery("job-1").await.unwrap();
         let epoch = memory.epoch();
-        let path = dir.join("memory.json");
-        let saved_path = path.clone();
+        let saved_dir = dir.clone();
         super::set_after_memory_save(Some(Arc::new(move |saved: &std::path::Path| {
-            if saved != saved_path {
+            if saved.parent() != Some(saved_dir.as_path()) {
                 return;
             }
-            let saved: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
+            let saved = crate::memory::stored_document(&saved_dir).unwrap();
             let segment = &saved["sources"][0]["segments"][0];
             if segment["text"] == "查到了。" {
                 assert_eq!(
@@ -898,8 +900,7 @@ mod delivery_stop_tests {
             played.is_err(),
             "the save hook simulates the crash boundary"
         );
-        let persisted: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let persisted = crate::memory::stored_document(&dir).unwrap();
         assert_eq!(
             persisted["sources"][0]["segments"][0]["jobs"],
             json!(["job-1", "job-2"])

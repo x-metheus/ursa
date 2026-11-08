@@ -17,6 +17,16 @@ fn summarize() -> Summarize {
 }
 
 fn open_pair(name: &str) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
+    open_pair_in(name, false)
+}
+
+/// These tests block `memory.tmp`, rewrite `memory.json` between stores or key
+/// their save hooks on its path, so they seed the JSON backend explicitly.
+fn open_pair_json(name: &str) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
+    open_pair_in(name, true)
+}
+
+fn open_pair_in(name: &str, json: bool) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
     let dir = std::env::temp_dir().join(format!(
         "ursa-memory-{name}-{}-{}",
         std::process::id(),
@@ -27,6 +37,9 @@ fn open_pair(name: &str) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    if json {
+        seed_json(&dir);
+    }
     let memory =
         Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9_000)).expect("memory opens"));
     let jobs =
@@ -61,7 +74,7 @@ async fn uncertain_forget_deletion_keeps_dispatch_closed_until_profile_recovery(
         .unwrap();
     let syncs = Arc::new(AtomicU64::new(0));
     let attempts = Arc::clone(&syncs);
-    memory.file.set_before_sync(Some(Arc::new(move |_| {
+    memory.store.set_before_sync(Some(Arc::new(move |_| {
         // The first sync makes the authorized intent durable. Only the
         // subsequent deletion and all attempts to qualify it fail.
         if attempts.fetch_add(1, Ordering::SeqCst) >= 1 {
@@ -78,7 +91,7 @@ async fn uncertain_forget_deletion_keeps_dispatch_closed_until_profile_recovery(
     assert_eq!(memory.contents(TextTarget::Profile), "旧信息；无关信息");
     let admission = tools.call(json!({"action":"start","goal":"新目标"})).await;
     // Remove the fault before assertions/cleanup, including on the RED run.
-    memory.file.set_before_sync(None);
+    memory.store.set_before_sync(None);
     assert!(
         admission.is_err(),
         "uncertain deletion reopened dispatch: {admission:?}"
@@ -114,7 +127,7 @@ async fn proof_repeated_finish_must_not_report_unsynced_memory_as_saved() {
         .unwrap();
     let attempts = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&attempts);
-    memory.file.set_before_sync(Some(Arc::new(move |_| {
+    memory.store.set_before_sync(Some(Arc::new(move |_| {
         counted.fetch_add(1, Ordering::SeqCst);
         Err(std::io::Error::other("directory sync is still unavailable"))
     })));
@@ -129,12 +142,12 @@ async fn proof_repeated_finish_must_not_report_unsynced_memory_as_saved() {
         .finish_source(&source, SourceState::Interrupted)
         .await;
     let sync_attempts = attempts.load(Ordering::SeqCst);
-    let still_pending = memory.file.has_pending();
-    memory.file.set_before_sync(None);
+    let still_pending = memory.store.has_pending();
+    memory.store.set_before_sync(None);
     let recovered = memory
         .finish_source(&source, SourceState::Interrupted)
         .await;
-    let pending_after_recovery = memory.file.has_pending();
+    let pending_after_recovery = memory.store.has_pending();
     memory.quiesce().await;
     drop(memory);
     drop(jobs);
@@ -169,7 +182,7 @@ async fn confirmed_identity_retry_requires_sync_and_preserves_identical_distinct
         jobs: Vec::new(),
         failure_notice: false,
     };
-    memory.file.set_before_sync(Some(Arc::new(|_| {
+    memory.store.set_before_sync(Some(Arc::new(|_| {
         Err(std::io::Error::other("heard directory sync unavailable"))
     })));
     for _ in 0..3 {
@@ -178,7 +191,7 @@ async fn confirmed_identity_retry_requires_sync_and_preserves_identical_distinct
             "a visible identical fact is not yet durable"
         );
     }
-    memory.file.set_before_sync(None);
+    memory.store.set_before_sync(None);
     memory.record_confirmed(&fact).await.unwrap();
     memory.record_confirmed(&fact).await.unwrap();
     fact.playback_id = 2;
@@ -212,7 +225,7 @@ async fn final_completion_retries_visible_sync_failure_before_committing_staged_
     turns.stage_text(0, TextTarget::Persona, "确认后的人格".into());
     turns.stage_text(0, TextTarget::Profile, "确认后的档案".into());
     let mut pending = turns.take(0).unwrap();
-    memory.file.set_before_sync(Some(Arc::new(|_| {
+    memory.store.set_before_sync(Some(Arc::new(|_| {
         Err(std::io::Error::other(
             "completion directory sync unavailable",
         ))
@@ -224,19 +237,18 @@ async fn final_completion_retries_visible_sync_failure_before_committing_staged_
                 .await
                 .is_err()
         );
-        assert!(memory.file.has_pending());
+        assert!(memory.store.has_pending());
         assert!(!dir.join("人格").exists());
         assert!(!dir.join("档案").exists());
     }
-    let visible: Value =
-        serde_json::from_slice(&fs::read(dir.join("memory.json")).unwrap()).unwrap();
+    let visible = stored_document(&dir);
     assert_eq!(visible["sources"][0]["state"], "completed");
-    memory.file.set_before_sync(None);
+    memory.store.set_before_sync(None);
     memory
         .commit_playback_at(memory.epoch(), Some(&source), &mut pending.texts, None)
         .await
         .unwrap();
-    assert!(!memory.file.has_pending());
+    assert!(!memory.store.has_pending());
     assert_eq!(
         fs::read_to_string(dir.join("人格")).unwrap(),
         "确认后的人格"
@@ -261,13 +273,13 @@ async fn final_completion_retries_visible_sync_failure_before_committing_staged_
 #[tokio::test]
 async fn a_visible_input_survives_sync_failure_and_the_next_input() {
     let (dir, memory, _jobs) = open_pair("visible-input");
-    memory.file.set_before_sync(Some(Arc::new(|_| {
+    memory.store.set_before_sync(Some(Arc::new(|_| {
         Err(std::io::Error::other("directory sync unavailable"))
     })));
     let gate = crate::turn::TurnGate::new();
     assert!(memory.record_input("第一句原话", &gate, 0).await.is_err());
     assert!(memory.view("原话").await.error.is_some());
-    memory.file.set_before_sync(None);
+    memory.store.set_before_sync(None);
     memory.record_input("第二句原话", &gate, 0).await.unwrap();
     let view = memory.view("原话").await;
     assert!(view.error.is_none());
@@ -504,7 +516,7 @@ async fn fitting_recalled_context_keeps_the_strongest_match_recallable() {
 async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair("forget-memory-intent-write");
+    let (dir, memory, jobs) = open_pair_json("forget-memory-intent-write");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -615,7 +627,7 @@ async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
 async fn failed_memory_intent_keeps_dispatch_closed_after_restart_until_retry() {
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair("forget-intent-restart-latch");
+    let (dir, memory, jobs) = open_pair_json("forget-intent-restart-latch");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -743,7 +755,7 @@ async fn failed_job_release_marker_clear_remains_closed_after_restart() {
     let _memory_hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair("forget-job-marker-clear-restart");
+    let (dir, memory, jobs) = open_pair_json("forget-job-marker-clear-restart");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -877,7 +889,7 @@ async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
     let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair("forget-unrelated-profile-recovery");
+    let (dir, memory, jobs) = open_pair_json("forget-unrelated-profile-recovery");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -1047,7 +1059,7 @@ async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
     let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair("forget-pending-delete-failure");
+    let (dir, memory, jobs) = open_pair_json("forget-pending-delete-failure");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -1183,7 +1195,7 @@ async fn failed_profile_recovery_keeps_cross_completion_dispatch_closed_without_
     let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair("forget-profile-recovery-failure");
+    let (dir, memory, jobs) = open_pair_json("forget-profile-recovery-failure");
     fs::write(dir.join("档案"), "原档案").unwrap();
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
@@ -1359,13 +1371,36 @@ async fn a_failed_job_write_leaves_memory_unchanged_and_reports_failure() {
 }
 
 fn open_chunked(name: &str, summarize: Summarize) -> (PathBuf, Arc<MemoryStore>) {
-    open_chunked_budget(name, summarize, MemoryBudget::default())
+    open_chunked_in(name, summarize, MemoryBudget::default(), false)
+}
+
+/// The 观察/反思 fault tests block `memory.tmp`, which only the JSON backend
+/// has; the SQLite equivalents inject failures through the store contract.
+fn open_chunked_json(name: &str, summarize: Summarize) -> (PathBuf, Arc<MemoryStore>) {
+    open_chunked_in(name, summarize, MemoryBudget::default(), true)
 }
 
 fn open_chunked_budget(
     name: &str,
     summarize: Summarize,
     budget: MemoryBudget,
+) -> (PathBuf, Arc<MemoryStore>) {
+    open_chunked_in(name, summarize, budget, false)
+}
+
+fn open_chunked_budget_json(
+    name: &str,
+    summarize: Summarize,
+    budget: MemoryBudget,
+) -> (PathBuf, Arc<MemoryStore>) {
+    open_chunked_in(name, summarize, budget, true)
+}
+
+fn open_chunked_in(
+    name: &str,
+    summarize: Summarize,
+    budget: MemoryBudget,
+    json: bool,
 ) -> (PathBuf, Arc<MemoryStore>) {
     let dir = std::env::temp_dir().join(format!(
         "ursa-memory-{name}-{}-{}",
@@ -1377,6 +1412,9 @@ fn open_chunked_budget(
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    if json {
+        seed_json(&dir);
+    }
     let memory = Arc::new(
         MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), budget)
             .expect("memory opens"),
@@ -1394,9 +1432,16 @@ fn immediate_budget() -> MemoryBudget {
     }
 }
 
+/// What the directory's own store holds, whichever backend it uses. Tests that
+/// inject a crafted `memory.json` still read that file directly.
 fn stored_document(dir: &Path) -> Value {
-    serde_json::from_slice(&fs::read(dir.join("memory.json")).expect("memory file"))
-        .expect("memory json")
+    super::stored_document(dir).expect("stored memory")
+}
+
+/// A fresh directory now selects SQLite. These tests reconstruct a stored
+/// `memory.json` between writes, so they seed the JSON backend explicitly.
+fn seed_json(dir: &Path) {
+    super::seed_json_store(dir).unwrap();
 }
 
 fn observation_sources(previous: &Value) -> Vec<Value> {
@@ -2375,7 +2420,7 @@ async fn append_observation(memory: &Arc<MemoryStore>, id: &str, text: &str, sou
         source_ids: vec![source.into()],
         at_ms: 1,
     });
-    commit(&memory.file, &mut doc, next).expect("observation append is durable");
+    commit(&memory.store, &mut doc, next).expect("observation append is durable");
 }
 
 /// A 反思 double that merges every 观察 it was shown into one entry citing the
@@ -2492,6 +2537,41 @@ async fn a_prepared_reflection_keeps_the_appended_tail_and_archives_its_snapshot
         .await
         .unwrap();
     assert_eq!(recalled["total_matches"], 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_reflection_activation_leaves_a_reopenable_document() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let (dir, memory, _) = open_reflection(
+        "reflection-reopen",
+        reflection_document(),
+        merging_reflection(Arc::clone(&calls)),
+        |tokens| MemoryBudget {
+            reflection_precompute_tokens: tokens / 2,
+            reflection_activation_tokens: 1,
+            reflection_target_tokens: tokens / 4,
+            ..MemoryBudget::default()
+        },
+    );
+    assert!(
+        memory.maintain(false, None).await.unwrap(),
+        "the candidate activates in the same pass"
+    );
+    let saved = stored_document(&dir);
+    let next_id = saved["next_id"].as_u64().unwrap();
+    for observation in saved["observations"].as_array().unwrap() {
+        let id = observation["id"].as_str().unwrap();
+        let number: u64 = id.trim_start_matches("observation-").parse().unwrap();
+        assert!(
+            number < next_id,
+            "the saved counter covers every allocated 观察 identity: {saved}"
+        );
+    }
+    drop(memory);
+    let reopened = MemoryStore::open(&dir, summarize(), clock_at(10_000))
+        .expect("an activated reflection leaves a document that opens again");
+    drop(reopened);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2812,7 +2892,7 @@ async fn an_append_during_generation_leaves_that_text_for_the_next_batch() {
 #[tokio::test]
 async fn a_failed_preparation_save_claims_no_coverage() {
     let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("batch-prepare-save-fails", summarize);
+    let (dir, memory) = open_chunked_json("batch-prepare-save-fails", summarize);
     let gate = crate::turn::TurnGate::new();
     let id = memory
         .record_input("今天天气", &gate, gate.generation())
@@ -2847,7 +2927,7 @@ async fn a_failed_preparation_save_claims_no_coverage() {
 async fn a_failed_activation_save_keeps_the_batch_for_the_next_start() {
     let (summarize, _) = chunk_summarize();
     let (dir, memory) =
-        open_chunked_budget("batch-activate-save-fails", summarize, immediate_budget());
+        open_chunked_budget_json("batch-activate-save-fails", summarize, immediate_budget());
     let gate = crate::turn::TurnGate::new();
     let id = memory
         .record_input("今天天气", &gate, gate.generation())
@@ -3333,7 +3413,7 @@ async fn a_failed_preparation_save_leaves_the_original_text_pending() {
     let (summarize, _) = chunk_summarize();
     let sample = sample_of_tokens(200);
     let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("interval-save-fails", summarize, budget);
+    let (dir, memory) = open_chunked_budget_json("interval-save-fails", summarize, budget);
     let gate = crate::turn::TurnGate::new();
     for _ in 0..3 {
         finished_turn(&memory, &gate, &sample).await;
