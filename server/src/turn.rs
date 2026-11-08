@@ -22,6 +22,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::{mpsc, watch};
 
+mod latency;
+pub(crate) use latency::Stage as LatencyStage;
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
 /// `active` when no turn is being worked on.
 const IDLE: u64 = u64::MAX;
 
@@ -42,6 +46,8 @@ enum Authority {
 }
 
 pub(crate) struct TurnGate {
+    connection: u64,
+    latency: Mutex<latency::Latency>,
     generation: watch::Sender<Authority>,
     cancel_epoch: watch::Sender<u64>,
     /// Generation of the turn in progress, or [`IDLE`]. Set at onset, cleared
@@ -73,6 +79,8 @@ impl TurnGate {
         let (cancel_epoch, _) = watch::channel(0);
         let (presentation, presentation_rx) = mpsc::unbounded_channel();
         Self {
+            connection: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
+            latency: Mutex::new(latency::Latency::default()),
             generation,
             cancel_epoch,
             active: AtomicU64::new(IDLE),
@@ -94,6 +102,32 @@ impl TurnGate {
         pause: std::sync::Arc<(tokio::sync::Notify, std::sync::atomic::AtomicBool)>,
     ) {
         *self.before_idle_present.lock().expect("presentation") = Some(pause);
+    }
+
+    pub(crate) fn connection_id(&self) -> u64 {
+        self.connection
+    }
+
+    pub(crate) fn milestone(&self, generation: u64, stage: LatencyStage) {
+        if generation != self.generation() {
+            return;
+        }
+        if let Some((since_release_ms, since_transcript_ms)) = self
+            .latency
+            .lock()
+            .expect("turn latency")
+            .mark(generation, stage, std::time::Instant::now())
+        {
+            tracing::info!(
+                event = "voice_milestone",
+                connection_id = self.connection,
+                generation,
+                stage = stage.name(),
+                since_release_ms,
+                since_transcript_ms,
+                "服务端语音阶段耗时"
+            );
+        }
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -303,6 +337,7 @@ impl TurnGate {
         self.advance();
         let generation = self.generation();
         self.active.store(generation, Ordering::SeqCst);
+        self.latency.lock().expect("turn latency").reset(generation);
         self.present(generation, protocol::BusinessState::Listening, true);
         Some(generation)
     }

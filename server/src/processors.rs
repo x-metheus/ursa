@@ -342,6 +342,8 @@ impl UtteranceGate {
         // From here the turn is being worked on, not captured: speech during a
         // hung 听写 is 打断 of it, not the same utterance continuing.
         self.gate.begin_reply(generation);
+        self.gate
+            .milestone(generation, crate::turn::LatencyStage::Released);
         link.push_down(Frame::Custom(Arc::new(Heard {
             generation,
             pcm: pcm.into(),
@@ -606,6 +608,8 @@ impl FrameProcessor for Listen {
         if generation != self.gate.generation() {
             return Ok(());
         }
+        self.gate
+            .milestone(generation, crate::turn::LatencyStage::Transcript);
         if let Some(id) = self.turns.take_source_older_than(generation)
             && let Err(error) = self
                 .memory
@@ -805,7 +809,9 @@ impl SpeakSentences {
         if text.is_empty() {
             return true;
         }
-        tracing::info!(characters = text.chars().count(), "开始合成");
+        self.gate
+            .milestone(generation, crate::turn::LatencyStage::Sentence);
+        tracing::info!(generation, characters = text.chars().count(), "开始合成");
         let mut attempt = 0;
         let pcm = loop {
             let result = tokio::select! {
@@ -845,7 +851,9 @@ impl SpeakSentences {
             tracing::error!("合成结果为空");
             return false;
         }
-        tracing::info!(samples = pcm.len(), "合成完成");
+        self.gate
+            .milestone(generation, crate::turn::LatencyStage::Audio);
+        tracing::info!(generation, samples = pcm.len(), "合成完成");
         link.push_down(Frame::Custom(Arc::new(PlaybackAudio {
             generation,
             pcm,

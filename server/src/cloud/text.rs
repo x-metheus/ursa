@@ -16,6 +16,7 @@ use rig::streaming::{Item, Relayed, StreamEvent};
 use rig::tool::ToolContext;
 use serde_json::Value;
 use tokio::task::JoinHandle;
+use tracing::Instrument;
 
 use server::context::{ContextBudget, tokenizer_name};
 use server::{
@@ -24,8 +25,8 @@ use server::{
 };
 
 use super::budget::{
-    BudgetHook, OutputReserve, RequestTokenCounter, log_budget_parts, request_estimate,
-    request_json,
+    BudgetHook, LatestEstimate, OutputReserve, RequestTokenCounter, log_budget_parts,
+    request_estimate, request_json,
 };
 use super::prompts;
 use super::session::AgentSession;
@@ -143,6 +144,28 @@ async fn prepare_completion(
         }
         Ok(((prompt, history), fits))
     }).await?;
+    tracing::info!(
+        event = "prompt_parts",
+        developer_tokens = server::context::estimate_tokens(&preamble),
+        companion_tokens = server::context::estimate_tokens(&view.persona)
+            + server::context::estimate_tokens(&view.profile),
+        recent_tokens = view
+            .recent
+            .iter()
+            .map(|turn| server::context::estimate_tokens(&turn.heard)
+                + server::context::estimate_tokens(&turn.reply))
+            .sum::<usize>(),
+        observation_tokens = view
+            .summary
+            .as_deref()
+            .map(server::context::estimate_tokens),
+        recalled_tokens = view
+            .retrieved
+            .iter()
+            .map(|part| server::context::estimate_tokens(part))
+            .sum::<usize>(),
+        "模型输入分项（本地文本估算，不是 provider 精确用量）"
+    );
     Ok((prompt, history, preamble, view))
 }
 
@@ -414,6 +437,7 @@ pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
                 if text.is_empty() {
                     continue;
                 }
+                log_first_text(&latest_estimate);
                 if tx.send(Ok(CompletionEvent::Text(text))).is_err() {
                     return;
                 }
@@ -468,7 +492,12 @@ pub(super) async fn collect_summary(
             Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
                 text,
                 ..
-            }))) => summary.push_str(&text),
+            }))) => {
+                if !text.is_empty() {
+                    log_first_text(&latest_estimate);
+                }
+                summary.push_str(&text);
+            }
             Ok(MultiTurnStreamItem::CompletionCall(call)) => {
                 log_completion_usage(&call, &latest_estimate);
             }
@@ -485,21 +514,31 @@ pub(super) async fn collect_summary(
     Ok(summary)
 }
 
-fn log_completion_usage(
-    call: &rig::agent::CompletionCall,
-    latest_estimate: &std::sync::Mutex<Option<(rig::effect::EffectId, usize, usize)>>,
-) {
-    if let Some((dispatch_id, estimate, framing)) =
-        latest_estimate.lock().expect("dispatch estimate").take()
+fn log_first_text(latest: &LatestEstimate) {
+    let mut latest = latest.lock().expect("dispatch estimate");
+    if let Some(estimate) = latest.as_mut()
+        && !estimate.first_text
     {
+        estimate.first_text = true;
+        tracing::info!(event = "model_first_text", dispatch_id = %estimate.id,
+            elapsed_ms = estimate.started.elapsed().as_millis(), "模型首个可说文本");
+    }
+}
+
+fn log_completion_usage(call: &rig::agent::CompletionCall, latest_estimate: &LatestEstimate) {
+    if let Some(estimate) = latest_estimate.lock().expect("dispatch estimate").take() {
         tracing::info!(
-            %dispatch_id,
+            event = "model_usage",
+            dispatch_id = %estimate.id,
+            elapsed_ms = estimate.started.elapsed().as_millis(),
             call_index = call.call_index,
-            estimated_input_tokens = estimate,
+            estimated_input_tokens = estimate.input,
             provider_input_tokens = call.usage.input_tokens,
             provider_output_tokens = call.usage.output_tokens,
+            provider_cached_input_tokens = call.usage.cached_input_tokens,
+            provider_reasoning_tokens = call.usage.reasoning_tokens,
             tokenizer = tokenizer_name(),
-            framing_allowance_tokens = framing,
+            framing_allowance_tokens = estimate.framing,
             "模型请求 token 估算与 provider usage"
         );
     }
@@ -523,35 +562,46 @@ impl CompletionExecution {
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let direct = view.direct();
-        let task = tokio::spawn(async move {
-            match prepare_completion(&session, &transcript, view).await {
-                Ok((prompt, history, preamble, view)) => {
-                    push_completion(
-                        &session.reply,
-                        CompletionRun {
-                            prompt,
-                            history,
-                            preamble,
-                            writer: view.writer(),
-                            tasks: view.tasks(),
-                            jobs: view.jobs(),
-                            ask: view.ask(),
-                            memory: view.memory(),
-                            background: view.background,
-                            direct: view.direct(),
-                            budget: session.budget,
-                            retries: Some(session.retries.clone()),
-                            max_retries: session.max_retries,
-                            tx,
-                        },
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    let _ = tx.send(Err(error));
+        static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let run_id = NEXT_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry_point = match view.background {
+            None => "voice",
+            Some(BackgroundRun::Job) => "job",
+            Some(BackgroundRun::Scheduled) => "scheduled",
+        };
+        let span = tracing::info_span!("completion", run_id, entry_point);
+        let task = tokio::spawn(
+            async move {
+                match prepare_completion(&session, &transcript, view).await {
+                    Ok((prompt, history, preamble, view)) => {
+                        push_completion(
+                            &session.reply,
+                            CompletionRun {
+                                prompt,
+                                history,
+                                preamble,
+                                writer: view.writer(),
+                                tasks: view.tasks(),
+                                jobs: view.jobs(),
+                                ask: view.ask(),
+                                memory: view.memory(),
+                                background: view.background,
+                                direct: view.direct(),
+                                budget: session.budget,
+                                retries: Some(session.retries.clone()),
+                                max_retries: session.max_retries,
+                                tx,
+                            },
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(error));
+                    }
                 }
             }
-        });
+            .instrument(span),
+        );
         Box::pin(Self { rx, task, direct })
     }
 }

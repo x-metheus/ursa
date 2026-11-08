@@ -124,14 +124,23 @@ pub(super) fn log_budget_parts(
     );
 }
 
+pub(super) struct DispatchEstimate {
+    pub(super) id: rig::effect::EffectId,
+    pub(super) input: usize,
+    pub(super) framing: usize,
+    pub(super) started: std::time::Instant,
+    pub(super) first_text: bool,
+}
+
+pub(super) type LatestEstimate = Arc<std::sync::Mutex<Option<DispatchEstimate>>>;
+
 pub(super) struct BudgetHook {
     pub(super) budget: ContextBudget,
     pub(super) token_counter: RequestTokenCounter,
     pub(super) errors: Option<tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>>,
     pub(super) failure: Arc<std::sync::Mutex<Option<String>>>,
     pub(super) retries: Option<RetryDispatches>,
-    pub(super) latest_estimate:
-        Arc<std::sync::Mutex<Option<(rig::effect::EffectId, usize, usize)>>>,
+    pub(super) latest_estimate: LatestEstimate,
     /// Which output reserve caps this run. A 停止 for length names that setting,
     /// because raising the other one would not give this run more room.
     pub(super) reserve: OutputReserve,
@@ -286,10 +295,28 @@ impl AgentHook for BudgetHook {
                     log_budget_parts("model_dispatch", &value, estimate, self.budget);
                 }
             })?;
-            *self.latest_estimate.lock().expect("dispatch estimate") =
-                Some((event.id, estimate, framing));
+            *self.latest_estimate.lock().expect("dispatch estimate") = Some(DispatchEstimate {
+                id: event.id,
+                input: estimate,
+                framing,
+                started: std::time::Instant::now(),
+                first_text: false,
+            });
+            let tool_schema_tokens = if request.tools.is_empty() {
+                0
+            } else {
+                self.token_counter
+                    .tools
+                    .lock()
+                    .expect("tool token estimate")
+                    .as_ref()
+                    .map_or(0, |(_, tokens)| *tokens)
+            };
             tracing::info!(
+                event = "model_dispatch",
                 dispatch_id = %event.id,
+                tools = request.tools.len(),
+                tool_schema_tokens,
                 request_json_bytes = json.len(),
                 estimated_input_tokens = estimate,
                 tokenizer = tokenizer_name(),

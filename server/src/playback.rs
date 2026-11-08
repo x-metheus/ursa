@@ -192,8 +192,9 @@ impl Confirmations {
         self.final_played = None;
         self.interrupted.clear();
         self.unacked.take();
+        gate.milestone(generation, crate::turn::LatencyStage::Played);
         gate.end_turn(generation);
-        tracing::info!(id, "播放完成");
+        tracing::info!(generation, id, "播放完成");
         self.turns.release_deliveries(generation);
         if self.delivery.as_ref().is_some_and(|active| {
             active.generation == generation && !self.stores.jobs.is_invalid(&active.job)

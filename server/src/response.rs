@@ -100,9 +100,15 @@ impl Answers {
             return None;
         }
         view.direct = Some(direct.clone());
+        let span = tracing::info_span!(
+            "voice_answer",
+            connection_id = self.gate.connection_id(),
+            generation
+        );
+        let chunks = span.in_scope(|| (self.complete)(heard.to_owned(), view));
         Some(AnswerRun {
             direct,
-            chunks: (self.complete)(heard.to_owned(), view),
+            chunks,
             generation,
             heard: heard.to_owned(),
             reply: String::new(),
@@ -177,6 +183,8 @@ impl AnswerRun {
                 CompletionEvent::Text(text) => {
                     let text = spoken_chars(&text);
                     if !text.is_empty() {
+                        self.gate
+                            .milestone(self.generation, crate::turn::LatencyStage::Text);
                         if !text.trim().is_empty() {
                             self.direct.handled();
                         }

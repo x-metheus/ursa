@@ -359,6 +359,7 @@ async fn session(
                         if write.send(Message::Binary(bytes.into())).await.is_err() {
                             break;
                         }
+                        gate.milestone(generation, turn::LatencyStage::Sent);
                     }
                     Some(processors::DownlinkMessage::SegmentEnded { generation, text }) => {
                         if generation != gate.generation() { continue; }
