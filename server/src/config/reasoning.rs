@@ -59,13 +59,19 @@ impl Reasoning {
         disabled: bool,
         get: &impl Fn(&str) -> Option<String>,
     ) -> Result<Self, String> {
+        if disabled {
+            return Ok(Self {
+                disabled,
+                ..Self::default()
+            });
+        }
         let known = matches!(
             model,
             "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-pro" | "deepseek-v4.1-flash"
         );
         let resolve = |name: &str, fallback| -> Result<Effort, String> {
             let effort = Effort::parse(name, get(name))?.unwrap_or(fallback);
-            if !known && !disabled && effort != Effort::Provider {
+            if !known && effort != Effort::Provider {
                 return Err(format!(
                     "{name}: no verified reasoning adapter for model {model}; use default or URSA_TEXT_DISABLE_THINKING"
                 ));
@@ -97,6 +103,20 @@ impl Reasoning {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_disable_ignores_unused_channel_values() {
+        let config = Reasoning::resolve("unrecognized-model", true, &|_| {
+            Some("unused-invalid-value".into())
+        })
+        .expect("legacy disable takes precedence over every channel setting");
+        for channel in [config.voice, config.background, config.maintenance] {
+            assert_eq!(
+                config.params(channel).unwrap()["thinking"]["type"],
+                "disabled"
+            );
+        }
+    }
+
     #[test]
     fn channels_and_legacy_disable_have_explicit_precedence() {
         let config = Reasoning::resolve("deepseek-flash", false, &|_| None).unwrap();

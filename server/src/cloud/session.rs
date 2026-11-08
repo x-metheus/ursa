@@ -70,7 +70,7 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
     };
     let model = chat(endpoint).erase();
     let retries = RetryDispatches::default();
-    let mut reply = AgentBuilder::new(model.clone())
+    let reply = AgentBuilder::new(model.clone())
         .model_route_handler(
             "recoverable",
             RecoverModel {
