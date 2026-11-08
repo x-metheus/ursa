@@ -61,7 +61,8 @@ impl PromptView {
                 self.unobserved_source_ids = unobserved;
                 compacted = true;
             } else if !self.retrieved.is_empty() {
-                self.retrieved.remove(0);
+                // Retrieval is ordered highest relevance first, so trimming takes the weakest.
+                self.retrieved.pop();
             } else if self.summary.is_some() {
                 self.summary = None;
             } else {
@@ -122,6 +123,33 @@ mod tests {
             .unwrap();
         assert_eq!(selected, ["新输入"]);
         assert_eq!(view.recent_sources[0].id, "source-2");
+    }
+
+    #[tokio::test]
+    async fn fitting_drops_the_least_relevant_recall_before_the_strongest() {
+        let view = PromptView {
+            retrieved: vec![
+                "最相关：上海到北京 CA1234".into(),
+                "次相关：上海到北京".into(),
+                "最弱：北京".into(),
+            ],
+            ..Default::default()
+        };
+        let (selected, view) = view
+            .fit(100, |view| {
+                Ok((view.retrieved.clone(), view.retrieved.len() <= 2))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            selected,
+            [
+                "最相关：上海到北京 CA1234".to_owned(),
+                "次相关：上海到北京".to_owned()
+            ],
+            "预算不足时保留最高相关召回，先丢弃最弱的一条"
+        );
+        assert_eq!(view.retrieved, selected);
     }
 
     #[tokio::test]

@@ -429,6 +429,68 @@ async fn restart_after_persisted_job_invalidation_does_not_recall_undeleted_text
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Retrieval is highest relevance first. Fitting the prompt trims the weakest
+/// entry, and the source text stays recallable because the store is untouched.
+#[tokio::test]
+async fn fitting_recalled_context_keeps_the_strongest_match_recallable() {
+    const STRONGEST: &str = "上海到北京的航班是 CA1234";
+    let (dir, memory, _jobs) = open_pair("recall-prune-order");
+    for heard in [STRONGEST, "上海到北京怎么走", "北京天气"] {
+        memory
+            .record_input(heard, &crate::turn::TurnGate::new(), 0)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let retrieved = {
+        let doc = memory.doc.lock().await;
+        search_sources(
+            &doc,
+            "上海到北京的航班 CA1234",
+            &HashSet::new(),
+            MAX_RECALLED,
+        )
+        .into_iter()
+        .map(|source| source_value(source, 0, 1000).to_string())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(retrieved.len(), 3, "every stored match is a recall candidate");
+    assert!(
+        retrieved[0].contains("CA1234"),
+        "retrieval must be highest relevance first: {retrieved:?}"
+    );
+    let view = PromptView {
+        retrieved,
+        ..Default::default()
+    };
+    let (kept, view) = view
+        .fit(100, |view| Ok((view.retrieved.clone(), view.retrieved.len() <= 2)))
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 2);
+    assert!(
+        kept[0].contains("CA1234"),
+        "fitting drops the weakest recall first: {kept:?}"
+    );
+    assert_eq!(view.retrieved, kept);
+    let recalled = memory
+        .call(json!({"action":"recall","query":"CA1234"}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        recalled.contains("CA1234"),
+        "pruning the prompt must not remove stored text: {recalled}"
+    );
+    assert_eq!(
+        memory.doc.lock().await.sources.len(),
+        3,
+        "pruning the prompt must not delete stored sources"
+    );
+    memory.quiesce().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The job invalidation is durable before the memory intent is written. If
 /// that second write fails, this process must not treat the old dispatch as
 /// released while its source text remains.
