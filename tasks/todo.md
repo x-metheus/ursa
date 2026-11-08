@@ -114,7 +114,7 @@
 - [x] 存储契约覆盖重复提交、故障恢复和明确遗忘；新建存储可使用 SQLite，含旧 JSON 的目录继续使用原后端，不自动导入或清理旧数据。
 
 验证：独立存储契约测试、临时数据库故障测试；`cargo test -p server`。
-证据：`server/src/memory/store.rs`（按目录选择后端；`sources`/`segments`/`observations`/`observation_sources`/`observed`/`coverage`/`profile_sources`/`meta`/`texts` 表与索引；每次提交在一个事务里只写变化的行；打开时按 256 行分页读取；`retry` 用 `commit_seq` 核对可见提交）、`server/src/memory/store/tests.rs`（追加不重写 `heard` 历史、重复提交、事务回滚、可见未同步与 `retry`、拒绝的提交点、重启读回片段/来源关系/准备批次与反思候选、遗忘清理来源与观察边、分页、损坏库和双库目录拒绝）、`server/src/memory/tests.rs` 的 SQLite 后端行为与既有 JSON 故障注入测试、`server/tests/session_memory.rs::a_new_session_store_is_sqlite_and_a_restart_keeps_the_confirmed_turn`（真实 WebSocket 会话：新目录建 SQLite、重启后读回已确认应答、显式遗忘后无残留）、`server/tests/{button_finish,button_interrupt,turn_lifecycle,retrieve}.rs` 经 `server/tests/support/mod.rs` 读取所选后端。`docs/memory-baseline.md` 记录同条件 JSON/SQLite 对比，并明确仍保留全量内存驻留。
+证据：`server/src/memory/store.rs`（按目录选择后端；`sources`/`segments`/`observations`/`observation_sources`/`observed`/`coverage`/`profile_sources`/`meta`/`texts` 表与索引；每次提交在一个事务里只写变化的行；打开时按 256 行分页读取；`retry` 用 `commit_seq` 核对可见提交）、`server/src/memory/store/tests.rs`（追加不重写 `heard` 历史、重复提交、事务回滚、可见未同步与 `retry`、拒绝的提交点、重启读回片段/来源关系/准备批次与反思候选、遗忘清理来源与观察边、分页、损坏库、缺格式标记、异格式、自相矛盾文档和双库目录的拒绝、同一串记忆变更后两个后端持有同一份文档）、`server/src/memory/tests.rs` 的 SQLite 后端行为与既有 JSON 故障注入测试、`server/tests/session_memory.rs::a_new_session_store_is_sqlite_and_a_restart_keeps_the_confirmed_turn`（真实 WebSocket 会话：新目录建 SQLite、重启后读回已确认应答、显式遗忘后无残留）、`server/tests/{button_finish,button_interrupt,turn_lifecycle,retrieve}.rs` 经 `server/tests/support/mod.rs` 读取所选后端。`docs/memory-baseline.md` 记录同条件 JSON/SQLite 对比，并明确仍保留全量内存驻留。
 依赖：T0、T7。预计范围：M；新记忆存储模块及其测试、`server/src/memory.rs`。
 
 ## T9：导入旧记忆并切换存储（暂缓）
@@ -133,7 +133,7 @@
 - [x] T8 验收通过；新建 SQLite 存储和现有 JSON 后端的原话、来源关系与遗忘行为分别验证。T9 暂缓。
 - [x] 全部 workspace 检查通过；未在日志或样本中输出用户数据、配置密钥。
 
-证据：T8 证据；SQLite 契约测试与真实会话夹具分别覆盖事务、重复提交、可见未同步、重启、已确认片段、遗忘和准备代次；带 `memory.json` 的目录继续走 JSON 后端并有既有故障注入测试（`memory/tests.rs` 的 `open_pair_json`/`open_chunked_*_json`、`playback/tests.rs`、`cloud/tests` 的 `DataDir`）。双库目录明确报错且两边文件均不修改。`cargo test`、`cargo test -p server`、`cargo fmt --all -- --check`、`cargo clippy` 通过；基线日志只记录大小、次数和耗时。T9 仍未开始、未勾选，不作为本轮阻塞。
+证据：T8 证据；SQLite 契约测试与真实会话夹具分别覆盖事务、重复提交、可见未同步、重启、已确认片段、遗忘和准备代次；带 `memory.json` 的目录继续走 JSON 后端并有既有故障注入测试（`memory/tests.rs` 的 `open_pair_json`/`open_chunked_*_json`、`playback/tests.rs`、`cloud/tests` 的 `DataDir`）。双库目录明确报错且两边文件均不修改；两个后端在同一串变更后读回同一份文档（`memory::store::tests::both_backends_keep_the_same_document_through_a_session`），自相矛盾的 SQLite 文档在打开时被拒绝且保留原行（`memory::store::tests::a_stored_document_that_contradicts_itself_is_refused_on_load`）。`cargo test`、`cargo test -p server`、`cargo fmt --all -- --check`、`cargo clippy` 通过；基线日志只记录大小、次数和耗时。T9 仍未开始、未勾选，不作为本轮阻塞。
 ## T10：评估并校准参数
 
 - [ ] 用同一组隔离语音对话覆盖事实、否定、数字、故事续接、跨天更正、打断和遗忘。

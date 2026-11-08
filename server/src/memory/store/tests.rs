@@ -91,6 +91,14 @@ fn document_value(doc: &Document) -> serde_json::Value {
     serde_json::to_value(doc).expect("document")
 }
 
+/// The refusal a store gives for a document it will not read back.
+fn load_error(store: &Store) -> io::Error {
+    match store.load() {
+        Ok(_) => panic!("the store loaded a document it must refuse"),
+        Err(error) => error,
+    }
+}
+
 #[test]
 fn a_fresh_directory_uses_sqlite_and_keeps_existing_json_on_json() {
     let dir = directory("selection");
@@ -607,4 +615,281 @@ fn a_damaged_store_fails_without_replacing_it() {
     assert!(!error.is_empty(), "a damaged store is reported");
     assert_eq!(fs::read(dir.join(SQLITE_FILE)).unwrap(), bytes);
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Rows this build cannot account for are refused, never read as an empty
+/// store: a missing format marker beside stored 原话 is the shape a truncated or
+/// foreign file would have.
+#[test]
+fn a_store_without_a_format_marker_keeps_its_rows() {
+    let (dir, store) = open_sqlite("markerless");
+    let mut stored = Document::default();
+    let mut doc = Document::default();
+    doc.sources.push(source("source-1", "标记丢失前的原话"));
+    doc.next_id = 2;
+    store.commit(&mut stored, doc).expect("first commit");
+    sqlite(&store)
+        .conn
+        .lock()
+        .expect("connection")
+        .execute("DELETE FROM meta WHERE key = 'format'", [])
+        .expect("strip the marker");
+    drop(store);
+    let bytes = fs::read(dir.join(SQLITE_FILE)).unwrap();
+
+    let reopened = Store::open(&dir).expect("the file opens");
+    let error = load_error(&reopened);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(
+        error.to_string().contains("has no format marker"),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("without deleting existing data"),
+        "the operator is told to restore it: {error}"
+    );
+    assert_eq!(
+        fs::read(dir.join(SQLITE_FILE)).unwrap(),
+        bytes,
+        "the refused store is left for recovery"
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A store written in another format is reported as such; it is neither
+/// migrated nor overwritten by this build.
+#[test]
+fn a_store_written_in_another_format_is_refused_without_replacing_it() {
+    let (dir, store) = open_sqlite("other-format");
+    let mut stored = Document::default();
+    let mut doc = Document::default();
+    doc.sources.push(source("source-1", "别的格式写入的原话"));
+    doc.next_id = 2;
+    store.commit(&mut stored, doc).expect("first commit");
+    sqlite(&store)
+        .conn
+        .lock()
+        .expect("connection")
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'format'",
+            params![STORE_FORMAT + 1],
+        )
+        .expect("change the marker");
+    drop(store);
+    let bytes = fs::read(dir.join(SQLITE_FILE)).unwrap();
+
+    let reopened = Store::open(&dir).expect("the file opens");
+    let error = load_error(&reopened);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(
+        error.to_string().contains(&format!(
+            "unsupported memory.sqlite3 format {}",
+            STORE_FORMAT + 1
+        )),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(dir.join(SQLITE_FILE)).unwrap(),
+        bytes,
+        "the refused store is left for recovery"
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// One source cannot be both fully observed and partially covered. A store that
+/// says so is refused on open with the recovery instruction, and its rows stay
+/// where the operator can inspect them.
+#[test]
+fn a_stored_document_that_contradicts_itself_is_refused_on_load() {
+    let (dir, store) = open_sqlite("contradiction");
+    let mut stored = Document::default();
+    let mut doc = Document::default();
+    doc.sources.push(source("source-1", "还没说完的原话"));
+    doc.next_id = 2;
+    doc.observed.insert("source-1".into());
+    doc.coverage
+        .insert("source-1".into(), Coverage { heard: 2, reply: 0 });
+    // The store writes what the caller hands it; only loading validates. That
+    // is how a build that produced this document left it behind.
+    store.commit(&mut stored, doc).expect("write the rows");
+    drop(store);
+
+    let reopened = Store::open(&dir).expect("the file opens");
+    let error = load_error(&reopened);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("restore a valid memory store without deleting existing data"),
+        "the operator is told to restore it: {error}"
+    );
+    assert_eq!(
+        rows(&reopened, "SELECT COUNT(*) FROM sources"),
+        1,
+        "the refused rows are kept for recovery"
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A directory that already holds `memory.json` keeps it, and both authorities
+/// must hold the same document after the same 记忆 mutations.
+#[test]
+fn both_backends_keep_the_same_document_through_a_session() {
+    let json_dir = directory("parity-json");
+    fs::write(
+        json_dir.join(JSON_FILE),
+        serde_json::to_vec(&Document::default()).expect("empty document"),
+    )
+    .unwrap();
+    let json = Store::open(&json_dir).expect("json store opens");
+    assert!(matches!(json, Store::Json(_)));
+    let (sqlite_dir, sqlite) = open_sqlite("parity-sqlite");
+
+    let mut json_doc = Document::default();
+    let mut sqlite_doc = Document::default();
+    // The same mutations the memory layer commits: a source, its confirmed
+    // 应答, its end, a second source, an activated 观察 batch, a 反思, and a
+    // 遗忘 that removes the source it named.
+    let steps: [&dyn Fn(&mut Document); 9] = [
+        &|doc| {
+            doc.next_id = 2;
+            doc.sources.push(source("source-1", "他问我明天几点出发。"));
+        },
+        &|doc| confirm(&mut doc.sources[0], segment(1, "定在八点。")),
+        &|doc| {
+            doc.sources[0].state = SourceState::Completed;
+            doc.sources[0].revision += 1;
+        },
+        &|doc| {
+            doc.next_id = 3;
+            doc.sources.push(source("source-2", "算了，改成九点。"));
+        },
+        &|doc| {
+            doc.next_id = 4;
+            doc.observed.insert("source-1".into());
+            doc.observations.push(Observation {
+                id: "observation-3".into(),
+                text: "出发时间从八点改到九点。".into(),
+                kind: "correction".into(),
+                source_ids: vec!["source-1".into(), "source-2".into()],
+                at_ms: 2_500,
+            });
+        },
+        &|doc| {
+            doc.archived.append(&mut doc.observations);
+            doc.next_id = 5;
+            doc.observations.push(Observation {
+                id: "observation-4".into(),
+                text: "约好九点出发。".into(),
+                kind: "fact".into(),
+                source_ids: vec!["source-1".into(), "source-2".into()],
+                at_ms: 3_000,
+            });
+            doc.reflection = "约好九点出发。".into();
+        },
+        &|doc| {
+            doc.prepared = Some(
+                serde_json::from_value(json!({
+                    "epoch": 0,
+                    "ranges": [{
+                        "source_id": "source-2",
+                        "revision": 1,
+                        "before": {"heard": 0, "reply": 0},
+                        "after": {"heard": 8, "reply": 0},
+                    }],
+                    "observations": [{
+                        "text": "改成九点。",
+                        "kind": "fact",
+                        "source_ids": ["source-2"],
+                    }],
+                    "profile": null,
+                }))
+                .expect("prepared batch"),
+            );
+            doc.profile_commit = Some(TextCommit {
+                origin: "旧档案".into(),
+                body: "新档案".into(),
+            });
+            doc.profile_sources.insert("source-1".into());
+        },
+        &|doc| {
+            doc.prepared = None;
+            doc.profile_commit = None;
+        },
+        &|doc| {
+            doc.generation += 1;
+            doc.forget_recovery_marker = true;
+            doc.sources.retain(|source| source.id != "source-2");
+            doc.observations.clear();
+            doc.archived.clear();
+            doc.profile_sources.retain(|id| id != "source-2");
+        },
+    ];
+
+    for (index, step) in steps.iter().enumerate() {
+        for (store, doc) in [(&json, &mut json_doc), (&sqlite, &mut sqlite_doc)] {
+            let mut next = doc.clone();
+            step(&mut next);
+            store
+                .commit(doc, next)
+                .unwrap_or_else(|error| panic!("step {index} commit: {error}"));
+        }
+        let json_loaded = json.load().expect("json load").expect("json document");
+        let sqlite_loaded = sqlite
+            .load()
+            .expect("sqlite load")
+            .expect("sqlite document");
+        assert_eq!(
+            normalized(&json_loaded),
+            normalized(&sqlite_loaded),
+            "step {index}: the two authorities disagree"
+        );
+        assert_eq!(
+            normalized(&json_loaded),
+            normalized(&json_doc),
+            "step {index}: the JSON store lost part of the document"
+        );
+        assert_eq!(
+            normalized(&sqlite_loaded),
+            normalized(&sqlite_doc),
+            "step {index}: the SQLite rows lost part of the document"
+        );
+    }
+
+    drop(json);
+    drop(sqlite);
+    let reloaded_json = Store::open(&json_dir)
+        .expect("json reopen")
+        .load()
+        .expect("json load")
+        .expect("json document");
+    let reloaded_sqlite = Store::open(&sqlite_dir)
+        .expect("sqlite reopen")
+        .load()
+        .expect("sqlite load")
+        .expect("sqlite document");
+    assert_eq!(
+        normalized(&reloaded_json),
+        normalized(&reloaded_sqlite),
+        "a reopened directory holds one document, whichever backend it uses"
+    );
+    assert_eq!(reloaded_sqlite.sources.len(), 1);
+    assert_eq!(reloaded_sqlite.generation, 1);
+    fs::remove_dir_all(json_dir).unwrap();
+    fs::remove_dir_all(sqlite_dir).unwrap();
+}
+
+/// What a stored document says, with the two identity sets in a stable order so
+/// two backends can be compared without depending on hash iteration.
+fn normalized(doc: &Document) -> serde_json::Value {
+    let mut value = document_value(doc);
+    for key in ["observed", "profile_sources"] {
+        if let Some(items) = value.get_mut(key).and_then(serde_json::Value::as_array_mut) {
+            items.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+        }
+    }
+    value
 }
