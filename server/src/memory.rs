@@ -13,6 +13,8 @@ use tokio::task::JoinHandle;
 use crate::context::{ContextBudget, estimate_tokens, validate_tokenizer};
 use crate::{BoxFuture, FinishedTurn, PromptView, Summarize, TextTarget};
 
+#[cfg(test)]
+mod baseline;
 mod forget;
 use forget::PendingForget;
 
