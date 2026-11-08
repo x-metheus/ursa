@@ -24,7 +24,8 @@ use server::{
 };
 
 use super::budget::{
-    BudgetHook, RequestTokenCounter, log_budget_parts, request_estimate, request_json,
+    BudgetHook, OutputReserve, RequestTokenCounter, log_budget_parts, request_estimate,
+    request_json,
 };
 use super::prompts;
 use super::session::AgentSession;
@@ -397,6 +398,7 @@ pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
             errors: Some(tx.clone()),
             failure: Arc::new(std::sync::Mutex::new(None)),
             retries,
+            reserve: OutputReserve::Answer,
             latest_estimate: Arc::clone(&latest_estimate),
             job,
             direct,
@@ -453,6 +455,7 @@ pub(super) async fn collect_summary(
             errors: None,
             failure: Arc::clone(&failure),
             retries: None,
+            reserve: OutputReserve::Maintenance,
             latest_estimate: Arc::clone(&latest_estimate),
             job: false,
             direct: None,

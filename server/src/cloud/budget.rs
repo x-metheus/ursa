@@ -132,6 +132,9 @@ pub(super) struct BudgetHook {
     pub(super) retries: Option<RetryDispatches>,
     pub(super) latest_estimate:
         Arc<std::sync::Mutex<Option<(rig::effect::EffectId, usize, usize)>>>,
+    /// Which output reserve caps this run. A 停止 for length names that setting,
+    /// because raising the other one would not give this run more room.
+    pub(super) reserve: OutputReserve,
     /// A 独立任务 run is committed only when it succeeds, so a failed tool
     /// outcome ends it instead of letting a later model text turn it into one,
     /// unless [`BudgetHook::answer_tool_failure`] lets the run continue on the
@@ -143,6 +146,28 @@ pub(super) struct BudgetHook {
     /// Retryable tool failures this run has already answered, bounded by
     /// [`RECOVERABLE_TOOL_FAILURES`].
     pub(super) answered_failures: AtomicUsize,
+}
+
+/// The output reserve that caps one run: a spoken 应答 or a 观察/反思 generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputReserve {
+    Answer,
+    Maintenance,
+}
+
+impl OutputReserve {
+    /// The error a 停止 for length reports. It names the setting that has to
+    /// change for this run, and what else can be reduced instead.
+    fn length_stop(self) -> &'static str {
+        match self {
+            Self::Answer => {
+                "text model output reached the configured output limit; incomplete reply and staged changes were discarded. Increase URSA_OUTPUT_TOKENS within URSA_MODEL_CONTEXT_TOKENS or request a shorter answer"
+            }
+            Self::Maintenance => {
+                "maintenance output reached the configured output limit; the 观察 or 反思 result was discarded and the 原话 stays stored. Increase URSA_MAINTENANCE_OUTPUT_TOKENS within URSA_MODEL_CONTEXT_TOKENS, or lower URSA_MEMORY_OBSERVATION_BATCH_TOKENS so one request carries less"
+            }
+        }
+    }
 }
 
 /// How many retryable tool failures one 独立任务 run may answer before the
@@ -296,7 +321,7 @@ impl AgentHook for BudgetHook {
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
         if event.finish_reason == Some(&FinishReason::Length) {
-            let error = "text model output reached the configured output limit; incomplete reply and staged changes were discarded. Increase URSA_OUTPUT_TOKENS within URSA_MODEL_CONTEXT_TOKENS or request a shorter answer";
+            let error = self.reserve.length_stop();
             self.fail(error);
             ModelTurnAction::stop(error)
         } else {

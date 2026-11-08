@@ -143,8 +143,17 @@ impl MemorySource {
     fn raw_tokens(&self) -> usize {
         estimate_tokens(&self.heard).saturating_add(estimate_tokens(&self.reply))
     }
+    /// Tokens this view copy spends on its identity alone: the fields a request
+    /// repeats for every source. A pending index carrying no text costs only
+    /// this, so a long backlog cannot spend the budget on empty envelopes.
+    fn index_tokens(&self) -> usize {
+        estimate_tokens(
+            &json!({"id":self.id,"at_ms":self.at_ms,"state":self.state,"revision":self.revision})
+                .to_string(),
+        )
+    }
     fn tokens(&self) -> usize {
-        self.raw_tokens().saturating_add(100)
+        self.raw_tokens().saturating_add(self.index_tokens())
     }
 }
 
@@ -1453,8 +1462,19 @@ fn pending_raw_tokens(doc: &Document) -> usize {
     doc.sources
         .iter()
         .filter(|source| !doc.observed.contains(&source.id))
-        .map(MemorySource::raw_tokens)
+        .map(|source| uncovered_raw_tokens(doc, source))
         .sum()
+}
+
+/// 听写 and confirmed 应答 this source still waits to have observed. Text an
+/// activated 观察 already carried is not counted again: charging the whole
+/// source would move both the 观察 interval and the activation budget away from
+/// the text they measure.
+fn uncovered_raw_tokens(doc: &Document, source: &MemorySource) -> usize {
+    let covered = Coverage::of(doc, &source.id);
+    let heard: String = source.heard.chars().skip(covered.heard).collect();
+    let reply: String = source.reply.chars().skip(covered.reply).collect();
+    estimate_tokens(&heard).saturating_add(estimate_tokens(&reply))
 }
 
 /// Reject entries that name something the request did not carry: a source it

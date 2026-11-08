@@ -74,6 +74,15 @@ impl ModelRequest {
         self.respond.send(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).unwrap();
     }
 
+    pub(super) fn length(self) {
+        self.respond
+            .send(sse(
+                json!({"role": "assistant", "content": "半句"}),
+                "length",
+            ))
+            .unwrap();
+    }
+
     pub(super) fn fail(self) {
         // A corrupt SSE chunk exercises Rig's provider error path after the tool ran.
         self.respond.send("data: {\"object\":\"chat.completion.chunk\",\"choices\":false}\n\ndata: [DONE]\n\n".into()).unwrap();
@@ -106,6 +115,9 @@ pub(super) struct Fixture {
     pub(super) spoken: Arc<Mutex<Vec<String>>>,
     /// Observation/reflection requests, recorded before the fixture answers them.
     pub(super) observations: Arc<Mutex<Vec<Value>>>,
+    /// The finish reason the fixture gives every 观察/反思 request. A test that
+    /// needs the maintenance run stopped for length sets it to `length`.
+    observation_finish: Arc<Mutex<String>>,
     listener: tokio::task::JoinHandle<()>,
 }
 
@@ -129,6 +141,8 @@ impl Fixture {
         let spoken_requests = Arc::clone(&spoken);
         let observations = Arc::new(Mutex::new(Vec::new()));
         let observed_requests = Arc::clone(&observations);
+        let observation_finish = Arc::new(Mutex::new("stop".to_owned()));
+        let observed_finish = Arc::clone(&observation_finish);
         let (tx, requests) = mpsc::unbounded_channel();
         let listener = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -140,6 +154,7 @@ impl Fixture {
                         let transcripts = Arc::clone(&transcripts);
                         let spoken = Arc::clone(&spoken_requests);
                         let observations = Arc::clone(&observed_requests);
+                        let observation_finish = Arc::clone(&observed_finish);
                         connections.spawn(async move {
                             // A retired connection drops its in-flight request
                             // before sending it: that is a legitimate cancel,
@@ -157,7 +172,8 @@ impl Fixture {
                                         .find(|message| message["role"] == "user").unwrap()["content"].as_str().unwrap();
                                     let input: Value = serde_json::from_str(input).unwrap();
                                     let result = json!({"observations":[],"reflection":"","profile":input["profile"].as_str().unwrap_or("")});
-                                    ("text/event-stream", sse(json!({"role":"assistant","content":result.to_string()}), "stop").into_bytes())
+                                    let finish = observation_finish.lock().unwrap().clone();
+                                    ("text/event-stream", sse(json!({"role":"assistant","content":result.to_string()}), &finish).into_bytes())
                                 } else {
                                     let (respond, response) = oneshot::channel();
                                     tx.send(ModelRequest {body, respond}).unwrap();
@@ -201,8 +217,14 @@ impl Fixture {
             requests,
             spoken,
             observations,
+            observation_finish,
             listener,
         }
+    }
+
+    /// Make every 观察/反思 request report `length` instead of a finished reply.
+    pub(super) fn maintenance_stops_for_length(&self) {
+        *self.observation_finish.lock().unwrap() = "length".to_owned();
     }
 
     pub(super) fn config(&self) -> Config {
@@ -1113,10 +1135,18 @@ async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
     // larger default, which leaves the adapter's admission test responsible for
     // bounding each observation fragment.
     config.context_budget.app_input_tokens = 32_768;
-    let bound = server::bind(
+    // The 记忆 thresholds are pinned too, so the sample asserts the activation
+    // budget it describes instead of following whatever the environment sets.
+    let memory_budget = server::MemoryBudget::for_app_input(config.context_budget.app_input_tokens);
+    let options = server::SessionOptions {
+        memory_budget: Some(memory_budget),
+        ..Default::default()
+    };
+    let bound = server::bind_with_options(
         super::super::doubles(&config).await.unwrap(),
         &dir.0,
         "127.0.0.1:0",
+        options.clone(),
     )
     .await
     .unwrap();
@@ -1132,16 +1162,23 @@ async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
     assert!(fixture.spoken.lock().unwrap()[0].contains("没能完成"));
 
     // Background observation must make progress without claiming the source was
-    // fully observed from a partial fragment.
-    let observed = timeout(Duration::from_secs(10), async {
+    // fully observed. It stops activating once only the 原话 still waiting for
+    // 观察 falls below the activation budget: the budget counts that text, never
+    // the fragments an activated 观察 already carried.
+    let saved = timeout(Duration::from_secs(20), async {
         loop {
             let saved: Value =
                 serde_json::from_slice(&std::fs::read(dir.0.join("memory.json")).unwrap()).unwrap();
-            if saved["observed"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|id| id == "source-1")
+            let covered = saved["coverage"]["source-1"]["heard"]
+                .as_u64()
+                .unwrap_or_default() as usize;
+            let tail: String = huge.chars().skip(covered).collect();
+            let pending = server::context::estimate_tokens(&tail);
+            // Settled: one bounded chunk activated and the next one waits,
+            // because only the uncovered tail is left below the budget.
+            if covered > 0
+                && pending < memory_budget.raw_activation_tokens
+                && saved["prepared"].is_object()
             {
                 return saved;
             }
@@ -1149,11 +1186,23 @@ async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
         }
     })
     .await
-    .expect("chunked observation finishes");
+    .expect("bounded chunks activate until only the uncovered tail is left");
     assert_eq!(
-        observed["sources"][0]["heard"].as_str(),
+        saved["sources"][0]["heard"].as_str(),
         Some(huge.as_str()),
         "the full acknowledged source stays stored"
+    );
+    assert!(
+        !saved["observed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "source-1"),
+        "the source is not marked observed while its uncovered tail waits: {saved}"
+    );
+    assert!(
+        saved["prepared"].is_object(),
+        "the remaining tail stays a prepared batch for a later activation: {saved}"
     );
 
     say(&mut socket).await;
@@ -1166,10 +1215,11 @@ async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
     let _ = audio_end(&mut socket).await;
 
     bound.shutdown().await;
-    let restarted = server::bind(
+    let restarted = server::bind_with_options(
         super::super::doubles(&config).await.unwrap(),
         &dir.0,
         "127.0.0.1:0",
+        options,
     )
     .await
     .unwrap();
@@ -1197,6 +1247,9 @@ async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
         !observations.is_empty(),
         "the oversized source was observed through model requests"
     );
+    let covered = saved["coverage"]["source-1"]["heard"]
+        .as_u64()
+        .unwrap_or_default() as usize;
     let mut carried = 0;
     for request in &observations {
         let payload = observation_payload(request);
@@ -1213,8 +1266,8 @@ async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
         }
     }
     assert!(
-        carried >= total && carried < total * 2,
-        "observation fragments cover the text with at most one stale retry: {carried}/{total}"
+        carried >= covered && carried < total,
+        "observation requests carry the activated 原话 and the batch waiting for activation, never the whole source: {carried}/{total}, {covered} covered"
     );
     assert!(
         observations.iter().any(|request| {
@@ -1248,10 +1301,18 @@ async fn a_long_maintenance_preamble_bounds_each_observation_request() {
     // The 记忆 fragment budget stays at its default, so only the adapter's own
     // sizing keeps the long preamble inside the observation request.
     config.context_budget.app_input_tokens = 32_768;
-    let bound = server::bind(
+    // The 记忆 thresholds are pinned too, so the sample asserts the activation
+    // budget it describes instead of following whatever the environment sets.
+    let memory_budget = server::MemoryBudget::for_app_input(config.context_budget.app_input_tokens);
+    let options = server::SessionOptions {
+        memory_budget: Some(memory_budget),
+        ..Default::default()
+    };
+    let bound = server::bind_with_options(
         super::super::doubles(&config).await.unwrap(),
         &dir.0,
         "127.0.0.1:0",
+        options.clone(),
     )
     .await
     .unwrap();
@@ -1339,6 +1400,52 @@ async fn maintenance_requests_use_the_maintenance_output_reserve() {
         "观察 and 反思 replies reserve the maintenance output budget"
     );
     bound.shutdown().await;
+}
+
+/// A run stopped for length names the reserve that actually capped it. 观察 and
+/// 反思 replies are capped by `URSA_MAINTENANCE_OUTPUT_TOKENS`, so reporting the
+/// spoken 应答 setting would send the user to a value that changes nothing.
+#[tokio::test]
+async fn a_stop_for_length_names_the_output_reserve_that_capped_the_run() {
+    let mut fixture = Fixture::new(&[]).await;
+    fixture.maintenance_stops_for_length();
+    let doubles = super::super::doubles(&fixture.config()).await.unwrap();
+
+    let error = (doubles.summarize)
+        .extract(
+            None,
+            vec![server::FinishedTurn {
+                heard: "记住蓝色".into(),
+                reply: "好的。".into(),
+            }],
+            String::new(),
+            String::new(),
+        )
+        .await
+        .expect_err("the maintenance run stopped for length");
+    assert!(
+        error.contains("URSA_MAINTENANCE_OUTPUT_TOKENS"),
+        "a stopped 观察 names the maintenance reserve: {error}"
+    );
+    assert!(
+        !error.contains("URSA_OUTPUT_TOKENS"),
+        "the spoken 应答 reserve did not cap this run: {error}"
+    );
+
+    let stream = (doubles.complete)("hello".into(), Default::default());
+    let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+    fixture.next().await.length();
+    let events = response.await.unwrap();
+    let error = events
+        .last()
+        .unwrap()
+        .as_ref()
+        .expect_err("a stopped 应答 is an error")
+        .to_owned();
+    assert!(
+        error.contains("URSA_OUTPUT_TOKENS"),
+        "a stopped 应答 names its own reserve: {error}"
+    );
 }
 
 #[tokio::test]

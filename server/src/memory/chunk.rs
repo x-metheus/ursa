@@ -241,65 +241,113 @@ pub(super) struct RecentView {
 }
 
 /// Recent observed sources within `budget`, plus a bounded index of pending
-/// sources. Pending sources are never allowed to carry their whole text into an
+/// sources. The budget belongs to 原话 whose 观察 is already active: a pending
+/// backlog spends only what is left, and never carries its whole text into an
 /// ordinary request.
 pub(super) fn select_recent(doc: &Document, budget: usize) -> RecentView {
-    let mut sources = Vec::new();
-    let mut truncated_source_ids = Vec::new();
+    let mut selected: Vec<(usize, MemorySource)> = Vec::new();
+    let mut truncated: Vec<(usize, String)> = Vec::new();
     let mut used = 0usize;
-    let mut full = false;
-    for source in doc.sources.iter().rev() {
+    for (position, source) in doc.sources.iter().enumerate().rev() {
         if !doc.observed.contains(&source.id) {
-            let (preview, mut truncated) = preview(source);
-            // Beyond the visible budget a pending source keeps only its index,
-            // so a long backlog cannot inflate the request.
-            let preview = if used.saturating_add(preview.tokens()) <= budget {
-                preview
-            } else {
-                truncated = true;
-                let mut index = source.clone();
-                index.truncate(0, 0);
-                index
-            };
-            let cost = preview.tokens();
+            continue;
+        }
+        let cost = source.tokens();
+        if used.saturating_add(cost) > budget {
+            break;
+        }
+        used = used.saturating_add(cost);
+        selected.push((position, source.clone()));
+    }
+    for (position, source) in doc.sources.iter().enumerate().rev() {
+        if doc.observed.contains(&source.id) {
+            continue;
+        }
+        let (preview, partial) = preview(source, Coverage::of(doc, &source.id));
+        let preview_cost = preview.tokens();
+        // Beyond the visible budget a pending source keeps only its index, so a
+        // long backlog cannot inflate the request.
+        let (shown, cost, partial) = if used.saturating_add(preview_cost) <= budget {
+            (preview, preview_cost, partial)
+        } else {
+            let mut index = source.clone();
+            index.truncate(0, 0);
+            let cost = index.index_tokens();
             if used.saturating_add(cost) > budget {
                 // Even the index does not fit: the id still names the source so
                 // the model knows to read it through recall, but the request
                 // stops growing here.
-                truncated_source_ids.push(preview.id);
+                truncated.push((position, source.id.clone()));
                 continue;
             }
-            used = used.saturating_add(cost);
-            if truncated {
-                truncated_source_ids.push(preview.id.clone());
-            }
-            sources.push(preview);
-            continue;
+            (index, cost, true)
+        };
+        used = used.saturating_add(cost);
+        if partial {
+            truncated.push((position, shown.id.clone()));
         }
-        if full || used.saturating_add(source.tokens()) > budget {
-            full = true;
-            continue;
-        }
-        used = used.saturating_add(source.tokens());
-        sources.push(source.clone());
+        selected.push((position, shown));
     }
-    sources.reverse();
-    truncated_source_ids.reverse();
+    selected.sort_by_key(|(position, _)| *position);
+    truncated.sort_by_key(|(position, _)| *position);
     RecentView {
-        sources,
-        truncated_source_ids,
+        sources: selected.into_iter().map(|(_, source)| source).collect(),
+        truncated_source_ids: truncated.into_iter().map(|(_, id)| id).collect(),
     }
 }
 
-fn preview(source: &MemorySource) -> (MemorySource, bool) {
-    let heard = source.heard.chars().count();
-    let reply = source.reply.chars().count();
-    let truncated = heard > PENDING_PREVIEW_CHARS || reply > PENDING_PREVIEW_CHARS;
+/// The part of a pending source the ordinary view may carry: the text after
+/// what an activated 观察 already covered, bounded per side. The stored 原话
+/// stays whole and `recall` reads the rest by character offset.
+fn preview(source: &MemorySource, covered: Coverage) -> (MemorySource, bool) {
+    let heard_chars = source.heard.chars().count();
+    let reply_chars = source.reply.chars().count();
+    let heard_from = covered.heard.min(heard_chars);
+    let reply_from = covered.reply.min(reply_chars);
     let mut preview = source.clone();
-    if truncated {
-        preview.truncate(PENDING_PREVIEW_CHARS, PENDING_PREVIEW_CHARS);
+    preview.heard = source
+        .heard
+        .chars()
+        .skip(heard_from)
+        .take(PENDING_PREVIEW_CHARS)
+        .collect();
+    preview.reply = source
+        .reply
+        .chars()
+        .skip(reply_from)
+        .take(PENDING_PREVIEW_CHARS)
+        .collect();
+    trim_segments(&mut preview, reply_from);
+    let partial = heard_from > 0
+        || reply_from > 0
+        || heard_chars - heard_from > PENDING_PREVIEW_CHARS
+        || reply_chars - reply_from > PENDING_PREVIEW_CHARS;
+    (preview, partial)
+}
+
+/// Keep only the segment text inside the shown part of the reply, so the copy
+/// never claims text the view does not show.
+fn trim_segments(source: &mut MemorySource, skip: usize) {
+    let end = skip.saturating_add(PENDING_PREVIEW_CHARS);
+    let mut start = 0usize;
+    for segment in &mut source.segments {
+        let chars = segment.text.chars().count();
+        let segment_end = start.saturating_add(chars);
+        let from = skip.max(start);
+        let to = end.min(segment_end);
+        segment.text = if from < to {
+            segment
+                .text
+                .chars()
+                .skip(from - start)
+                .take(to - from)
+                .collect()
+        } else {
+            String::new()
+        };
+        start = segment_end;
     }
-    (preview, truncated)
+    source.segments.retain(|segment| !segment.text.is_empty());
 }
 
 /// Validate stored progress against the text it claims to cover.

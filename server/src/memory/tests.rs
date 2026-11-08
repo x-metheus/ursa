@@ -3346,6 +3346,194 @@ async fn the_ordinary_view_keeps_the_retained_budget_in_whole_sources() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Thresholds whose 观察 batch covers part of a long 原话 and whose activation
+/// budget the text still waiting for 观察 has to reach on its own.
+fn coverage_budget(turn: usize) -> MemoryBudget {
+    MemoryBudget {
+        observation_interval_tokens: turn,
+        raw_activation_tokens: turn * 7,
+        observation_batch_tokens: turn * 3,
+        retained_raw_tokens: turn * 10,
+        ..MemoryBudget::default()
+    }
+}
+
+/// The retention budget belongs to 原话 whose 观察 is already active. A backlog
+/// of pending sources spends only what is left, so it can never push observed
+/// 原话 out of the ordinary view.
+#[tokio::test]
+async fn pending_sources_never_crowd_observed_raw_out_of_the_view() {
+    let (summarize, _) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("pending-backlog", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let mut observed_ids = Vec::new();
+    for _ in 0..2 {
+        observed_ids.push(finished_turn(&memory, &gate, &sample).await);
+    }
+    memory
+        .maintain(true, None)
+        .await
+        .expect("observe both turns");
+    {
+        let doc = memory.doc.lock().await;
+        for id in &observed_ids {
+            assert!(doc.observed.contains(id), "the first turns are observed");
+        }
+    }
+    // The background worker never observes an open 原话, so these stay pending.
+    for _ in 0..3 {
+        memory
+            .record_input(&"这一句还没说完。".repeat(2_000), &gate, gate.generation())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let view = memory.view_for("", None).await;
+    for id in &observed_ids {
+        let kept = view
+            .recent_sources
+            .iter()
+            .find(|source| &source.id == id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "a pending backlog must not drop the observed 原话 {id}; the view holds {:?}",
+                    view.recent_sources
+                        .iter()
+                        .map(|source| source.id.clone())
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(kept.heard, sample, "an observed source stays whole");
+    }
+    assert!(
+        !view.truncated_source_ids.is_empty(),
+        "the pending backlog is still named for recall"
+    );
+    memory.quiesce().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A partly covered 原话 is shown by its uncovered tail, not by text an earlier
+/// 观察 request already carried.
+#[tokio::test]
+async fn a_partially_observed_source_shows_its_uncovered_tail() {
+    let (summarize, _) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let turn = estimate_tokens(&sample);
+    let budget = coverage_budget(turn);
+    let (dir, memory) = open_chunked_budget("partial-tail", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let earlier = finished_turn(&memory, &gate, &sample).await;
+    memory
+        .maintain(true, None)
+        .await
+        .expect("observe the first turn");
+    let long = sample_of_tokens(turn * 10);
+    let id = memory
+        .record_input(&long, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .finish_source(&id, SourceState::Completed)
+        .await
+        .unwrap();
+    memory
+        .maintain(true, None)
+        .await
+        .expect("the first chunk activates");
+    let saved = stored_document(&dir);
+    let covered = saved["coverage"][&id]["heard"]
+        .as_u64()
+        .expect("the activated chunk recorded its coverage") as usize;
+    assert!(covered > 0, "the chunk covered some of the 原话");
+    assert!(!observed(&saved, &id), "the 原话 is not observed yet");
+
+    let view = memory.view_for("", None).await;
+    let kept = view
+        .recent_sources
+        .iter()
+        .find(|source| source.id == id)
+        .expect("the partly covered 原话 stays in the ordinary view");
+    let tail: String = long
+        .chars()
+        .skip(covered)
+        .take(super::chunk::PENDING_PREVIEW_CHARS)
+        .collect();
+    assert_eq!(
+        kept.heard, tail,
+        "the view shows the text still waiting for 观察, not the covered prefix"
+    );
+    assert!(
+        view.truncated_source_ids.contains(&id),
+        "a partly included 原话 is named as incomplete"
+    );
+    assert!(
+        view.recent_sources
+            .iter()
+            .any(|source| source.id == earlier && source.heard == sample),
+        "the older observed 原话 stays whole beside it"
+    );
+    memory.quiesce().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Activation counts the text that still waits for 观察. A chunk activated from
+/// a long 原话 leaves its tail pending, and that tail has to reach the activation
+/// budget on its own instead of being checked twice.
+#[tokio::test]
+async fn a_partially_covered_source_waits_for_its_uncovered_text_before_activation() {
+    let (summarize, _) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let turn = estimate_tokens(&sample);
+    let budget = coverage_budget(turn);
+    let (dir, memory) = open_chunked_budget("partial-waits", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let long = sample_of_tokens(turn * 7);
+    let id = memory
+        .record_input(&long, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .finish_source(&id, SourceState::Completed)
+        .await
+        .unwrap();
+    memory
+        .maintain(true, None)
+        .await
+        .expect("the first chunk activates");
+    let saved = stored_document(&dir);
+    let covered = saved["coverage"][&id]["heard"]
+        .as_u64()
+        .expect("the activated chunk recorded its coverage");
+    assert!(!observed(&saved, &id), "the 原话 is not observed yet");
+    let tail: String = long.chars().skip(covered as usize).collect();
+    assert!(
+        estimate_tokens(&tail) < memory.budget.raw_activation_tokens,
+        "the premise of this sample: the uncovered tail alone is below the activation budget"
+    );
+    memory
+        .maintain(false, None)
+        .await
+        .expect("the next chunk is prepared");
+    let saved = stored_document(&dir);
+    assert_eq!(
+        saved["coverage"][&id]["heard"].as_u64(),
+        Some(covered),
+        "the uncovered text is below the activation budget, so the prepared chunk waits"
+    );
+    assert!(
+        saved["prepared"].is_object(),
+        "the next chunk stays prepared instead of activating early: {saved}"
+    );
+    assert!(!observed(&saved, &id), "the 原话 still waits for 观察");
+    memory.quiesce().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_failing_observation_never_blocks_the_next_turn() {
     let calls = Arc::new(AtomicU64::new(0));
