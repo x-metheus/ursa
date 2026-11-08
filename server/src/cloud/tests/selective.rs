@@ -6,8 +6,8 @@
 //! same `ManagedToolSink` calls a live gateway makes.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use rig::core::tool::{DynamicTool, ManagedToolSink, ManagedToolToken};
@@ -936,6 +936,71 @@ async fn discovery_echoes_are_bounded_and_exact_ids_select() {
     assert!(
         names.iter().any(|name| name == &format!("{group}-tool")),
         "the exact untruncated id loads its tool: {names:?}"
+    );
+    second.text("好。");
+    finish(run).await;
+}
+
+#[tokio::test]
+async fn a_new_large_managed_name_is_hidden_between_registry_write_and_classification() {
+    let mut fixture = Fixture::new(&[]).await;
+    let (session, complete) = session(&fixture.config()).await;
+    let seam: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&seam);
+    let catalog = Arc::clone(&session.catalog);
+    session.catalog.set_install_hook(move || {
+        *observed.lock().expect("seam") = Some(catalog.allowed_names(&[]));
+    });
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    install(
+        &session,
+        vec![large_tool(
+            "HomeAssistant-ha_new",
+            Arc::clone(&hits),
+            Arc::new(AtomicBool::new(true)),
+        )],
+    );
+
+    // The seam runs after the canonical registry write and before the record
+    // classification. The new managed name must already be hidden there.
+    let at_seam = seam
+        .lock()
+        .expect("seam")
+        .take()
+        .expect("the seam observed the allow-list");
+    assert!(
+        !at_seam.iter().any(|name| name == "HomeAssistant-ha_new"),
+        "a newly managed name is hidden before it has a classification: {at_seam:?}"
+    );
+    assert!(
+        at_seam.iter().any(|name| name == "write_text"),
+        "local tools stay allowed: {at_seam:?}"
+    );
+
+    let allowed = session.catalog.allowed_names(&[]);
+    assert!(!allowed.iter().any(|name| name == "HomeAssistant-ha_new"));
+    let block = session
+        .catalog
+        .data_block()
+        .expect("the classified group is listed");
+    assert!(block.contains("HomeAssistant"), "{block}");
+    assert!(!block.contains("HomeAssistant-ha_new"));
+
+    let run = start(&complete, "开灯。");
+    let first = fixture.next().await;
+    assert!(
+        !tool_names(&first.body)
+            .iter()
+            .any(|name| name == "HomeAssistant-ha_new")
+    );
+    first.tool("discover_tools", json!({"groups":["HomeAssistant"]}));
+    let second = fixture.next().await;
+    assert!(
+        tool_names(&second.body)
+            .iter()
+            .any(|name| name == "HomeAssistant-ha_new"),
+        "after classification the selected group is discoverable"
     );
     second.text("好。");
     finish(run).await;
