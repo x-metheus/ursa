@@ -86,11 +86,13 @@ pub(super) fn request_estimate(
     tools: &[ToolDefinition],
     prompt: &Message,
     history: &[Message],
+    additional_params: Option<&Value>,
 ) -> Result<(usize, usize), String> {
-    let request = CompletionRequest::new(prompt.clone())
+    let mut request = CompletionRequest::new(prompt.clone())
         .messages(history.iter().cloned())
         .preamble(preamble)
         .tools(tools.to_vec());
+    request.additional_params = additional_params.cloned();
     token_counter.estimate(&request_json(request)?)
 }
 

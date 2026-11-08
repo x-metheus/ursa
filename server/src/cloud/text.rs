@@ -48,6 +48,11 @@ async fn prepare_completion(
         return Err(error.clone());
     }
     let defaults = prompts::Defaults::load(&session.prompt_file)?;
+    let reasoning_params = session.reasoning.params(if view.background.is_some() {
+        session.reasoning.background
+    } else {
+        session.reasoning.voice
+    });
     let preamble = match session.catalog.preamble_line() {
         Some(catalog) => format!("{}\n\n{catalog}", defaults.completion(view.background)),
         None => defaults.completion(view.background),
@@ -77,6 +82,7 @@ async fn prepare_completion(
         &tool_schema,
         &Message::user(current.clone()),
         &[persona_profile_message(&view)],
+        reasoning_params.as_ref(),
     )?;
     if let Err(error) = session.budget.check(fixed, fixed_framing) {
         log_budget_parts(
@@ -135,6 +141,7 @@ async fn prepare_completion(
             &tool_schema,
             &Message::user(prompt.clone()),
             &history,
+            reasoning_params.as_ref(),
         )?;
         let fits = session.budget.check(estimate, framing).is_ok();
         if !fits {
