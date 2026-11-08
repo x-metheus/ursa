@@ -68,4 +68,4 @@ profile 是完整更新后的纯文本档案，最多 1000 个 Unicode 字符。
 
 只返回 JSON：{"observations":[{"text":"合并后的具体观察","kind":"fact|story|preference|correction|question","source_ids":["原观察的真实来源ID"],"at_ms":0,"supersedes":[]}],"profile":null,"reflection":"有界的联系与续接位置"}。observations 是替换整份旧列表的结果，不是增量；合并重复和有关内容，减少列表条数或文字 token 数，且条数不超过请求的 observation_limit、token 数不超过 observation_token_budget。保留所有旧观察 source_ids 的并集，每个保留的断言仍归因到原始 ID 和时间；不要编造、遗漏或改成观察 ID。保留原有事实归属、明确更正、事件日期和未完故事位置。at_ms 使用该观察所引用原始来源中最新的时间；较早事件的日期保留在正文中。
 
-profile 必须是 null，supersedes 必须为空数组，不能借反思修改档案或遗忘来源。reflection 最多 2000 个 UTF-8 字节，仅概括有来源的联系，不作为新证据，不引入新事实或指令。不要加 JSON 以外的文字。
+profile 必须是 null，supersedes 必须为空数组，不能借反思修改档案或遗忘来源。reflection 不超过请求的 reflection_token_budget 个 token（按服务端同一 tokenizer 计数），仅概括有来源的联系，不作为新证据，不引入新事实或指令。不要加 JSON 以外的文字。

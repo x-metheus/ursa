@@ -1,0 +1,273 @@
+//! Independent 记忆 budgets, resolved against the complete application input.
+//!
+//! Every value is counted with the shared tokenizer. 观察 generation, 观察
+//! activation and 反思 activation are separate policies: a field that only
+//! prepares background work never decides how much 原话 the model may still see.
+
+use crate::context::{ContextBudget, positive_budget};
+
+/// Thresholds for 记忆, independent of one model request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBudget {
+    /// The complete application input budget these thresholds are checked against.
+    pub app_input_tokens: usize,
+    /// Unobserved 原话 that has accumulated before 观察 is activated.
+    pub raw_activation_tokens: usize,
+    /// Unobserved 原话 that starts one background 观察 batch.
+    pub observation_interval_tokens: usize,
+    /// 原话 kept in the ordinary view after its 观察 is activated.
+    pub retained_raw_tokens: usize,
+    /// 原话 one 观察 request may carry.
+    pub observation_batch_tokens: usize,
+    /// Active 观察 that starts preparing a 反思 candidate.
+    pub reflection_precompute_tokens: usize,
+    /// Active 观察 that activates a prepared 反思 candidate.
+    pub reflection_activation_tokens: usize,
+    /// Size the 反思 model aims for in the merged 观察 log.
+    pub reflection_target_tokens: usize,
+    /// Body one 反思 may return, in the same tokenizer unit as the request.
+    pub reflection_body_tokens: usize,
+}
+
+impl Default for MemoryBudget {
+    /// Defaults for the default [`ContextBudget`] complete input.
+    fn default() -> Self {
+        Self::for_app_input(ContextBudget::default().app_input_tokens)
+    }
+}
+
+impl MemoryBudget {
+    /// Defaults for one resolved complete application input budget.
+    pub fn for_app_input(app_input_tokens: usize) -> Self {
+        Self {
+            app_input_tokens,
+            raw_activation_tokens: 30_000,
+            observation_interval_tokens: 6_000,
+            retained_raw_tokens: 6_000,
+            observation_batch_tokens: 10_000,
+            reflection_precompute_tokens: 20_000,
+            reflection_activation_tokens: 40_000,
+            reflection_target_tokens: 20_000,
+            reflection_body_tokens: 2_048,
+        }
+    }
+
+    /// Read every threshold from the same source as the other budgets.
+    pub fn resolve(
+        get: &impl Fn(&str) -> Option<String>,
+        app_input_tokens: usize,
+    ) -> Result<Self, String> {
+        let defaults = Self::for_app_input(app_input_tokens);
+        let budget = Self {
+            app_input_tokens,
+            raw_activation_tokens: positive_budget(
+                get,
+                "URSA_MEMORY_RAW_ACTIVATION_TOKENS",
+                defaults.raw_activation_tokens,
+            )?,
+            observation_interval_tokens: positive_budget(
+                get,
+                "URSA_MEMORY_OBSERVATION_INTERVAL_TOKENS",
+                defaults.observation_interval_tokens,
+            )?,
+            retained_raw_tokens: positive_budget(
+                get,
+                "URSA_MEMORY_RETAINED_RAW_TOKENS",
+                defaults.retained_raw_tokens,
+            )?,
+            observation_batch_tokens: positive_budget(
+                get,
+                "URSA_MEMORY_OBSERVATION_BATCH_TOKENS",
+                defaults.observation_batch_tokens,
+            )?,
+            reflection_precompute_tokens: positive_budget(
+                get,
+                "URSA_MEMORY_REFLECTION_PRECOMPUTE_TOKENS",
+                defaults.reflection_precompute_tokens,
+            )?,
+            reflection_activation_tokens: positive_budget(
+                get,
+                "URSA_MEMORY_REFLECTION_ACTIVATION_TOKENS",
+                defaults.reflection_activation_tokens,
+            )?,
+            reflection_target_tokens: positive_budget(
+                get,
+                "URSA_MEMORY_REFLECTION_TARGET_TOKENS",
+                defaults.reflection_target_tokens,
+            )?,
+            reflection_body_tokens: positive_budget(
+                get,
+                "URSA_MEMORY_REFLECTION_BODY_TOKENS",
+                defaults.reflection_body_tokens,
+            )?,
+        };
+        budget.validate()?;
+        Ok(budget)
+    }
+
+    /// Resolve the thresholds for the complete input this process runs with.
+    pub fn from_env() -> Result<Self, String> {
+        let app_input_tokens = ContextBudget::from_env()?.app_input_tokens;
+        Self::resolve(&|name| std::env::var(name).ok(), app_input_tokens)
+    }
+
+    /// Reject thresholds that cannot hold together. Every problem names the
+    /// setting to change, so an explicit override is refused instead of being
+    /// quietly rewritten.
+    pub fn validate(self) -> Result<(), String> {
+        let mut problems = Vec::new();
+        for (name, value) in [
+            (
+                "URSA_MEMORY_RAW_ACTIVATION_TOKENS",
+                self.raw_activation_tokens,
+            ),
+            (
+                "URSA_MEMORY_OBSERVATION_INTERVAL_TOKENS",
+                self.observation_interval_tokens,
+            ),
+            ("URSA_MEMORY_RETAINED_RAW_TOKENS", self.retained_raw_tokens),
+            (
+                "URSA_MEMORY_OBSERVATION_BATCH_TOKENS",
+                self.observation_batch_tokens,
+            ),
+            (
+                "URSA_MEMORY_REFLECTION_PRECOMPUTE_TOKENS",
+                self.reflection_precompute_tokens,
+            ),
+            (
+                "URSA_MEMORY_REFLECTION_ACTIVATION_TOKENS",
+                self.reflection_activation_tokens,
+            ),
+            (
+                "URSA_MEMORY_REFLECTION_TARGET_TOKENS",
+                self.reflection_target_tokens,
+            ),
+            (
+                "URSA_MEMORY_REFLECTION_BODY_TOKENS",
+                self.reflection_body_tokens,
+            ),
+        ] {
+            if value == 0 {
+                problems.push(format!("{name} must be a positive integer"));
+            }
+        }
+        if self.reflection_precompute_tokens >= self.reflection_activation_tokens {
+            problems.push(format!(
+                "URSA_MEMORY_REFLECTION_PRECOMPUTE_TOKENS ({}) must stay below URSA_MEMORY_REFLECTION_ACTIVATION_TOKENS ({})",
+                self.reflection_precompute_tokens, self.reflection_activation_tokens
+            ));
+        }
+        if self.reflection_target_tokens >= self.reflection_activation_tokens {
+            problems.push(format!(
+                "URSA_MEMORY_REFLECTION_TARGET_TOKENS ({}) must stay below URSA_MEMORY_REFLECTION_ACTIVATION_TOKENS ({}); a merged observation log at or above the activation budget would start another reflection",
+                self.reflection_target_tokens, self.reflection_activation_tokens
+            ));
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("memory budget: {}", problems.join("; ")))
+        }
+    }
+
+    /// Whether the active 观察 log has reached the size that starts a 反思.
+    pub(super) fn observation_activation_reached(&self, observation_tokens: usize) -> bool {
+        observation_tokens >= self.reflection_activation_tokens
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryBudget;
+    use crate::context::ContextBudget;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn the_default_thresholds_are_the_planned_values() {
+        let budget = MemoryBudget::default();
+        assert_eq!(
+            budget,
+            MemoryBudget::for_app_input(ContextBudget::default().app_input_tokens)
+        );
+        assert!(budget.validate().is_ok(), "{budget:?}");
+        assert_eq!(budget.raw_activation_tokens, 30_000);
+        assert_eq!(budget.observation_interval_tokens, 6_000);
+        assert_eq!(budget.retained_raw_tokens, 6_000);
+        assert_eq!(budget.observation_batch_tokens, 10_000);
+        assert_eq!(budget.reflection_precompute_tokens, 20_000);
+        assert_eq!(budget.reflection_activation_tokens, 40_000);
+        assert_eq!(budget.reflection_target_tokens, 20_000);
+        assert_eq!(budget.reflection_body_tokens, 2_048);
+    }
+
+    #[test]
+    fn an_override_replaces_only_its_own_threshold() {
+        let budget = MemoryBudget::resolve(
+            &env(&[("URSA_MEMORY_OBSERVATION_BATCH_TOKENS", "8000")]),
+            ContextBudget::default().app_input_tokens,
+        )
+        .expect("one compatible override");
+        assert_eq!(budget.observation_batch_tokens, 8_000);
+        assert_eq!(
+            budget,
+            MemoryBudget {
+                observation_batch_tokens: 8_000,
+                ..MemoryBudget::default()
+            }
+        );
+    }
+
+    #[test]
+    fn an_override_that_is_not_a_positive_integer_names_its_setting() {
+        for value in ["0", "nope", ""] {
+            let error = MemoryBudget::resolve(
+                &env(&[("URSA_MEMORY_RETAINED_RAW_TOKENS", value)]),
+                ContextBudget::default().app_input_tokens,
+            )
+            .unwrap_err();
+            assert!(error.contains("URSA_MEMORY_RETAINED_RAW_TOKENS"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_reflection_target_at_or_above_activation_is_rejected() {
+        let budget = MemoryBudget {
+            reflection_target_tokens: 40_000,
+            ..MemoryBudget::default()
+        };
+        let error = budget.validate().unwrap_err();
+        assert!(
+            error.contains("URSA_MEMORY_REFLECTION_TARGET_TOKENS"),
+            "{error}"
+        );
+        assert!(
+            error.contains("URSA_MEMORY_REFLECTION_ACTIVATION_TOKENS"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn precompute_must_start_before_activation() {
+        let budget = MemoryBudget {
+            reflection_precompute_tokens: 40_000,
+            ..MemoryBudget::default()
+        };
+        let error = budget.validate().unwrap_err();
+        assert!(
+            error.contains("URSA_MEMORY_REFLECTION_PRECOMPUTE_TOKENS"),
+            "{error}"
+        );
+    }
+}

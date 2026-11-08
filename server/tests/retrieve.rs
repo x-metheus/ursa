@@ -17,6 +17,28 @@ const FACT: &str = "My cat is Miso.";
 const ASK: &str = "What is my cat's name?";
 const FORGET: &str = "Forget my cat's name.";
 const ANSWER: &str = "Your cat is Miso.";
+
+/// Small 反思 activation budget for these tests: the same short log they always
+/// build crosses the token threshold instead of an observation count.
+const REFLECTION_ACTIVATION: usize = 2_980;
+
+fn reflection_options() -> server::SessionOptions {
+    server::SessionOptions {
+        memory_budget: Some(server::MemoryBudget {
+            reflection_activation_tokens: REFLECTION_ACTIVATION,
+            reflection_target_tokens: REFLECTION_ACTIVATION / 2,
+            reflection_precompute_tokens: REFLECTION_ACTIVATION / 4,
+            ..server::MemoryBudget::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The 观察 of one ordinary 听写, padded so the next turn's 观察 crosses the
+/// activation budget while staying inside the 4000-byte observation bound.
+fn padded_observation(text: &str, source: &serde_json::Value) -> serde_json::Value {
+    json!({"text": format!("{text} {}", "细节".repeat(300)), "kind": "preference", "source_ids": [source["id"]]})
+}
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn doubles(script: Vec<String>, hold: Option<(Arc<Notify>, Arc<Notify>)>) -> SessionDoubles {
@@ -569,15 +591,15 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
                     json!({"text":"My cat is Nori.","kind":"correction","source_ids":[source["id"]],"supersedes":[old["id"]]}),
                 ]
             } else {
-                vec![
-                    json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]}),
-                ]
+                vec![padded_observation("I prefer tea.", source)]
             };
             Ok(json!({"observations":observations,"profile":null,"reflection":"Observer must not rewrite reflection."}).to_string())
         },
     ));
     let dir = memory_dir();
-    let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = server::bind_with_options(adapter, &dir, "127.0.0.1:0", reflection_options())
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     let first = timeout(Duration::from_secs(3), views.recv())
@@ -596,6 +618,11 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
         .call(json!({"action":"compact","budget":0}))
         .await
         .unwrap();
+    let first_log_tokens = server::context::estimate_tokens(compacted["summary"].as_str().unwrap());
+    assert!(
+        first_log_tokens < REFLECTION_ACTIVATION,
+        "only the next turn's 观察 crosses the activation budget: {first_log_tokens}"
+    );
     let summary: serde_json::Value =
         serde_json::from_str(compacted["summary"].as_str().unwrap()).unwrap();
     assert_eq!(summary["observations"].as_array().unwrap().len(), 80);
@@ -625,9 +652,20 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
     assert_eq!(log.len(), 2);
     assert!(log[0]["text"].as_str().unwrap().contains("Miso"));
     assert!(log[0]["text"].as_str().unwrap().contains("Marker 79."));
-    assert_eq!(log[1]["text"], "I prefer tea.");
+    assert!(
+        log[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("I prefer tea."),
+        "{}",
+        log[1]
+    );
     assert_eq!(log[1]["id"], "observation-83");
     assert_eq!(summary["reflection"], "My cat is Miso. I prefer tea.");
+    assert!(
+        server::context::estimate_tokens(&json!(log).to_string()) < REFLECTION_ACTIVATION,
+        "the merged log stays below the activation budget"
+    );
     assert_eq!(
         *phases.lock().unwrap(),
         ["observation", "observation", "reflection"]
@@ -670,7 +708,10 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
         "correction left the outdated Miso reflection visible"
     );
     assert_eq!(log.len(), 2);
-    assert!(log.iter().any(|entry| entry["text"] == "I prefer tea."));
+    assert!(
+        log.iter()
+            .any(|entry| entry["text"].as_str().unwrap().starts_with("I prefer tea."))
+    );
     assert!(log.iter().any(|entry| entry["text"] == "My cat is Nori."));
     assert!(!summary.to_string().contains("Miso"));
     assert_eq!(
@@ -708,15 +749,15 @@ async fn reflection_failure_keeps_the_old_log_and_all_raw_sources() {
                     "kind":"fact","source_ids":[source["id"]]
                 })).collect()
                 } else {
-                    vec![
-                        json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]}),
-                    ]
+                    vec![padded_observation("I prefer tea.", source)]
                 };
                 Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
             },
         ));
         let dir = memory_dir();
-        let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+        let bound = server::bind_with_options(adapter, &dir, "127.0.0.1:0", reflection_options())
+            .await
+            .unwrap();
         let mut socket = open(bound.local_addr).await;
         say(&mut socket).await;
         let first = timeout(Duration::from_secs(3), views.recv())
@@ -765,7 +806,12 @@ async fn reflection_failure_keeps_the_old_log_and_all_raw_sources() {
         assert_eq!(log.len(), 81, "{failure} discarded existing observations");
         assert_eq!(log[0]["text"], FACT);
         assert_eq!(log[79]["text"], "Marker 79.");
-        assert_eq!(log[80]["text"], "I prefer tea.");
+        assert!(
+            log[80]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("I prefer tea.")
+        );
         let recalled = third
             .memory()
             .call(json!({"action":"recall","query":"Miso"}))
@@ -815,16 +861,16 @@ async fn forgetting_during_forced_reflection_cannot_restore_deleted_facts() {
                         "kind":"fact","source_ids":[source["id"]]
                     })).collect()
                 } else {
-                    vec![
-                        json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]}),
-                    ]
+                    vec![padded_observation("I prefer tea.", source)]
                 };
                 Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
             })
         }))
     };
     let dir = memory_dir();
-    let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = server::bind_with_options(adapter, &dir, "127.0.0.1:0", reflection_options())
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     let first = timeout(Duration::from_secs(3), views.recv())
@@ -875,7 +921,12 @@ async fn forgetting_during_forced_reflection_cannot_restore_deleted_facts() {
     assert_eq!(summary["reflection"], "");
     let log = summary["observations"].as_array().unwrap();
     assert_eq!(log.len(), 1);
-    assert_eq!(log[0]["text"], "I prefer tea.");
+    assert!(
+        log[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("I prefer tea.")
+    );
     let recalled = second
         .memory()
         .call(json!({"action":"recall","query":"Miso"}))

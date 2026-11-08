@@ -1953,3 +1953,71 @@ async fn confirm_reply(memory: &Arc<MemoryStore>, id: &str, text: &str) {
         .await
         .expect("confirmed reply is recorded");
 }
+
+#[tokio::test]
+async fn accumulated_observations_do_not_start_a_reflection_before_their_activation_budget() {
+    let (_dir, memory, _jobs) = open_pair("observation-count-is-not-a-trigger");
+    let mut doc = Document::default();
+    for id in 1..=120u64 {
+        doc.observations.push(Observation {
+            id: format!("observation-{id}"),
+            text: "一条简短的事实".into(),
+            kind: "fact".into(),
+            source_ids: vec![format!("source-{id}")],
+            at_ms: id,
+        });
+    }
+    doc.next_id = 121;
+    assert!(
+        !memory.needs_reflection(&doc),
+        "more than the per-extraction count alone must not start a reflection"
+    );
+    doc.observations[0].text = "很长的观察".repeat(20_000);
+    assert!(
+        memory.needs_reflection(&doc),
+        "an active observation log at its activation budget starts a reflection"
+    );
+}
+
+#[test]
+fn one_extraction_keeps_its_own_observation_count_bound() {
+    let extraction = |count: usize| {
+        let observations: Vec<_> = (0..count)
+            .map(
+                |n| json!({"text": format!("观察{n}"), "kind": "fact", "source_ids": ["source-1"]}),
+            )
+            .collect();
+        json!({"observations": observations, "profile": null, "reflection": ""}).to_string()
+    };
+    let body_budget = MemoryBudget::default().reflection_body_tokens;
+    assert!(parse_extraction(&extraction(80), body_budget).is_ok());
+    let error = parse_extraction(&extraction(81), body_budget)
+        .err()
+        .expect("81 observations exceed one extraction");
+    assert!(error.contains("too many extracted observations"), "{error}");
+}
+
+#[test]
+fn a_reflection_body_is_measured_in_tokens_not_bytes() {
+    let budget = MemoryBudget::default().reflection_body_tokens;
+    let extraction = |reflection: &str| {
+        json!({"observations": [], "profile": null, "reflection": reflection}).to_string()
+    };
+    // 2100 ASCII bytes would fail the former 2000-byte prompt limit; the token
+    // limit is the one both the prompt and the parser use.
+    let ascii = "a".repeat(2_100);
+    assert!(ascii.len() > 2_000);
+    assert!(
+        estimate_tokens(&ascii) <= budget,
+        "{}",
+        estimate_tokens(&ascii)
+    );
+    assert!(parse_extraction(&extraction(&ascii), budget).is_ok());
+
+    let dense = "中文".repeat(3_000);
+    assert!(estimate_tokens(&dense) > budget);
+    let error = parse_extraction(&extraction(&dense), budget)
+        .err()
+        .expect("a dense reflection body exceeds its token budget");
+    assert!(error.contains("reflection exceeds"), "{error}");
+}

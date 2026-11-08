@@ -54,25 +54,40 @@ impl Default for ContextBudget {
     }
 }
 
+/// Read one positive integer budget, so every budget parser interprets the
+/// same source the same way.
+pub(crate) fn positive_budget(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: usize,
+) -> Result<usize, String> {
+    match get(name) {
+        None => Ok(default),
+        Some(value) => value
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| format!("{name} must be a positive integer")),
+    }
+}
+
 impl ContextBudget {
     pub fn from_env() -> Result<Self, String> {
         let defaults = Self::default();
-        let read = |name: &str, default: usize| -> Result<usize, String> {
-            match std::env::var(name) {
-                Err(std::env::VarError::NotPresent) => Ok(default),
-                Ok(value) => value
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| format!("{name} must be a positive integer")),
-                Err(error) => Err(format!("{name}: {error}")),
-            }
-        };
+        let get = |name: &str| std::env::var(name).ok();
         let limits = Self {
-            app_input_tokens: read("URSA_APP_INPUT_TOKENS", defaults.app_input_tokens)?,
-            model_context_tokens: read("URSA_MODEL_CONTEXT_TOKENS", defaults.model_context_tokens)?,
-            output_tokens: read("URSA_OUTPUT_TOKENS", defaults.output_tokens)?,
+            app_input_tokens: positive_budget(
+                &get,
+                "URSA_APP_INPUT_TOKENS",
+                defaults.app_input_tokens,
+            )?,
+            model_context_tokens: positive_budget(
+                &get,
+                "URSA_MODEL_CONTEXT_TOKENS",
+                defaults.model_context_tokens,
+            )?,
+            output_tokens: positive_budget(&get, "URSA_OUTPUT_TOKENS", defaults.output_tokens)?,
         };
         limits.validate()?;
         Ok(limits)

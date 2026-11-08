@@ -134,6 +134,9 @@ pub struct SessionOptions {
     pub before_job_dir_sync: Option<JobDirectorySyncHook>,
     /// Transient retries for 听写 and 合成. Unset keeps [`crate::retry::MAX_RETRIES`].
     pub max_retries: Option<usize>,
+    /// 记忆 thresholds resolved by the startup entry. Unset resolves them from
+    /// the environment once at bind.
+    pub memory_budget: Option<crate::MemoryBudget>,
 }
 
 impl SessionOptions {

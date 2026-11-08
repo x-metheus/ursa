@@ -35,11 +35,12 @@
 
 ## T3：定义独立的记忆预算
 
-- [ ] 定义并校验 30k 消息、40k 观察、6k 基础预生成间隔、6k 原话保留和 10k 观察批次等参数。
-- [ ] 累计观察条数不再驱动反思；单次提炼的结构与数量校验具有独立名称和用途。
-- [ ] 统一反思正文的计量单位，并在配置模板中说明默认值和用户覆盖方式。
+- [x] 定义并校验 30k 消息、40k 观察、6k 基础预生成间隔、6k 原话保留和 10k 观察批次等参数。
+- [x] 累计观察条数不再驱动反思；单次提炼的结构与数量校验具有独立名称和用途。
+- [x] 统一反思正文的计量单位，并在配置模板中说明默认值和用户覆盖方式。
 
 验证：新增默认、覆盖、非法值和预算不相容测试；`cargo test -p server`。
+证据：`server/src/memory/budget.rs`（`MemoryBudget` 与 `URSA_MEMORY_*` 覆盖，测试 `the_default_thresholds_are_the_planned_values`、`an_override_replaces_only_its_own_threshold`、`an_override_that_is_not_a_positive_integer_names_its_setting`、`a_reflection_target_at_or_above_activation_is_rejected`、`precompute_must_start_before_activation`）；`memory.rs` 的 `MAX_EXTRACTED_OBSERVATIONS` 只约束单次提炼回复，`needs_reflection` 改为按活跃观察 token 达到 `reflection_activation_tokens`（测试 `accumulated_observations_do_not_start_a_reflection_before_their_activation_budget`、`one_extraction_keeps_its_own_observation_count_bound`）；反思正文按 token 计量（`parse_extraction` 与提示词都用 `reflection_token_budget`，测试 `a_reflection_body_is_measured_in_tokens_not_bytes`、`cloud/tests.rs::the_reflection_prompt_limits_its_body_in_tokens`）；`.env.example` 列出各阈值默认值与覆盖变量。`server/tests/retrieve.rs` 的反思测试改为用显式 `MemoryBudget` 通过 `SessionOptions` 注入小阈值，触发条件仍是 token。
 依赖：T1。预计范围：M；新记忆预算模块、`server/src/context.rs`、`server/src/memory.rs`、`server/prompts/default.md`、`.env.example`。
 
 ## T4：接入统一配置与维护输出预算

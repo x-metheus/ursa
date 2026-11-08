@@ -10,19 +10,23 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::context::{ContextBudget, estimate_tokens, validate_tokenizer};
+use crate::context::{estimate_tokens, validate_tokenizer};
 use crate::{BoxFuture, FinishedTurn, PromptView, Summarize, TextTarget};
 
 #[cfg(test)]
 mod baseline;
+mod budget;
 mod chunk;
 mod forget;
+pub use budget::MemoryBudget;
 use chunk::Coverage;
 use forget::PendingForget;
 
 const SCHEMA: u32 = 4;
 const MAX_RECALLED: usize = 5;
-const MAX_OBSERVATIONS: usize = 80;
+/// Bound on one 提炼 reply: a resource limit on the model's answer, not a
+/// reason to start a 反思.
+const MAX_EXTRACTED_OBSERVATIONS: usize = 80;
 const QUIESCE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,7 +254,7 @@ pub(crate) struct MemoryStore {
     file: crate::durable::DurableFile,
     doc: Mutex<Document>,
     summarize: Summarize,
-    budget: ContextBudget,
+    budget: MemoryBudget,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     epoch: AtomicU64,
     pub(crate) direct: Arc<crate::direct_calls::DirectCalls>,
@@ -270,13 +274,24 @@ pub(crate) struct MemoryStore {
     pause_after_forget_intent: AtomicU64,
 }
 impl MemoryStore {
+    /// Test-only convenience: a store with the default 记忆 thresholds.
+    /// Startup paths pass what they resolved to [`MemoryStore::open_with_budget`].
+    #[cfg(test)]
     pub(crate) fn open(
         dir: &Path,
         summarize: Summarize,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> std::io::Result<Self> {
+        Self::open_with_budget(dir, summarize, clock, MemoryBudget::default())
+    }
+
+    pub(crate) fn open_with_budget(
+        dir: &Path,
+        summarize: Summarize,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        budget: MemoryBudget,
+    ) -> std::io::Result<Self> {
         validate_tokenizer().map_err(invalid)?;
-        let budget = ContextBudget::from_env().map_err(invalid)?;
         fs::create_dir_all(dir)?;
         let path = dir.join("memory.json");
         let file = crate::durable::DurableFile::new(path.clone(), path.with_extension("tmp"));
@@ -370,9 +385,6 @@ impl MemoryStore {
     }
     fn recent_budget(&self) -> usize {
         self.budget.app_input_tokens / 3
-    }
-    fn reflection_budget(&self) -> usize {
-        (self.budget.app_input_tokens / 12).min(4000)
     }
     fn text_path(&self, target: TextTarget) -> PathBuf {
         self.path.with_file_name(target.name())
@@ -519,8 +531,8 @@ impl MemoryStore {
         }));
     }
     fn needs_reflection(&self, doc: &Document) -> bool {
-        doc.observations.len() > MAX_OBSERVATIONS
-            || estimate_tokens(&json!(doc.observations).to_string()) > self.reflection_budget() * 2
+        self.budget
+            .observation_activation_reached(observation_tokens(doc))
     }
     fn pending(&self, doc: &Document, force: bool) -> bool {
         self.needs_reflection(doc)
@@ -537,8 +549,9 @@ impl MemoryStore {
             "reflection": doc.reflection,
             "observations": doc.observations,
             "sources": sources,
-            "observation_limit": MAX_OBSERVATIONS,
-            "observation_token_budget": self.reflection_budget() * 2,
+            "observation_limit": MAX_EXTRACTED_OBSERVATIONS,
+            "observation_token_budget": self.budget.reflection_target_tokens,
+            "reflection_token_budget": self.budget.reflection_body_tokens,
         })
         .to_string()
     }
@@ -602,7 +615,7 @@ impl MemoryStore {
                 profile.clone(),
             )
             .await?;
-        let extraction = parse_extraction(&result, self.reflection_budget())?;
+        let extraction = parse_extraction(&result, self.budget.reflection_body_tokens)?;
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");
         if doc.generation != epoch
@@ -723,7 +736,7 @@ impl MemoryStore {
         if reflecting {
             if self.needs_reflection(&next) {
                 return Err(
-                    "reflection did not fit the observation budget; previous log retained".into(),
+                    "reflection did not bring the observation log below its activation budget; previous log retained".into(),
                 );
             }
             if next.observations.len() >= doc.observations.len()
@@ -1401,6 +1414,11 @@ impl MemoryStore {
     }
 }
 
+/// Size of the active 观察 log: the one measure that starts a 反思.
+fn observation_tokens(doc: &Document) -> usize {
+    estimate_tokens(&json!(doc.observations).to_string())
+}
+
 #[derive(Deserialize)]
 struct Extraction {
     observations: Vec<ExtractedObservation>,
@@ -1417,17 +1435,17 @@ struct ExtractedObservation {
     #[serde(default)]
     at_ms: Option<u64>,
 }
-fn parse_extraction(text: &str, budget: usize) -> Result<Extraction, String> {
+fn parse_extraction(text: &str, reflection_body_tokens: usize) -> Result<Extraction, String> {
     let value: Extraction =
         serde_json::from_str(text).map_err(|e| format!("invalid observation extraction: {e}"))?;
-    if value.observations.len() > MAX_OBSERVATIONS {
+    if value.observations.len() > MAX_EXTRACTED_OBSERVATIONS {
         return Err("too many extracted observations".into());
     }
     if value.observations.iter().any(|o| o.text.len() > 4000) {
         return Err("observation exceeds 4000 bytes".into());
     }
-    if estimate_tokens(&value.reflection) > budget {
-        return Err("reflection exceeds its context budget; raw sources retained".into());
+    if estimate_tokens(&value.reflection) > reflection_body_tokens {
+        return Err("reflection exceeds its token budget; raw sources retained".into());
     }
     Ok(value)
 }

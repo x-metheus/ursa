@@ -44,7 +44,7 @@ mod types;
 pub use job_action::JobAction;
 pub use jobs::{AskUserTools, JobTools};
 pub use memory::set_after_memory_save;
-pub use memory::{MemorySegment, MemorySource, MemoryTools, SourceState};
+pub use memory::{MemoryBudget, MemorySegment, MemorySource, MemoryTools, SourceState};
 pub use pipeline::{BoundSession, bind, bind_with_clock, bind_with_options};
 use playback::{Confirmations, FailurePlayback, UnackedSegment};
 pub use tasks::TaskTools;

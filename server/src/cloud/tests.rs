@@ -223,6 +223,20 @@ async fn summary_http_error_is_a_result() {
     assert!(again.contains("text model refused the summary"), "{again}");
 }
 
+#[test]
+fn the_reflection_prompt_limits_its_body_in_tokens() {
+    let defaults = super::prompts::Defaults::load(&super::prompts::default_path()).unwrap();
+    let reflection = defaults.maintenance(true);
+    assert!(
+        reflection.contains("reflection_token_budget"),
+        "the reflection body limit names the request's token budget"
+    );
+    assert!(
+        !reflection.contains("UTF-8 字节"),
+        "the reflection body no longer has a second, byte-based limit"
+    );
+}
+
 mod real_rig;
 
 mod background;
