@@ -12,16 +12,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rig::tool::{ToolContext, ToolExecutionError, ToolOutput};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::context::estimate_tokens;
+
 const PREPARATION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 // Bound live task/connection ownership across interrupted turns and replacement
 // sockets. This is an admission budget, never a time limit or fact eviction.
 const OUTSTANDING_CALLS: usize = 16;
+
+/// Tokens one retained result may occupy in a single model-visible field. A
+/// larger result stays here and reaches the model as a reference plus one page,
+/// so one MCP body can never spend the request budget of the next turn. The
+/// pages are read back through `direct_calls get`; nothing is copied elsewhere.
+const RESULT_PAGE_TOKENS: usize = 2_000;
 
 use crate::memory::MemoryStore;
 use crate::turn::TurnGate;
@@ -56,8 +64,15 @@ impl std::error::Error for DirectCallCapacity {}
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DirectCallAction {
     List {},
-    Get { id: String },
-    Cancel { id: String },
+    Get {
+        id: String,
+        /// Character offset into the retained result; absent reads the first page.
+        #[serde(default)]
+        page_offset: Option<usize>,
+    },
+    Cancel {
+        id: String,
+    },
 }
 
 impl DirectCallAction {
@@ -89,17 +104,13 @@ enum Availability {
     Closed,
 }
 
-#[derive(Serialize)]
 struct Call {
     id: String,
     source_id: Option<String>,
     tool: String,
     arguments: Value,
-    #[serde(flatten)]
     outcome: CallOutcome,
-    #[serde(skip)]
     handling: Handling,
-    #[serde(skip)]
     retry_at: Option<Instant>,
 }
 
@@ -131,10 +142,148 @@ impl Call {
             && self.handling == Handling::Pending
             && self.retry_at.is_none_or(|at| at <= Instant::now())
     }
+
+    /// The model-visible record. A result larger than one page is published as a
+    /// reference to what this owner keeps, with at most one page of its text, so
+    /// the model knows the body exists without meeting it whole. `page` selects
+    /// the returned page; `None` names the reference without sending any page.
+    fn model_json(&self, page: Option<usize>) -> Value {
+        let mut record = json!({
+            "id": self.id,
+            "source_id": self.source_id,
+            "tool": self.tool,
+            "arguments": self.arguments,
+        });
+        match &self.outcome {
+            CallOutcome::Running => record["status"] = json!("running"),
+            CallOutcome::Cancelling => record["status"] = json!("cancelling"),
+            CallOutcome::Cancelled { external_effects } => {
+                record["status"] = json!("cancelled");
+                record["external_effects"] = json!(external_effects);
+            }
+            CallOutcome::Failed { error } => {
+                record["status"] = json!("failed");
+                record["error"] = error.clone();
+            }
+            CallOutcome::Succeeded { result } => {
+                record["status"] = json!("succeeded");
+                let rendered = result.render();
+                let retained = estimate_tokens(&rendered);
+                if retained <= RESULT_PAGE_TOKENS {
+                    // Normal small results stay exactly as the tool returned them.
+                    record["result"] = json!(result);
+                    return record;
+                }
+                record["retained_tokens"] = json!(retained);
+                record["result"] = match page {
+                    Some(offset) => match result_page(&rendered, offset, RESULT_PAGE_TOKENS) {
+                        Some(page) => json!({
+                            "reference": self.id,
+                            "offset": page.offset,
+                            "text": page.text,
+                            "next_page_offset": page.next,
+                            "complete": page.next.is_none(),
+                        }),
+                        // A reference must not invent a page for an offset the
+                        // retained result does not reach.
+                        None => json!({
+                            "reference": self.id,
+                            "complete": false,
+                            "unavailable": format!(
+                                "page_offset {offset} is outside this retained result; it has {} characters",
+                                rendered.chars().count()
+                            ),
+                        }),
+                    },
+                    // A list names the reference without sending any page.
+                    None => json!({"reference": self.id, "complete": false}),
+                };
+            }
+        }
+        record
+    }
+
+    /// What the model sees where a result too large for one field would be: a
+    /// reference to this record plus its first page, marked as incomplete.
+    fn reference_notice(&self) -> Option<String> {
+        let CallOutcome::Succeeded { result } = &self.outcome else {
+            return None;
+        };
+        let rendered = result.render();
+        let retained = estimate_tokens(&rendered);
+        if retained <= RESULT_PAGE_TOKENS {
+            return None;
+        }
+        let page = result_page(&rendered, 0, RESULT_PAGE_TOKENS)?;
+        let next = page.next?;
+        let read = json!({"action": "get", "id": self.id, "page_offset": next});
+        Some(format!(
+            "工具 `{}` 的结果超出单页（约 {retained} tokens）。全文已由本会话保留为引用 `{}`，这里只有第 1 页，不是完整结果，也不要当作已经读完。\n用 direct_calls 读取后续页：{read}；`next_page_offset` 为 null 时才是读完。\n第 1 页（字符 0..{next}）：\n{}",
+            self.tool, self.id, page.text,
+        ))
+    }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+/// One bounded slice of a retained result, cut on a character boundary.
+struct ResultPage {
+    offset: usize,
+    text: String,
+    /// Character offset of the page after this one; `None` when it is the last.
+    next: Option<usize>,
+}
+
+/// The page of `text` that starts at character `offset` and stays within
+/// `budget` tokens, or `None` when `offset` is outside `text`.
+fn result_page(text: &str, offset: usize, budget: usize) -> Option<ResultPage> {
+    let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let from = match offset.cmp(&starts.len()) {
+        std::cmp::Ordering::Less => starts[offset],
+        std::cmp::Ordering::Equal => text.len(),
+        std::cmp::Ordering::Greater => return None,
+    };
+    let rest = &text[from..];
+    if estimate_tokens(rest) <= budget {
+        return Some(ResultPage {
+            offset,
+            text: rest.to_owned(),
+            next: None,
+        });
+    }
+    // The whole rest does not fit, so the page ends inside it. Grow a window
+    // until it overflows, then bisect it; probing the whole rest first would
+    // count a megabyte-sized body many times over.
+    let total = starts.len() - offset;
+    let fits = |probe: usize| estimate_tokens(&rest[..starts[offset + probe] - from]) <= budget;
+    let (mut low, mut high) = (0, total);
+    let mut step = 1;
+    while low + step < high {
+        let probe = low + step;
+        if fits(probe) {
+            low = probe;
+            step *= 2;
+        } else {
+            high = probe;
+            break;
+        }
+    }
+    while high - low > 1 {
+        let probe = low + (high - low) / 2;
+        if fits(probe) {
+            low = probe;
+        } else {
+            high = probe;
+        }
+    }
+    // One character always fits a positive budget; never publish an empty page
+    // with a next offset that would make the reader loop forever.
+    let taken = low.max(1).min(total);
+    Some(ResultPage {
+        offset,
+        text: rest[..starts[offset + taken] - from].to_owned(),
+        next: (offset + taken < starts.len()).then_some(offset + taken),
+    })
+}
+
 enum CallOutcome {
     Running,
     Cancelling,
@@ -361,7 +510,7 @@ impl DirectRun {
                         // A genuine current dialogue supersedes a retired preparer.
                         // Its later release compares run identity, so it cannot make
                         // facts already decided here pending again.
-                        call.claim(self.0.run).then(|| json!(call))
+                        call.claim(self.0.run).then(|| call.model_json(Some(0)))
                     })
                     .collect();
                 (!calls.is_empty()).then(|| json!({"calls":calls}))
@@ -420,7 +569,7 @@ impl DirectRun {
         name: String,
         args: Value,
         body: impl Future<Output = ToolAnswer> + Send + 'static,
-    ) -> Result<ToolAnswer, ToolExecutionError> {
+    ) -> Result<(String, ToolAnswer), ToolExecutionError> {
         if self.result_only() {
             return Err(ToolExecutionError::cancelled(
                 "returned facts do not authorize new external work",
@@ -516,7 +665,34 @@ impl DirectRun {
                 call.claim(self.0.run);
             }
         });
-        answer
+        Ok((id, answer?))
+    }
+
+    /// The model-visible output of a completed direct call. A result larger than
+    /// one page reaches the model as a reference to the record this owner keeps,
+    /// so one MCP body cannot spend the next request's budget; the rest stays
+    /// readable through `direct_calls get`. A normal small result passes through
+    /// unchanged, and a failure keeps its own model-visible error.
+    pub fn publish_result(
+        &self,
+        id: &str,
+        answer: Result<ToolOutput, ToolExecutionError>,
+    ) -> Result<ToolOutput, ToolExecutionError> {
+        let Ok(output) = &answer else {
+            return answer;
+        };
+        if estimate_tokens(&output.render()) <= RESULT_PAGE_TOKENS {
+            return answer;
+        }
+        let notice = {
+            let state = self.0.owner.state.lock().expect("direct calls");
+            state.records.get(id).and_then(Call::reference_notice)
+        };
+        Ok(ToolOutput::text(notice.unwrap_or_else(|| {
+            format!(
+                "工具结果过大，且已不在本会话保留（引用 `{id}` 已失效）；这一轮没有拿到完整结果，不要当作已经读到。"
+            )
+        })))
     }
 
     /// Status and immediate control cross the same authority. A control never
@@ -528,9 +704,12 @@ impl DirectRun {
                 "returned facts do not authorize work control",
             ));
         }
-        let id = match action {
-            DirectCallAction::List {} => None,
-            DirectCallAction::Get { id } | DirectCallAction::Cancel { id } => Some(id),
+        let (id, page_offset) = match action {
+            DirectCallAction::List {} => (None, None),
+            DirectCallAction::Get { id, page_offset } => {
+                (Some(id), Some(page_offset.unwrap_or_default()))
+            }
+            DirectCallAction::Cancel { id } => (Some(id), None),
         };
         loop {
             // Register before reading state so completion/invalidation cannot
@@ -552,9 +731,12 @@ impl DirectRun {
                         for call in state.records.values_mut() {
                             call.claim(self.0.run);
                         }
-                        return Ok(Some(
-                            json!({"calls":state.records.values().collect::<Vec<_>>()}),
-                        ));
+                        let calls: Vec<_> = state
+                            .records
+                            .values()
+                            .map(|call| call.model_json(None))
+                            .collect();
+                        return Ok(Some(json!({"calls": calls})));
                     };
                     let call = state.records.get(id).ok_or_else(|| {
                         ToolExecutionError::not_found("unknown direct call; no work was controlled")
@@ -576,7 +758,7 @@ impl DirectRun {
                     if cancel && matches!(call.outcome, CallOutcome::Cancelling) {
                         Ok(None)
                     } else {
-                        Ok(Some(json!(call)))
+                        Ok(Some(call.model_json(page_offset)))
                     }
                 })
                 .ok_or_else(|| {
@@ -587,5 +769,129 @@ impl DirectRun {
             }
             changed.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rig::tool::ToolOutput;
+    use serde_json::{Value, json};
+
+    use super::{Call, CallOutcome, Handling, RESULT_PAGE_TOKENS, result_page};
+    use crate::context::{estimate_tokens, validate_tokenizer};
+
+    fn retained(rows: usize) -> Call {
+        validate_tokenizer().expect("tokenizer");
+        Call {
+            id: "direct-1".into(),
+            source_id: Some("source-1".into()),
+            tool: "big_lookup".into(),
+            arguments: json!({"origin":"上海"}),
+            outcome: CallOutcome::Succeeded {
+                result: ToolOutput::json(rows_json(rows)),
+            },
+            handling: Handling::Pending,
+            retry_at: None,
+        }
+    }
+
+    fn rows_json(rows: usize) -> Value {
+        json!({
+            "origin": "上海",
+            "rows": (0..rows)
+                .map(|row| format!("标记符-{row:05} 航班 CY{row} 价格 800 CNY"))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    fn rendered(call: &Call) -> String {
+        match &call.outcome {
+            CallOutcome::Succeeded { result } => result.render(),
+            _ => panic!("expected a succeeded result"),
+        }
+    }
+
+    fn retained_json(rows: usize) -> Value {
+        serde_json::to_value(ToolOutput::json(rows_json(rows))).expect("tool output json")
+    }
+
+    #[test]
+    fn a_result_within_one_page_stays_exactly_as_the_tool_returned_it() {
+        let call = retained(4);
+        let record = call.model_json(Some(0));
+        assert_eq!(record["status"], "succeeded");
+        assert_eq!(record["result"], retained_json(4));
+        assert!(record.get("retained_tokens").is_none());
+        // A list view omits the page without losing the whole small result.
+        assert_eq!(call.model_json(None)["result"], retained_json(4));
+        assert!(call.reference_notice().is_none());
+    }
+
+    #[test]
+    fn a_large_result_is_reconstructed_from_pages_of_its_retained_body() {
+        let call = retained(400);
+        let whole = rendered(&call);
+        let mut rebuilt = String::new();
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        loop {
+            let record = call.model_json(Some(offset));
+            let page = &record["result"];
+            assert_eq!(page["reference"], "direct-1");
+            assert_eq!(page["offset"], offset);
+            let text = page["text"].as_str().expect("page text");
+            assert!(
+                estimate_tokens(text) <= RESULT_PAGE_TOKENS,
+                "one page stays inside the field budget"
+            );
+            rebuilt.push_str(text);
+            pages += 1;
+            match page["next_page_offset"].as_u64() {
+                Some(next) => offset = next as usize,
+                None => {
+                    assert_eq!(page["complete"], true);
+                    break;
+                }
+            }
+        }
+        assert!(pages > 1, "a 400-row body needs more than one page");
+        assert_eq!(
+            rebuilt, whole,
+            "the pages address the retained body without gaps or copies"
+        );
+    }
+
+    #[test]
+    fn a_page_offset_outside_the_retained_body_is_reported_not_invented() {
+        let call = retained(400);
+        let characters = rendered(&call).chars().count();
+        let exhausted =
+            result_page(&rendered(&call), characters, RESULT_PAGE_TOKENS).expect("tail");
+        assert_eq!(exhausted.text, "");
+        assert_eq!(exhausted.next, None);
+        assert!(result_page(&rendered(&call), characters + 1, RESULT_PAGE_TOKENS).is_none());
+
+        // A list names the reference without pretending any page was sent.
+        let listed = call.model_json(None);
+        assert_eq!(
+            listed["result"],
+            json!({"reference":"direct-1","complete":false})
+        );
+        assert!(
+            listed["retained_tokens"]
+                .as_u64()
+                .is_some_and(|tokens| tokens > RESULT_PAGE_TOKENS as u64)
+        );
+
+        let record = call.model_json(Some(characters + 1));
+        let result = &record["result"];
+        assert_eq!(result["complete"], false);
+        assert_eq!(result["reference"], "direct-1");
+        assert!(
+            result["unavailable"]
+                .as_str()
+                .is_some_and(|message| message.contains("outside")),
+            "an unusable reference says so: {result}"
+        );
     }
 }
