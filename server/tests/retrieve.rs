@@ -28,8 +28,26 @@ fn reflection_options() -> server::SessionOptions {
             reflection_activation_tokens: REFLECTION_ACTIVATION,
             reflection_target_tokens: REFLECTION_ACTIVATION / 2,
             reflection_precompute_tokens: REFLECTION_ACTIVATION / 4,
-            ..server::MemoryBudget::default()
+            ..observing_budget()
         }),
+        ..Default::default()
+    }
+}
+
+/// The 观察 cadence these samples need. Every turn here is one or two short
+/// sentences, so the thresholds are scaled down to what one turn reaches: each
+/// test checks 记忆 behavior instead of the 6k 观察 interval.
+fn observing_budget() -> server::MemoryBudget {
+    server::MemoryBudget {
+        observation_interval_tokens: 1,
+        raw_activation_tokens: 1,
+        ..server::MemoryBudget::default()
+    }
+}
+
+fn observing_options() -> server::SessionOptions {
+    server::SessionOptions {
+        memory_budget: Some(observing_budget()),
         ..Default::default()
     }
 }
@@ -223,18 +241,61 @@ async fn source_recall_answers_from_heard_after_recent_eviction_and_restart() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// T6: two acknowledged short turns stay below the production 6k 观察 interval.
+/// They must cost no maintenance call and still answer from the stored 原话.
+#[tokio::test]
+async fn short_turns_wait_for_the_observation_interval_instead_of_calling_per_turn() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&calls);
+    let mut adapter = doubles(vec![FACT.into(), ASK.into()], None);
+    adapter.summarize = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        })
+    }));
+    let dir = memory_dir();
+    let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket).await;
+    playback(&mut socket).await;
+    say(&mut socket).await;
+    assert_eq!(
+        playback(&mut socket).await,
+        pcm(0x3333),
+        "the stored 原话 answers before its 观察 is activated"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "short acknowledged turns spend no 观察 call"
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+    assert_eq!(saved["observed"], json!([]), "{saved}");
+    assert_eq!(
+        saved["sources"].as_array().unwrap().len(),
+        2,
+        "both turns stay stored exactly once: {saved}"
+    );
+    socket.close(None).await.unwrap();
+    bound.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn forget_during_observation_call_cannot_return_from_background_or_playback_writes() {
     let dir = memory_dir();
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let bound = server::bind(
+    let bound = server::bind_with_options(
         doubles(
             vec![FACT.into(), ASK.into(), FORGET.into(), ASK.into()],
             Some((started.clone(), release.clone())),
         ),
         &dir,
         "127.0.0.1:0",
+        observing_options(),
     )
     .await
     .unwrap();
@@ -362,7 +423,9 @@ async fn corrected_observation_replaces_prior_claim_by_observation_id_after_rest
                 )
             },
         ));
-        let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+        let bound = server::bind_with_options(adapter, &dir, "127.0.0.1:0", observing_options())
+            .await
+            .unwrap();
         let mut socket = open(bound.local_addr).await;
         say(&mut socket).await;
         let reply = playback(&mut socket).await;
@@ -454,7 +517,9 @@ async fn profile_write_after_foreground_compaction_commits_against_refreshed_sna
             320
         ])
     });
-    let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = server::bind_with_options(adapter, &dir, "127.0.0.1:0", observing_options())
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     playback(&mut socket).await;

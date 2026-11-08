@@ -23,6 +23,20 @@ const NO_MEMORY_REPLY: &str = "No earlier turn.";
 const FIRST_SAMPLE: i16 = 8_000;
 const SECOND_SAMPLE: i16 = 12_000;
 
+/// The 观察 cadence this file's short samples need: one completed turn reaches
+/// the 观察 interval and activation budget, so a test checks when maintenance
+/// runs instead of the production 6k interval.
+fn observing_options() -> server::SessionOptions {
+    server::SessionOptions {
+        memory_budget: Some(server::MemoryBudget {
+            observation_interval_tokens: 1,
+            raw_activation_tokens: 1,
+            ..server::MemoryBudget::default()
+        }),
+        ..Default::default()
+    }
+}
+
 fn remembering() -> SessionDoubles {
     SessionDoubles {
         transcribe: sync1(|pcm: Arc<[i16]>| {
@@ -660,9 +674,10 @@ async fn ordinary_maintenance_observes_one_completed_snapshot_after_all_segments
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
         },
     ));
-    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
-        .await
-        .unwrap();
+    let bound =
+        server::bind_with_options(doubles, memory_dir(), "127.0.0.1:0", observing_options())
+            .await
+            .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket, FIRST_SAMPLE).await;
     let view = timeout(Duration::from_secs(3), views.recv())

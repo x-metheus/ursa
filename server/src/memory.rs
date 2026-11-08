@@ -135,10 +135,13 @@ impl MemorySource {
         }
         self.segments.retain(|segment| !segment.text.is_empty());
     }
+    /// Tokens of the 听写 and confirmed 应答 alone. The 原话 thresholds count
+    /// this, so a 观察 budget never includes request framing.
+    fn raw_tokens(&self) -> usize {
+        estimate_tokens(&self.heard).saturating_add(estimate_tokens(&self.reply))
+    }
     fn tokens(&self) -> usize {
-        estimate_tokens(&self.heard)
-            .saturating_add(estimate_tokens(&self.reply))
-            .saturating_add(100)
+        self.raw_tokens().saturating_add(100)
     }
 }
 
@@ -402,7 +405,7 @@ impl MemoryStore {
             .is_some_and(|jobs| jobs.is_invalid(id))
     }
     fn recent_budget(&self) -> usize {
-        self.budget.app_input_tokens / 3
+        self.budget.retained_raw_tokens
     }
     fn text_path(&self, target: TextTarget) -> PathBuf {
         self.path.with_file_name(target.name())
@@ -535,10 +538,13 @@ impl MemoryStore {
                 if let Err(error) = &result {
                     tracing::warn!(%error,"memory maintenance deferred; sources and observations retained");
                 }
+                let progressed = matches!(result, Ok(true));
                 let doc = memory.doc.lock().await;
                 let mut job = memory.folding.lock().expect("memory maintenance");
-                let pending = memory.pending(&doc, false);
-                if pending && (result.is_ok() || job.requested) {
+                // A pass that changed nothing retires here even when a queued
+                // request asked for it: short turns leave no worker behind.
+                let keep = progressed || job.requested;
+                if keep && memory.work_pending(&doc) {
                     job.requested = false;
                     continue;
                 }
@@ -553,12 +559,45 @@ impl MemoryStore {
         self.budget
             .observation_activation_reached(observation_tokens(doc))
     }
-    fn pending(&self, doc: &Document, force: bool) -> bool {
+    /// Whether 观察 that is already prepared may become the active log. Below
+    /// the activation budget the prepared result stays durable and the 原话 it
+    /// covers stays visible as 原话.
+    fn activation_due(&self, doc: &Document, pressure: bool) -> bool {
+        doc.prepared.is_some()
+            && (pressure || pending_raw_tokens(doc) >= self.budget.raw_activation_tokens)
+    }
+    /// Whether one more 观察 request may start now. A turn that ends below the
+    /// interval spends no model call; the foreground may skip the interval
+    /// because it is already out of room.
+    fn observation_due(&self, doc: &Document, pressure: bool) -> bool {
+        pressure
+            || (doc.prepared.is_none()
+                && pending_raw_tokens(doc) >= self.budget.observation_interval_tokens)
+    }
+    /// Whether one maintenance pass would do anything now. This is what keeps a
+    /// short turn from leaving a worker spinning on a threshold it cannot reach.
+    fn work_pending(&self, doc: &Document) -> bool {
         self.needs_reflection(doc)
-            || doc.sources.iter().any(|source| {
-                (force || source.state != SourceState::InProgress)
-                    && !doc.observed.contains(&source.id)
-            })
+            || self.activation_due(doc, false)
+            || self.observation_due(doc, false)
+    }
+    /// Whether the foreground has anything 记忆 can do for this request.
+    fn pressure_pending(&self, doc: &Document) -> bool {
+        self.needs_reflection(doc)
+            || doc.prepared.is_some()
+            || doc
+                .sources
+                .iter()
+                .any(|source| !doc.observed.contains(&source.id))
+    }
+    /// Activate the prepared batch when the 原话 waiting for it reached the
+    /// activation budget.
+    async fn activate_prepared(&self, pressure: bool) -> Result<batch::Activation, String> {
+        let due = {
+            let doc = self.doc.lock().await;
+            self.activation_due(&doc, pressure)
+        };
+        batch::activate(self, due).await
     }
     /// The maintenance document the adapter receives. The same text sizes its
     /// admission test, so nothing is measured twice with different formulas.
@@ -574,21 +613,32 @@ impl MemoryStore {
         })
         .to_string()
     }
-    /// What the source fragments alone may spend. The adapter's admission test
-    /// covers the preamble, 档案 and framing added on top of the envelope.
+    /// What the source fragments alone may spend: the smaller of the request
+    /// the adapter would admit and the 观察 batch budget.
     fn fragment_budget(&self, doc: &Document) -> usize {
         self.budget
             .app_input_tokens
             .saturating_sub(estimate_tokens(&self.envelope(doc, Vec::new(), false)))
+            .min(self.budget.observation_batch_tokens)
     }
-    async fn maintain(&self, force: bool, current: Option<&str>) -> Result<(), String> {
+    /// One background or foreground maintenance pass.
+    ///
+    /// Returns whether it committed anything. A pass starts at most one 观察
+    /// request and only once the pending 原话 reached the 观察 interval, so a
+    /// short turn costs no model call. `pressure` is the foreground running out
+    /// of room: it may activate a prepared batch and observe without waiting for
+    /// the interval.
+    async fn maintain(&self, pressure: bool, current: Option<&str>) -> Result<bool, String> {
         let _single = self.maintenance.lock().await;
         let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
         self.recover_pending().await?;
         // A batch an earlier run prepared is finished before any new request:
         // it already names the 原话 ranges it covers and needs no model call.
-        if batch::activate(self).await? {
-            return Ok(());
+        if matches!(
+            self.activate_prepared(pressure).await?,
+            batch::Activation::Activated
+        ) {
+            return Ok(true);
         }
         let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
         let reflecting = {
@@ -598,18 +648,30 @@ impl MemoryStore {
         if reflecting {
             return self.reflect(persona, profile).await;
         }
+        let observing = {
+            let doc = self.doc.lock().await;
+            self.observation_due(&doc, pressure)
+        };
+        if !observing {
+            return Ok(false);
+        }
         // One batch can go stale while the model runs: an append, a finish or a
         // 遗忘 changes its sources. Prepare again at most once, so the
         // foreground never drains a backlog, and every attempt is one request.
         for _ in 0..2 {
             if !self
-                .prepare_observations(force, current, &persona, &profile)
+                .prepare_observations(pressure, current, &persona, &profile)
                 .await?
             {
-                return Ok(());
+                return Ok(false);
             }
-            if batch::activate(self).await? {
-                return Ok(());
+            match self.activate_prepared(pressure).await? {
+                batch::Activation::Activated => return Ok(true),
+                // The candidate is the result of this pass; it becomes the active
+                // log once the 原话 waiting for 观察 reaches the activation budget.
+                batch::Activation::Waiting => return Ok(true),
+                // The 原话 changed while the model ran, so read it again once.
+                batch::Activation::Discarded => continue,
             }
         }
         Err("a prepared 观察 batch no longer matched the 原话 it covers; nothing was activated and those sources stay pending".into())
@@ -632,7 +694,7 @@ impl MemoryStore {
     /// the result was generated under no longer holds.
     async fn prepare_observations(
         &self,
-        force: bool,
+        pressure: bool,
         current: Option<&str>,
         persona: &str,
         profile: &str,
@@ -640,7 +702,7 @@ impl MemoryStore {
         let (batch, previous, epoch) = {
             let doc = self.doc.lock().await;
             let budget = self.fragment_budget(&doc);
-            let batch = chunk::select_batch(&doc, force, current, budget, &|sources| {
+            let batch = chunk::select_batch(&doc, pressure, current, budget, &|sources| {
                 self.summarize
                     .fits(&self.envelope(&doc, sources.to_vec(), false), profile)
             })?;
@@ -665,7 +727,7 @@ impl MemoryStore {
 
     /// One 反思: replace the active 观察 log in a single commit. Its own
     /// prepared candidate arrives with the delayed-activation work.
-    async fn reflect(&self, persona: String, profile: String) -> Result<(), String> {
+    async fn reflect(&self, persona: String, profile: String) -> Result<bool, String> {
         let (previous, epoch, supplied_ids) = {
             let doc = self.doc.lock().await;
             let supplied_ids: HashSet<String> = doc
@@ -687,7 +749,7 @@ impl MemoryStore {
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");
         if doc.generation != epoch {
-            return Ok(());
+            return Ok(false);
         }
         let mut next = doc.clone();
         if extraction.profile.is_some()
@@ -734,7 +796,8 @@ impl MemoryStore {
         }
         next.reflection = extraction.reflection;
         commit(&self.file, &mut doc, next).map_err(|e| e.to_string())?;
-        recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())
+        recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// Name a current source before model output. `heard` is empty only for an
@@ -1183,16 +1246,19 @@ impl MemoryStore {
         }
     }
     async fn compact(&self, args: &Value) -> Result<Value, String> {
+        // The foreground never shows more 原话 than the 观察 保留 budget; the rest
+        // stays reachable through recall.
         let budget = number(
             args,
             "budget",
             self.recent_budget(),
             0,
             self.budget.app_input_tokens,
-        )?;
+        )?
+        .min(self.budget.retained_raw_tokens);
         let current_source_id = args.get("current_source_id").and_then(Value::as_str);
         // The foreground may fund the view, not drain the whole backlog; the
-        // background worker owns the rest.
+        // background worker owns the rest. Each pass is one bounded batch.
         for _ in 0..2 {
             let pending = {
                 let mut doc = self.doc.lock().await;
@@ -1202,7 +1268,7 @@ impl MemoryStore {
                         format!("memory recovery could not be finished: {error}; the old text is not available")
                     })?;
                 }
-                self.pending(&doc, true)
+                self.pressure_pending(&doc)
             };
             if !pending {
                 break;
@@ -1365,6 +1431,19 @@ impl MemoryStore {
 /// Size of the active 观察 log: the one measure that starts a 反思.
 fn observation_tokens(doc: &Document) -> usize {
     estimate_tokens(&json!(doc.observations).to_string())
+}
+
+/// 原话 of sources that still wait for 观察: the only measure the 观察
+/// thresholds count. It is the stored 听写 and confirmed 应答, never raw
+/// tool/MCP data, which does not become a source at all. An open turn counts
+/// because a foreground batch may already cover it; the background only
+/// observes a source once it ends.
+fn pending_raw_tokens(doc: &Document) -> usize {
+    doc.sources
+        .iter()
+        .filter(|source| !doc.observed.contains(&source.id))
+        .map(MemorySource::raw_tokens)
+        .sum()
 }
 
 /// Whether a 反思 result is smaller than the log it replaces. Both measures

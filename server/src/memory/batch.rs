@@ -191,18 +191,29 @@ pub(super) async fn prepare(
     Ok(true)
 }
 
-/// Activate the prepared 观察 batch, if it still matches its sources.
+/// What one activation attempt did to the prepared batch.
+pub(super) enum Activation {
+    /// The candidate became the active log.
+    Activated,
+    /// Nothing became active: either no candidate is prepared or it is not due
+    /// yet and stays durable for a later pass.
+    Waiting,
+    /// The candidate no longer matched its 原话 and was discarded.
+    Discarded,
+}
+
+/// Activate the prepared 观察 batch once `due`, if it still matches its
+/// sources.
 ///
-/// Returns `true` when a batch became the active log. A candidate that no
-/// longer starts where coverage is now is discarded in its own commit instead:
-/// nothing is activated and no coverage moves, so the 原话 it would have seen
-/// stays pending for the next attempt. Its 观察 cites every source of the batch
-/// at once, so a batch with one changed range is replaced as a whole rather
-/// than half-applied.
-pub(super) async fn activate(store: &MemoryStore) -> Result<bool, String> {
+/// A candidate that no longer starts where coverage is now is discarded in its
+/// own commit instead: nothing is activated and no coverage moves, so the 原话
+/// it would have seen stays pending for the next attempt. Its 观察 cites every
+/// source of the batch at once, so a batch with one changed range is replaced
+/// as a whole rather than half-applied.
+pub(super) async fn activate(store: &MemoryStore, due: bool) -> Result<Activation, String> {
     let mut doc = store.doc.lock().await;
-    let Some(candidate) = doc.prepared.clone() else {
-        return Ok(false);
+    let Some(candidate) = doc.prepared.clone().filter(|_| due) else {
+        return Ok(Activation::Waiting);
     };
     let _guard = store.text_commit.lock().expect("memory text");
     let next = match candidate.apply(store, &doc) {
@@ -216,7 +227,7 @@ pub(super) async fn activate(store: &MemoryStore) -> Result<bool, String> {
                     "memory persistence failed: {error}; the discarded 观察 batch is still prepared and no 原话 was marked covered"
                 )
             })?;
-            return Ok(false);
+            return Ok(Activation::Discarded);
         }
     };
     commit(&store.file, &mut doc, next).map_err(|error| {
@@ -225,7 +236,7 @@ pub(super) async fn activate(store: &MemoryStore) -> Result<bool, String> {
         )
     })?;
     recover_profile(&store.file, &mut doc).map_err(|error| error.to_string())?;
-    Ok(true)
+    Ok(Activation::Activated)
 }
 
 /// Validate a stored candidate against the text it claims to cover, so a

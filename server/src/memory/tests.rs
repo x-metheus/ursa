@@ -1359,6 +1359,14 @@ async fn a_failed_job_write_leaves_memory_unchanged_and_reports_failure() {
 }
 
 fn open_chunked(name: &str, summarize: Summarize) -> (PathBuf, Arc<MemoryStore>) {
+    open_chunked_budget(name, summarize, MemoryBudget::default())
+}
+
+fn open_chunked_budget(
+    name: &str,
+    summarize: Summarize,
+    budget: MemoryBudget,
+) -> (PathBuf, Arc<MemoryStore>) {
     let dir = std::env::temp_dir().join(format!(
         "ursa-memory-{name}-{}-{}",
         std::process::id(),
@@ -1369,9 +1377,21 @@ fn open_chunked(name: &str, summarize: Summarize) -> (PathBuf, Arc<MemoryStore>)
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let memory =
-        Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("memory opens"));
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), budget)
+            .expect("memory opens"),
+    );
     (dir, memory)
+}
+
+/// A 记忆 budget whose thresholds one short source reaches, so the batch
+/// protocol is exercised without building tens of thousands of tokens.
+fn immediate_budget() -> MemoryBudget {
+    MemoryBudget {
+        raw_activation_tokens: 1,
+        observation_interval_tokens: 1,
+        ..MemoryBudget::default()
+    }
 }
 
 fn stored_document(dir: &Path) -> Value {
@@ -1500,10 +1520,19 @@ async fn a_later_append_is_not_covered_by_an_earlier_heard_chunk() {
         .append_segment(memory.epoch(), &id, "后来确认的应答")
         .await
         .unwrap();
-    memory.maintain(true, None).await.expect("next chunk");
+    // One 观察 batch holds about 10k tokens of 原话, so the appended reply
+    // arrives with a later fragment of the same source.
+    let mut batches = 1;
+    let source = loop {
+        memory.maintain(true, None).await.expect("next chunk");
+        batches += 1;
+        assert!(batches < 32, "chunked observation must terminate");
+        let carried = observation_sources(requests.lock().unwrap().last().unwrap())[0].clone();
+        if !carried["reply"].as_str().unwrap_or_default().is_empty() {
+            break carried;
+        }
+    };
 
-    let requests = requests.lock().unwrap();
-    let source = &observation_sources(requests.last().unwrap())[0];
     assert_eq!(
         source["reply_offset"],
         json!(0),
@@ -1570,10 +1599,15 @@ async fn restart_keeps_chunk_progress_and_retries_only_the_tail() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn citing_summarize() -> Summarize {
-    Summarize::unmeasured(Arc::new(|previous, _, _, _| {
+/// The maintenance double that records every request and answers with one
+/// observation citing exactly the sources it read.
+fn citing_summarize() -> (Summarize, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
         let previous: Value =
             serde_json::from_str(previous.as_deref().unwrap_or("{}")).expect("envelope");
+        captured.lock().unwrap().push(previous.clone());
         let ids: Vec<String> = previous["sources"]
             .as_array()
             .into_iter()
@@ -1588,32 +1622,35 @@ fn citing_summarize() -> Summarize {
             };
             Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
         })
-    }))
+    }));
+    (summarize, requests)
 }
 
 #[tokio::test]
 async fn forget_after_partial_coverage_clears_progress_and_reextracts_the_survivor() {
-    let (dir, memory) = open_chunked("chunked-forget", citing_summarize());
+    let (dir, memory) = open_chunked("chunked-forget", citing_summarize().0);
     let gate = crate::turn::TurnGate::new();
-    let giant = "中文".repeat(memory.budget.app_input_tokens);
-    let first = memory
-        .record_input(&giant, &gate, gate.generation())
+    // The short source comes first and completes inside the same bounded batch
+    // as the giant's first fragment, so the two share one observation.
+    let second = memory
+        .record_input("短的原话", &gate, gate.generation())
         .await
         .unwrap()
         .unwrap();
-    memory.maintain(true, None).await.expect("first chunk");
-    assert!(
-        stored_document(&dir)["coverage"].get(&first).is_some(),
-        "the giant source is only partially covered"
-    );
-    let second = memory
-        .record_input("短的原话", &gate, gate.generation())
+    // Larger than one 观察 batch.
+    let giant = "中文".repeat(40_000);
+    let first = memory
+        .record_input(&giant, &gate, gate.generation())
         .await
         .unwrap()
         .unwrap();
     memory.maintain(true, None).await.expect("shared batch");
 
     let saved = stored_document(&dir);
+    assert!(
+        saved["coverage"].get(&first).is_some(),
+        "the giant source is only partially covered"
+    );
     assert!(
         observed(&saved, &second),
         "the short source was observed with the giant fragment"
@@ -1635,7 +1672,6 @@ async fn forget_after_partial_coverage_clears_progress_and_reextracts_the_surviv
         .forget(&json!({"source_ids":[first]}), None)
         .await
         .expect("explicit forget");
-
     let saved = stored_document(&dir);
     assert!(
         saved["coverage"]
@@ -1651,7 +1687,9 @@ async fn forget_after_partial_coverage_clears_progress_and_reextracts_the_surviv
 
     let (summarize, requests) = chunk_summarize();
     let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
-    reopened.maintain(false, None).await.expect("reextract");
+    // The survivor is short and the default interval is not reached; the
+    // foreground re-extracts it now so this pass observes it without waiting.
+    reopened.maintain(true, None).await.expect("reextract");
     let requests = requests.lock().unwrap();
     let source = &observation_sources(&requests[0])[0];
     assert_eq!(source["id"], json!(second));
@@ -1977,8 +2015,8 @@ async fn memory_uses_the_budget_it_was_opened_with() {
     assert_eq!(memory.budget, budget);
     assert_eq!(
         memory.recent_budget(),
-        3_000,
-        "the ordinary view is sized from the passed complete input budget"
+        budget.retained_raw_tokens,
+        "the ordinary view keeps the 原话 retention budget derived from the same source"
     );
     let envelope: Value =
         serde_json::from_str(&memory.envelope(&Document::default(), Vec::new(), true)).unwrap();
@@ -2106,7 +2144,7 @@ fn prepared_requests(requests: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<Value>
 #[tokio::test]
 async fn a_prepared_batch_persists_its_ranges_without_activating_them() {
     let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("batch-prepared", summarize);
+    let (dir, memory) = open_chunked_budget("batch-prepared", summarize, immediate_budget());
     let gate = crate::turn::TurnGate::new();
     let id = memory
         .record_input("今天天气", &gate, gate.generation())
@@ -2160,7 +2198,7 @@ async fn a_prepared_batch_persists_its_ranges_without_activating_them() {
 #[tokio::test]
 async fn a_restart_activates_a_prepared_batch_without_another_request() {
     let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("batch-restart", summarize);
+    let (dir, memory) = open_chunked_budget("batch-restart", summarize, immediate_budget());
     let gate = crate::turn::TurnGate::new();
     let id = memory
         .record_input("今天天气", &gate, gate.generation())
@@ -2177,8 +2215,10 @@ async fn a_restart_activates_a_prepared_batch_without_another_request() {
         .expect("one batch is prepared");
     drop(memory);
 
-    let reopened =
-        Arc::new(MemoryStore::open(&dir, no_maintenance(), clock_at(9_000)).expect("reopen"));
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(&dir, no_maintenance(), clock_at(9_000), immediate_budget())
+            .expect("reopen"),
+    );
     reopened
         .maintain(false, None)
         .await
@@ -2194,7 +2234,11 @@ async fn a_restart_activates_a_prepared_batch_without_another_request() {
 
 #[tokio::test]
 async fn a_restart_discards_a_batch_prepared_before_its_source_ended() {
-    let (dir, memory) = open_chunked("batch-restart-stale", citing_summarize());
+    let (dir, memory) = open_chunked_budget(
+        "batch-restart-stale",
+        citing_summarize().0,
+        immediate_budget(),
+    );
     let gate = crate::turn::TurnGate::new();
     let id = memory
         .record_input("今天天气", &gate, gate.generation())
@@ -2208,7 +2252,10 @@ async fn a_restart_discards_a_batch_prepared_before_its_source_ended() {
     drop(memory);
 
     let (summarize, requests) = chunk_summarize();
-    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), immediate_budget())
+            .expect("reopen"),
+    );
     let saved = stored_document(&dir);
     assert_eq!(
         saved["sources"][0]["revision"],
@@ -2340,7 +2387,8 @@ async fn a_failed_preparation_save_claims_no_coverage() {
 #[tokio::test]
 async fn a_failed_activation_save_keeps_the_batch_for_the_next_start() {
     let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("batch-activate-save-fails", summarize);
+    let (dir, memory) =
+        open_chunked_budget("batch-activate-save-fails", summarize, immediate_budget());
     let gate = crate::turn::TurnGate::new();
     let id = memory
         .record_input("今天天气", &gate, gate.generation())
@@ -2370,8 +2418,10 @@ async fn a_failed_activation_save_keeps_the_batch_for_the_next_start() {
     drop(memory);
     fs::remove_dir(dir.join("memory.tmp")).unwrap();
 
-    let reopened =
-        Arc::new(MemoryStore::open(&dir, no_maintenance(), clock_at(9_000)).expect("reopen"));
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(&dir, no_maintenance(), clock_at(9_000), immediate_budget())
+            .expect("reopen"),
+    );
     reopened
         .maintain(false, None)
         .await
@@ -2415,8 +2465,10 @@ async fn forget_discards_a_prepared_batch() {
     assert_eq!(saved["observations"], json!([]));
     drop(memory);
 
-    let reopened =
-        Arc::new(MemoryStore::open(&dir, no_maintenance(), clock_at(9_000)).expect("reopen"));
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(&dir, no_maintenance(), clock_at(9_000), immediate_budget())
+            .expect("reopen"),
+    );
     reopened
         .maintain(false, None)
         .await
@@ -2425,6 +2477,547 @@ async fn forget_discards_a_prepared_batch() {
         stored_document(&dir)["observations"],
         json!([]),
         "the forgotten text never becomes an 观察"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// T6: an ordinary short turn ends far below the 观察 interval. It must not
+/// spend a model call, and its 原话 stays visible in the ordinary view while it
+/// waits.
+#[tokio::test]
+async fn a_short_turn_does_not_spend_a_model_call_on_observation() {
+    let (summarize, requests) = chunk_summarize();
+    let (dir, memory) = open_chunked("interval-short-turns", summarize);
+    let gate = crate::turn::TurnGate::new();
+    for heard in ["记住蓝色雨伞", "明早八点提醒我", "我更喜欢靠窗"] {
+        let id = memory
+            .record_input(heard, &gate, gate.generation())
+            .await
+            .unwrap()
+            .unwrap();
+        memory
+            .finish_source(&id, SourceState::Completed)
+            .await
+            .unwrap();
+        memory.quiesce().await;
+        let view = memory.view_for(heard, None).await;
+        assert!(
+            view.recent_sources.iter().any(|source| source.id == id),
+            "an unactivated source is still part of the original view"
+        );
+        assert!(
+            view.unobserved_source_ids.contains(&id),
+            "the view names it as waiting for observation"
+        );
+    }
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "short turns stay below the 观察 interval and spend no model call"
+    );
+    let saved = stored_document(&dir);
+    assert_eq!(saved["observations"], json!([]));
+    assert_eq!(saved["observed"], json!([]));
+    assert!(saved.get("prepared").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// One sample 听写 of at least `tokens` tokens, used to cross 记忆 thresholds in
+/// a few turns instead of tens of thousands.
+fn sample_of_tokens(tokens: usize) -> String {
+    let line = "这一段原话用来占满观察间隔。";
+    let mut text = line.to_owned();
+    while estimate_tokens(&text) < tokens {
+        text.push_str(line);
+    }
+    text
+}
+
+/// Thresholds scaled to one sample source, so the 观察 interval and the
+/// activation budget are crossed by a handful of turns.
+fn scaled_budget(sample: &str) -> MemoryBudget {
+    let turn = estimate_tokens(sample);
+    MemoryBudget {
+        observation_interval_tokens: turn * 3,
+        raw_activation_tokens: turn * 9,
+        observation_batch_tokens: (turn * 20).max(1),
+        // Three whole sources still fit the ordinary view next to the 100-token
+        // per-source framing cost.
+        retained_raw_tokens: turn * 3 + 600,
+        ..MemoryBudget::default()
+    }
+}
+
+/// Record and end one ordinary turn; returns its source id.
+async fn finished_turn(
+    memory: &Arc<MemoryStore>,
+    gate: &crate::turn::TurnGate,
+    heard: &str,
+) -> String {
+    let id = memory
+        .record_input(heard, gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .finish_source(&id, SourceState::Completed)
+        .await
+        .unwrap();
+    id
+}
+
+async fn pending_tokens(memory: &MemoryStore) -> usize {
+    let doc = memory.doc.lock().await;
+    pending_raw_tokens(&doc)
+}
+
+/// Drive one background pass and wait for it to retire.
+async fn background_pass(memory: &Arc<MemoryStore>) {
+    memory.view_for("", None).await;
+    memory.quiesce().await;
+}
+
+#[tokio::test]
+async fn the_interval_prepares_a_batch_that_waits_for_the_activation_budget() {
+    let (summarize, requests) = citing_summarize();
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("interval-prepares", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(finished_turn(&memory, &gate, &sample).await);
+        background_pass(&memory).await;
+    }
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "two turns stay below the 观察 interval"
+    );
+
+    ids.push(finished_turn(&memory, &gate, &sample).await);
+    background_pass(&memory).await;
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "the interval starts exactly one 观察 request"
+    );
+    let saved = stored_document(&dir);
+    assert!(
+        saved.get("prepared").is_some(),
+        "the result is durable before activation: {saved}"
+    );
+    assert_eq!(saved["observed"], json!([]), "generation activates nothing");
+    assert_eq!(saved["observations"], json!([]));
+    assert!(saved["coverage"].is_null(), "no coverage is claimed early");
+
+    // Until activation the 原话 is the only memory the model can see: each
+    // source appears once, whole, and named as pending.
+    let view = memory.view_for("", None).await;
+    memory.quiesce().await;
+    for id in &ids {
+        assert_eq!(
+            view.recent_sources
+                .iter()
+                .filter(|source| &source.id == id)
+                .count(),
+            1,
+            "a pending source is neither duplicated nor skipped"
+        );
+        assert!(
+            view.unobserved_source_ids.contains(id),
+            "{id} is named pending"
+        );
+        let source = view
+            .recent_sources
+            .iter()
+            .find(|source| &source.id == id)
+            .expect("pending source");
+        assert_eq!(source.heard, sample, "the stored 听写 is shown whole");
+    }
+    assert!(view.summary.is_none(), "nothing is active yet");
+
+    while pending_tokens(&memory).await < budget.raw_activation_tokens {
+        ids.push(finished_turn(&memory, &gate, &sample).await);
+    }
+    background_pass(&memory).await;
+    let saved = stored_document(&dir);
+    for id in &ids[..3] {
+        assert!(
+            observed(&saved, id),
+            "the prepared batch becomes the active log at the activation budget: {saved}"
+        );
+        assert!(
+            saved["observations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|observation| observation["source_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|named| named == id))
+                .count()
+                == 1,
+            "each activated source is cited once: {saved}"
+        );
+    }
+    assert_eq!(
+        saved["sources"].as_array().unwrap().len(),
+        ids.len(),
+        "activation never removes 原话"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn later_original_text_waits_for_its_own_batch_instead_of_being_skipped() {
+    let (summarize, requests) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("interval-growth", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let mut early = Vec::new();
+    for _ in 0..3 {
+        early.push(finished_turn(&memory, &gate, &sample).await);
+    }
+    background_pass(&memory).await;
+    assert!(stored_document(&dir).get("prepared").is_some());
+
+    // Source growth while the batch waits: this text was never in its ranges.
+    let later = finished_turn(&memory, &gate, &sample).await;
+    while pending_tokens(&memory).await < budget.raw_activation_tokens {
+        finished_turn(&memory, &gate, &sample).await;
+    }
+    background_pass(&memory).await;
+
+    let saved = stored_document(&dir);
+    for id in &early {
+        assert!(observed(&saved, id), "the prepared ranges are covered");
+    }
+    assert!(
+        !observed(&saved, &later),
+        "text that arrived after the batch was read is not covered by it: {saved}"
+    );
+    let carried_later = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(observation_sources)
+        .any(|source| source["id"] == json!(later));
+    assert!(
+        carried_later,
+        "the later source is handed to 观察 instead of being skipped"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_interrupted_source_stays_raw_until_its_observation_is_funded() {
+    let (summarize, requests) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("interrupted-pending", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input(&sample, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .append_segment(memory.epoch(), &id, "已经播完的应答")
+        .await
+        .unwrap();
+    memory
+        .finish_source(&id, SourceState::Interrupted)
+        .await
+        .unwrap();
+    background_pass(&memory).await;
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "an interrupted source below the interval spends no model call"
+    );
+    let view = memory.view_for("", None).await;
+    memory.quiesce().await;
+    let pending = view
+        .recent_sources
+        .iter()
+        .find(|source| source.id == id)
+        .expect("the interrupted source stays in the original view");
+    assert_eq!(pending.heard, sample, "the final 听写 stays authoritative");
+    assert_eq!(
+        pending.reply, "已经播完的应答",
+        "a confirmed 应答 survives the interruption"
+    );
+
+    while pending_tokens(&memory).await < budget.observation_interval_tokens {
+        finished_turn(&memory, &gate, &sample).await;
+    }
+    background_pass(&memory).await;
+    let carried = prepared_requests(&requests);
+    let source = carried
+        .iter()
+        .find(|source| source["id"] == json!(id))
+        .expect("the interrupted source reaches 观察");
+    assert_eq!(source["state"], json!("interrupted"));
+    assert_eq!(source["heard"], json!(sample));
+    assert_eq!(source["reply"], json!("已经播完的应答"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_ordinary_view_keeps_the_retained_budget_in_whole_sources() {
+    let (summarize, _) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("retained-view", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        ids.push(finished_turn(&memory, &gate, &sample).await);
+    }
+    memory
+        .maintain(true, None)
+        .await
+        .expect("observe the turns");
+    let view = memory.view_for("", None).await;
+    memory.quiesce().await;
+    assert!(
+        view.recent_sources.len() < ids.len(),
+        "the ordinary view keeps about the retention budget, not every turn"
+    );
+    let used: usize = view
+        .recent_sources
+        .iter()
+        .map(|source| estimate_tokens(&source.heard).saturating_add(estimate_tokens(&source.reply)))
+        .sum();
+    assert!(
+        used <= budget.retained_raw_tokens,
+        "the kept 原话 stays inside the retention budget: {used} > {}",
+        budget.retained_raw_tokens
+    );
+    for source in &view.recent_sources {
+        assert_eq!(
+            source.heard, sample,
+            "a kept source is a complete source boundary, never a partial copy"
+        );
+        assert!(
+            !view.truncated_source_ids.contains(&source.id),
+            "an observed source is not marked truncated"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_failing_observation_never_blocks_the_next_turn() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&calls);
+    let summarize: Summarize = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err("observation model unavailable".into()) })
+    }));
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("observation-fails", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    for _ in 0..3 {
+        finished_turn(&memory, &gate, &sample).await;
+    }
+    background_pass(&memory).await;
+    let attempts = calls.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&attempts),
+        "the interval spends at most one queued 观察 attempt per pass, got {attempts}"
+    );
+
+    // The next turn can still be answered: the failed 观察 leaves the stored
+    // 原话 readable as bounded previews, so fitting shrinks them instead of
+    // failing the turn on one unobservable source.
+    let view = memory.view_for("", None).await;
+    let (fitted, _) = view
+        .fit(budget.retained_raw_tokens, |view| {
+            let chars: usize = view
+                .recent
+                .iter()
+                .map(|turn| turn.heard.chars().count())
+                .sum();
+            Ok(((), chars < 800))
+        })
+        .await
+        .expect("a failed 观察 does not fail the turn");
+    assert_eq!(fitted, ());
+    assert!(
+        calls.load(Ordering::SeqCst) <= attempts + 1,
+        "the foreground spends one bounded 观察 attempt, not the whole backlog"
+    );
+    let refit = memory.view_for("", None).await;
+    memory.quiesce().await;
+    assert_eq!(
+        refit.unobserved_source_ids.len(),
+        3,
+        "the model is told these sources are still pending"
+    );
+    let saved = stored_document(&dir);
+    assert!(saved.get("prepared").is_none());
+    assert_eq!(saved["observed"], json!([]), "a failed 观察 claims nothing");
+    assert!(saved["coverage"].is_null());
+
+    let recalled = memory
+        .call(json!({"action":"recall","query":"观察间隔"}), None)
+        .await
+        .expect("the 原话 is still recallable");
+    assert_eq!(recalled["total_matches"], json!(3));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_failed_preparation_save_leaves_the_original_text_pending() {
+    let (summarize, _) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("interval-save-fails", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    for _ in 0..3 {
+        finished_turn(&memory, &gate, &sample).await;
+    }
+    // The temporary file cannot be created, so no batch becomes durable.
+    fs::create_dir(dir.join("memory.tmp")).unwrap();
+    background_pass(&memory).await;
+    let saved = stored_document(&dir);
+    assert!(
+        saved.get("prepared").is_none(),
+        "a 观察 whose save failed is not durable: {saved}"
+    );
+    assert_eq!(saved["observed"], json!([]));
+    assert_eq!(
+        saved["sources"].as_array().unwrap().len(),
+        3,
+        "the 原话 is untouched by the failed write"
+    );
+
+    // The failed write is reported rather than hidden, and the turn is still
+    // answerable from the stored 原话.
+    let view = memory.view_for("", None).await;
+    let reported = view
+        .memory()
+        .call(json!({"action":"compact","budget":budget.retained_raw_tokens}))
+        .await
+        .expect_err("a failed save is reported");
+    assert!(reported.contains("not prepared"), "{reported}");
+    let view = memory.view_for("", None).await;
+    view.fit(budget.retained_raw_tokens, |view| {
+        let chars: usize = view
+            .recent
+            .iter()
+            .map(|turn| turn.heard.chars().count())
+            .sum();
+        Ok(((), chars < 800))
+    })
+    .await
+    .expect("a failed save does not fail the turn");
+
+    fs::remove_dir(dir.join("memory.tmp")).unwrap();
+    background_pass(&memory).await;
+    assert!(
+        stored_document(&dir).get("prepared").is_some(),
+        "the next pass prepares the batch the failed save lost"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_prepared_batch_waiting_for_its_activation_budget() {
+    let (summarize, _) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("interval-restart", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(finished_turn(&memory, &gate, &sample).await);
+    }
+    background_pass(&memory).await;
+    assert!(stored_document(&dir).get("prepared").is_some());
+    drop(memory);
+
+    let (summarize, restarted_requests) = chunk_summarize();
+    let reopened =
+        Arc::new(MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), budget).unwrap());
+    background_pass(&reopened).await;
+    assert!(
+        restarted_requests.lock().unwrap().is_empty(),
+        "a recovered batch below the activation budget makes no new request"
+    );
+    let saved = stored_document(&dir);
+    assert!(
+        saved.get("prepared").is_some(),
+        "the candidate survives restart"
+    );
+    assert_eq!(saved["observed"], json!([]));
+
+    let mut pending = pending_tokens(&reopened).await;
+    while pending < budget.raw_activation_tokens {
+        finished_turn(&reopened, &gate, &sample).await;
+        pending = pending_tokens(&reopened).await;
+    }
+    background_pass(&reopened).await;
+    let saved = stored_document(&dir);
+    for id in &ids {
+        assert!(
+            observed(&saved, id),
+            "the recovered batch activates once the budget is reached: {saved}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_forgotten_pending_source_never_reaches_an_observation() {
+    let (summarize, requests) = chunk_summarize();
+    let sample = sample_of_tokens(200);
+    let budget = scaled_budget(&sample);
+    let (dir, memory) = open_chunked_budget("interval-forget", summarize, budget);
+    let gate = crate::turn::TurnGate::new();
+    let forgotten = finished_turn(&memory, &gate, &sample).await;
+    let survivor = finished_turn(&memory, &gate, &sample).await;
+    memory
+        .forget(&json!({"source_ids":[forgotten]}), None)
+        .await
+        .expect("explicit forget");
+    assert_eq!(
+        pending_tokens(&memory).await,
+        estimate_tokens(&sample),
+        "a forgotten pending source leaves the 观察 thresholds"
+    );
+    while pending_tokens(&memory).await < budget.observation_interval_tokens {
+        finished_turn(&memory, &gate, &sample).await;
+    }
+    background_pass(&memory).await;
+
+    let carried = prepared_requests(&requests);
+    assert!(
+        carried
+            .iter()
+            .all(|source| source["id"] != json!(forgotten)),
+        "the forgotten source never becomes 观察 input: {carried:?}"
+    );
+    assert!(
+        carried.iter().any(|source| source["id"] == json!(survivor)),
+        "the surviving pending source is observed"
+    );
+    let recalled = memory
+        .call(
+            json!({"action":"recall","query":"观察间隔","include_all_ids":true}),
+            None,
+        )
+        .await
+        .expect("recall");
+    assert!(
+        recalled["matching_source_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|id| id != &json!(forgotten)),
+        "the forgotten text cannot be recalled: {recalled}"
     );
     let _ = fs::remove_dir_all(&dir);
 }

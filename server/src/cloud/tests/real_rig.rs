@@ -220,7 +220,14 @@ impl Fixture {
             mcp_url: None,
             mcp_token: None,
             context_budget: Default::default(),
-            memory_budget: Default::default(),
+            // These fixtures drive one short turn at a time and check the
+            // adapter, not the 观察 cadence: scale the 记忆 thresholds down so
+            // one acknowledged turn is observed without crossing 6k tokens.
+            memory_budget: server::MemoryBudget {
+                observation_interval_tokens: 1,
+                raw_activation_tokens: 1,
+                ..server::MemoryBudget::default()
+            },
             correction: None,
         }
     }
@@ -1627,10 +1634,14 @@ async fn raw_tool_history_never_becomes_observation_input() {
     )
     .unwrap();
     let config = fixture.config();
-    let bound = server::bind(
+    let bound = server::bind_with_options(
         super::super::doubles(&config).await.unwrap(),
         &dir.0,
         "127.0.0.1:0",
+        server::SessionOptions {
+            memory_budget: Some(config.memory_budget),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();

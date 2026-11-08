@@ -82,12 +82,13 @@
 
 ## T6：实现后台观察和延迟激活
 
-- [ ] 按约 6k 的基础间隔预生成，约 30k 时激活；常规情况下保留约 6k 原话，边界按完整来源片段处理。
-- [ ] 来源未激活前仍有正确的原话视图；活跃数据与待处理数据不重复计入或跳过。
-- [ ] 后台落后时只进行必要、有界的前台处理；观察失败不让单条来源永久卡住会话。
+- [x] 按约 6k 的基础间隔预生成，约 30k 时激活；常规情况下保留约 6k 原话，边界按完整来源片段处理。
+- [x] 来源未激活前仍有正确的原话视图；活跃数据与待处理数据不重复计入或跳过。
+- [x] 后台落后时只进行必要、有界的前台处理；观察失败不让单条来源永久卡住会话。
 
 验证：后台滞后、短轮次、打断与预算压力集成测试；`cargo test -p server`。
-依赖：T5。预计范围：M；新观察模块、`server/src/memory.rs`、`server/src/prompt_view.rs`、`server/tests/retrieve.rs`。
+证据：`MemoryStore::maintain` 只在未观察原话达到 `URSA_MEMORY_OBSERVATION_INTERVAL_TOKENS`（默认 6000）时生成一个批次，`batch::activate` 只在 `pending_raw_tokens` 达到 `URSA_MEMORY_RAW_ACTIVATION_TOKENS`（默认 30000）或前台承压时激活；候选等待期间原话保持可见，`work_pending` 让短轮次不留后台任务。观察阈值只计 `MemorySource::raw_tokens`（最终听写与已确认应答），工具/MCP 原始数据从不成为来源。常规视图改用 `URSA_MEMORY_RETAINED_RAW_TOKENS`（默认 6000）并整条来源取舍；单个观察请求原话预算封顶 `URSA_MEMORY_OBSERVATION_BATCH_TOKENS`（默认 10000）。前台 `compact` 最多两轮、每轮一个批次；`PromptView::fit` 容忍压缩失败并收缩待处理预览，失败不使该轮请求失败。测试：`memory/tests.rs` 的 `a_short_turn_does_not_spend_a_model_call_on_observation`、`the_interval_prepares_a_batch_that_waits_for_the_activation_budget`、`later_original_text_waits_for_its_own_batch_instead_of_being_skipped`、`an_interrupted_source_stays_raw_until_its_observation_is_funded`、`the_ordinary_view_keeps_the_retained_budget_in_whole_sources`、`a_failing_observation_never_blocks_the_next_turn`、`a_failed_preparation_save_leaves_the_original_text_pending`、`a_restart_keeps_a_prepared_batch_waiting_for_its_activation_budget`、`a_forgotten_pending_source_never_reaches_an_observation`；`server/tests/retrieve.rs` 的 `short_turns_wait_for_the_observation_interval_instead_of_calling_per_turn`；`memory/baseline.rs` 的短轮次、长故事、超长来源、工具结果边界与跨天更正样本按新节奏更新并通过。
+依赖：T5。预计范围：M；`server/src/memory.rs`、`server/src/memory/batch.rs`、`server/src/memory/baseline.rs`、`server/src/prompt_view.rs`、`server/tests/retrieve.rs`。
 
 ## T7：实现后台反思和尾部保留
 

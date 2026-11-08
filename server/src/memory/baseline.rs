@@ -177,6 +177,7 @@ struct Fixture {
     memory: Arc<MemoryStore>,
     maintenance: Arc<Maintenance>,
     budget: ContextBudget,
+    memory_budget: MemoryBudget,
 }
 
 fn unique_dir(name: &str) -> PathBuf {
@@ -194,10 +195,13 @@ fn open_at(
     dir: &Path,
     clock_step_ms: u64,
     per_turn_token_limit: Option<usize>,
+    override_budget: Option<MemoryBudget>,
 ) -> Result<(Arc<MemoryStore>, Arc<Maintenance>, ContextBudget), String> {
     let budget = ContextBudget::from_env()?;
-    let memory_budget =
-        MemoryBudget::resolve(&|name| std::env::var(name).ok(), budget.app_input_tokens)?;
+    let memory_budget = match override_budget {
+        Some(budget) => budget,
+        None => MemoryBudget::resolve(&|name| std::env::var(name).ok(), budget.app_input_tokens)?,
+    };
     fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let maintenance = Arc::new(Maintenance::new(per_turn_token_limit));
     let now = Arc::new(AtomicU64::new(0));
@@ -215,10 +219,21 @@ fn fixture(
     clock_step_ms: u64,
     per_turn_token_limit: Option<usize>,
 ) -> Result<Fixture, String> {
+    fixture_with_budget(name, clock_step_ms, per_turn_token_limit, None)
+}
+
+fn fixture_with_budget(
+    name: &str,
+    clock_step_ms: u64,
+    per_turn_token_limit: Option<usize>,
+    override_budget: Option<MemoryBudget>,
+) -> Result<Fixture, String> {
     let dir = unique_dir(name);
-    let (memory, maintenance, budget) = open_at(&dir, clock_step_ms, per_turn_token_limit)?;
+    let (memory, maintenance, budget) =
+        open_at(&dir, clock_step_ms, per_turn_token_limit, override_budget)?;
     Ok(Fixture {
         dir,
+        memory_budget: memory.budget,
         memory,
         maintenance,
         budget,
@@ -526,12 +541,12 @@ async fn scenario_short_turns() -> Result<ScenarioReport, String> {
         "view holds the earlier short turns",
     );
     report.check(
-        last.unobserved_sources == 0,
-        "maintenance observed every completed short turn",
+        last.unobserved_sources == turns.len() - 1,
+        "every earlier short turn still waits for 观察 instead of being dropped",
     );
     report.check(
-        fixture.maintenance.snapshot().0 == turns.len() as u64,
-        "one maintenance call per short turn",
+        fixture.maintenance.snapshot().0 == 0,
+        "short turns below the 观察 interval spend no maintenance call",
     );
     report.check(
         fixture.maintenance.snapshot().1 == 0,
@@ -600,9 +615,10 @@ async fn scenario_long_story() -> Result<ScenarioReport, String> {
         last.fit_estimate <= fixture.budget.app_input_tokens,
         "the mature story still fits the app input budget",
     );
+    let calls = fixture.maintenance.snapshot().0;
     report.check(
-        fixture.maintenance.snapshot().0 == count as u64,
-        "one maintenance call per story turn",
+        calls >= 1 && calls < count as u64,
+        "观察 follows the pending 原话 interval instead of every turn",
     );
     report.check(pages > 1, "story recall needs more than one page");
     report.check(matches == count as u64, "every story source is recallable");
@@ -628,19 +644,32 @@ async fn scenario_long_story() -> Result<ScenarioReport, String> {
 
 async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
     let limit = ContextBudget::from_env()?.app_input_tokens;
-    let fixture = fixture("oversized-source", 1_000, Some(limit))?;
+    let resolved = MemoryBudget::resolve(&|name| std::env::var(name).ok(), limit)
+        .map_err(|error| format!("memory budget: {error}"))?;
+    // Scale this sample's thresholds to its size: the source must need more
+    // than one bounded batch, and activating 观察 at the production 30k would
+    // take thousands of debug-mode token estimates to reach.
+    let memory_budget = MemoryBudget {
+        observation_interval_tokens: resolved.observation_interval_tokens.min(1_000),
+        raw_activation_tokens: resolved.raw_activation_tokens.min(2_000),
+        observation_batch_tokens: resolved.observation_batch_tokens.min(4_000),
+        retained_raw_tokens: resolved.retained_raw_tokens.min(2_000),
+        ..resolved
+    };
+    let fixture = fixture_with_budget("oversized-source", 1_000, Some(limit), Some(memory_budget))?;
     let gate = crate::turn::TurnGate::new();
     let mut timings = Timings::default();
     let mut report = ScenarioReport::new("oversized_source");
-    // Size the source against the configured observation budget so the sample
-    // always needs more than one bounded batch on any local override.
+    // Size the source against the 观察 batch budget so the sample always needs
+    // more than one bounded request.
+    let batch = memory_budget.observation_batch_tokens;
     let mut repeats = 1_000usize;
     let huge = loop {
         let candidate = format!(
             "超长来源标记。{}",
             "这一段无法装进观察请求。".repeat(repeats)
         );
-        if estimate_tokens(&candidate) > limit.saturating_mul(3) / 2 {
+        if estimate_tokens(&candidate) > batch.saturating_mul(3) / 2 {
             break candidate;
         }
         repeats = repeats.saturating_mul(2);
@@ -770,7 +799,12 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
 
     // A restart must keep the recovered state and the same working view.
     drop(fixture.memory);
-    let (reopened, maintenance, budget) = open_at(&fixture.dir, 1_000, Some(limit))?;
+    let (reopened, maintenance, budget) = open_at(
+        &fixture.dir,
+        1_000,
+        Some(limit),
+        Some(fixture.memory_budget),
+    )?;
     let restarted_short = "重启后的短句";
     let foreground = Instant::now();
     let restarted_id = reopened
@@ -806,6 +840,7 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
         memory: Arc::clone(&reopened),
         maintenance: Arc::clone(&maintenance),
         budget,
+        memory_budget: reopened.budget,
     })
     .await?;
 
@@ -886,18 +921,12 @@ async fn scenario_tool_result_boundary() -> Result<ScenarioReport, String> {
         "the raw tool result never entered an observation request",
     );
     report.check(
-        inputs
-            .iter()
-            .any(|input| input.contains("工具查到明天是晴天")),
-        "the acknowledged spoken reply did enter maintenance",
-    );
-    report.check(
         estimate_tokens(&tool_payload) > fixture.budget.app_input_tokens,
         "the raw tool result is larger than the app input budget",
     );
     report.check(
-        fixture.maintenance.snapshot().0 == turns.len() as u64,
-        "the oversized raw tool result added no maintenance call",
+        fixture.maintenance.snapshot().0 == 0,
+        "the raw tool result and the short turns added no maintenance call",
     );
     report.check(
         snapshot.memory_json_bytes < tool_payload.len() as u64,
@@ -906,6 +935,26 @@ async fn scenario_tool_result_boundary() -> Result<ScenarioReport, String> {
     report.check(
         !tool_payload.is_empty(),
         "the tool payload sample is present in the harness",
+    );
+    // The interval is funded here the way a foreground request funds it, so the
+    // acknowledged reply still reaches 观察 and the raw result still does not.
+    fixture
+        .memory
+        .maintain(true, None)
+        .await
+        .map_err(|error| format!("forced observation: {error}"))?;
+    let inputs = fixture.maintenance.inputs();
+    report.check(
+        inputs
+            .iter()
+            .any(|input| input.contains("工具查到明天是晴天")),
+        "the acknowledged spoken reply did enter maintenance",
+    );
+    report.check(
+        inputs
+            .iter()
+            .all(|input| !input.contains("TOOL_RESULT_MUST_NOT_BE_MEMORY")),
+        "the raw tool result never entered an observation request",
     );
 
     report.metrics = scenario_metrics(
@@ -945,6 +994,14 @@ async fn scenario_corrections() -> Result<ScenarioReport, String> {
     )
     .await
     .map_err(|error| format!("correction: {error}"))?;
+    // Two short turns are below the 观察 interval; fund one bounded pass the way
+    // a foreground request would so the correction itself is what this sample
+    // checks.
+    fixture
+        .memory
+        .maintain(true, None)
+        .await
+        .map_err(|error| format!("forced observation: {error}"))?;
     let snapshot = snapshot(&fixture).await?;
     let blue = fixture
         .memory

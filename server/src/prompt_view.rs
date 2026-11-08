@@ -30,9 +30,19 @@ impl PromptView {
                     self.recent_sources.remove(0);
                 }
             } else if oldest_unobserved && !compacted {
-                let result = self.memory().call(json!({
-                    "action":"compact", "budget":available, "current_source_id":self.current_source_id,
-                })).await?;
+                // A failed 观察 must not fail this turn: the stored 原话 is still
+                // readable as a bounded preview and through recall, so compact
+                // is tried once and the previews shrink instead after that.
+                compacted = true;
+                let Ok(result) = self
+                    .memory()
+                    .call(json!({
+                        "action":"compact", "budget":available, "current_source_id":self.current_source_id,
+                    }))
+                    .await
+                else {
+                    continue;
+                };
                 if result["memory_epoch"].as_u64() != Some(self.memory_epoch()) {
                     return Err(
                         "memory changed during context compaction; retry the current input".into(),
@@ -68,7 +78,6 @@ impl PromptView {
                 self.recent_sources = sources;
                 self.unobserved_source_ids = unobserved;
                 self.truncated_source_ids = truncated;
-                compacted = true;
             } else if !self.retrieved.is_empty() {
                 // Retrieval is ordered highest relevance first, so trimming takes the weakest.
                 self.retrieved.pop();

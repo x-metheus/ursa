@@ -943,9 +943,23 @@ fn failing_summary_once() -> SessionDoubles {
 #[tokio::test]
 async fn a_failed_summary_keeps_its_turns_for_the_next_turn() {
     let dir = memory_dir();
-    let bound = server::bind(failing_summary_once(), &dir, "127.0.0.1:0")
-        .await
-        .unwrap();
+    // The sample turns are short; the 观察 interval and activation budget are
+    // scaled down so a few acknowledged turns reach a real extraction.
+    let bound = server::bind_with_options(
+        failing_summary_once(),
+        &dir,
+        "127.0.0.1:0",
+        server::SessionOptions {
+            memory_budget: Some(server::MemoryBudget {
+                observation_interval_tokens: 1,
+                raw_activation_tokens: 1,
+                ..server::MemoryBudget::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let mut socket = open(bound.local_addr).await;
 
     // A failed first extraction must not prevent later acknowledged turns retrying.
