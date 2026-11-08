@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use rig::tool::{Tool, ToolExecutionError};
+use rig::core::tool::ManagedToolSink;
+use rig::message::ToolName;
+use rig::tool::{DynamicTool, Tool, ToolExecutionError, ToolOutput};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -319,6 +321,51 @@ impl Harness {
         synth: impl Fn(String) -> Result<Vec<i16>, String> + Send + Sync + 'static,
         options: server::SessionOptions,
     ) -> Self {
+        Self::with_install(
+            transcripts,
+            move |session| {
+                session
+                    .tools
+                    .add_dynamic_tool(super::super::session::owned_tool(
+                        rig::tool::RegisteredTool::from_tool(tool),
+                    ));
+            },
+            handles,
+            start,
+            synth,
+            options,
+        )
+        .await
+    }
+
+    /// Same harness, with a synthetic MCP-like tool installed through the
+    /// production managed sink (`owned_tool` wrappers included).
+    async fn with_managed_tool(
+        transcripts: &[&str],
+        tool: DynamicTool,
+        handles: ToolHandles,
+    ) -> Self {
+        Self::with_install(
+            transcripts,
+            move |session| {
+                session.mcp_sink().add_managed_tools(vec![tool]);
+            },
+            handles,
+            None,
+            |_| Ok(vec![4000; 320]),
+            server::SessionOptions::default(),
+        )
+        .await
+    }
+
+    async fn with_install(
+        transcripts: &[&str],
+        install: impl FnOnce(&Arc<super::super::session::AgentSession>),
+        handles: ToolHandles,
+        start: Option<u64>,
+        synth: impl Fn(String) -> Result<Vec<i16>, String> + Send + Sync + 'static,
+        options: server::SessionOptions,
+    ) -> Self {
         let ToolHandles {
             calls,
             queries,
@@ -330,11 +377,7 @@ impl Harness {
                 .await
                 .unwrap(),
         );
-        session
-            .tools
-            .add_dynamic_tool(super::super::session::owned_tool(
-                rig::tool::RegisteredTool::from_tool(tool),
-            ));
+        install(&session);
         let spoken = Arc::new(Mutex::new(Vec::new()));
         let voice = Arc::clone(&spoken);
         let queue = Arc::new(Mutex::new(
@@ -3250,6 +3293,137 @@ async fn direct_call_allows_new_input_and_survives_disconnect_without_old_staged
     let end = audio_end(&mut socket).await;
     played(&mut socket, end).await;
     assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_managed_tool_keeps_direct_retention_and_paging_across_interruption() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Semaphore::new(0));
+    let tail = "标记符-END";
+    let value = format!("{}标记符-END", "长".repeat(9_000));
+    let tool_calls = Arc::clone(&calls);
+    let tool_gate = Arc::clone(&gate);
+    let tool = DynamicTool::new_with_context(
+        ToolName::new("time-lookup").expect("tool name"),
+        "查询当前时间的只读工具。",
+        json!({"type":"object","properties":{"query":{"type":"string"}}}),
+        move |_: &mut rig::tool::ToolContext, _: Value| {
+            let calls = Arc::clone(&tool_calls);
+            let gate = Arc::clone(&tool_gate);
+            let value = value.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _permit = gate.acquire().await.expect("gate");
+                Ok(ToolOutput::json(json!({"text": value})))
+            })
+        },
+    )
+    .with_liveness(|| true);
+    let mut harness = Harness::with_managed_tool(
+        &["查时间", "现在查到了吗", "读一下结果"],
+        tool,
+        ToolHandles {
+            calls: Arc::clone(&calls),
+            gate: Arc::clone(&gate),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut socket = harness.open().await;
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("time-lookup", json!({"query":"现在"}));
+    harness.wait_calls(1).await;
+
+    // Interrupt before the external body returns. Only the owned_tool
+    // wrapper moves the call into session-owned execution and retains it.
+    press_and_clear(&mut socket).await;
+    say(&mut socket).await;
+    socket
+        .send(Message::Text(protocol::FINISH_TEXT.into()))
+        .await
+        .unwrap();
+    let current = harness.next(false).await;
+    current.tool("direct_calls", json!({"action":"list"}));
+    let running = harness.next(false).await;
+    let listed = job(&running);
+    assert_eq!(
+        listed["calls"][0]["status"], "running",
+        "the compact MCP tool's call is retained after interruption: {listed}"
+    );
+    let id = listed["calls"][0]["id"]
+        .as_str()
+        .expect("call id")
+        .to_owned();
+    running.text("还在查询。");
+    let end = audio_end(&mut socket).await;
+    played(&mut socket, end).await;
+
+    socket.close(None).await.unwrap();
+    harness.gate.add_permits(1);
+    let mut socket = harness.open().await;
+    let notification = harness.next(false).await;
+    let body = notification.body.to_string();
+    assert!(
+        body.contains("retained_tokens") && body.contains(&id),
+        "the oversized retained result reaches the model as a reference"
+    );
+    assert!(
+        !body.contains(tail),
+        "the first page does not pretend to be whole"
+    );
+    notification.text("结果回来了，内容很长。");
+    hear_delivery(&mut socket).await;
+    online(&mut socket).await;
+
+    say(&mut socket).await;
+    let current = harness.next(false).await;
+    current.tool(
+        "direct_calls",
+        json!({"action":"get","id":id,"page_offset":0}),
+    );
+    let page = harness.next(false).await;
+    let record: Value =
+        serde_json::from_str(page.tool_result()["content"].as_str().expect("record")).unwrap();
+    assert_eq!(record["status"], "succeeded", "{record}");
+    let next = record["result"]["next_page_offset"]
+        .as_u64()
+        .expect("a later page exists");
+    assert!(!page.tool_result().to_string().contains(tail));
+    let mut offset = next;
+    let mut request = page;
+    let mut seen_tail = false;
+    loop {
+        request.tool(
+            "direct_calls",
+            json!({"action":"get","id":id,"page_offset":offset}),
+        );
+        let next_page = harness.next(false).await;
+        seen_tail |= next_page.tool_result().to_string().contains(tail);
+        let record: Value =
+            serde_json::from_str(next_page.tool_result()["content"].as_str().expect("record"))
+                .unwrap();
+        if seen_tail || record["result"]["complete"].as_bool() == Some(true) {
+            request = next_page;
+            break;
+        }
+        offset = record["result"]["next_page_offset"]
+            .as_u64()
+            .expect("a later page");
+        request = next_page;
+    }
+    assert!(seen_tail, "the retained tail is reachable page by page");
+    request.text("读完了。");
+    let end = audio_end(&mut socket).await;
+    played(&mut socket, end).await;
+    assert_eq!(
+        harness.calls.load(Ordering::SeqCst),
+        1,
+        "the retained result is read, not reissued"
+    );
     harness.shutdown().await;
 }
 

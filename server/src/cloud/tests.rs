@@ -175,6 +175,7 @@ async fn completion_http_error_is_a_stream_item() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     super::text::push_completion(
         &agent,
+        None,
         super::text::CompletionRun {
             prompt: "hello".into(),
             history: Vec::new(),

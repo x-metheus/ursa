@@ -1,23 +1,24 @@
 //! Selective MCP tool advertisement.
 //!
-//! Compact MCP groups stay in every request. Larger groups are registered as
-//! Rig retrievable tools: the model loads a group through `discover_tools`, the
-//! run-scoped selection becomes a retrieval filter, and Rig's own
-//! `snapshot_with_dynamic` pins the resulting `ToolCatalog` for the turn. The
-//! registry still owns execution, liveness and generation leases; this module
-//! only chooses which of its existing registrations a request advertises.
+//! Every MCP tool is installed through Rig's canonical managed sink with the
+//! same `owned_tool` wrappers a direct call already used, so registration
+//! tokens, liveness, generation leases, direct-call retention and result
+//! paging all stay canonical. A request only narrows which of those
+//! registrations the model may see and call this turn, through
+//! `RequestPatch::active_tools`.
+//!
+//! Compact groups stay advertised on every turn. Larger groups are hidden
+//! until the model loads one with `discover_tools`; the selection lives in the
+//! run's [`ToolSelection`], and admission measures the same initial filtered
+//! definitions the first request advertises.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rig::completion::ToolDefinition;
 use rig::core::tool::{ManagedToolSink, ManagedToolToken};
-use rig::effect::{
-    EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey, Outcome, RetrieveQuery, family,
-};
-use rig::serve::{Dispatch, Reply, Serve};
 use rig::tool::server::ToolServerHandle;
-use rig::tool::{DynamicTool, RegisteredTool, Tool, ToolContext, ToolExecutionError, ToolSet};
-use rig::vector_store::request::{Filter, VectorSearchRequest};
+use rig::tool::{DynamicTool, RegisteredTool, Tool, ToolContext, ToolExecutionError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,26 +29,28 @@ use super::session::owned_tool;
 /// The model-facing name of the per-run discovery tool.
 pub(super) const DISCOVER_TOOLS: &str = "discover_tools";
 
-/// Retrieval filter slot carrying the groups this run selected.
-const GROUPS_FILTER: &str = "tool_groups";
-
-/// One retrieval request per completion turn; the handler answers this index.
-pub(super) const RETRIEVAL_SAMPLE: usize = 32;
-
 /// A group whose definitions cost at most this many tokens is small enough to
 /// advertise on every request. Measured on the deployed gateway: time 551,
 /// search/fetch 1035, notifications 3059, Home Assistant 11009.
 const COMPACT_GROUP_TOKENS: usize = 1_500;
 
-/// One tool line inside a group summary.
+/// Bounds on every catalog record a model or the developer prompt carries.
 const MAX_TOOL_DESCRIPTION_CHARS: usize = 72;
-
-/// The whole group list a discovery listing or the developer preamble carries.
+const MAX_TOOL_NAME_CHARS: usize = 96;
 const MAX_GROUP_SUMMARY_CHARS: usize = 400;
 
 /// The most tool records one discovery result names; the next request already
-/// advertises every definition the group loaded.
+/// advertises every definition the loaded group contains.
 const MAX_LISTED_TOOLS: usize = 12;
+
+/// A discovery listing page. `offset` walks later pages, so no group becomes
+/// permanently undiscoverable.
+const GROUPS_PER_PAGE: usize = 8;
+
+/// The most group names one discovery call processes, and how many unknown
+/// names it echoes back.
+const MAX_REQUESTED_GROUPS: usize = 16;
+const MAX_UNKNOWN_ECHOES: usize = 8;
 
 /// The MCP server segment of a gateway tool name (`time-get_current_time`).
 fn group_of(name: &str) -> &str {
@@ -69,12 +72,22 @@ pub(super) struct McpGroup {
     tools: Vec<String>,
 }
 
-/// The live MCP catalog: bounded descriptions for discovery listings plus the
-/// registry handle that decides which registrations are currently live.
+/// What the MCP sink knows about its gateway: bounded descriptions, the tool
+/// names it installed, and which gateway groups are small enough to stay
+/// visible on every request.
+#[derive(Default)]
+struct CatalogRecords {
+    descriptions: BTreeMap<String, String>,
+    managed: BTreeSet<String>,
+    compact: BTreeSet<String>,
+}
+
+/// The live MCP catalog: records from the managed sink plus the registry that
+/// decides which registrations are currently live.
 #[derive(Default)]
 pub(super) struct McpCatalog {
     tools: OnceLock<ToolServerHandle>,
-    descriptions: Mutex<BTreeMap<String, String>>,
+    records: Mutex<CatalogRecords>,
 }
 
 impl McpCatalog {
@@ -83,41 +96,58 @@ impl McpCatalog {
         self.tools.set(tools).ok();
     }
 
-    /// Keep concise, bounded descriptions for the discovery listing.
+    /// Replace the records for the gateway's current tool list. Both the
+    /// initial install and every refresh pass the complete list.
     fn record(&self, tools: &[DynamicTool]) {
-        let mut descriptions = self.descriptions.lock().expect("tool catalog descriptions");
+        let mut records = self.records.lock().expect("tool catalog records");
+        records.descriptions.clear();
+        records.managed.clear();
+        records.compact = compact_groups(tools);
         for tool in tools {
             let definition = tool.definition();
-            descriptions.insert(
+            records.descriptions.insert(
                 definition.name.to_string(),
                 bounded(&definition.description, MAX_TOOL_DESCRIPTION_CHARS),
             );
+            records.managed.insert(definition.name.as_str().to_owned());
         }
     }
 
-    fn live_names(&self) -> Vec<(String, bool)> {
+    fn live_names(&self) -> Vec<String> {
         let Some(tools) = self.tools.get() else {
             return Vec::new();
         };
-        let toolset = tools.toolset();
-        let exposed: HashSet<String> = toolset.always_exposed_names().map(str::to_owned).collect();
-        toolset
-            .names()
-            .map(|name| (name.to_owned(), exposed.contains(name)))
+        tools.toolset().names().map(str::to_owned).collect()
+    }
+
+    fn live_managed_names(&self) -> Vec<String> {
+        let managed = self
+            .records
+            .lock()
+            .expect("tool catalog records")
+            .managed
+            .clone();
+        self.live_names()
+            .into_iter()
+            .filter(|name| managed.contains(name))
             .collect()
     }
 
     /// Groups that a regular request does not advertise yet.
     fn selectable(&self) -> Vec<McpGroup> {
+        let compact = self
+            .records
+            .lock()
+            .expect("tool catalog records")
+            .compact
+            .clone();
         let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (name, exposed) in self.live_names() {
-            if exposed {
+        for name in self.live_managed_names() {
+            let group = group_of(&name).to_owned();
+            if compact.contains(&group) {
                 continue;
             }
-            groups
-                .entry(group_of(&name).to_owned())
-                .or_default()
-                .push(name);
+            groups.entry(group).or_default().push(name);
         }
         groups
             .into_iter()
@@ -127,14 +157,20 @@ impl McpCatalog {
 
     /// Whether `group` is already visible without discovery.
     fn is_visible(&self, group: &str) -> bool {
-        self.live_names()
-            .into_iter()
-            .any(|(name, exposed)| exposed && group_of(&name) == group)
+        self.records
+            .lock()
+            .expect("tool catalog records")
+            .compact
+            .contains(group)
+            && self
+                .live_managed_names()
+                .iter()
+                .any(|name| group_of(name) == group)
     }
 
     /// The live tools of the selected groups, resolved against the registry so
     /// a refresh or disconnect between turns is reflected, not remembered.
-    pub(super) fn resolve(&self, groups: &[String]) -> Vec<String> {
+    fn resolve(&self, groups: &[String]) -> Vec<String> {
         let wanted: HashSet<&str> = groups.iter().map(String::as_str).collect();
         self.selectable()
             .into_iter()
@@ -143,10 +179,41 @@ impl McpCatalog {
             .collect()
     }
 
+    /// Every tool the model may see and call this turn: the whole live registry
+    /// minus the large groups this run has not loaded. This is the same set the
+    /// admission estimate uses before the first request, and the same set a
+    /// later `RequestPatch::active_tools` advertises.
+    pub(super) fn allowed_names(&self, selected: &[String]) -> Vec<String> {
+        let loaded: HashSet<&str> = selected.iter().map(String::as_str).collect();
+        let hidden: HashSet<String> = self
+            .selectable()
+            .into_iter()
+            .filter(|group| !loaded.contains(group.name.as_str()))
+            .flat_map(|group| group.tools)
+            .collect();
+        let mut names: Vec<String> = self
+            .live_names()
+            .into_iter()
+            .filter(|name| !hidden.contains(name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The initial request's definitions, filtered exactly like its
+    /// `active_tools` patch, for admission and history fitting.
+    pub(super) fn initial_definitions(&self, defs: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+        let allowed: HashSet<String> = self.allowed_names(&[]).into_iter().collect();
+        defs.into_iter()
+            .filter(|definition| allowed.contains(definition.name.as_str()))
+            .collect()
+    }
+
     fn description(&self, name: &str) -> String {
-        self.descriptions
+        self.records
             .lock()
-            .expect("tool catalog descriptions")
+            .expect("tool catalog records")
+            .descriptions
             .get(name)
             .cloned()
             .unwrap_or_default()
@@ -159,10 +226,11 @@ impl McpCatalog {
             .take(3)
             .map(|name| {
                 let description = self.description(name);
+                let shown = bounded(name, MAX_TOOL_NAME_CHARS);
                 if description.is_empty() {
-                    name.clone()
+                    shown
                 } else {
-                    format!("{name}（{description}）")
+                    format!("{shown}（{description}）")
                 }
             })
             .collect::<Vec<_>>()
@@ -182,7 +250,7 @@ impl McpCatalog {
         }
         let mut parts = Vec::new();
         let mut chars = 0;
-        for group in &groups {
+        for group in groups.iter().take(GROUPS_PER_PAGE) {
             let part = format!("{}（{} 个工具）", group.name, group.tools.len());
             if chars + part.chars().count() > MAX_GROUP_SUMMARY_CHARS && !parts.is_empty() {
                 parts.push("等".to_owned());
@@ -191,6 +259,9 @@ impl McpCatalog {
             chars += part.chars().count() + 1;
             parts.push(part);
         }
+        if groups.len() > GROUPS_PER_PAGE {
+            parts.push(format!("等 {} 个分组", groups.len()));
+        }
         Some(format!(
             "按需加载的工具组：{}。需要这些能力时调用 {DISCOVER_TOOLS} 按组加载；加载从下一次模型请求起生效，只影响本轮对话，不要凭名字直接调用未加载的工具。",
             parts.join("、")
@@ -198,9 +269,9 @@ impl McpCatalog {
     }
 }
 
-/// Compact MCP groups advertised on every request; larger groups stay
-/// retrievable until the model loads them.
-fn compact_groups(tools: &[DynamicTool]) -> HashSet<String> {
+/// Compact MCP groups advertised on every request; larger groups stay hidden
+/// behind the run's active-tool set until the model loads them.
+fn compact_groups(tools: &[DynamicTool]) -> BTreeSet<String> {
     let mut costs: BTreeMap<String, usize> = BTreeMap::new();
     for tool in tools {
         let definition = tool.definition();
@@ -218,13 +289,8 @@ fn compact_groups(tools: &[DynamicTool]) -> HashSet<String> {
         .collect()
 }
 
-/// The MCP sink: installs registrations into the shared registry, exposing
-/// compact groups and hiding larger ones behind the retrieval index.
-///
-/// `ToolServerHandle::add_managed_tools` always marks a registration exposed,
-/// so hidden groups are installed through `add_tools` with their exposure
-/// cleared. The returned tokens remain the sink's refresh bookkeeping; the
-/// registry keeps owning keys, liveness and generation leases either way.
+/// The MCP sink: the canonical managed sink with the existing `owned_tool`
+/// wrappers around every gateway registration.
 #[derive(Clone)]
 pub(super) struct OwnedTools {
     pub(super) tools: ToolServerHandle,
@@ -236,45 +302,18 @@ impl OwnedTools {
         Self { tools, catalog }
     }
 
-    fn install(&self, tools: Vec<DynamicTool>) -> HashMap<String, ManagedToolToken> {
-        self.catalog.record(&tools);
-        let compact = compact_groups(&tools);
-        let mut exposed = Vec::new();
-        let mut hidden = Vec::new();
-        for tool in tools {
-            if compact.contains(group_of(tool.name().as_str())) {
-                exposed.push(tool);
-            } else {
-                hidden.push(tool);
-            }
-        }
-        let mut tokens = HashMap::new();
-        if !exposed.is_empty() {
-            tokens.extend(self.tools.add_managed_tools(exposed));
-        }
-        let mut retrievable = ToolSet::default();
-        for tool in hidden {
-            let registered = RegisteredTool::from_dynamic(tool);
-            if !registered.is_live() {
-                continue;
-            }
-            retrievable.add_dynamic_tool(owned_tool(registered));
-        }
-        if !retrievable.is_empty() {
-            let mut hidden = ToolSet::default();
-            hidden.add_retrievable_tools(retrievable);
-            for name in hidden.names().map(str::to_owned).collect::<Vec<_>>() {
-                tokens.insert(name, ManagedToolToken::new());
-            }
-            self.tools.add_tools(hidden);
-        }
-        tokens
+    fn own(tools: Vec<DynamicTool>) -> Vec<DynamicTool> {
+        tools
+            .into_iter()
+            .map(|tool| owned_tool(RegisteredTool::from_dynamic(tool)))
+            .collect()
     }
 }
 
 impl ManagedToolSink for OwnedTools {
     fn add_managed_tools(&self, tools: Vec<DynamicTool>) -> HashMap<String, ManagedToolToken> {
-        self.install(tools)
+        self.catalog.record(&tools);
+        self.tools.add_managed_tools(Self::own(tools))
     }
 
     fn reconcile_managed_tools(
@@ -282,13 +321,10 @@ impl ManagedToolSink for OwnedTools {
         expected: HashMap<String, ManagedToolToken>,
         tools: Vec<DynamicTool>,
     ) -> HashMap<String, ManagedToolToken> {
-        let live: HashSet<&str> = tools.iter().map(|tool| tool.name().as_str()).collect();
-        for name in expected.keys() {
-            if !live.contains(name.as_str()) {
-                self.tools.remove_tool(name);
-            }
-        }
-        self.install(tools)
+        self.catalog.record(&tools);
+        // The canonical sink keeps a newer same-name registration.
+        self.tools
+            .reconcile_managed_tools(expected, Self::own(tools))
     }
 }
 
@@ -298,7 +334,7 @@ impl ManagedToolSink for OwnedTools {
 pub(super) struct ToolSelection(Arc<Mutex<HashSet<String>>>);
 
 impl ToolSelection {
-    fn selected(&self) -> Vec<String> {
+    pub(super) fn selected(&self) -> Vec<String> {
         let mut groups: Vec<String> = self
             .0
             .lock()
@@ -316,90 +352,6 @@ impl ToolSelection {
             .expect("tool selection")
             .insert(group.to_owned());
     }
-
-    /// The retrieval query this run would dispatch, extended with its selected
-    /// groups. `None` leaves the canonical query untouched.
-    pub(super) fn retrieval_patch(
-        &self,
-        request: &VectorSearchRequest<Filter<Value>>,
-    ) -> Option<VectorSearchRequest<Filter<Value>>> {
-        let groups = self.selected();
-        if groups.is_empty() {
-            return None;
-        }
-        let filter = Filter::Eq(
-            GROUPS_FILTER.to_owned(),
-            Value::Array(groups.into_iter().map(Value::String).collect()),
-        );
-        let mut patched = VectorSearchRequest::builder()
-            .query(request.query().to_owned())
-            .samples(request.samples())
-            .filter(filter);
-        if let Some(threshold) = request.threshold() {
-            patched = patched.threshold(threshold);
-        }
-        Some(patched.build())
-    }
-}
-
-/// Rig retrieval index that turns the run's selected groups into advertised
-/// tool names. It reads the live catalog, so refresh and disconnect apply.
-pub(super) struct ToolRetriever {
-    catalog: Arc<McpCatalog>,
-}
-
-impl ToolRetriever {
-    pub(super) fn new(catalog: Arc<McpCatalog>) -> Self {
-        Self { catalog }
-    }
-
-    fn groups(&self, request: &VectorSearchRequest<Filter<Value>>) -> Vec<String> {
-        match request.filter() {
-            Some(Filter::Eq(key, Value::Array(values))) if key == GROUPS_FILTER => values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-}
-
-impl Serve for ToolRetriever {
-    type Family = family::Retrieve;
-
-    fn descriptor(&self) -> HandlerDescriptor {
-        HandlerDescriptor {
-            key: HandlerKey::new("tool-selection/retrieve"),
-            family: FamilyDescriptor::Retrieve {},
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(&self, kind: EffectKind, _dispatch: Dispatch) -> Reply {
-        let EffectKind::Retrieve {
-            query: RetrieveQuery::TopNIds { req },
-        } = kind
-        else {
-            return Reply::Outcome(Err(rig::ErrorReport::new(
-                rig::ErrorKind::Internal,
-                "tool selection expected a tool-id retrieval",
-            )));
-        };
-        let groups = self.groups(&req);
-        let tools = self.catalog.resolve(&groups);
-        tracing::info!(
-            event = "tool_selection",
-            groups = %groups.join(","),
-            tools = tools.len(),
-            "本轮工具目录"
-        );
-        Reply::Outcome(Ok(Outcome::Documents(
-            rig::effect::RetrievedDocuments::Ids(
-                tools.into_iter().map(|name| (1.0, name)).collect(),
-            ),
-        )))
-    }
 }
 
 #[derive(Deserialize)]
@@ -407,6 +359,9 @@ pub(super) struct DiscoverArgs {
     /// Gateway server groups to load; empty lists what can be loaded.
     #[serde(default)]
     groups: Vec<String>,
+    /// Listing page offset; later groups remain discoverable.
+    #[serde(default)]
+    offset: usize,
 }
 
 /// Loads large MCP groups for the rest of the current run.
@@ -427,13 +382,15 @@ impl Tool for DiscoverTools {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "按 MCP 网关分组加载未随常规请求提供的工具（例如控制家居或通知）。不带 groups 时列出当前可加载分组及各自工具；带 groups 时只加载这些分组，从下一次模型请求起可用，只影响本轮对话。分组名必须来自本工具返回的列表；未知分组会说明原因，工具本身不能被本工具调用或执行。".to_owned()
+        "按 MCP 网关分组加载未随常规请求提供的工具（例如控制家居或通知）。不带 groups 时列出当前可加载分组及各自工具；用 offset 读取后续分页。带 groups 时只加载这些分组，从下一次模型请求起可用，只影响本轮对话。分组名必须来自本工具返回的列表；未知分组会说明原因，工具本身不能被本工具调用或执行。".to_owned()
     }
 
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
             "groups":{"type":"array","items":{"type":"string"},"maxItems":16,
-                "description":"要加载的 MCP 服务分组名；省略或空数组时只列出可加载分组"}
+                "description":"要加载的 MCP 服务分组名；省略或空数组时只列出可加载分组"},
+            "offset":{"type":"integer","minimum":0,
+                "description":"分组列表分页偏移；返回 next_offset 时继续读取"}
         }})
     }
 
@@ -452,7 +409,12 @@ impl Tool for DiscoverTools {
         let mut requested = Vec::new();
         let mut unknown = Vec::new();
         let mut visible = Vec::new();
-        for group in args.groups.iter().map(|group| group.trim()) {
+        for group in args
+            .groups
+            .iter()
+            .map(|group| group.trim())
+            .take(MAX_REQUESTED_GROUPS)
+        {
             if group.is_empty() || requested.iter().any(|seen| seen == group) {
                 continue;
             }
@@ -460,31 +422,44 @@ impl Tool for DiscoverTools {
                 selection.select(group);
                 requested.push(group.to_owned());
             } else if self.catalog.is_visible(group) {
-                visible.push(group.to_owned());
+                visible.push(bounded(group, MAX_TOOL_NAME_CHARS));
             } else {
-                unknown.push(group.to_owned());
+                unknown.push(bounded(group, MAX_TOOL_NAME_CHARS));
             }
         }
         let tools = self
             .catalog
             .resolve(&requested)
             .into_iter()
-            .map(|name| json!({"name": name, "description": self.catalog.description(&name)}))
+            .map(|name| {
+                let description = self.catalog.description(&name);
+                json!({
+                    "name": bounded(&name, MAX_TOOL_NAME_CHARS),
+                    "description": description,
+                })
+            })
             .take(MAX_LISTED_TOOLS)
             .collect::<Vec<_>>();
-        let mut groups = selectable
+
+        let offset = args.offset.min(selectable.len());
+        let page = selectable
             .iter()
+            .skip(offset)
+            .take(GROUPS_PER_PAGE)
             .map(|group| self.catalog.group_line(group))
             .collect::<Vec<_>>();
-        if groups.len() > 8 {
-            groups.truncate(8);
-            groups.push("等".to_owned());
-        }
+        let next_offset = (offset + page.len() < selectable.len()).then_some(offset + page.len());
+
         let mut result = json!({
             "loaded": requested,
             "tools": tools,
-            "groups": groups,
+            "groups": page,
+            "offset": offset,
+            "total_groups": selectable.len(),
         });
+        if let Some(next) = next_offset {
+            result["next_offset"] = json!(next);
+        }
         if selectable.is_empty() {
             result["note"] = json!("当前没有需要加载的 MCP 分组；常规工具已可用。");
         }
@@ -492,17 +467,24 @@ impl Tool for DiscoverTools {
             result["already_available"] = json!(visible);
         }
         if !unknown.is_empty() {
-            result["unknown_groups"] = json!(unknown);
+            let shown = unknown.len().min(MAX_UNKNOWN_ECHOES);
+            result["unknown_groups"] = json!(&unknown[..shown]);
+            let omitted = unknown.len().saturating_sub(shown);
             result["error"] = json!(format!(
-                "没有找到分组：{}。只能按本结果 groups 中的分组名加载；未加载的工具不能调用。",
-                unknown.join("、")
+                "没有找到分组：{}{}。只能按本结果 groups 中的分组名加载；未加载的工具不能调用。",
+                unknown[..shown].join("、"),
+                if omitted == 0 {
+                    String::new()
+                } else {
+                    format!(" 等 {omitted} 个")
+                }
             ));
         }
         tracing::info!(
             event = "tool_discovery",
             loaded = requested.len(),
             unknown = unknown.len(),
-            listed = tools.len(),
+            listed = page.len(),
             "模型加载工具分组"
         );
         Ok(result)

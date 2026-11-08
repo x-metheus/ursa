@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rig::agent::{
-    AgentHook, DispatchAction, DispatchEvent, HookContext, ModelTurnAction, ModelTurnFinished,
-    OutcomeAction, OutcomeEvent, StepEventKind,
+    AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
+    HookContext, ModelTurnAction, ModelTurnFinished, OutcomeAction, OutcomeEvent, RequestPatch,
 };
 use rig::completion::{CompletionRequest, FinishReason, Message, ToolDefinition};
-use rig::effect::{EffectKind, RetrieveQuery};
+use rig::effect::EffectKind;
 use rig::providers::openai::wire::OpenAIConfig;
 use rig::tool::ToolExecutionError;
 use rig::wire::{Body, Mode, Wire};
@@ -18,7 +18,7 @@ use serde_json::Value;
 use server::CompletionEvent;
 use server::context::{ContextBudget, estimate_tokens, tokenizer_name};
 
-use super::catalog::{DISCOVER_TOOLS, ToolSelection};
+use super::catalog::{DISCOVER_TOOLS, McpCatalog, ToolSelection};
 use super::text::RetryDispatches;
 use super::tools::{ASK_USER_TOOL, JOBS_TOOL};
 
@@ -153,10 +153,12 @@ pub(super) struct BudgetHook {
     pub(super) job: bool,
     /// Revokes old continuation dispatch, without revoking already-issued tools.
     pub(super) direct: Option<server::DirectRun>,
-    /// Groups this run loaded through `discover_tools`. The retrieval dispatch
-    /// carries them as a filter, and the run's catalog advertises exactly the
-    /// names it resolves to. Created per run, so it cannot leak into another.
+    /// Groups this run loaded through `discover_tools`. The completion-call
+    /// hook narrows `active_tools` to exactly the allowed names. Created per
+    /// run, so it cannot leak into another.
     pub(super) selection: Arc<ToolSelection>,
+    /// The session's live MCP catalog; `None` for the tool-less summary agent.
+    pub(super) catalog: Option<Arc<McpCatalog>>,
     /// Retryable tool failures this run has already answered, bounded by
     /// [`RECOVERABLE_TOOL_FAILURES`].
     pub(super) answered_failures: AtomicUsize,
@@ -257,43 +259,27 @@ impl BudgetHook {
 }
 
 impl AgentHook for BudgetHook {
-    /// Retrieval is observe-only for hooks by default; this run steers the
-    /// tool index with its selection, so opt in to those dispatches.
-    fn observes(&self, kind: StepEventKind) -> bool {
-        kind == StepEventKind::RetrieveDispatch
-            || !matches!(
-                kind,
-                StepEventKind::EmbedDispatch
-                    | StepEventKind::RerankDispatch
-                    | StepEventKind::MemoryDispatch
-                    | StepEventKind::CustomDispatch
-            )
+    async fn on_completion_call(
+        &self,
+        _ctx: &HookContext,
+        _event: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
+        let Some(catalog) = &self.catalog else {
+            return CompletionCallAction::Continue;
+        };
+        // Narrow only what the model may see and call this turn. Registration,
+        // execution, retention and leases stay canonical in the one registry.
+        CompletionCallAction::patch(
+            RequestPatch::new().active_tools(catalog.allowed_names(&self.selection.selected())),
+        )
     }
 
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         if self.direct.as_ref().is_some_and(|run| !run.is_current()) {
             return DispatchAction::stop("the old answer may not dispatch further actions");
         }
-        if let EffectKind::Retrieve {
-            query: RetrieveQuery::TopNIds { req },
-        } = event.kind
-            && let Some(patched) = self.selection.retrieval_patch(req)
-        {
-            // This session's only retrieval index selects tools; memory context
-            // is passed in the prompt, not through an index. The run's selected
-            // groups travel as the query filter, so a concurrent run cannot
-            // read another run's selection.
-            return DispatchAction::Patch(EffectKind::Retrieve {
-                query: RetrieveQuery::TopNIds { req: patched },
-            });
-        }
         let Some(request) = event.completion_request() else {
-            // Retrieval only picks which tool definitions the request
-            // advertises; it performs no work, so a facts-only answer may still
-            // resolve its catalog. Every tool call below stays gated.
-            if self.direct.as_ref().is_some_and(|run| run.result_only())
-                && !matches!(event.kind, EffectKind::Retrieve { .. })
-            {
+            if self.direct.as_ref().is_some_and(|run| run.result_only()) {
                 let read_only = match event.kind {
                     EffectKind::ToolCall { name, args, .. } => {
                         let action = serde_json::from_str::<Value>(args).ok();
