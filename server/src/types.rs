@@ -60,13 +60,60 @@ pub type Complete = Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + 
 pub type Synthesize =
     Arc<dyn Fn(String, String, u64) -> BoxFuture<Result<Vec<i16>, String>> + Send + Sync>;
 
-/// 记忆 maintenance seam: the previous envelope, the acknowledged turns, current
-/// 人格 and 档案 → the structured observation and profile extraction.
-pub type Summarize = Arc<
+/// The extraction half of the 记忆 maintenance seam: the previous envelope, the
+/// acknowledged turns, current 人格 and 档案 → the structured observation and
+/// profile extraction.
+pub type SummarizeExtract = Arc<
     dyn Fn(Option<String>, Vec<FinishedTurn>, String, String) -> BoxFuture<Result<String, String>>
         + Send
         + Sync,
 >;
+
+/// The admission half of the 记忆 maintenance seam: the previous envelope and
+/// 档案 → whether the adapter would dispatch the request they build.
+pub type MaintenanceFits = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// 记忆 maintenance seam, together with the adapter's own admission test.
+///
+/// The adapter that dispatches a maintenance request sizes it, so 记忆 asks
+/// [`Summarize::fits`] whether one observation request would be admitted instead
+/// of guessing the preamble and framing it adds.
+#[derive(Clone)]
+pub struct Summarize {
+    extract: SummarizeExtract,
+    /// The previous envelope and 档案 → whether the resulting request fits.
+    fits: MaintenanceFits,
+}
+
+impl Summarize {
+    /// An adapter double that cannot size its requests: only the store's own
+    /// envelope estimate bounds a fragment.
+    pub fn unmeasured(extract: SummarizeExtract) -> Self {
+        Self {
+            extract,
+            fits: Arc::new(|_, _| true),
+        }
+    }
+
+    pub fn measured(extract: SummarizeExtract, fits: MaintenanceFits) -> Self {
+        Self { extract, fits }
+    }
+
+    /// Would the adapter dispatch a maintenance request carrying this envelope?
+    pub fn fits(&self, previous: &str, profile: &str) -> bool {
+        (self.fits)(previous, profile)
+    }
+
+    pub fn extract(
+        &self,
+        previous: Option<String>,
+        turns: Vec<FinishedTurn>,
+        persona: String,
+        profile: String,
+    ) -> BoxFuture<Result<String, String>> {
+        (self.extract)(previous, turns, persona, profile)
+    }
+}
 
 /// 人格 or 档案 seam: the target and the whole new text → what became of it.
 pub type TextWrite = Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>;

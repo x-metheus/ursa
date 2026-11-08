@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
-use server::{ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
+use server::{ONSET_SPEECH, STOP_SILENCE, SessionDoubles, Summarize, sync1, sync3, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -88,7 +88,7 @@ fn doubles(script: Vec<String>, hold: Option<(Arc<Notify>, Arc<Notify>)>) -> Ses
             ])
         }),
         summarize: if let Some((started, release)) = hold {
-            Arc::new(move |previous, _, _, _| {
+            Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
                 let started = started.clone();
                 let release = release.clone();
                 Box::pin(async move {
@@ -98,11 +98,11 @@ fn doubles(script: Vec<String>, hold: Option<(Arc<Notify>, Arc<Notify>)>) -> Ses
                         serde_json::from_str(previous.as_deref().unwrap()).unwrap();
                     Ok(json!({"reflection":"The user's cat is Miso.","observations":[{"text":"The user's cat is Miso.","kind":"fact","source_ids":[envelope["sources"][0]["id"].clone()],"at_ms":0,"supersedes":[]}],"profile":"My cat is Miso."}).to_string())
                 })
-            })
+            }))
         } else {
-            sync4(|_, _, _, _| {
+            Summarize::unmeasured(sync4(|_, _, _, _| {
                 Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
-            })
+            }))
         },
     }
 }
@@ -294,7 +294,7 @@ async fn corrected_observation_replaces_prior_claim_by_observation_id_after_rest
                 320
             ])
         });
-        adapter.summarize = sync4(
+        adapter.summarize = Summarize::unmeasured(sync4(
             move |previous: Option<String>,
                   _: Vec<server::FinishedTurn>,
                   _: String,
@@ -339,7 +339,7 @@ async fn corrected_observation_replaces_prior_claim_by_observation_id_after_rest
                         .to_string(),
                 )
             },
-        );
+        ));
         let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
         let mut socket = open(bound.local_addr).await;
         say(&mut socket).await;
@@ -374,7 +374,7 @@ async fn profile_write_after_foreground_compaction_commits_against_refreshed_sna
     adapter.summarize = {
         let extracted = extracted.clone();
         let release = release.clone();
-        Arc::new(
+        Summarize::unmeasured(Arc::new(
             move |_: Option<String>, _: Vec<server::FinishedTurn>, _: String, profile: String| {
                 let extracted = extracted.clone();
                 let release = release.clone();
@@ -386,7 +386,7 @@ async fn profile_write_after_foreground_compaction_commits_against_refreshed_sna
                     Ok(json!({"observations":[],"reflection":"","profile":if profile.is_empty() {"Likes tea."} else {&profile}}).to_string())
                 })
             },
-        )
+        ))
     };
     adapter.complete = {
         let release = release.clone();
@@ -488,7 +488,7 @@ async fn pending_raw_above_recent_allocation_does_not_block_an_ordinary_next_tur
     adapter.summarize = {
         let started = started.clone();
         let release = release.clone();
-        Arc::new(
+        Summarize::unmeasured(Arc::new(
             move |_: Option<String>, _: Vec<server::FinishedTurn>, _: String, _: String| {
                 let started = started.clone();
                 let release = release.clone();
@@ -498,7 +498,7 @@ async fn pending_raw_above_recent_allocation_does_not_block_an_ordinary_next_tur
                     Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
                 })
             },
-        )
+        ))
     };
     let dir = memory_dir();
     let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
@@ -529,7 +529,7 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
         sent.send(view).unwrap();
         Box::pin(futures::stream::iter([Ok("Understood.".into())]))
     });
-    adapter.summarize = sync4(
+    adapter.summarize = Summarize::unmeasured(sync4(
         move |previous: Option<String>, turns: Vec<server::FinishedTurn>, _, _| {
             let envelope: serde_json::Value =
                 serde_json::from_str(previous.as_deref().unwrap()).unwrap();
@@ -575,7 +575,7 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
             };
             Ok(json!({"observations":observations,"profile":null,"reflection":"Observer must not rewrite reflection."}).to_string())
         },
-    );
+    ));
     let dir = memory_dir();
     let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -690,29 +690,31 @@ async fn reflection_failure_keeps_the_old_log_and_all_raw_sources() {
             sent.send(view).unwrap();
             Box::pin(futures::stream::iter([Ok("Understood.".into())]))
         });
-        adapter.summarize = sync4(move |previous: Option<String>, _, _, _| {
-            let envelope: serde_json::Value =
-                serde_json::from_str(previous.as_deref().unwrap()).unwrap();
-            if envelope["phase"] == "reflection" {
-                return match failure {
+        adapter.summarize = Summarize::unmeasured(sync4(
+            move |previous: Option<String>, _, _, _| {
+                let envelope: serde_json::Value =
+                    serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+                if envelope["phase"] == "reflection" {
+                    return match failure {
                     "provider" => Err("reflection provider unavailable".to_owned()),
                     "missing_source" => Ok(json!({"observations":[envelope["observations"][80]],"profile":null,"reflection":"Tea."}).to_string()),
                     _ => Ok(json!({"observations":envelope["observations"],"profile":null,"reflection":"Unchanged log."}).to_string()),
                 };
-            }
-            let source = &envelope["sources"][0];
-            let observations: Vec<_> = if source["heard"] == FACT {
-                (0..80).map(|index| json!({
+                }
+                let source = &envelope["sources"][0];
+                let observations: Vec<_> = if source["heard"] == FACT {
+                    (0..80).map(|index| json!({
                     "text":if index == 0 { FACT.to_owned() } else { format!("Marker {index}.") },
                     "kind":"fact","source_ids":[source["id"]]
                 })).collect()
-            } else {
-                vec![
-                    json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]}),
-                ]
-            };
-            Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
-        });
+                } else {
+                    vec![
+                        json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]}),
+                    ]
+                };
+                Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
+            },
+        ));
         let dir = memory_dir();
         let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
         let mut socket = open(bound.local_addr).await;
@@ -790,7 +792,7 @@ async fn forgetting_during_forced_reflection_cannot_restore_deleted_facts() {
     adapter.summarize = {
         let started = started.clone();
         let release = release.clone();
-        Arc::new(move |previous: Option<String>, _, _, _| {
+        Summarize::unmeasured(Arc::new(move |previous: Option<String>, _, _, _| {
             let started = started.clone();
             let release = release.clone();
             Box::pin(async move {
@@ -819,7 +821,7 @@ async fn forgetting_during_forced_reflection_cannot_restore_deleted_facts() {
                 };
                 Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
             })
-        })
+        }))
     };
     let dir = memory_dir();
     let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
@@ -905,14 +907,14 @@ async fn forgetting_one_reflected_source_keeps_other_sources_available_for_obser
         sent.send(view).unwrap();
         Box::pin(futures::stream::iter([Ok("Understood.".into())]))
     });
-    adapter.summarize = sync4(|previous: Option<String>, _, _, _| {
+    adapter.summarize = Summarize::unmeasured(sync4(|previous: Option<String>, _, _, _| {
         let envelope: serde_json::Value =
             serde_json::from_str(previous.as_deref().unwrap()).unwrap();
         let observations: Vec<_> = envelope["sources"].as_array().unwrap().iter()
             .filter(|source| source["id"] == "source-2")
             .map(|source| json!({"text":"I prefer tea.","kind":"preference","source_ids":[source["id"]]})).collect();
         Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
-    });
+    }));
     let bound = server::bind(adapter, &dir, "127.0.0.1:0").await.unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;

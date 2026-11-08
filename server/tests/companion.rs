@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use server::{
-    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, TextTarget, WriteOutcome, sync1,
-    sync3, sync4,
+    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, Summarize, TextTarget,
+    WriteOutcome, sync1, sync3, sync4,
 };
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -56,9 +56,9 @@ fn doubles() -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -212,9 +212,9 @@ fn writing() -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -284,9 +284,9 @@ fn interrupted_write(release: Arc<Notify>) -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -373,9 +373,9 @@ fn over_limit() -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -430,9 +430,9 @@ fn clearing() -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -481,9 +481,9 @@ fn profile_write() -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -534,9 +534,9 @@ fn last_write() -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -590,9 +590,9 @@ fn user_edit(dir: PathBuf) -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -649,9 +649,9 @@ fn write_without_speech() -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -726,9 +726,9 @@ fn edit_before_write(dir: PathBuf) -> SessionDoubles {
                 vec![sample; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 

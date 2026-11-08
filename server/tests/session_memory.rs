@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
+use server::{
+    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, Summarize, sync1, sync3, sync4,
+};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -56,9 +58,9 @@ fn remembering() -> SessionDoubles {
                 _ => vec![0x2222; 320],
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -649,7 +651,7 @@ async fn ordinary_maintenance_observes_one_completed_snapshot_after_all_segments
             Ok(server::CompletionEvent::Boundary),
         ])) as CompletionStream
     });
-    doubles.summarize = sync4(
+    doubles.summarize = Summarize::unmeasured(sync4(
         move |previous: Option<String>, turns: Vec<server::FinishedTurn>, _, _| {
             let snapshot = serde_json::from_str::<serde_json::Value>(&previous.unwrap()).unwrap();
             assert_eq!(turns.len(), 1);
@@ -657,7 +659,7 @@ async fn ordinary_maintenance_observes_one_completed_snapshot_after_all_segments
             observed.send(snapshot).unwrap();
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
         },
-    );
+    ));
     let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
         .await
         .unwrap();
@@ -745,7 +747,7 @@ async fn forced_observation_of_a_played_segment_cannot_cover_later_completion_st
         sent.send(view).unwrap();
         Box::pin(futures::stream::iter([Ok(FIRST_REPLY.into())])) as CompletionStream
     });
-    doubles.summarize = Arc::new(move |previous, _, _, _| {
+    doubles.summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
         let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
         let released = released.clone();
         let observed = observed.clone();
@@ -757,7 +759,7 @@ async fn forced_observation_of_a_played_segment_cannot_cover_later_completion_st
             }
             Ok(serde_json::json!({"observations":[{"text":snapshot["sources"][0]["state"],"kind":"fact","source_ids":[snapshot["sources"][0]["id"]]}],"profile":null,"reflection":""}).to_string())
         })
-    });
+    }));
     let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
         .await
         .unwrap();

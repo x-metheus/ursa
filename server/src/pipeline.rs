@@ -150,7 +150,7 @@ async fn bind_configured(
     jobs::validate_legacy_presentations(memory_dir)?;
     let memory = Arc::new(memory::MemoryStore::open(
         memory_dir,
-        Arc::clone(&doubles.summarize),
+        doubles.summarize.clone(),
         Arc::clone(&clock),
     )?);
     let executions = execution::ExecutionSlots::new();

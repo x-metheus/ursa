@@ -177,11 +177,11 @@ impl Fixture {
                 output.lock().unwrap().push(text);
                 Box::pin(async { Ok(vec![4000; 320]) })
             }),
-            summarize: Arc::new(|_, _, _, _| {
+            summarize: server::Summarize::unmeasured(Arc::new(|_, _, _, _| {
                 Box::pin(async {
                     Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
                 })
-            }),
+            })),
         };
         let directory = std::env::temp_dir().join(format!(
             "ursa-session-execution-live-{}-{case:?}",

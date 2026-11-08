@@ -1211,6 +1211,67 @@ async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
 }
 
 #[tokio::test]
+async fn a_long_maintenance_preamble_bounds_each_observation_request() {
+    // Just under the app input budget: one fragment would be chosen whole, so
+    // only the adapter's own sizing keeps the preamble inside the request.
+    let huge = "中文".repeat(30_000);
+    let mut fixture = Fixture::new(&[&huge]).await;
+    let dir = DataDir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let original = std::fs::read_to_string(super::super::prompts::default_path()).unwrap();
+    let path = dir.0.join("long-observation.md");
+    let long = "观察规则必须完整执行，不要漏掉任何一句原话。".repeat(600);
+    std::fs::write(
+        &path,
+        original.replace("## observation\n", &format!("## observation\n{long}\n")),
+    )
+    .unwrap();
+    let mut config = fixture.config();
+    config.system_prompt_file = path;
+    let bound = server::bind(
+        super::super::doubles(&config).await.unwrap(),
+        &dir.0,
+        "127.0.0.1:0",
+    )
+    .await
+    .unwrap();
+    let mut socket = open(bound.local_addr).await;
+
+    say(&mut socket).await;
+    let notice = segment_end(&mut socket).await;
+    played(&mut socket, notice).await;
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "the oversized current input stops before any answer request"
+    );
+
+    // The adapter's own admission test sizes each fragment, so the preamble is
+    // part of the request: the first observation is dispatched and its coverage
+    // is durable instead of being rejected turn after turn.
+    let covered = timeout(Duration::from_secs(10), async {
+        loop {
+            let saved: Value =
+                serde_json::from_slice(&std::fs::read(dir.0.join("memory.json")).unwrap()).unwrap();
+            let covered = saved["coverage"]["source-1"]["heard"]
+                .as_u64()
+                .unwrap_or_default();
+            if covered > 0 {
+                return covered;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an observation request within the budget carries the first fragment");
+    assert!(covered > 0, "the first admitted fragment is recorded");
+    assert!(
+        !fixture.observations.lock().unwrap().is_empty(),
+        "the observation reached the model through the dispatch budget"
+    );
+    bound.shutdown().await;
+}
+
+#[tokio::test]
 async fn budget_rejects_current_input_before_http_and_checks_tool_results() {
     let mut fixture = Fixture::new(&["请检查已保存的任务结果", "还能继续聊天吗"]).await;
     let mut config = fixture.config();

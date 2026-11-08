@@ -529,26 +529,30 @@ impl MemoryStore {
                     && !doc.observed.contains(&source.id)
             })
     }
-    /// What one observation request may spend on source fragments. The
-    /// envelope is measured without sources, and the reserve covers the
-    /// maintenance preamble, profile and request framing.
-    fn fragment_budget(&self, doc: &Document) -> usize {
-        let envelope = json!({
-            "phase": "observation",
+    /// The maintenance document the adapter receives. The same text sizes its
+    /// admission test, so nothing is measured twice with different formulas.
+    fn envelope(&self, doc: &Document, sources: Vec<Value>, reflecting: bool) -> String {
+        json!({
+            "phase": if reflecting { "reflection" } else { "observation" },
             "reflection": doc.reflection,
             "observations": doc.observations,
-            "sources": [],
+            "sources": sources,
             "observation_limit": MAX_OBSERVATIONS,
             "observation_token_budget": self.reflection_budget() * 2,
         })
-        .to_string();
+        .to_string()
+    }
+    /// What the source fragments alone may spend. The adapter's admission test
+    /// covers the preamble, 档案 and framing added on top of the envelope.
+    fn fragment_budget(&self, doc: &Document) -> usize {
         self.budget
             .app_input_tokens
-            .saturating_sub(estimate_tokens(&envelope))
-            .saturating_sub(chunk::MAINTENANCE_RESERVE_TOKENS)
+            .saturating_sub(estimate_tokens(&self.envelope(doc, Vec::new(), false)))
     }
     async fn maintain(&self, force: bool, current: Option<&str>) -> Result<(), String> {
         let _single = self.maintenance.lock().await;
+        let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
+        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
         let (batch, previous, epoch, supplied_ids, reflecting) = {
             let mut doc = self.doc.lock().await;
             {
@@ -563,7 +567,11 @@ impl MemoryStore {
             let batch = if reflecting {
                 Vec::new()
             } else {
-                chunk::select_batch(&doc, force, current, self.fragment_budget(&doc))
+                let budget = self.fragment_budget(&doc);
+                chunk::select_batch(&doc, force, current, budget, &|sources| {
+                    self.summarize
+                        .fits(&self.envelope(&doc, sources.to_vec(), false), &profile)
+                })?
             };
             if batch.is_empty() && !reflecting {
                 return Ok(());
@@ -578,30 +586,22 @@ impl MemoryStore {
                 )
                 .collect();
             let sources: Vec<Value> = batch.iter().map(|chunk| chunk.value.clone()).collect();
-            let previous = json!({
-                "phase": if reflecting { "reflection" } else { "observation" },
-                "reflection": doc.reflection,
-                "observations": doc.observations,
-                "sources": sources,
-                "observation_limit": MAX_OBSERVATIONS,
-                "observation_token_budget": self.reflection_budget() * 2,
-            })
-            .to_string();
+            let previous = self.envelope(&doc, sources, reflecting);
             (batch, previous, doc.generation, supplied_ids, reflecting)
         };
-        let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
-        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
-        let result = (self.summarize)(
-            Some(previous),
-            if reflecting {
-                Vec::new()
-            } else {
-                batch.iter().map(chunk::Chunk::turn).collect()
-            },
-            persona,
-            profile.clone(),
-        )
-        .await?;
+        let result = self
+            .summarize
+            .extract(
+                Some(previous),
+                if reflecting {
+                    Vec::new()
+                } else {
+                    batch.iter().map(chunk::Chunk::turn).collect()
+                },
+                persona,
+                profile.clone(),
+            )
+            .await?;
         let extraction = parse_extraction(&result, self.reflection_budget())?;
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");

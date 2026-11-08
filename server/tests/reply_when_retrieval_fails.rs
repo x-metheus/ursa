@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
+use server::{
+    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, Summarize, sync1, sync3, sync4,
+};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -35,9 +37,9 @@ fn observation_refuses() -> SessionDoubles {
                 vec![1; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Err("observation provider unavailable".to_string())
-        }),
+        })),
     }
 }
 

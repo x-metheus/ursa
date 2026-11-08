@@ -44,7 +44,9 @@ async fn start_after_rename_sync_failure_keeps_the_visible_job() {
     let memory = Arc::new(
         MemoryStore::open(
             &dir,
-            Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+            crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
+                Box::pin(async { Ok(String::new()) })
+            })),
             clock_at(5_000),
         )
         .unwrap(),
@@ -97,7 +99,9 @@ async fn replacement_after_rename_sync_failure_fences_old_completion() {
     let memory = Arc::new(
         MemoryStore::open(
             &dir,
-            Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+            crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
+                Box::pin(async { Ok(String::new()) })
+            })),
             clock_at(5_000),
         )
         .unwrap(),
@@ -399,7 +403,7 @@ async fn terminal_dir_sync_failure_blocks_result_until_reopen() {
     store.queued_for_start().unwrap().unwrap();
     let memory = MemoryStore::open(
         &dir,
-        Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+        crate::Summarize::unmeasured(Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) }))),
         clock_at(5_000),
     )
     .unwrap();
@@ -468,7 +472,7 @@ async fn unverified_rename_stops_all_job_writes_and_old_worker() {
     assert!(token.is_cancelled());
     let memory = MemoryStore::open(
         &dir,
-        Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+        crate::Summarize::unmeasured(Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) }))),
         clock_at(5_000),
     )
     .unwrap();
@@ -497,7 +501,7 @@ async fn restart_after_local_commit_and_failed_terminal_save_names_the_local_cha
     let (_job, _) = store.queued_for_start().unwrap().unwrap();
     let memory = MemoryStore::open(
         &dir,
-        Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+        crate::Summarize::unmeasured(Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) }))),
         clock_at(5_000),
     )
     .unwrap();
@@ -558,7 +562,7 @@ async fn failed_local_commit_marker_never_applies_the_profile() {
     store.queued_for_start().unwrap().unwrap();
     let memory = MemoryStore::open(
         &dir,
-        Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+        crate::Summarize::unmeasured(Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) }))),
         clock_at(5_000),
     )
     .unwrap();
@@ -824,11 +828,11 @@ fn profile_failure_memory(name: &str, fact: &str) -> (PathBuf, Arc<MemoryStore>)
     let memory = Arc::new(
         MemoryStore::open(
             &dir,
-            Arc::new(|_, _, _, _| {
+            crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
                 Box::pin(async {
                     Ok(r#"{"observations":[],"profile":null,"reflection":""}"#.into())
                 })
-            }),
+            })),
             clock_at(9_000),
         )
         .unwrap(),
@@ -875,11 +879,11 @@ fn refusing_complete(old_fact: &'static str) -> (crate::SessionDoubles, Arc<Atom
     });
     let idle = Arc::new(|_: Arc<[i16]>| crate::ready(Ok(String::new())));
     let speak = Arc::new(|_: String, _: String, _: u64| crate::ready(Ok(Vec::new())));
-    let summarize = Arc::new(
+    let summarize = crate::Summarize::unmeasured(Arc::new(
         |_: Option<String>, _: Vec<crate::FinishedTurn>, _: String, _: String| {
             crate::ready(Ok(String::new()))
         },
-    );
+    ));
     (
         crate::SessionDoubles {
             transcribe: idle,

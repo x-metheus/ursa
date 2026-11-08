@@ -152,9 +152,9 @@ impl Fixture {
                 };
                 Ok(vec![sample; protocol::SAMPLES_PER_FRAME])
             }),
-            summarize: crate::sync4(|_, _, _, _| {
+            summarize: crate::Summarize::unmeasured(crate::sync4(|_, _, _, _| {
                 Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
-            }),
+            })),
         };
         let bound = crate::bind(doubles.clone(), &dir, "127.0.0.1:0")
             .await

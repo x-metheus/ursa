@@ -361,9 +361,9 @@ impl Harness {
                 voice.lock().unwrap().push(text.clone());
                 synth.as_ref()(text)
             }),
-            summarize: sync4(|_, _, _, _| {
+            summarize: server::Summarize::unmeasured(sync4(|_, _, _, _| {
                 Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
-            }),
+            })),
         };
         let dir = DataDir::new();
         let now = Arc::new(AtomicU64::new(start.unwrap_or_default()));

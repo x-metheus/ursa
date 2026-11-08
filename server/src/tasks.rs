@@ -1008,11 +1008,11 @@ mod tests {
         let memory = Arc::new(
             MemoryStore::open(
                 &dir,
-                Arc::new(|_, _, _, _| {
+                crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
                     Box::pin(async {
                         Ok(r#"{"observations":[],"profile":null,"reflection":""}"#.into())
                     })
-                }),
+                })),
                 Arc::clone(&clock),
             )
             .unwrap(),
@@ -1072,11 +1072,11 @@ mod tests {
             transcribe: Arc::new(|_: Arc<[i16]>| crate::ready(Ok(String::new()))),
             complete,
             synthesize: Arc::new(|_: String, _: String, _: u64| crate::ready(Ok(Vec::new()))),
-            summarize: Arc::new(
+            summarize: crate::Summarize::unmeasured(Arc::new(
                 |_: Option<String>, _: Vec<crate::FinishedTurn>, _: String, _: String| {
                     crate::ready(Ok(String::new()))
                 },
-            ),
+            )),
         };
         let cancel = CancellationToken::new();
         let running = tokio::spawn(run(

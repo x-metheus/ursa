@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use rig::agent::{Agent, MultiTurnStreamItem};
-use rig::completion::Message;
+use rig::completion::{CompletionRequest, Message};
 use rig::effect::{EffectKind, HandlerDescriptor, family};
 use rig::serve::{Dispatch, Reply, Serve};
 use rig::streaming::{Item, Relayed, StreamEvent};
@@ -23,7 +23,9 @@ use server::{
     MemoryTools, PromptView, Summarize, TaskTools, TextWriter,
 };
 
-use super::budget::{BudgetHook, RequestTokenCounter, log_budget_parts, request_estimate};
+use super::budget::{
+    BudgetHook, RequestTokenCounter, log_budget_parts, request_estimate, request_json,
+};
 use super::prompts;
 use super::session::AgentSession;
 use super::tools::{ChannelPolicy, CompletionNotifications, RetryLimit};
@@ -150,24 +152,58 @@ fn persona_profile_message(view: &PromptView) -> Message {
     ))
 }
 
-pub(super) fn summarize(session: Arc<AgentSession>) -> Summarize {
-    Arc::new(move |previous, _fallen, _persona, profile| {
-        let session = Arc::clone(&session);
-        Box::pin(async move {
+/// The preamble and prompt one maintenance request carries, built once so the
+/// admission test and the dispatch cannot describe different requests.
+fn maintenance_input(
+    defaults: &prompts::Defaults,
+    previous: Option<&str>,
+    profile: &str,
+) -> Result<(String, String), String> {
+    let sources = previous
+        .map(serde_json::from_str::<Value>)
+        .transpose()
+        .map_err(|error| format!("observation source envelope: {error}"))?;
+    let preamble = defaults.maintenance(
+        sources.as_ref().and_then(|value| value["phase"].as_str()) == Some("reflection"),
+    );
+    let prompt = serde_json::json!({"previous_and_sources":sources,"profile":profile}).to_string();
+    Ok((preamble, prompt))
+}
+
+/// Whether this adapter would dispatch the maintenance request for `previous`
+/// and `profile`: the same preamble, serializer and budget the dispatch hook
+/// applies, so 记忆 never sends a fragment the request cannot hold.
+fn maintenance_fits(session: &Arc<AgentSession>) -> server::MaintenanceFits {
+    let session = Arc::clone(session);
+    let maintenance_params = session.summary_params.clone();
+    Arc::new(move |previous, profile| {
+        let measured = (|| {
             let defaults = prompts::Defaults::load(&session.prompt_file)?;
-            let sources = previous
-                .as_deref()
-                .map(serde_json::from_str::<Value>)
-                .transpose()
-                .map_err(|error| format!("observation source envelope: {error}"))?;
-            let preamble = defaults.maintenance(
-                sources.as_ref().and_then(|value| value["phase"].as_str()) == Some("reflection"),
-            );
-            let prompt =
-                serde_json::json!({"previous_and_sources":sources,"profile":profile}).to_string();
-            collect_summary(&session.summary, prompt, preamble, session.budget).await
-        })
+            let (preamble, prompt) = maintenance_input(&defaults, Some(previous), profile)?;
+            let mut request = CompletionRequest::new(Message::user(prompt))
+                .preamble(preamble)
+                .max_tokens(session.budget.output_tokens as u64);
+            request.additional_params = maintenance_params.clone();
+            let (estimate, framing) = session.token_counter.estimate(&request_json(request)?)?;
+            session.budget.check(estimate, framing)
+        })();
+        measured.is_ok()
     })
+}
+
+pub(super) fn summarize(session: Arc<AgentSession>) -> Summarize {
+    let fits = maintenance_fits(&session);
+    let extract: server::SummarizeExtract =
+        Arc::new(move |previous, _fallen, _persona, profile| {
+            let session = Arc::clone(&session);
+            Box::pin(async move {
+                let defaults = prompts::Defaults::load(&session.prompt_file)?;
+                let (preamble, prompt) =
+                    maintenance_input(&defaults, previous.as_deref(), &profile)?;
+                collect_summary(&session.summary, prompt, preamble, session.budget).await
+            })
+        });
+    Summarize::measured(extract, fits)
 }
 
 /// Effect id → the writer still waiting on that effect's dispatch.

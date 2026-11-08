@@ -204,7 +204,9 @@ fn memory_at(dir: &std::path::Path) -> Arc<MemoryStore> {
     Arc::new(
         MemoryStore::open(
             dir,
-            Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) })),
+            crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
+                Box::pin(async { Ok(String::new()) })
+            })),
             clock(),
         )
         .expect("the memory store opens"),

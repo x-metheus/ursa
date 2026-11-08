@@ -21,7 +21,7 @@
 - [x] 无法处理的原话仍可分页召回，常规请求有明确且有界的待处理提示。
 
 验证：新增真实请求适配器回归测试，复现“超限输入→短输入→重启→短输入”；`cargo test -p server`。
-证据：`server/src/memory/chunk.rs`、`server/src/memory/tests.rs` 的分块/追加/重启/遗忘/待处理索引测试、`server/src/prompt_view.rs` 的有界待处理视图测试、`server/src/cloud/tests/real_rig.rs::oversized_input_keeps_the_next_and_restarted_turn_working`；`memory.json` 升级到 schema 4 并保留 schema 3 读取。
+证据：`server/src/memory/chunk.rs`、`server/src/memory/tests.rs` 的分块/追加/重启/遗忘/待处理索引测试、`server/src/prompt_view.rs` 的有界待处理视图测试、`server/src/cloud/tests/real_rig.rs::oversized_input_keeps_the_next_and_restarted_turn_working`；`memory.json` 升级到 schema 4 并保留 schema 3 读取。观察片段上限由适配器用同一 preamble、序列化器和预算校验（`cloud/text.rs` 的 `maintenance_fits`、`real_rig.rs::a_long_maintenance_preamble_bounds_each_observation_request`）；已确认应答在观察、结束后与重启后仍未被算作已覆盖（`memory/tests.rs::a_reply_confirmed_after_observation_before_finish_is_still_observed` 等三例）；待处理索引不越过常规视图预算（`memory/tests.rs::the_pending_index_never_grows_past_the_recent_budget`）。
 依赖：T0。预计范围：M；`server/src/memory.rs`、新分块模块、`server/src/prompt_view.rs`、`server/src/cloud/tests/real_rig.rs`。
 
 ## T2：修正召回裁剪顺序

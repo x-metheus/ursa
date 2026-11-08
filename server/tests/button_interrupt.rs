@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use protocol::{FRAME_BYTES, SAMPLES_PER_FRAME};
-use server::{CompletionStream, SessionDoubles, sync1, sync3, sync4};
+use server::{CompletionStream, SessionDoubles, Summarize, sync1, sync3, sync4};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -185,9 +185,9 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 _ => Vec::new(),
             })
         }),
-        summarize: sync4(|_, _, _, _| {
+        summarize: Summarize::unmeasured(sync4(|_, _, _, _| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -285,9 +285,9 @@ async fn interrupt_while_thinking_cancels_completion_and_sends_clear() {
             Box::pin(stream) as CompletionStream
         }),
         synthesize: sync3(|_: String, _: String, _: u64| Ok(vec![3000; SAMPLES_PER_FRAME])),
-        summarize: sync4(|_, _, _, _| {
+        summarize: Summarize::unmeasured(sync4(|_, _, _, _| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     };
 
     let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();

@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
+use server::{
+    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, Summarize, sync1, sync3, sync4,
+};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -195,9 +197,9 @@ fn hung_transcription(release: Arc<Notify>) -> SessionDoubles {
                 vec![0x1E61; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -242,9 +244,9 @@ fn hung_first_chunk(release: Arc<Notify>) -> SessionDoubles {
                 vec![0x1E61; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -293,9 +295,9 @@ fn hung_later_chunk(release: Arc<Notify>) -> SessionDoubles {
                 _ => vec![0x1E61; 320],
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -332,9 +334,9 @@ fn hung_synthesis(release: Arc<Notify>) -> SessionDoubles {
                 Ok(vec![0x3C3C; 320])
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -368,9 +370,9 @@ fn failing_synthesis() -> SessionDoubles {
                 Ok(vec![0x3C3C; 320])
             }
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -392,9 +394,9 @@ fn failing_midway() -> SessionDoubles {
             Box::pin(stream) as CompletionStream
         }),
         synthesize: sync3(|_text: String, _: String, _: u64| Ok(vec![0x1E61; 320])),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -763,9 +765,9 @@ fn trailing_fragment(heard: Arc<std::sync::Mutex<Vec<String>>>) -> SessionDouble
             heard.lock().unwrap().push(text.clone());
             Box::pin(std::future::ready(Ok(vec![0x3C3Ci16; 320]))) as BoxFuture<_>
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -802,9 +804,9 @@ fn partial_tail() -> SessionDoubles {
                 vec![0x0222; 320]
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -920,7 +922,7 @@ fn failing_summary_once() -> SessionDoubles {
                 vec![0x1E61; 320]
             })
         }),
-        summarize: Arc::new(move |previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(Arc::new(move |previous, _fallen, _persona, _profile| {
             let calls = Arc::clone(&calls);
             Box::pin(async move {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -934,7 +936,7 @@ fn failing_summary_once() -> SessionDoubles {
                     Ok(serde_json::json!({"observations":observations,"profile":null,"reflection":""}).to_string())
                 }
             }) as BoxFuture<Result<String, String>>
-        }),
+        })),
     }
 }
 

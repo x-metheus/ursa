@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{SessionDoubles, sync3, sync4};
+use server::{SessionDoubles, Summarize, sync3, sync4};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
@@ -113,9 +113,9 @@ async fn retired_queued_input_and_delayed_old_cleanup_cannot_touch_the_new_owner
         synthesize: sync3(|_: String, _: String, _: u64| {
             Ok(vec![4000; protocol::SAMPLES_PER_FRAME])
         }),
-        summarize: sync4(|_, _, _, _| {
+        summarize: Summarize::unmeasured(sync4(|_, _, _, _| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     };
     let dir = std::env::temp_dir().join(format!(
         "ursa-replacement-cleanup-{}-{}",

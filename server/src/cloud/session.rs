@@ -30,6 +30,9 @@ pub(super) struct AgentSession {
     pub(super) retries: RetryDispatches,
     /// 摘要. Same model, no tools.
     pub(super) summary: Agent,
+    /// Extra request parameters the 摘要 agent carries, so an admission test can
+    /// size the same request the dispatch sends.
+    pub(super) summary_params: Option<serde_json::Value>,
     _mcp: Option<RunningService<rmcp::service::RoleClient, McpClientHandler<OwnedTools>>>,
     pub(super) prompt_file: std::path::PathBuf,
     pub(super) budget: ContextBudget,
@@ -75,6 +78,7 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
         .add_hook(InvalidToolCallHook)
         .tool_server_handle(tools.clone());
     let mut summary = AgentBuilder::new(chat(endpoint)).default_max_turns(1);
+    let mut summary_params = None;
     if config.disable_thinking {
         let params = serde_json::json!({
             "chat_template_kwargs": {"enable_thinking": false},
@@ -82,7 +86,8 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
             "thinking": {"type": "disabled"}
         });
         reply = reply.additional_params(params.clone());
-        summary = summary.additional_params(params);
+        summary = summary.additional_params(params.clone());
+        summary_params = Some(params);
     }
     let mut reply = reply.build();
     reply.set_model_label("recoverable");
@@ -90,6 +95,7 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
         reply,
         retries,
         summary: summary.build(),
+        summary_params,
         _mcp: mcp,
         prompt_file: config.system_prompt_file.clone(),
         budget: config.context_budget,

@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, sync1, sync3, sync4};
+use server::{
+    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, Summarize, sync1, sync3, sync4,
+};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
@@ -82,9 +84,9 @@ fn interruptible(release: Arc<Notify>) -> SessionDoubles {
                 _ => Vec::new(),
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -313,9 +315,9 @@ fn finished_text(release: Arc<Notify>) -> SessionDoubles {
                 Ok(pcm)
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -439,9 +441,9 @@ fn absent_after_restart(release: Arc<Notify>) -> SessionDoubles {
                 Ok(pcm)
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 
@@ -487,9 +489,9 @@ fn already_sent() -> SessionDoubles {
                 _ => Vec::new(),
             })
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 

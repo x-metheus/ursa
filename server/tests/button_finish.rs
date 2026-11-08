@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionStream, SessionDoubles, sync1, sync3, sync4};
+use server::{CompletionStream, SessionDoubles, Summarize, sync1, sync3, sync4};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -50,9 +50,9 @@ fn answering(transcribe: Arc<AtomicUsize>, complete: Arc<AtomicUsize>) -> Sessio
                 Ok(vec![1; 320])
             }
         }),
-        summarize: sync4(|_previous, _fallen, _persona, _profile| {
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use server::{CompletionEvent, CompletionStream, SessionDoubles, sync1, sync3, sync4};
+use server::{CompletionEvent, CompletionStream, SessionDoubles, Summarize, sync1, sync3, sync4};
 use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::test]
@@ -27,9 +27,9 @@ async fn a_transient_transcription_recovers_without_repeating_the_user_input() {
             ))])) as CompletionStream
         }),
         synthesize: sync3(|_, _, _| Ok(vec![4000; protocol::SAMPLES_PER_FRAME])),
-        summarize: sync4(|_, _, _, _| {
+        summarize: Summarize::unmeasured(sync4(|_, _, _, _| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     };
     let dir = memory_dir();
     std::fs::create_dir_all(&dir).unwrap();
@@ -105,9 +105,9 @@ fn answering() -> SessionDoubles {
             ))])) as CompletionStream
         }),
         synthesize: sync3(|_, _, _| Ok(vec![6000; protocol::SAMPLES_PER_FRAME])),
-        summarize: sync4(|_, _, _, _| {
+        summarize: Summarize::unmeasured(sync4(|_, _, _, _| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 

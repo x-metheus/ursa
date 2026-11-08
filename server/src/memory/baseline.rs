@@ -41,7 +41,7 @@ impl Maintenance {
 
     fn summarize(self: &Arc<Self>) -> Summarize {
         let state = Arc::clone(self);
-        Arc::new(move |previous, turns, _persona, _profile| {
+        Summarize::unmeasured(Arc::new(move |previous, turns, _persona, _profile| {
             let state = Arc::clone(&state);
             Box::pin(async move {
                 state.calls.fetch_add(1, Ordering::SeqCst);
@@ -70,7 +70,7 @@ impl Maintenance {
                 }
                 extraction(previous.as_deref().unwrap_or("{}"))
             })
-        })
+        }))
     }
 
     fn snapshot(&self) -> (u64, u64, usize) {

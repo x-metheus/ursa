@@ -310,11 +310,11 @@ async fn run_case(
             output.lock().unwrap().push(text);
             Box::pin(async { Ok(vec![4000; 320]) })
         }),
-        summarize: Arc::new(|_, _, _, _| {
+        summarize: server::Summarize::unmeasured(Arc::new(|_, _, _, _| {
             Box::pin(async {
                 Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
             })
-        }),
+        })),
     };
     let bound = server::bind_with_options(
         doubles,

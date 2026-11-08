@@ -36,7 +36,7 @@ pub(super) struct RequestTokenCounter {
 }
 
 impl RequestTokenCounter {
-    fn estimate(&self, json: &str) -> Result<(usize, usize), String> {
+    pub(super) fn estimate(&self, json: &str) -> Result<(usize, usize), String> {
         let mut body: Value =
             serde_json::from_str(json).map_err(|error| format!("estimate Chat JSON: {error}"))?;
         let tools_tokens =
@@ -64,7 +64,7 @@ impl RequestTokenCounter {
 }
 
 /// Use Rig's actual Chat serializer, without a transport or real credentials.
-fn request_json(request: CompletionRequest) -> Result<String, String> {
+pub(super) fn request_json(request: CompletionRequest) -> Result<String, String> {
     static CHAT: std::sync::LazyLock<rig::providers::openai::wire::Chat> =
         std::sync::LazyLock::new(|| {
             OpenAIConfig::new("token-estimate-only").chat("token-estimate")

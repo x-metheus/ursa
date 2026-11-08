@@ -9,11 +9,11 @@ fn clock_at(now: u64) -> Arc<dyn Fn() -> u64 + Send + Sync> {
 }
 
 fn summarize() -> Summarize {
-    Arc::new(|_, _, _, _| {
+    crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
         Box::pin(async {
             Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
         })
-    })
+    }))
 }
 
 fn open_pair(name: &str) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
@@ -1388,14 +1388,14 @@ fn observation_sources(previous: &Value) -> Vec<Value> {
 fn chunk_summarize() -> (Summarize, Arc<std::sync::Mutex<Vec<Value>>>) {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = Arc::clone(&requests);
-    let summarize: Summarize = Arc::new(move |previous, _, _, _| {
+    let summarize: Summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
         let previous: Value = serde_json::from_str(previous.as_deref().unwrap_or("{}"))
             .expect("observation envelope");
         captured.lock().unwrap().push(previous);
         Box::pin(async {
             Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
         })
-    });
+    }));
     (summarize, requests)
 }
 
@@ -1571,7 +1571,7 @@ async fn restart_keeps_chunk_progress_and_retries_only_the_tail() {
 }
 
 fn citing_summarize() -> Summarize {
-    Arc::new(|previous, _, _, _| {
+    Summarize::unmeasured(Arc::new(|previous, _, _, _| {
         let previous: Value =
             serde_json::from_str(previous.as_deref().unwrap_or("{}")).expect("envelope");
         let ids: Vec<String> = previous["sources"]
@@ -1588,7 +1588,7 @@ fn citing_summarize() -> Summarize {
             };
             Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
         })
-    })
+    }))
 }
 
 #[tokio::test]
@@ -1657,6 +1657,36 @@ async fn forget_after_partial_coverage_clears_progress_and_reextracts_the_surviv
     assert_eq!(source["id"], json!(second));
     assert_eq!(source["heard"], json!("短的原话"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_pending_index_never_grows_past_the_recent_budget() {
+    let mut doc = Document::default();
+    for index in 0..60u64 {
+        doc.sources.push(MemorySource {
+            id: format!("source-{}", index + 1),
+            at_ms: index,
+            heard: "中文".repeat(500),
+            reply: String::new(),
+            revision: 1,
+            state: SourceState::Interrupted,
+            segments: Vec::new(),
+            job: None,
+            jobs: Vec::new(),
+        });
+    }
+    doc.next_id = 61;
+    let budget = 1_000;
+    let view = chunk::select_recent(&doc, budget);
+    let used: usize = view.sources.iter().map(MemorySource::tokens).sum();
+    assert!(
+        used <= budget,
+        "a bounded pending index stays inside the recent budget: {used} > {budget}"
+    );
+    assert!(
+        !view.truncated_source_ids.is_empty(),
+        "a pending source that does not fit is still named"
+    );
 }
 
 #[tokio::test]
@@ -1732,7 +1762,7 @@ async fn a_failed_observation_keeps_chunk_progress_and_raw_text() {
     let counted = Arc::clone(&calls);
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = Arc::clone(&requests);
-    let summarize: Summarize = Arc::new(move |previous, _, _, _| {
+    let summarize: Summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
         let attempt = counted.fetch_add(1, Ordering::SeqCst);
         if let Some(previous) = previous {
             captured
@@ -1747,7 +1777,7 @@ async fn a_failed_observation_keeps_chunk_progress_and_raw_text() {
                 Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
             }
         })
-    });
+    }));
     let (dir, memory) = open_chunked("chunked-failed", summarize);
     let gate = crate::turn::TurnGate::new();
     let heard = "中文".repeat(memory.budget.app_input_tokens);
@@ -1793,4 +1823,133 @@ async fn a_failed_observation_keeps_chunk_progress_and_raw_text() {
     );
     memory.abort_maintenance();
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A confirmed sentence that arrives after the source was already observed is
+/// still unobserved text. Finishing the source must not mark it covered just
+/// because the source as a whole was observed once.
+#[tokio::test]
+async fn a_reply_confirmed_after_observation_before_finish_is_still_observed() {
+    let (summarize, requests) = chunk_summarize();
+    let (dir, memory) = open_chunked("observed-then-confirmed", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .maintain(true, None)
+        .await
+        .expect("observes the source");
+    assert!(
+        observed(&stored_document(&dir), &id),
+        "the whole short source is observed first"
+    );
+
+    confirm_reply(&memory, &id, "后来确认的应答").await;
+    memory
+        .finish_source(&id, SourceState::Interrupted)
+        .await
+        .unwrap();
+    let saved = stored_document(&dir);
+    assert_eq!(
+        saved["coverage"][&id]["reply"],
+        json!(0),
+        "the confirmed reply is not covered by an earlier observation"
+    );
+
+    memory.maintain(true, None).await.expect("next observation");
+    let requests = requests.lock().unwrap();
+    let source = &observation_sources(requests.last().unwrap())[0];
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(source["reply_offset"], json!(0));
+    assert!(
+        source["reply"].as_str().unwrap().contains("后来确认的应答"),
+        "the confirmed sentence reaches observation: {source}"
+    );
+}
+
+/// The interruption ordering: the source ends first, then its last confirmed
+/// sentence is recorded. The recorded text is unobserved either way.
+#[tokio::test]
+async fn a_reply_confirmed_after_finish_is_still_observed() {
+    let (summarize, requests) = chunk_summarize();
+    let (dir, memory) = open_chunked("finished-then-confirmed", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .maintain(true, None)
+        .await
+        .expect("observes the source");
+    memory
+        .finish_source(&id, SourceState::Interrupted)
+        .await
+        .unwrap();
+    confirm_reply(&memory, &id, "后来确认的应答").await;
+
+    memory.maintain(true, None).await.expect("next observation");
+    let requests = requests.lock().unwrap();
+    let source = &observation_sources(requests.last().unwrap())[0];
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        source["reply_offset"],
+        json!(0),
+        "the sentence confirmed after the interruption was never covered"
+    );
+    assert!(
+        source["reply"].as_str().unwrap().contains("后来确认的应答"),
+        "the confirmed sentence reaches observation: {source}"
+    );
+}
+
+/// A restart must not turn the confirmed-but-unobserved reply into covered text.
+#[tokio::test]
+async fn a_restart_keeps_a_confirmed_reply_unobserved() {
+    let (summarize, requests) = chunk_summarize();
+    let (dir, memory) = open_chunked("restart-then-confirmed", summarize.clone());
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .maintain(true, None)
+        .await
+        .expect("observes the source");
+    confirm_reply(&memory, &id, "后来确认的应答").await;
+    drop(memory);
+
+    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopens"));
+    reopened
+        .maintain(true, None)
+        .await
+        .expect("next observation");
+    let requests = requests.lock().unwrap();
+    let source = &observation_sources(requests.last().unwrap())[0];
+    assert_eq!(source["reply_offset"], json!(0));
+    assert!(
+        source["reply"].as_str().unwrap().contains("后来确认的应答"),
+        "the sentence confirmed before the restart still reaches observation: {source}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+async fn confirm_reply(memory: &Arc<MemoryStore>, id: &str, text: &str) {
+    memory
+        .record_confirmed(&ConfirmedFragment {
+            epoch: memory.epoch(),
+            source_id: id.to_owned(),
+            playback_id: 7,
+            text: text.to_owned(),
+            jobs: Vec::new(),
+            failure_notice: false,
+        })
+        .await
+        .expect("confirmed reply is recorded");
 }

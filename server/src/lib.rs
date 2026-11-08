@@ -51,9 +51,10 @@ pub use tasks::TaskTools;
 pub use test_support::{ready, sync1, sync3, sync4};
 pub use types::{
     BackgroundRun, BoxFuture, Complete, CompletionEvent, CompletionStream, CorrectTranscript,
-    FinishedTurn, JobAfterSaveHook, JobDirectorySyncHook, ONSET_SPEECH, ProfileRefresh, PromptView,
-    STOP_SILENCE, SessionDoubles, SessionOptions, Summarize, Synthesize, TEXT_CHAR_LIMIT,
-    TextTarget, TextWrite, TextWriter, Transcribe, WriteOutcome,
+    FinishedTurn, JobAfterSaveHook, JobDirectorySyncHook, MaintenanceFits, ONSET_SPEECH,
+    ProfileRefresh, PromptView, STOP_SILENCE, SessionDoubles, SessionOptions, Summarize,
+    SummarizeExtract, Synthesize, TEXT_CHAR_LIMIT, TextTarget, TextWrite, TextWriter, Transcribe,
+    WriteOutcome,
 };
 pub mod voice_samples;
 pub mod volcengine;
@@ -479,7 +480,7 @@ mod delivery_stop_tests {
         let memory = Arc::new(
             MemoryStore::open(
                 &dir,
-                Arc::new(|_, _, _, _| noop_summary()),
+                crate::Summarize::unmeasured(Arc::new(|_, _, _, _| noop_summary())),
                 Arc::clone(&clock),
             )
             .unwrap(),
@@ -651,7 +652,12 @@ mod delivery_stop_tests {
         let completion_started = Arc::new(tokio::sync::Notify::new());
         let resume_completion = Arc::new(tokio::sync::Notify::new());
         let memory = Arc::new(
-            MemoryStore::open(&dir, Arc::new(|_, _, _, _| noop_summary()), clock).unwrap(),
+            MemoryStore::open(
+                &dir,
+                crate::Summarize::unmeasured(Arc::new(|_, _, _, _| noop_summary())),
+                clock,
+            )
+            .unwrap(),
         );
         memory.attach_jobs(Arc::clone(&jobs));
         let stores = super::Stores {
@@ -689,7 +695,7 @@ mod delivery_stop_tests {
             synthesize: super::sync3(|_: String, _: String, _: u64| {
                 Ok(vec![4000i16; protocol::SAMPLES_PER_FRAME])
             }),
-            summarize: super::sync4(
+            summarize: super::Summarize::unmeasured(super::sync4(
                 |_: Option<String>, _: Vec<super::FinishedTurn>, _: String, _: String| {
                     Ok(serde_json::json!({
                         "observations": [],
@@ -698,7 +704,7 @@ mod delivery_stop_tests {
                     })
                     .to_string())
                 },
-            ),
+            )),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -847,7 +853,12 @@ mod delivery_stop_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
         let memory = Arc::new(
-            MemoryStore::open(&dir, Arc::new(|_, _, _, _| noop_summary()), clock).unwrap(),
+            MemoryStore::open(
+                &dir,
+                crate::Summarize::unmeasured(Arc::new(|_, _, _, _| noop_summary())),
+                clock,
+            )
+            .unwrap(),
         );
         let source = memory.record_delivery("job-1").await.unwrap();
         let epoch = memory.epoch();

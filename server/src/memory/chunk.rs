@@ -29,8 +29,6 @@ impl Coverage {
 /// A pending source appears in an ordinary request as an index of this many
 /// characters per side; the rest is read through paginated recall.
 pub(super) const PENDING_PREVIEW_CHARS: usize = 1_000;
-/// Preamble, profile, framing and tokenizer drift the fragment must leave room for.
-pub(super) const MAINTENANCE_RESERVE_TOKENS: usize = 4_096;
 /// A partial fragment below this is left to the next request instead of
 /// spending a model call on a sliver.
 const MIN_FRAGMENT_TOKENS: usize = 256;
@@ -151,8 +149,15 @@ fn segment_refs(source: &MemorySource, offset: usize, included: usize) -> Vec<Va
         .collect()
 }
 
-/// Shrink the fragment until its serialized request input fits `budget`.
-fn fit(source: &MemorySource, covered: Coverage, budget: usize) -> Chunk {
+/// Shrink the fragment until its serialized request input fits `budget` and the
+/// adapter would dispatch the envelope carrying it. `None` means not even one
+/// character fits: no request can make progress on this source.
+fn fit(
+    source: &MemorySource,
+    covered: Coverage,
+    budget: usize,
+    fits: &dyn Fn(&[Value]) -> bool,
+) -> Option<Chunk> {
     let remaining = source
         .heard
         .chars()
@@ -162,15 +167,18 @@ fn fit(source: &MemorySource, covered: Coverage, budget: usize) -> Chunk {
     let mut chars = remaining.max(1);
     loop {
         let (value, heard, reply) = fragment(source, covered, chars);
-        if estimate_tokens(&value.to_string()) <= budget || chars <= 1 {
-            return Chunk {
+        if estimate_tokens(&value.to_string()) <= budget && fits(std::slice::from_ref(&value)) {
+            return Some(Chunk {
                 source_id: source.id.clone(),
                 revision: source.revision,
                 covered,
                 value,
                 heard,
                 reply,
-            };
+            });
+        }
+        if chars <= 1 {
+            return None;
         }
         chars /= 2;
     }
@@ -179,12 +187,17 @@ fn fit(source: &MemorySource, covered: Coverage, budget: usize) -> Chunk {
 /// Pick what one observation request may carry: whole sources while they fit,
 /// then at most one partial fragment. A partial fragment is never enough to
 /// mark its source observed.
+///
+/// `fits` is the adapter's own admission test for an envelope carrying the
+/// candidate sources, so a fragment never exceeds the request the model budget
+/// actually accepts.
 pub(super) fn select_batch(
     doc: &Document,
     force: bool,
     current: Option<&str>,
     budget: usize,
-) -> Vec<Chunk> {
+    fits: &dyn Fn(&[Value]) -> bool,
+) -> Result<Vec<Chunk>, String> {
     let mut chunks = Vec::new();
     let mut used = 0usize;
     for source in &doc.sources {
@@ -198,7 +211,15 @@ pub(super) fn select_batch(
         if !chunks.is_empty() && remaining < MIN_FRAGMENT_TOKENS {
             break;
         }
-        let chunk = fit(source, Coverage::of(doc, &source.id), remaining);
+        let Some(chunk) = fit(source, Coverage::of(doc, &source.id), remaining, fits) else {
+            if chunks.is_empty() {
+                return Err(
+                    "a maintenance request cannot fit the configured app input budget; increase URSA_APP_INPUT_TOKENS"
+                        .into(),
+                );
+            }
+            break;
+        };
         let tokens = estimate_tokens(&chunk.value.to_string());
         if !chunk.complete() {
             chunks.push(chunk);
@@ -210,7 +231,7 @@ pub(super) fn select_batch(
         used = used.saturating_add(tokens);
         chunks.push(chunk);
     }
-    chunks
+    Ok(chunks)
 }
 
 /// What the ordinary prompt view may show of the stored sources.
@@ -240,7 +261,15 @@ pub(super) fn select_recent(doc: &Document, budget: usize) -> RecentView {
                 index.truncate(0, 0);
                 index
             };
-            used = used.saturating_add(preview.tokens());
+            let cost = preview.tokens();
+            if used.saturating_add(cost) > budget {
+                // Even the index does not fit: the id still names the source so
+                // the model knows to read it through recall, but the request
+                // stops growing here.
+                truncated_source_ids.push(preview.id);
+                continue;
+            }
+            used = used.saturating_add(cost);
             if truncated {
                 truncated_source_ids.push(preview.id.clone());
             }

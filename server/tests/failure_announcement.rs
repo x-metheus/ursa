@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use server::{
-    CompletionEvent, CompletionStream, SessionDoubles, SourceState, TextTarget, WriteOutcome,
-    sync1, sync3, sync4,
+    CompletionEvent, CompletionStream, SessionDoubles, SourceState, Summarize, TextTarget,
+    WriteOutcome, sync1, sync3, sync4,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -95,9 +95,9 @@ fn summarize() -> SessionDoubles {
         }),
         complete: Arc::new(|_, _| Box::pin(futures::stream::empty()) as CompletionStream),
         synthesize: sync3(|_, _, _| Ok(vec![NOTICE_PCM; protocol::SAMPLES_PER_FRAME])),
-        summarize: sync4(|_, _, _, _| {
+        summarize: Summarize::unmeasured(sync4(|_, _, _, _| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     }
 }
 

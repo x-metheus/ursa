@@ -1,7 +1,9 @@
 //! Persisted scheduling exercised through a running WebSocket service.
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use server::{CompletionStream, PromptView, SessionDoubles, TextTarget, sync1, sync3, sync4};
+use server::{
+    CompletionStream, PromptView, SessionDoubles, Summarize, TextTarget, sync1, sync3, sync4,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -126,12 +128,12 @@ impl Fixture {
             transcribe: sync1(|_| Ok("request".to_string())),
             complete: self.complete.clone(),
             synthesize: sync3(|_, _, _| Ok(vec![4000; 320])),
-            summarize: sync4(|_, _, _, _| {
+            summarize: Summarize::unmeasured(sync4(|_, _, _, _| {
                 Ok(
                     serde_json::json!({"observations":[],"profile":null,"reflection":""})
                         .to_string(),
                 )
-            }),
+            })),
         };
         let now = self.now.clone();
         server::bind_with_clock(
@@ -816,9 +818,9 @@ async fn corrupt_task_storage_is_rejected_without_replacing_it() {
         transcribe: sync1(|_| Ok(String::new())),
         complete: f.complete.clone(),
         synthesize: sync3(|_, _, _| Ok(Vec::new())),
-        summarize: sync4(|_, _, _, _| {
+        summarize: Summarize::unmeasured(sync4(|_, _, _, _| {
             Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        }),
+        })),
     };
     assert!(server::bind(doubles, &f.dir, "127.0.0.1:0").await.is_err());
     assert_eq!(
