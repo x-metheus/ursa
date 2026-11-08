@@ -48,10 +48,10 @@ async fn prepare_completion(
         return Err(error.clone());
     }
     let defaults = prompts::Defaults::load(&session.prompt_file)?;
-    let preamble = match session.catalog.preamble_line() {
-        Some(catalog) => format!("{}\n\n{catalog}", defaults.completion(view.background)),
-        None => defaults.completion(view.background),
-    };
+    let preamble = defaults.completion(view.background);
+    // Catalog labels are untrusted gateway data: they travel in their own user
+    // data message, never in the developer instructions above.
+    let catalog_message = session.catalog.data_message();
     let tool_schema = session
         .catalog
         .initial_definitions(session.tools.static_tool_defs());
@@ -71,12 +71,16 @@ async fn prepare_completion(
     } else {
         current
     };
+    let mut fixed_history = vec![persona_profile_message(&view)];
+    if let Some(message) = &catalog_message {
+        fixed_history.push(message.clone());
+    }
     let (fixed, fixed_framing) = request_estimate(
         &session.token_counter,
         &preamble,
         &tool_schema,
         &Message::user(current.clone()),
-        &[persona_profile_message(&view)],
+        &fixed_history,
     )?;
     if let Err(error) = session.budget.check(fixed, fixed_framing) {
         log_budget_parts(
@@ -85,6 +89,7 @@ async fn prepare_completion(
                 "system": preamble, "tools": tool_schema,
                 "current": Message::user(current.clone()),
                 "persona_profile": persona_profile_message(&view),
+                "catalog": catalog_message,
             }),
             fixed,
             session.budget,
@@ -110,6 +115,9 @@ async fn prepare_completion(
             })
             .collect();
         history.insert(0, persona_profile_message(view));
+        if let Some(message) = &catalog_message {
+            history.insert(1, message.clone());
+        }
         let metadata = serde_json::json!({
             "reflection":view.summary, "recalled_context":view.retrieved,
             "recent_sources":view.recent_sources.iter().map(|source| serde_json::json!({"id":source.id,"at_ms":source.at_ms,"state":source.state,"revision":source.revision})).collect::<Vec<_>>(),
