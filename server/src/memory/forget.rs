@@ -110,6 +110,9 @@ impl PendingForget {
         next.observed.retain(|id| !ids.contains(id));
         next.coverage.retain(|id, _| !ids.contains(id));
         next.profile_sources.retain(|id| !ids.contains(id));
+        // The prepared batch may cite a deleted source; it was generated from
+        // text that no longer exists and activation would refuse it anyway.
+        next.prepared = None;
         next.reflection.clear();
         next.generation = next
             .generation

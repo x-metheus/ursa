@@ -72,12 +72,13 @@
 
 ## T5：建立覆盖范围与激活提交协议
 
-- [ ] 持久化观察批次的来源范围、来源版本、遗忘代次及准备状态；生成完成不提前标记激活。
-- [ ] 只推进连续覆盖前缀；观察追加、游标推进和准备状态变更在同一次持久化提交中完成。
-- [ ] 重启、保存失败或遗忘竞争后，准备结果可恢复或被正确拒绝，不能漏掉未覆盖原话。
+- [x] 持久化观察批次的来源范围、来源版本、遗忘代次及准备状态；生成完成不提前标记激活。
+- [x] 只推进连续覆盖前缀；观察追加、游标推进和准备状态变更在同一次持久化提交中完成。
+- [x] 重启、保存失败或遗忘竞争后，准备结果可恢复或被正确拒绝，不能漏掉未覆盖原话。
 
 验证：范围、版本与故障注入回归；`cargo test -p server`。
-依赖：T1、T4。预计范围：M；`server/src/memory.rs`、新批次/激活模块、`server/src/memory/tests.rs`、`server/tests/recovery.rs`。
+证据：`server/src/memory/batch.rs` 的 `PreparedBatch`（`epoch`、每源 `before`/`after` 覆盖与 `revision`、观察正文、`profile` 的生成基线）、`prepare`、`activate`、`validate`；`memory.json` 升级到 schema 5，仍读 schema 2/3/4。`MemoryStore::maintain` 先激活或丢弃遗留候选再生成，重复最多一次；观察条目校验与追加抽到 `check_entries`/`apply_entries`，反思仍单次提交（其候选快照属 T7）。测试：`memory/tests.rs` 的 `a_prepared_batch_persists_its_ranges_without_activating_them`、`a_restart_activates_a_prepared_batch_without_another_request`、`a_restart_discards_a_batch_prepared_before_its_source_ended`、`an_append_during_generation_leaves_that_text_for_the_next_batch`、`a_failed_preparation_save_claims_no_coverage`、`a_failed_activation_save_keeps_the_batch_for_the_next_start`、`forget_discards_a_prepared_batch`；`memory/forget.rs` 的删除同时清除准备批次。
+依赖：T1、T4。预计范围：M；`server/src/memory.rs`、`server/src/memory/batch.rs`、`server/src/memory/forget.rs`、`server/src/memory/tests.rs`。
 
 ## T6：实现后台观察和延迟激活
 

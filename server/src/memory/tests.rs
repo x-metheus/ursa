@@ -2088,3 +2088,343 @@ fn a_reflection_with_fewer_entries_but_a_larger_log_is_rejected() {
     let narrower = vec![observation("observation-1", "合并观察".into())];
     assert!(reflection_reduces(&previous, &narrower));
 }
+
+/// A maintenance double that never answers. A store that has to call it lost
+/// the prepared batch it should have recovered instead.
+fn no_maintenance() -> Summarize {
+    Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async { Err("no new maintenance request was expected".into()) })
+    }))
+}
+
+/// The 观察 request that eventually activates this source.
+fn prepared_requests(requests: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<Value> {
+    let requests = requests.lock().unwrap();
+    requests.iter().flat_map(observation_sources).collect()
+}
+
+#[tokio::test]
+async fn a_prepared_batch_persists_its_ranges_without_activating_them() {
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("batch-prepared", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .prepare_only(true)
+        .await
+        .expect("one batch is prepared");
+
+    let saved = stored_document(&dir);
+    assert_eq!(saved["schema_version"], json!(5));
+    let prepared = &saved["prepared"];
+    assert_eq!(
+        prepared["epoch"],
+        json!(0),
+        "the 遗忘代次 it was generated under is recorded: {prepared}"
+    );
+    assert_eq!(prepared["ranges"][0]["source_id"], json!(id));
+    assert_eq!(prepared["ranges"][0]["revision"], json!(1));
+    assert_eq!(
+        prepared["ranges"][0]["before"],
+        json!({"heard": 0, "reply": 0})
+    );
+    assert_eq!(
+        prepared["ranges"][0]["after"],
+        json!({"heard": 4, "reply": 0}),
+        "the range names the 原话 it would cover: {prepared}"
+    );
+    assert!(
+        !observed(&saved, &id),
+        "generation alone must not claim the source is covered"
+    );
+    assert!(saved["coverage"][&id].is_null());
+    assert_eq!(saved["observations"], json!([]));
+
+    memory
+        .maintain(false, None)
+        .await
+        .expect("the prepared batch activates");
+    let saved = stored_document(&dir);
+    assert!(
+        saved.get("prepared").is_none(),
+        "activation is its own commit: {saved}"
+    );
+    assert!(observed(&saved, &id));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_restart_activates_a_prepared_batch_without_another_request() {
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("batch-restart", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .finish_source(&id, SourceState::Completed)
+        .await
+        .unwrap();
+    memory
+        .prepare_only(false)
+        .await
+        .expect("one batch is prepared");
+    drop(memory);
+
+    let reopened =
+        Arc::new(MemoryStore::open(&dir, no_maintenance(), clock_at(9_000)).expect("reopen"));
+    reopened
+        .maintain(false, None)
+        .await
+        .expect("the recovered batch activates without a new request");
+    let saved = stored_document(&dir);
+    assert!(saved.get("prepared").is_none());
+    assert!(
+        observed(&saved, &id),
+        "the prepared result is recovered, not regenerated: {saved}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_restart_discards_a_batch_prepared_before_its_source_ended() {
+    let (dir, memory) = open_chunked("batch-restart-stale", citing_summarize());
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .prepare_only(true)
+        .await
+        .expect("prepared while the turn is still open");
+    drop(memory);
+
+    let (summarize, requests) = chunk_summarize();
+    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
+    let saved = stored_document(&dir);
+    assert_eq!(
+        saved["sources"][0]["revision"],
+        json!(2),
+        "the restart bumps the unfinished source: {saved}"
+    );
+    reopened
+        .maintain(false, None)
+        .await
+        .expect("the stale batch is discarded and the 原话 re-observed");
+    let saved = stored_document(&dir);
+    assert!(
+        observed(&saved, &id),
+        "the 原话 stays pending until a batch really covers it: {saved}"
+    );
+    assert_eq!(
+        saved["observations"],
+        json!([]),
+        "the discarded batch's 观察 is not applied: {saved}"
+    );
+    let carried = prepared_requests(&requests);
+    assert_eq!(
+        carried[0]["heard"],
+        json!("今天天气"),
+        "the replacement batch reads the same 原话 from its beginning: {carried:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_append_during_generation_leaves_that_text_for_the_next_batch() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let shared: Arc<std::sync::Mutex<Option<Arc<MemoryStore>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (counted, memory_slot, captured) = (
+        Arc::clone(&calls),
+        Arc::clone(&shared),
+        Arc::clone(&requests),
+    );
+    let summarize: Summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
+        captured.lock().unwrap().push(
+            serde_json::from_str::<Value>(previous.as_deref().unwrap_or("{}"))
+                .expect("observation envelope"),
+        );
+        let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+        let memory = memory_slot.lock().unwrap().clone();
+        Box::pin(async move {
+            if first {
+                // A confirmed reply lands while this batch is in flight.
+                memory
+                    .expect("the store is open")
+                    .append_segment(0, "source-1", "已确认的应答")
+                    .await
+                    .expect("append during generation");
+            }
+            Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        })
+    }));
+    let (dir, memory) = open_chunked("batch-append-race", summarize);
+    *shared.lock().unwrap() = Some(Arc::clone(&memory));
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+
+    memory
+        .maintain(true, None)
+        .await
+        .expect("one regeneration covers the text the first batch missed");
+
+    let saved = stored_document(&dir);
+    assert_eq!(saved["sources"][0]["reply"], json!("已确认的应答"));
+    assert!(
+        observed(&saved, &id),
+        "the source is observed exactly once, from text that really existed: {saved}"
+    );
+    let carried = prepared_requests(&requests);
+    assert_eq!(carried.len(), 2, "the stale batch was replaced");
+    assert_eq!(
+        carried[0]["reply"],
+        json!(""),
+        "the first batch was generated before the append"
+    );
+    assert_eq!(
+        carried[1]["reply"],
+        json!("已确认的应答"),
+        "the replacement batch carries the appended text: {carried:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_failed_preparation_save_claims_no_coverage() {
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("batch-prepare-save-fails", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    // The temporary file cannot be created, so no batch becomes durable.
+    fs::create_dir(dir.join("memory.tmp")).unwrap();
+    let failed = memory
+        .maintain(true, None)
+        .await
+        .expect_err("the failed save is reported");
+    assert!(failed.contains("not prepared"), "{failed}");
+    let saved = stored_document(&dir);
+    assert!(saved.get("prepared").is_none());
+    assert!(
+        !observed(&saved, &id),
+        "a batch whose save failed marks nothing covered"
+    );
+    assert!(saved["coverage"][&id].is_null());
+
+    fs::remove_dir(dir.join("memory.tmp")).unwrap();
+    memory
+        .maintain(true, None)
+        .await
+        .expect("the next attempt prepares and activates");
+    assert!(observed(&stored_document(&dir), &id));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_failed_activation_save_keeps_the_batch_for_the_next_start() {
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("batch-activate-save-fails", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .finish_source(&id, SourceState::Completed)
+        .await
+        .unwrap();
+    memory
+        .prepare_only(false)
+        .await
+        .expect("one batch is prepared");
+    fs::create_dir(dir.join("memory.tmp")).unwrap();
+    let failed = memory
+        .maintain(false, None)
+        .await
+        .expect_err("the failed activation is reported");
+    assert!(failed.contains("still prepared"), "{failed}");
+    let saved = stored_document(&dir);
+    assert!(
+        saved.get("prepared").is_some(),
+        "a failed activation leaves its candidate durable: {saved}"
+    );
+    assert!(!observed(&saved, &id));
+    drop(memory);
+    fs::remove_dir(dir.join("memory.tmp")).unwrap();
+
+    let reopened =
+        Arc::new(MemoryStore::open(&dir, no_maintenance(), clock_at(9_000)).expect("reopen"));
+    reopened
+        .maintain(false, None)
+        .await
+        .expect("the recovered candidate activates");
+    let saved = stored_document(&dir);
+    assert!(saved.get("prepared").is_none());
+    assert!(
+        observed(&saved, &id),
+        "coverage is claimed only once the activation is durable: {saved}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn forget_discards_a_prepared_batch() {
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("batch-forget", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .prepare_only(true)
+        .await
+        .expect("one batch is prepared");
+    assert!(stored_document(&dir).get("prepared").is_some());
+
+    memory
+        .forget(&json!({"source_ids":[id]}), None)
+        .await
+        .expect("explicit forget");
+    let saved = stored_document(&dir);
+    assert!(
+        saved.get("prepared").is_none(),
+        "a deletion takes its prepared batch with it: {saved}"
+    );
+    assert_eq!(saved["generation"], json!(1));
+    assert_eq!(saved["sources"], json!([]));
+    assert_eq!(saved["observations"], json!([]));
+    drop(memory);
+
+    let reopened =
+        Arc::new(MemoryStore::open(&dir, no_maintenance(), clock_at(9_000)).expect("reopen"));
+    reopened
+        .maintain(false, None)
+        .await
+        .expect("nothing is left to observe");
+    assert_eq!(
+        stored_document(&dir)["observations"],
+        json!([]),
+        "the forgotten text never becomes an 观察"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

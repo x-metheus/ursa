@@ -15,6 +15,7 @@ use crate::{BoxFuture, FinishedTurn, PromptView, Summarize, TextTarget};
 
 #[cfg(test)]
 mod baseline;
+mod batch;
 mod budget;
 mod chunk;
 mod forget;
@@ -22,11 +23,13 @@ pub use budget::MemoryBudget;
 use chunk::Coverage;
 use forget::PendingForget;
 
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 const MAX_RECALLED: usize = 5;
 /// Bound on one 提炼 reply: a resource limit on the model's answer, not a
 /// reason to start a 反思.
 const MAX_EXTRACTED_OBSERVATIONS: usize = 80;
+/// The 观察 kinds a maintenance reply may name.
+const OBSERVATION_KINDS: [&str; 5] = ["fact", "story", "preference", "correction", "question"];
 const QUIESCE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +177,10 @@ struct Document {
     /// Set only after every old 独立任务 was invalidated. Open finishes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_forget: Option<PendingForget>,
+    /// A 观察 result whose request finished but which is not yet the active
+    /// log. Activation appends it or discards it; being here advances nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared: Option<batch::PreparedBatch>,
     /// Links a completed in-memory deletion to the explicit forget that authorized it.
     #[serde(default, skip_serializing_if = "is_false")]
     forget_recovery_marker: bool,
@@ -195,6 +202,7 @@ impl Default for Document {
             profile_sources: HashSet::new(),
             profile_commit: None,
             pending_forget: None,
+            prepared: None,
             forget_recovery_marker: false,
         }
     }
@@ -366,6 +374,16 @@ impl MemoryStore {
         self.pause_after_forget_intent.store(1, Ordering::SeqCst);
     }
 
+    /// Test-only: one preparation and no activation, which is the durable state
+    /// a crash between the two commits of a batch leaves behind.
+    #[cfg(test)]
+    pub(crate) async fn prepare_only(&self, force: bool) -> Result<bool, String> {
+        let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
+        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
+        self.prepare_observations(force, None, &persona, &profile)
+            .await
+    }
+
     /// Forget uses this store to invalidate every old 独立任务 before deleting
     /// text. The two files cannot commit together, so the job write is first
     /// and a failure there leaves the 记忆 text untouched.
@@ -428,6 +446,7 @@ impl MemoryStore {
             hidden.reflection.clear();
             hidden.observed.clear();
             hidden.coverage.clear();
+            hidden.prepared = None;
             hidden
         } else {
             doc.clone()
@@ -565,223 +584,155 @@ impl MemoryStore {
     async fn maintain(&self, force: bool, current: Option<&str>) -> Result<(), String> {
         let _single = self.maintenance.lock().await;
         let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
+        self.recover_pending().await?;
+        // A batch an earlier run prepared is finished before any new request:
+        // it already names the 原话 ranges it covers and needs no model call.
+        if batch::activate(self).await? {
+            return Ok(());
+        }
         let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
-        let (batch, previous, epoch, supplied_ids, reflecting) = {
-            let mut doc = self.doc.lock().await;
+        let reflecting = {
+            let doc = self.doc.lock().await;
+            self.needs_reflection(&doc)
+        };
+        if reflecting {
+            return self.reflect(persona, profile).await;
+        }
+        // One batch can go stale while the model runs: an append, a finish or a
+        // 遗忘 changes its sources. Prepare again at most once, so the
+        // foreground never drains a backlog, and every attempt is one request.
+        for _ in 0..2 {
+            if !self
+                .prepare_observations(force, current, &persona, &profile)
+                .await?
             {
-                let _guard = self.text_commit.lock().expect("memory text");
-                forget::recover(self, &mut doc).map_err(|error| {
-                    format!(
-                        "memory recovery could not be finished: {error}; maintenance did not read the old text"
-                    )
-                })?;
-            }
-            let reflecting = self.needs_reflection(&doc);
-            let batch = if reflecting {
-                Vec::new()
-            } else {
-                let budget = self.fragment_budget(&doc);
-                chunk::select_batch(&doc, force, current, budget, &|sources| {
-                    self.summarize
-                        .fits(&self.envelope(&doc, sources.to_vec(), false), &profile)
-                })?
-            };
-            if batch.is_empty() && !reflecting {
                 return Ok(());
             }
-            let supplied_ids: HashSet<String> = batch
-                .iter()
-                .map(|chunk| chunk.source_id.clone())
-                .chain(
-                    doc.observations
-                        .iter()
-                        .flat_map(|observation| observation.source_ids.iter().cloned()),
-                )
-                .collect();
+            if batch::activate(self).await? {
+                return Ok(());
+            }
+        }
+        Err("a prepared 观察 batch no longer matched the 原话 it covers; nothing was activated and those sources stay pending".into())
+    }
+
+    /// Finish an unfinished 遗忘 or 档案 commit before any text is read.
+    async fn recover_pending(&self) -> Result<(), String> {
+        let mut doc = self.doc.lock().await;
+        let _guard = self.text_commit.lock().expect("memory text");
+        forget::recover(self, &mut doc).map_err(|error| {
+            format!(
+                "memory recovery could not be finished: {error}; maintenance did not read the old text"
+            )
+        })
+    }
+
+    /// Ask the maintenance model for one 观察 batch and persist it as prepared.
+    ///
+    /// Returns `false` when there is nothing to observe, or when the 遗忘代次
+    /// the result was generated under no longer holds.
+    async fn prepare_observations(
+        &self,
+        force: bool,
+        current: Option<&str>,
+        persona: &str,
+        profile: &str,
+    ) -> Result<bool, String> {
+        let (batch, previous, epoch) = {
+            let doc = self.doc.lock().await;
+            let budget = self.fragment_budget(&doc);
+            let batch = chunk::select_batch(&doc, force, current, budget, &|sources| {
+                self.summarize
+                    .fits(&self.envelope(&doc, sources.to_vec(), false), profile)
+            })?;
+            if batch.is_empty() {
+                return Ok(false);
+            }
             let sources: Vec<Value> = batch.iter().map(|chunk| chunk.value.clone()).collect();
-            let previous = self.envelope(&doc, sources, reflecting);
-            (batch, previous, doc.generation, supplied_ids, reflecting)
+            (batch, self.envelope(&doc, sources, false), doc.generation)
         };
         let result = self
             .summarize
             .extract(
                 Some(previous),
-                if reflecting {
-                    Vec::new()
-                } else {
-                    batch.iter().map(chunk::Chunk::turn).collect()
-                },
-                persona,
-                profile.clone(),
+                batch.iter().map(chunk::Chunk::turn).collect(),
+                persona.to_owned(),
+                profile.to_owned(),
             )
+            .await?;
+        let extraction = parse_extraction(&result, self.budget.reflection_body_tokens)?;
+        batch::prepare(self, epoch, &batch, extraction, profile).await
+    }
+
+    /// One 反思: replace the active 观察 log in a single commit. Its own
+    /// prepared candidate arrives with the delayed-activation work.
+    async fn reflect(&self, persona: String, profile: String) -> Result<(), String> {
+        let (previous, epoch, supplied_ids) = {
+            let doc = self.doc.lock().await;
+            let supplied_ids: HashSet<String> = doc
+                .observations
+                .iter()
+                .flat_map(|observation| observation.source_ids.iter().cloned())
+                .collect();
+            (
+                self.envelope(&doc, Vec::new(), true),
+                doc.generation,
+                supplied_ids,
+            )
+        };
+        let result = self
+            .summarize
+            .extract(Some(previous), Vec::new(), persona, profile.clone())
             .await?;
         let extraction = parse_extraction(&result, self.budget.reflection_body_tokens)?;
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");
-        if doc.generation != epoch
-            || batch.iter().any(|chunk| {
-                doc.sources
-                    .iter()
-                    .find(|source| source.id == chunk.source_id)
-                    .is_none_or(|source| {
-                        source.revision != chunk.revision
-                            || Coverage::of(&doc, &source.id) != chunk.covered
-                    })
-            })
-        {
+        if doc.generation != epoch {
             return Ok(());
         }
         let mut next = doc.clone();
-        let all_ids: HashSet<_> = next.sources.iter().map(|s| s.id.clone()).collect();
-        let observation_ids: HashSet<_> = next.observations.iter().map(|o| o.id.clone()).collect();
-        if reflecting {
-            if extraction.profile.is_some()
-                || extraction
-                    .observations
-                    .iter()
-                    .any(|entry| !entry.supersedes.is_empty())
-            {
-                return Err("reflection must replace observations without editing profile or superseding IDs".into());
-            }
-            let replacement_sources: HashSet<_> = extraction
+        if extraction.profile.is_some()
+            || extraction
                 .observations
                 .iter()
-                .flat_map(|entry| entry.source_ids.iter())
-                .collect();
-            if supplied_ids
-                .iter()
-                .any(|id| !replacement_sources.contains(id))
-            {
-                return Err(
-                    "reflection omitted observation source references; previous log retained"
-                        .into(),
-                );
-            }
-            next.observations.clear();
+                .any(|entry| !entry.supersedes.is_empty())
+        {
+            return Err(
+                "reflection must replace observations without editing profile or superseding IDs"
+                    .into(),
+            );
         }
-        for entry in extraction.observations {
-            if entry.source_ids.is_empty()
-                || entry
-                    .source_ids
-                    .iter()
-                    .any(|id| !all_ids.contains(id) || !supplied_ids.contains(id))
-            {
-                return Err("observation has missing or unsupplied source IDs".into());
-            }
-            if !["fact", "story", "preference", "correction", "question"]
-                .contains(&entry.kind.as_str())
-            {
-                return Err("unknown observation kind".into());
-            }
-            if entry
-                .supersedes
-                .iter()
-                .any(|id| !observation_ids.contains(id))
-            {
-                return Err("correction supersedes unknown observation IDs".into());
-            }
-            if !entry.supersedes.is_empty() {
-                next.reflection.clear();
-            }
-            next.observations
-                .retain(|old| !entry.supersedes.contains(&old.id));
-            let at_ms = entry
-                .source_ids
-                .iter()
-                .filter_map(|id| next.sources.iter().find(|s| &s.id == id).map(|s| s.at_ms))
-                .max()
-                .unwrap_or(0);
-            if entry
-                .at_ms
-                .is_some_and(|claimed| claimed != 0 && claimed != at_ms)
-            {
-                return Err(
-                    "observation timestamp must match its latest acknowledged source".into(),
-                );
-            }
-            let entry_sources: HashSet<_> = entry.source_ids.iter().collect();
-            if next.observations.iter().any(|old| {
-                old.text == entry.text
-                    && old.kind == entry.kind
-                    && old.source_ids.iter().collect::<HashSet<_>>() == entry_sources
-            }) {
-                continue;
-            }
-            let id = if reflecting {
-                doc.observations
-                    .iter()
-                    .find(|old| {
-                        old.text == entry.text
-                            && old.kind == entry.kind
-                            && old.at_ms == at_ms
-                            && old.source_ids.iter().collect::<HashSet<_>>() == entry_sources
-                    })
-                    .map(|old| old.id.clone())
-            } else {
-                None
-            }
-            .unwrap_or_else(|| {
-                let id = format!("observation-{}", next.next_id);
-                next.next_id += 1;
-                id
-            });
-            next.observations.push(Observation {
-                id,
-                text: entry.text,
-                kind: entry.kind,
-                source_ids: entry.source_ids,
-                at_ms,
-            });
+        let replacement_sources: HashSet<_> = extraction
+            .observations
+            .iter()
+            .flat_map(|entry| entry.source_ids.iter())
+            .collect();
+        if supplied_ids
+            .iter()
+            .any(|id| !replacement_sources.contains(id))
+        {
+            return Err(
+                "reflection omitted observation source references; previous log retained".into(),
+            );
         }
-        if reflecting {
-            if self.needs_reflection(&next) {
-                return Err(
-                    "reflection did not bring the observation log below its activation budget; previous log retained".into(),
-                );
-            }
-            if !reflection_reduces(&doc.observations, &next.observations) {
-                return Err(
-                    "reflection did not reduce the observation log; previous log retained".into(),
-                );
-            }
-            next.reflection = extraction.reflection;
-        } else {
-            // Advance only the text this batch really carried. A source becomes
-            // observed only when every character it had is covered.
-            for chunk in &batch {
-                let Some(source) = next
-                    .sources
-                    .iter()
-                    .find(|source| source.id == chunk.source_id)
-                else {
-                    continue;
-                };
-                let after = chunk.after();
-                if after.heard >= source.heard.chars().count()
-                    && after.reply >= source.reply.chars().count()
-                {
-                    next.coverage.remove(&chunk.source_id);
-                    next.observed.insert(chunk.source_id.clone());
-                } else {
-                    next.coverage.insert(chunk.source_id.clone(), after);
-                }
-            }
+        next.observations.clear();
+        apply_entries(
+            &doc,
+            &mut next,
+            extraction.observations,
+            &supplied_ids,
+            true,
+        )?;
+        if self.needs_reflection(&next) {
+            return Err(
+                "reflection did not bring the observation log below its activation budget; previous log retained".into(),
+            );
         }
-        if let Some(body) = extraction.profile {
-            if body.chars().count() > crate::TEXT_CHAR_LIMIT {
-                return Err("extracted profile exceeds text limit".into());
-            }
-            let current =
-                read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
-            if current == profile {
-                next.profile_commit = Some(TextCommit {
-                    origin: profile,
-                    body,
-                });
-                next.profile_sources
-                    .extend(batch.iter().map(|chunk| chunk.source_id.clone()));
-            }
+        if !reflection_reduces(&doc.observations, &next.observations) {
+            return Err(
+                "reflection did not reduce the observation log; previous log retained".into(),
+            );
         }
+        next.reflection = extraction.reflection;
         commit(&self.file, &mut doc, next).map_err(|e| e.to_string())?;
         recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())
     }
@@ -1425,13 +1376,127 @@ fn reflection_reduces(previous: &[Observation], next: &[Observation]) -> bool {
         && estimate_tokens(&json!(next).to_string()) < estimate_tokens(&json!(previous).to_string())
 }
 
+/// Reject entries that name something the request did not carry: a source it
+/// never showed, an unknown kind, or a superseded 观察 that no longer exists.
+///
+/// `doc` is the document the reply is applied to. A prepared batch is checked
+/// again against the document it activates on, because both a 遗忘 and an
+/// activation can change what exists in between.
+fn check_entries(
+    doc: &Document,
+    supplied_ids: &HashSet<String>,
+    entries: &[ExtractedObservation],
+) -> Result<(), String> {
+    let all_ids: HashSet<_> = doc
+        .sources
+        .iter()
+        .map(|source| source.id.as_str())
+        .collect();
+    let observation_ids: HashSet<_> = doc
+        .observations
+        .iter()
+        .map(|observation| observation.id.as_str())
+        .collect();
+    for entry in entries {
+        if entry.source_ids.is_empty()
+            || entry
+                .source_ids
+                .iter()
+                .any(|id| !all_ids.contains(id.as_str()) || !supplied_ids.contains(id))
+        {
+            return Err("observation has missing or unsupplied source IDs".into());
+        }
+        if !OBSERVATION_KINDS.contains(&entry.kind.as_str()) {
+            return Err("unknown observation kind".into());
+        }
+        if entry
+            .supersedes
+            .iter()
+            .any(|id| !observation_ids.contains(id.as_str()))
+        {
+            return Err("correction supersedes unknown observation IDs".into());
+        }
+    }
+    Ok(())
+}
+
+/// Append the 观察 one maintenance reply returned. `doc` is what the request
+/// carried, and `reuse_ids` keeps a 反思's surviving 观察 identities.
+fn apply_entries(
+    doc: &Document,
+    next: &mut Document,
+    entries: Vec<ExtractedObservation>,
+    supplied_ids: &HashSet<String>,
+    reuse_ids: bool,
+) -> Result<(), String> {
+    check_entries(doc, supplied_ids, &entries)?;
+    for entry in entries {
+        if !entry.supersedes.is_empty() {
+            next.reflection.clear();
+        }
+        next.observations
+            .retain(|old| !entry.supersedes.contains(&old.id));
+        let at_ms = entry
+            .source_ids
+            .iter()
+            .filter_map(|id| {
+                next.sources
+                    .iter()
+                    .find(|source| &source.id == id)
+                    .map(|source| source.at_ms)
+            })
+            .max()
+            .unwrap_or(0);
+        if entry
+            .at_ms
+            .is_some_and(|claimed| claimed != 0 && claimed != at_ms)
+        {
+            return Err("observation timestamp must match its latest acknowledged source".into());
+        }
+        let entry_sources: HashSet<_> = entry.source_ids.iter().collect();
+        if next.observations.iter().any(|old| {
+            old.text == entry.text
+                && old.kind == entry.kind
+                && old.source_ids.iter().collect::<HashSet<_>>() == entry_sources
+        }) {
+            continue;
+        }
+        let id = if reuse_ids {
+            doc.observations
+                .iter()
+                .find(|old| {
+                    old.text == entry.text
+                        && old.kind == entry.kind
+                        && old.at_ms == at_ms
+                        && old.source_ids.iter().collect::<HashSet<_>>() == entry_sources
+                })
+                .map(|old| old.id.clone())
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let id = format!("observation-{}", next.next_id);
+            next.next_id += 1;
+            id
+        });
+        next.observations.push(Observation {
+            id,
+            text: entry.text,
+            kind: entry.kind,
+            source_ids: entry.source_ids,
+            at_ms,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Extraction {
     observations: Vec<ExtractedObservation>,
     profile: Option<String>,
     reflection: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct ExtractedObservation {
     text: String,
     kind: String,
@@ -1611,7 +1676,9 @@ fn decode_document(bytes: &[u8]) -> std::io::Result<Document> {
         }
         // Schema 3 has no per-source coverage: every observed source is
         // already fully covered, and a pending one starts from its beginning.
-        Some(3) => value["schema_version"] = json!(SCHEMA),
+        // Schema 4 has no prepared 观察 batch; one appears only after the next
+        // preparation commit.
+        Some(3) | Some(4) => value["schema_version"] = json!(SCHEMA),
         Some(version) if version == u64::from(SCHEMA) => {}
         _ => {
             return Err(invalid(
@@ -1668,6 +1735,7 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
             .any(|o| !valid_counter(&o.id, "observation-"))
         || doc.observed.iter().any(|id| !ids.contains(id.as_str()))
         || !chunk::validate(doc)
+        || !batch::validate(doc)
         || doc
             .profile_sources
             .iter()
