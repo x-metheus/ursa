@@ -48,7 +48,7 @@ impl Default for ContextBudget {
     fn default() -> Self {
         Self {
             app_input_tokens: 32_768,
-            model_context_tokens: 65_536,
+            model_context_tokens: 262_144,
             output_tokens: 4_096,
         }
     }
