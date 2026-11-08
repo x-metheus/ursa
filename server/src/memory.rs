@@ -739,10 +739,7 @@ impl MemoryStore {
                     "reflection did not bring the observation log below its activation budget; previous log retained".into(),
                 );
             }
-            if next.observations.len() >= doc.observations.len()
-                && estimate_tokens(&json!(next.observations).to_string())
-                    >= estimate_tokens(&json!(doc.observations).to_string())
-            {
+            if !reflection_reduces(&doc.observations, &next.observations) {
                 return Err(
                     "reflection did not reduce the observation log; previous log retained".into(),
                 );
@@ -1417,6 +1414,15 @@ impl MemoryStore {
 /// Size of the active 观察 log: the one measure that starts a 反思.
 fn observation_tokens(doc: &Document) -> usize {
     estimate_tokens(&json!(doc.observations).to_string())
+}
+
+/// Whether a 反思 result is smaller than the log it replaces. Both measures
+/// must shrink: a result with fewer entries can still be larger once each
+/// entry carries more text, and accepting it would commit a log that is no
+/// closer to the reflection target.
+fn reflection_reduces(previous: &[Observation], next: &[Observation]) -> bool {
+    next.len() < previous.len()
+        && estimate_tokens(&json!(next).to_string()) < estimate_tokens(&json!(previous).to_string())
 }
 
 #[derive(Deserialize)]

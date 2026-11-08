@@ -2061,3 +2061,30 @@ fn a_reflection_body_is_measured_in_tokens_not_bytes() {
         .expect("a dense reflection body exceeds its token budget");
     assert!(error.contains("reflection exceeds"), "{error}");
 }
+
+#[test]
+fn a_reflection_with_fewer_entries_but_a_larger_log_is_rejected() {
+    let observation = |id: &str, text: String| Observation {
+        id: id.into(),
+        text,
+        kind: "fact".into(),
+        source_ids: vec!["source-1".into()],
+        at_ms: 0,
+    };
+    let previous = vec![
+        observation("observation-1", "旧观察".repeat(200)),
+        observation("observation-2", "另一条旧观察".repeat(200)),
+    ];
+    // One entry fewer, but the remaining entry carries more text than the two
+    // it replaces. The serialized log is not smaller, so the previous log must
+    // stay and the next ordinary observation can still cross the threshold.
+    let wider = vec![observation("observation-1", "合并后的长观察".repeat(650))];
+    assert!(wider.len() < previous.len());
+    assert!(
+        estimate_tokens(&json!(wider).to_string()) >= estimate_tokens(&json!(previous).to_string())
+    );
+    assert!(!reflection_reduces(&previous, &wider));
+
+    let narrower = vec![observation("observation-1", "合并观察".into())];
+    assert!(reflection_reduces(&previous, &narrower));
+}

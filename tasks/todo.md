@@ -55,17 +55,20 @@
 
 ## T4a：约束工具执行历史
 
-- [ ] 每次模型请求的预算包含实际发送的工具/MCP 定义、调用参数和结果，不能只检查当前听写或长期记忆。
-- [ ] 大工具结果可按引用分页读取；整理已完成调用时保持来源和必要的调用/结果配对，不重放外部效果；引用失效时明确报告。
-- [ ] 工具/MCP 的原始定义、调用参数和返回结果不作为观察或反思输入，不计入记忆压缩阈值；只有最终听写及已确认播完的应答进入原话记忆。
+- [x] 每次模型请求的预算包含实际发送的工具/MCP 定义、调用参数和结果，不能只检查当前听写或长期记忆。
+- [x] 大工具结果可按引用分页读取；整理已完成调用时保持来源和必要的调用/结果配对，不重放外部效果；引用失效时明确报告。
+- [x] 工具/MCP 的原始定义、调用参数和返回结果不作为观察或反思输入，不计入记忆压缩阈值；只有最终听写及已确认播完的应答进入原话记忆。
 
 验证：真实请求适配器覆盖“大 MCP 结果→引用/分页→后续模型请求”和超限恢复；确认未说出的工具日志既不进入观察/反思请求，也不影响记忆阈值，确认播完的工具事实应答按普通记忆处理；`cargo test -p server`。
+证据：`server/src/direct_calls.rs` 的 `RESULT_PAGE_TOKENS`、`Call::model_json`、`result_page`、`reference_notice` 与 `DirectCallAction::Get.page_offset`（测试 `a_result_within_one_page_stays_exactly_as_the_tool_returned_it`、`a_large_result_is_reconstructed_from_pages_of_its_retained_body`、`a_page_offset_outside_the_retained_body_is_reported_not_invented`）；`cloud/session.rs` 的 `owned_tool` 经 `DirectRun::publish_result` 发布结果，调用与结果保持配对且不重放；`cloud/tests/real_rig.rs` 的 `an_oversized_direct_result_reaches_the_model_as_a_reference_page`、`an_oversized_tool_argument_is_budgeted_before_the_next_request`、`raw_tool_history_never_becomes_observation_input` 覆盖引用/分页、参数预算与观察边界。
 依赖：T4。预计范围：M；`server/src/cloud/budget.rs`、`server/src/cloud/session.rs`、`server/src/cloud/tools.rs`、直接调用的结果保留模块、`server/src/cloud/tests/real_rig.rs`。
 
 ## 检查点 A：恢复与预算
 
-- [ ] T1–T4 和 T4a 验收通过，用户确认的 256k 默认窗口仍生效。
-- [ ] `cargo test`、格式检查和 Clippy 通过；现有播放确认与遗忘测试保持通过。
+- [x] T1–T4 和 T4a 验收通过，用户确认的 256k 默认窗口仍生效。
+- [x] `cargo test`、格式检查和 Clippy 通过；现有播放确认与遗忘测试保持通过。
+
+证据：`cargo test`（workspace 全部 target 通过）、`cargo fmt --all -- --check`、`cargo clippy` 通过；`ContextBudget` 默认模型窗口仍为 262144（`context/tests::the_default_input_budget_is_128k_and_keeps_room_for_the_output_reserves`），显式覆盖仍按原名原值校验（`context/tests::an_explicit_override_is_kept_and_checked_against_the_window`）；播放确认、打断、恢复、遗忘与 Job 失效的既有测试全部通过；反思只在活跃观察达到激活预算时启动，且结果必须同时减少条目与 token（`memory/tests.rs::a_reflection_with_fewer_entries_but_a_larger_log_is_rejected`）。
 
 ## T5：建立覆盖范围与激活提交协议
 
