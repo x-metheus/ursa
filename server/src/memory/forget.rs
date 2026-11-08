@@ -109,10 +109,17 @@ impl PendingForget {
         });
         next.observed.retain(|id| !ids.contains(id));
         next.coverage.retain(|id, _| !ids.contains(id));
+        // Archived 观察 are the 反思 predecessors of the active log. They stay
+        // recallable for the sources that survive and disappear with the ones
+        // this 遗忘 removed.
+        next.archived
+            .retain(|observation| !observation.source_ids.iter().any(|id| ids.contains(id)));
         next.profile_sources.retain(|id| !ids.contains(id));
-        // The prepared batch may cite a deleted source; it was generated from
-        // text that no longer exists and activation would refuse it anyway.
+        // A prepared batch or 反思 may cite a deleted source; it was generated
+        // from text that no longer exists and activation would refuse it.
         next.prepared = None;
+        next.prepared_reflection = None;
+        next.reflection_attempt = None;
         next.reflection.clear();
         next.generation = next
             .generation

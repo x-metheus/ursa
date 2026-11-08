@@ -2121,10 +2121,304 @@ fn a_reflection_with_fewer_entries_but_a_larger_log_is_rejected() {
     assert!(
         estimate_tokens(&json!(wider).to_string()) >= estimate_tokens(&json!(previous).to_string())
     );
-    assert!(!reflection_reduces(&previous, &wider));
+    assert!(!reflect::reduces(&previous, &wider));
 
     let narrower = vec![observation("observation-1", "合并观察".into())];
-    assert!(reflection_reduces(&previous, &narrower));
+    assert!(reflect::reduces(&previous, &narrower));
+}
+
+fn reflection_source(id: &str, heard: &str) -> MemorySource {
+    MemorySource {
+        id: id.into(),
+        at_ms: 1,
+        heard: heard.into(),
+        reply: String::new(),
+        revision: 1,
+        state: SourceState::Completed,
+        segments: Vec::new(),
+        job: None,
+        jobs: Vec::new(),
+    }
+}
+
+/// Two observed sources whose four short 观察 reach any 反思 threshold the test
+/// derives from the log's measured size.
+fn reflection_document() -> Document {
+    let mut doc = Document {
+        next_id: 7,
+        ..Document::default()
+    };
+    doc.sources.push(reflection_source("source-1", "猫叫三花"));
+    doc.sources.push(reflection_source("source-2", "喜欢喝茶"));
+    doc.observed.insert("source-1".into());
+    doc.observed.insert("source-2".into());
+    for (id, index, source) in [
+        ("observation-3", 0, "source-1"),
+        ("observation-4", 1, "source-1"),
+        ("observation-5", 2, "source-2"),
+        ("observation-6", 3, "source-2"),
+    ] {
+        doc.observations.push(Observation {
+            id: id.into(),
+            text: format!("一条观察事实{index}"),
+            kind: "fact".into(),
+            source_ids: vec![source.into()],
+            at_ms: 1,
+        });
+    }
+    doc
+}
+
+fn open_reflection(
+    name: &str,
+    doc: Document,
+    summarize: Summarize,
+    budget: impl FnOnce(usize) -> MemoryBudget,
+) -> (PathBuf, Arc<MemoryStore>, usize) {
+    let tokens = observation_tokens(&doc);
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-memory-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("memory.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), budget(tokens))
+            .expect("memory opens with a reflection budget derived from the log"),
+    );
+    (dir, memory, tokens)
+}
+
+async fn append_observation(memory: &Arc<MemoryStore>, id: &str, text: &str, source: &str) {
+    let mut doc = memory.doc.lock().await;
+    let mut next = doc.clone();
+    next.next_id = next.next_id.max(
+        id.strip_prefix("observation-")
+            .and_then(|number| number.parse::<u64>().ok())
+            .unwrap_or(0)
+            + 1,
+    );
+    next.observations.push(Observation {
+        id: id.into(),
+        text: text.into(),
+        kind: "fact".into(),
+        source_ids: vec![source.into()],
+        at_ms: 1,
+    });
+    commit(&memory.file, &mut doc, next).expect("observation append is durable");
+}
+
+/// A 反思 double that merges every 观察 it was shown into one entry citing the
+/// first source only, which is what the archive must make safe.
+fn merging_reflection(calls: Arc<AtomicU64>) -> Summarize {
+    Summarize::unmeasured(Arc::new(move |previous, turns, _, _| {
+        let envelope: Value = serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+        assert_eq!(envelope["phase"], "reflection");
+        assert!(turns.is_empty(), "reflection re-observed raw turns");
+        calls.fetch_add(1, Ordering::SeqCst);
+        let old = envelope["observations"].as_array().unwrap();
+        let text = old
+            .iter()
+            .map(|entry| entry["text"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source_ids = old[0]["source_ids"].clone();
+        Box::pin(async move {
+            Ok(json!({"observations":[{"text":text,"kind":"fact","source_ids":source_ids}],"profile":null,"reflection":"合并后的反思"})
+                .to_string())
+        })
+    }))
+}
+
+#[tokio::test]
+async fn a_prepared_reflection_keeps_the_appended_tail_and_archives_its_snapshot() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let (dir, memory, _) = open_reflection(
+        "reflection-tail",
+        reflection_document(),
+        merging_reflection(Arc::clone(&calls)),
+        |tokens| MemoryBudget {
+            reflection_precompute_tokens: tokens / 2,
+            reflection_activation_tokens: tokens + 1,
+            reflection_target_tokens: tokens / 4,
+            ..MemoryBudget::default()
+        },
+    );
+    assert!(
+        memory.maintain(false, None).await.unwrap(),
+        "the precompute budget commits a candidate"
+    );
+    let saved = stored_document(&dir);
+    assert_eq!(saved["observations"].as_array().unwrap().len(), 4);
+    assert_eq!(saved["reflection"], "");
+    assert!(saved["prepared_reflection"].is_object(), "{saved}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 观察 appended while the candidate waits are the tail it never saw.
+    append_observation(&memory, "observation-7", "等待期间追加的观察", "source-2").await;
+    assert!(
+        memory.maintain(false, None).await.unwrap(),
+        "the activation budget is reached"
+    );
+    let saved = stored_document(&dir);
+    let active = saved["observations"].as_array().unwrap();
+    assert_eq!(active.len(), 2, "{saved}");
+    assert!(active[0]["text"].as_str().unwrap().contains("一条观察事实"));
+    assert_eq!(
+        active[0]["source_ids"],
+        json!(["source-1"]),
+        "the replacement names only what it keeps; the archive holds the rest"
+    );
+    assert_eq!(active[1]["id"], "observation-7");
+    assert_eq!(
+        active[1]["text"], "等待期间追加的观察",
+        "the appended tail survives the activation"
+    );
+    assert_eq!(saved["reflection"], "合并后的反思");
+    assert!(saved["prepared_reflection"].is_null());
+    assert_eq!(
+        saved["archived"].as_array().unwrap().len(),
+        4,
+        "the replaced snapshot stays in the store"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "activation costs no model call"
+    );
+
+    // The archive is recallable for a source the merged entry no longer names.
+    let recalled = memory
+        .call(json!({"action":"recall","query":"喜欢喝茶"}), None)
+        .await
+        .unwrap();
+    assert_eq!(recalled["sources"][0]["id"], "source-2");
+    assert!(
+        recalled["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["text"] == "一条观察事实2"),
+        "archived 观察 stay recallable: {recalled}"
+    );
+
+    // Forgetting a source also deletes the archived 观察 built from it.
+    memory
+        .call(json!({"action":"forget","source_ids":["source-2"]}), None)
+        .await
+        .unwrap();
+    let saved = stored_document(&dir);
+    let archived = saved["archived"].as_array().unwrap();
+    assert_eq!(archived.len(), 2, "{saved}");
+    assert!(
+        archived
+            .iter()
+            .all(|entry| entry["source_ids"] == json!(["source-1"])),
+        "no archived 观察 keeps a forgotten source: {saved}"
+    );
+    assert_eq!(saved["prepared_reflection"], Value::Null);
+    let recalled = memory
+        .call(json!({"action":"recall","query":"喜欢喝茶"}), None)
+        .await
+        .unwrap();
+    assert_eq!(recalled["total_matches"], 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_reflection_prepared_under_an_older_forget_epoch_is_discarded() {
+    let mut doc = reflection_document();
+    doc.prepared_reflection = Some(
+        serde_json::from_value(json!({
+            "epoch": 5,
+            "covered": ["observation-3","observation-4","observation-5","observation-6"],
+            "observations": [{"text":"旧代次的合并","kind":"fact","source_ids":["source-1"]}],
+            "reflection": "stale"
+        }))
+        .unwrap(),
+    );
+    let (dir, memory, _) =
+        open_reflection("reflection-stale-epoch", doc, no_maintenance(), |tokens| {
+            MemoryBudget {
+                reflection_precompute_tokens: tokens / 2,
+                reflection_activation_tokens: tokens,
+                reflection_target_tokens: tokens / 4,
+                ..MemoryBudget::default()
+            }
+        });
+    assert!(matches!(
+        reflect::activate(&memory, true).await.unwrap(),
+        reflect::Activation::Discarded
+    ));
+    let saved = stored_document(&dir);
+    assert_eq!(saved["observations"].as_array().unwrap().len(), 4);
+    assert_eq!(saved["reflection"], "");
+    assert!(saved["prepared_reflection"].is_null());
+    assert!(
+        !saved.to_string().contains("旧代次的合并"),
+        "a candidate from before the 遗忘 must not restore its text"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_uncompressible_reflection_stops_after_a_bounded_number_of_attempts() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&calls);
+    let summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
+        let envelope: Value = serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+        counted.fetch_add(1, Ordering::SeqCst);
+        let unchanged = envelope["observations"].clone();
+        Box::pin(async move {
+            Ok(json!({"observations":unchanged,"profile":null,"reflection":""}).to_string())
+        })
+    }));
+    let (dir, memory, _) = open_reflection(
+        "reflection-uncompressible",
+        reflection_document(),
+        summarize,
+        |tokens| MemoryBudget {
+            reflection_precompute_tokens: tokens / 2,
+            reflection_activation_tokens: tokens * 3,
+            reflection_target_tokens: tokens / 4,
+            ..MemoryBudget::default()
+        },
+    );
+    for attempt in 1..=3 {
+        assert!(!memory.maintain(false, None).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), attempt);
+        let saved = stored_document(&dir);
+        assert_eq!(
+            saved["observations"].as_array().unwrap().len(),
+            4,
+            "a failed 反思 keeps every valid observation"
+        );
+        assert!(saved["prepared_reflection"].is_null());
+    }
+    assert!(!memory.maintain(false, None).await.unwrap());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "the same snapshot is not sent to the model forever"
+    );
+
+    // A new observation changes the snapshot and opens a fresh attempt budget.
+    append_observation(&memory, "observation-7", "新的观察", "source-1").await;
+    assert!(!memory.maintain(false, None).await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        stored_document(&dir)["observations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A maintenance double that never answers. A store that has to call it lost
@@ -2157,7 +2451,7 @@ async fn a_prepared_batch_persists_its_ranges_without_activating_them() {
         .expect("one batch is prepared");
 
     let saved = stored_document(&dir);
-    assert_eq!(saved["schema_version"], json!(5));
+    assert_eq!(saved["schema_version"], json!(SCHEMA));
     let prepared = &saved["prepared"];
     assert_eq!(
         prepared["epoch"],

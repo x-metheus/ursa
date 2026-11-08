@@ -188,7 +188,14 @@ impl MemoryBudget {
         }
     }
 
-    /// Whether the active 观察 log has reached the size that starts a 反思.
+    /// Whether the active 观察 log reached the size that starts preparing a
+    /// 反思 candidate. The candidate becomes the active log only later.
+    pub(super) fn observation_precompute_reached(&self, observation_tokens: usize) -> bool {
+        observation_tokens >= self.reflection_precompute_tokens
+    }
+
+    /// Whether the active 观察 log has reached the size that activates a
+    /// prepared 反思.
     pub(super) fn observation_activation_reached(&self, observation_tokens: usize) -> bool {
         observation_tokens >= self.reflection_activation_tokens
     }

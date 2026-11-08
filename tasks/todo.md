@@ -92,17 +92,20 @@
 
 ## T7：实现后台反思和尾部保留
 
-- [ ] 约 20k 观察时预生成，约 40k 时激活；保留快照之后新增的观察。
-- [ ] 活跃日志、归档观察与来源关系分开，归档仍能追溯和遗忘，不要求活跃日志携带全部历史 ID。
-- [ ] 压缩尝试有上限；候选不达目标或失败时保留有效旧状态，不发生同一快照无限反思。
+- [x] 约 20k 观察时预生成，约 40k 时激活；保留快照之后新增的观察。
+- [x] 活跃日志、归档观察与来源关系分开，归档仍能追溯和遗忘，不要求活跃日志携带全部历史 ID。
+- [x] 压缩尝试有上限；候选不达目标或失败时保留有效旧状态，不发生同一快照无限反思。
 
 验证：并发追加、来源覆盖、遗忘和压缩失败回归；`cargo test -p server`。
+证据：`server/src/memory/reflect.rs` 的 `PreparedReflection`（`epoch`、覆盖的活跃观察身份、替换日志与反思正文）、`Attempt`/`MAX_ATTEMPTS`、`prepare`、`activate`（只替换其覆盖前缀并保留之后追加的尾部）、`attempts_left`、`validate`。`memory.rs` 的 `maintain` 先用无模型调用的 `reflect::activate` 应用候选，再在 `URSA_MEMORY_REFLECTION_PRECOMPUTE_TOKENS` 预生成；候选只在 `URSA_MEMORY_REFLECTION_ACTIVATION_TOKENS` 到达时替换，失败按快照计次，达到上限后同一快照不再请求。`memory.json` 升级到 schema 6（仍读 2/3/4/5）：`archived` 保存被反思替换的观察及来源关系，`prepared_reflection` 保存候选，`reflection_attempt` 保存有界重试计数；归档不进入模型请求、不参与阈值计量。`recall` 合并活跃与归档观察，`forget` 同时删除含被遗忘来源的归档观察并清除候选。测试：`memory/tests.rs` 的 `a_prepared_reflection_keeps_the_appended_tail_and_archives_its_snapshot`（并发尾部、只命名部分来源的替换仍可激活、归档可召回并按来源遗忘）、`a_reflection_prepared_under_an_older_forget_epoch_is_discarded`（旧遗忘代次候选被丢弃且不复活）、`an_uncompressible_reflection_stops_after_a_bounded_number_of_attempts`（同一快照 3 次后停止，新观察重新开放预算）；`server/tests/retrieve.rs` 的 `reflection_runs_only_at_log_threshold_and_replaces_without_losing_named_facts`（候选先持久化、达到激活阈值后才替换且保留尾部）、`reflection_failure_keeps_the_old_log_and_all_raw_sources`（provider 失败、未压缩、丢弃全部观察都保留旧日志）、`forgetting_during_forced_reflection_cannot_restore_deleted_facts`（生成期间遗忘，结果按代次丢弃）。
 依赖：T6。预计范围：M；新反思/来源关系模块、`server/src/memory.rs`、`server/src/memory/forget.rs`、`server/tests/retrieve.rs`。
 
 ## 检查点 B：异步记忆
 
-- [ ] T5–T7 验收通过；没有只移除原话却未激活观察的可见性空窗。
-- [ ] 后台生成、激活与遗忘的交错故障测试通过；所有 workspace 测试通过。
+- [x] T5–T7 验收通过；没有只移除原话却未激活观察的可见性空窗。
+- [x] 后台生成、激活与遗忘的交错故障测试通过；所有 workspace 测试通过。
+
+证据：T5–T7 各自证据；观察候选在激活前不推进覆盖，反思候选在激活前不替换日志，两者失败都保留原话与旧活跃日志（`memory/tests.rs` 的 `a_restart_keeps_a_prepared_batch_waiting_for_its_activation_budget`、`a_failed_preparation_save`、`a_prepared_reflection_keeps_the_appended_tail_and_archives_its_snapshot`、`an_uncompressible_reflection_stops_after_a_bounded_number_of_attempts`）；生成与遗忘交错（`server/tests/retrieve.rs` 的 `forgetting_during_forced_reflection_cannot_restore_deleted_facts`、`memory/tests.rs` 的 `a_reflection_prepared_under_an_older_forget_epoch_is_discarded`、`forget_discards_a_prepared_batch`）；根 `cargo test`、`cargo fmt --all -- --check`、`cargo clippy` 通过，模型窗口默认仍为 262144 且显式覆盖不改写。
 
 ## T8：实现记忆 SQLite 存储适配
 

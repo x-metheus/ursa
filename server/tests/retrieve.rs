@@ -626,15 +626,18 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
                 assert!(turns.is_empty(), "reflection re-observed raw turns");
                 assert!(envelope["sources"].as_array().unwrap().is_empty());
                 let old = envelope["observations"].as_array().unwrap();
-                assert_eq!(old.len(), 81);
-                let text = old[..80]
+                assert_eq!(
+                    old.len(),
+                    80,
+                    "the candidate covers the log the precompute budget found"
+                );
+                let text = old
                     .iter()
                     .map(|entry| entry["text"].as_str().unwrap())
                     .collect::<Vec<_>>()
                     .join(" ");
                 return Ok(json!({"observations":[
                 {"text":text,"kind":"fact","source_ids":old[0]["source_ids"]},
-                old[80]
             ],"profile":null,"reflection":"My cat is Miso. I prefer tea."})
                 .to_string());
             }
@@ -692,7 +695,17 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
         serde_json::from_str(compacted["summary"].as_str().unwrap()).unwrap();
     assert_eq!(summary["observations"].as_array().unwrap().len(), 80);
     assert_eq!(summary["reflection"], "");
-    assert_eq!(*phases.lock().unwrap(), ["observation"]);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap();
+    assert!(
+        saved["prepared_reflection"].is_object(),
+        "the 反思 candidate is prepared before the activation budget: {saved}"
+    );
+    assert_eq!(
+        *phases.lock().unwrap(),
+        ["observation", "reflection"],
+        "precomputing a candidate starts no activation and keeps the log visible"
+    );
 
     say(&mut socket).await;
     let second = timeout(Duration::from_secs(3), views.recv())
@@ -725,16 +738,30 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
         "{}",
         log[1]
     );
-    assert_eq!(log[1]["id"], "observation-83");
+    assert!(
+        log[1]["id"].as_str().unwrap().starts_with("observation-"),
+        "the appended 观察 keeps its own identity: {}",
+        log[1]
+    );
+    assert_ne!(log[0]["id"], log[1]["id"]);
     assert_eq!(summary["reflection"], "My cat is Miso. I prefer tea.");
     assert!(
         server::context::estimate_tokens(&json!(log).to_string()) < REFLECTION_ACTIVATION,
         "the merged log stays below the activation budget"
     );
-    assert_eq!(
-        *phases.lock().unwrap(),
-        ["observation", "observation", "reflection"]
-    );
+    {
+        let phases = phases.lock().unwrap();
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|phase| **phase == "reflection")
+                .count(),
+            1,
+            "one snapshot spends one 反思: {phases:?}"
+        );
+        assert_eq!(phases.first().map(String::as_str), Some("observation"));
+        assert_eq!(phases.last().map(String::as_str), Some("observation"));
+    }
     let recalled = second
         .memory()
         .call(json!({"action":"recall","query":"Miso"}))
@@ -779,17 +806,25 @@ async fn reflection_runs_only_at_log_threshold_and_replaces_without_losing_named
     );
     assert!(log.iter().any(|entry| entry["text"] == "My cat is Nori."));
     assert!(!summary.to_string().contains("Miso"));
-    assert_eq!(
-        *phases.lock().unwrap(),
-        ["observation", "observation", "reflection", "observation"]
-    );
+    {
+        let phases = phases.lock().unwrap();
+        assert_eq!(
+            phases
+                .iter()
+                .filter(|phase| **phase == "reflection")
+                .count(),
+            1,
+            "the correction is not another 反思 snapshot: {phases:?}"
+        );
+        assert_eq!(phases.last().map(String::as_str), Some("observation"));
+    }
     bound.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn reflection_failure_keeps_the_old_log_and_all_raw_sources() {
-    for failure in ["provider", "missing_source", "too_large"] {
+    for failure in ["provider", "unchanged", "drops_all"] {
         let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
         let mut adapter = doubles(vec![FACT.into(), "I prefer tea.".into(), ASK.into()], None);
         adapter.complete = Arc::new(move |_, view| {
@@ -803,8 +838,8 @@ async fn reflection_failure_keeps_the_old_log_and_all_raw_sources() {
                 if envelope["phase"] == "reflection" {
                     return match failure {
                     "provider" => Err("reflection provider unavailable".to_owned()),
-                    "missing_source" => Ok(json!({"observations":[envelope["observations"][80]],"profile":null,"reflection":"Tea."}).to_string()),
-                    _ => Ok(json!({"observations":envelope["observations"],"profile":null,"reflection":"Unchanged log."}).to_string()),
+                    "unchanged" => Ok(json!({"observations":envelope["observations"],"profile":null,"reflection":"Unchanged log."}).to_string()),
+                    _ => Ok(json!({"observations":[],"profile":null,"reflection":"Every fact is gone."}).to_string()),
                 };
                 }
                 let source = &envelope["sources"][0];
@@ -910,9 +945,17 @@ async fn forgetting_during_forced_reflection_cannot_restore_deleted_facts() {
                 let envelope: serde_json::Value =
                     serde_json::from_str(previous.as_deref().unwrap()).unwrap();
                 if envelope["phase"] == "reflection" {
+                    let old = envelope["observations"].as_array().unwrap();
+                    // The precompute after the first turn only has the 80 short
+                    // 观察 and is answered without pausing; the test's race is
+                    // the activation-threshold candidate after the second turn.
+                    if old.len() < 81 {
+                        return Ok(
+                            json!({"observations":old,"profile":null,"reflection":""}).to_string()
+                        );
+                    }
                     started.notify_one();
                     release.notified().await;
-                    let old = envelope["observations"].as_array().unwrap();
                     return Ok(json!({"observations":[
                         {"text":FACT,"kind":"fact","source_ids":old[0]["source_ids"]},
                         old[80]

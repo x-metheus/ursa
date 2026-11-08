@@ -19,11 +19,12 @@ mod batch;
 mod budget;
 mod chunk;
 mod forget;
+mod reflect;
 pub use budget::MemoryBudget;
 use chunk::Coverage;
 use forget::PendingForget;
 
-const SCHEMA: u32 = 5;
+const SCHEMA: u32 = 6;
 const MAX_RECALLED: usize = 5;
 /// Bound on one 提炼 reply: a resource limit on the model's answer, not a
 /// reason to start a 反思.
@@ -174,6 +175,10 @@ struct Document {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     coverage: HashMap<String, Coverage>,
     observations: Vec<Observation>,
+    /// 观察 a 反思 replaced. Recall and forgetting still reach them, but no
+    /// model request carries them and they never count toward a threshold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    archived: Vec<Observation>,
     reflection: String,
     profile_sources: HashSet<String>,
     profile_commit: Option<TextCommit>,
@@ -184,6 +189,13 @@ struct Document {
     /// log. Activation appends it or discards it; being here advances nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared: Option<batch::PreparedBatch>,
+    /// A 反思 result generated from one active-log snapshot and not yet
+    /// activated. It replaces only that snapshot and keeps appended 观察.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_reflection: Option<reflect::PreparedReflection>,
+    /// How many 反思 attempts the current snapshot already spent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reflection_attempt: Option<reflect::Attempt>,
     /// Links a completed in-memory deletion to the explicit forget that authorized it.
     #[serde(default, skip_serializing_if = "is_false")]
     forget_recovery_marker: bool,
@@ -201,11 +213,14 @@ impl Default for Document {
             observed: HashSet::new(),
             coverage: HashMap::new(),
             observations: Vec::new(),
+            archived: Vec::new(),
             reflection: String::new(),
             profile_sources: HashSet::new(),
             profile_commit: None,
             pending_forget: None,
             prepared: None,
+            prepared_reflection: None,
+            reflection_attempt: None,
             forget_recovery_marker: false,
         }
     }
@@ -446,10 +461,13 @@ impl MemoryStore {
             let mut hidden = doc.clone();
             hidden.sources.clear();
             hidden.observations.clear();
+            hidden.archived.clear();
             hidden.reflection.clear();
             hidden.observed.clear();
             hidden.coverage.clear();
             hidden.prepared = None;
+            hidden.prepared_reflection = None;
+            hidden.reflection_attempt = None;
             hidden
         } else {
             doc.clone()
@@ -557,7 +575,22 @@ impl MemoryStore {
     }
     fn needs_reflection(&self, doc: &Document) -> bool {
         self.budget
-            .observation_activation_reached(observation_tokens(doc))
+            .observation_precompute_reached(observation_tokens(doc))
+    }
+    /// Whether a prepared 反思 may become the active log. Its own activation
+    /// budget decides that; the foreground cannot spend the candidate early.
+    fn reflection_activation_due(&self, doc: &Document) -> bool {
+        doc.prepared_reflection.is_some()
+            && self
+                .budget
+                .observation_activation_reached(observation_tokens(doc))
+    }
+    /// Whether one 反思 request may start now: the log reached its precompute
+    /// budget, no candidate is waiting, and this snapshot has attempts left.
+    fn reflection_precompute_due(&self, doc: &Document) -> bool {
+        self.needs_reflection(doc)
+            && doc.prepared_reflection.is_none()
+            && reflect::attempts_left(doc)
     }
     /// Whether 观察 that is already prepared may become the active log. Below
     /// the activation budget the prepared result stays durable and the 原话 it
@@ -577,13 +610,14 @@ impl MemoryStore {
     /// Whether one maintenance pass would do anything now. This is what keeps a
     /// short turn from leaving a worker spinning on a threshold it cannot reach.
     fn work_pending(&self, doc: &Document) -> bool {
-        self.needs_reflection(doc)
-            || self.activation_due(doc, false)
+        self.activation_due(doc, false)
             || self.observation_due(doc, false)
+            || self.reflection_activation_due(doc)
+            || self.reflection_precompute_due(doc)
     }
     /// Whether the foreground has anything 记忆 can do for this request.
     fn pressure_pending(&self, doc: &Document) -> bool {
-        self.needs_reflection(doc)
+        self.reflection_precompute_due(doc)
             || doc.prepared.is_some()
             || doc
                 .sources
@@ -640,41 +674,89 @@ impl MemoryStore {
         ) {
             return Ok(true);
         }
-        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
-        let reflecting = {
+        // A prepared 反思 also costs no model call: activate it before asking
+        // for more work. It replaces only the snapshot it was generated from.
+        let reflection_due = {
             let doc = self.doc.lock().await;
-            self.needs_reflection(&doc)
+            self.reflection_activation_due(&doc)
         };
-        if reflecting {
-            return self.reflect(persona, profile).await;
+        if matches!(
+            reflect::activate(self, reflection_due).await?,
+            reflect::Activation::Activated
+        ) {
+            return Ok(true);
         }
+        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
         let observing = {
             let doc = self.doc.lock().await;
             self.observation_due(&doc, pressure)
         };
-        if !observing {
+        if observing {
+            // One batch can go stale while the model runs: an append, a finish or a
+            // 遗忘 changes its sources. Prepare again at most once, so the
+            // foreground never drains a backlog, and every attempt is one request.
+            // Nothing left to observe falls through to the 反思 stage: the
+            // pressure that forced this pass may be about the 观察 log instead.
+            let mut discarded = 0u32;
+            loop {
+                if !self
+                    .prepare_observations(pressure, current, &persona, &profile)
+                    .await?
+                {
+                    if discarded == 0 {
+                        break;
+                    }
+                    return Ok(false);
+                }
+                match self.activate_prepared(pressure).await? {
+                    batch::Activation::Activated => return Ok(true),
+                    // The candidate is the result of this pass; it becomes the active
+                    // log once the 原话 waiting for 观察 reaches the activation budget.
+                    batch::Activation::Waiting => return Ok(true),
+                    // The 原话 changed while the model ran, so read it again once.
+                    batch::Activation::Discarded => {
+                        discarded = discarded.saturating_add(1);
+                        if discarded >= 2 {
+                            return Err("a prepared 观察 batch no longer matched the 原话 it covers; nothing was activated and those sources stay pending".into());
+                        }
+                    }
+                }
+            }
+        }
+        let (reflecting, activation_reached) = {
+            let doc = self.doc.lock().await;
+            (
+                self.reflection_precompute_due(&doc),
+                self.budget
+                    .observation_activation_reached(observation_tokens(&doc)),
+            )
+        };
+        if !reflecting {
             return Ok(false);
         }
-        // One batch can go stale while the model runs: an append, a finish or a
-        // 遗忘 changes its sources. Prepare again at most once, so the
-        // foreground never drains a backlog, and every attempt is one request.
-        for _ in 0..2 {
-            if !self
-                .prepare_observations(pressure, current, &persona, &profile)
-                .await?
-            {
-                return Ok(false);
+        // Precomputing is optional background work, so a failed attempt keeps
+        // the old log and the turn continues. A log already at its activation
+        // budget has to be compressed for the foreground to keep fitting, so
+        // there the failure is reported like any other maintenance failure.
+        // A 反思 candidate is prepared below its activation budget and becomes
+        // the active log only when that budget is reached. Reaching it with no
+        // candidate (a failed precompute) is bounded by [`reflect::attempts_left`].
+        match self.prepare_reflection(persona, profile).await {
+            Ok(true) => {
+                let due = {
+                    let doc = self.doc.lock().await;
+                    self.reflection_activation_due(&doc)
+                };
+                let activation = reflect::activate(self, due).await?;
+                Ok(!matches!(activation, reflect::Activation::Discarded))
             }
-            match self.activate_prepared(pressure).await? {
-                batch::Activation::Activated => return Ok(true),
-                // The candidate is the result of this pass; it becomes the active
-                // log once the 原话 waiting for 观察 reaches the activation budget.
-                batch::Activation::Waiting => return Ok(true),
-                // The 原话 changed while the model ran, so read it again once.
-                batch::Activation::Discarded => continue,
+            Ok(false) => Ok(false),
+            Err(reason) if activation_reached => Err(reason),
+            Err(reason) => {
+                tracing::warn!(%reason, "反思 deferred; the previous observation log and all 原话 are retained");
+                Ok(false)
             }
         }
-        Err("a prepared 观察 batch no longer matched the 原话 it covers; nothing was activated and those sources stay pending".into())
     }
 
     /// Finish an unfinished 遗忘 or 档案 commit before any text is read.
@@ -725,79 +807,23 @@ impl MemoryStore {
         batch::prepare(self, epoch, &batch, extraction, profile).await
     }
 
-    /// One 反思: replace the active 观察 log in a single commit. Its own
-    /// prepared candidate arrives with the delayed-activation work.
-    async fn reflect(&self, persona: String, profile: String) -> Result<bool, String> {
-        let (previous, epoch, supplied_ids) = {
+    /// Ask the maintenance model for one 反思 candidate and persist it as
+    /// prepared. Nothing is replaced until [`reflect::activate`] runs at the
+    /// activation budget; a failed attempt is counted and the old log stays.
+    async fn prepare_reflection(&self, persona: String, profile: String) -> Result<bool, String> {
+        let (previous, epoch) = {
             let doc = self.doc.lock().await;
-            let supplied_ids: HashSet<String> = doc
-                .observations
-                .iter()
-                .flat_map(|observation| observation.source_ids.iter().cloned())
-                .collect();
-            (
-                self.envelope(&doc, Vec::new(), true),
-                doc.generation,
-                supplied_ids,
-            )
+            (self.envelope(&doc, Vec::new(), true), doc.generation)
         };
-        let result = self
+        let extraction = match self
             .summarize
-            .extract(Some(previous), Vec::new(), persona, profile.clone())
-            .await?;
-        let extraction = parse_extraction(&result, self.budget.reflection_body_tokens)?;
-        let mut doc = self.doc.lock().await;
-        let _guard = self.text_commit.lock().expect("memory text");
-        if doc.generation != epoch {
-            return Ok(false);
-        }
-        let mut next = doc.clone();
-        if extraction.profile.is_some()
-            || extraction
-                .observations
-                .iter()
-                .any(|entry| !entry.supersedes.is_empty())
+            .extract(Some(previous), Vec::new(), persona, profile)
+            .await
         {
-            return Err(
-                "reflection must replace observations without editing profile or superseding IDs"
-                    .into(),
-            );
-        }
-        let replacement_sources: HashSet<_> = extraction
-            .observations
-            .iter()
-            .flat_map(|entry| entry.source_ids.iter())
-            .collect();
-        if supplied_ids
-            .iter()
-            .any(|id| !replacement_sources.contains(id))
-        {
-            return Err(
-                "reflection omitted observation source references; previous log retained".into(),
-            );
-        }
-        next.observations.clear();
-        apply_entries(
-            &doc,
-            &mut next,
-            extraction.observations,
-            &supplied_ids,
-            true,
-        )?;
-        if self.needs_reflection(&next) {
-            return Err(
-                "reflection did not bring the observation log below its activation budget; previous log retained".into(),
-            );
-        }
-        if !reflection_reduces(&doc.observations, &next.observations) {
-            return Err(
-                "reflection did not reduce the observation log; previous log retained".into(),
-            );
-        }
-        next.reflection = extraction.reflection;
-        commit(&self.file, &mut doc, next).map_err(|e| e.to_string())?;
-        recover_profile(&self.file, &mut doc).map_err(|e| e.to_string())?;
-        Ok(true)
+            Ok(result) => parse_extraction(&result, self.budget.reflection_body_tokens),
+            Err(reason) => Err(reason),
+        };
+        reflect::prepare(self, epoch, extraction).await
     }
 
     /// Name a current source before model output. `heard` is empty only for an
@@ -1375,6 +1401,7 @@ impl MemoryStore {
         for observation in doc
             .observations
             .iter()
+            .chain(doc.archived.iter())
             .filter(|o| o.source_ids.iter().any(|id| selected.contains(id.as_str())))
             .take(10)
         {
@@ -1444,15 +1471,6 @@ fn pending_raw_tokens(doc: &Document) -> usize {
         .filter(|source| !doc.observed.contains(&source.id))
         .map(MemorySource::raw_tokens)
         .sum()
-}
-
-/// Whether a 反思 result is smaller than the log it replaces. Both measures
-/// must shrink: a result with fewer entries can still be larger once each
-/// entry carries more text, and accepting it would commit a log that is no
-/// closer to the reflection target.
-fn reflection_reduces(previous: &[Observation], next: &[Observation]) -> bool {
-    next.len() < previous.len()
-        && estimate_tokens(&json!(next).to_string()) < estimate_tokens(&json!(previous).to_string())
 }
 
 /// Reject entries that name something the request did not carry: a source it
@@ -1756,8 +1774,8 @@ fn decode_document(bytes: &[u8]) -> std::io::Result<Document> {
         // Schema 3 has no per-source coverage: every observed source is
         // already fully covered, and a pending one starts from its beginning.
         // Schema 4 has no prepared 观察 batch; one appears only after the next
-        // preparation commit.
-        Some(3) | Some(4) => value["schema_version"] = json!(SCHEMA),
+        // preparation commit. Schema 5 has no archived 观察 or prepared 反思.
+        Some(3) | Some(4) | Some(5) => value["schema_version"] = json!(SCHEMA),
         Some(version) if version == u64::from(SCHEMA) => {}
         _ => {
             return Err(invalid(
@@ -1778,8 +1796,11 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
             .is_some_and(|number| number > 0 && number < doc.next_id)
     };
     let observation_ids: HashSet<_> = doc.observations.iter().map(|o| o.id.as_str()).collect();
+    let archived_ids: HashSet<_> = doc.archived.iter().map(|o| o.id.as_str()).collect();
     if ids.len() != doc.sources.len()
         || observation_ids.len() != doc.observations.len()
+        || archived_ids.len() != doc.archived.len()
+        || !archived_ids.is_disjoint(&observation_ids)
         || doc.next_id == 0
         || doc.sources.iter().any(|source| source.revision == 0)
         || doc.sources.iter().any(|source| {
@@ -1812,14 +1833,22 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
             .observations
             .iter()
             .any(|o| !valid_counter(&o.id, "observation-"))
+        || doc
+            .archived
+            .iter()
+            .any(|o| !valid_counter(&o.id, "observation-"))
         || doc.observed.iter().any(|id| !ids.contains(id.as_str()))
         || !chunk::validate(doc)
         || !batch::validate(doc)
+        || !reflect::validate(doc)
         || doc
             .profile_sources
             .iter()
             .any(|id| !ids.contains(id.as_str()))
         || doc.observations.iter().any(|o| {
+            o.source_ids.is_empty() || o.source_ids.iter().any(|id| !ids.contains(id.as_str()))
+        })
+        || doc.archived.iter().any(|o| {
             o.source_ids.is_empty() || o.source_ids.iter().any(|id| !ids.contains(id.as_str()))
         })
     {
