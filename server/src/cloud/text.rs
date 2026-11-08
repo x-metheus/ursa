@@ -28,6 +28,7 @@ use super::budget::{
     BudgetHook, LatestEstimate, OutputReserve, RequestTokenCounter, log_budget_parts,
     request_estimate, request_json,
 };
+use super::catalog::ToolSelection;
 use super::prompts;
 use super::session::AgentSession;
 use super::tools::{ChannelPolicy, CompletionNotifications, RetryLimit};
@@ -47,7 +48,10 @@ async fn prepare_completion(
         return Err(error.clone());
     }
     let defaults = prompts::Defaults::load(&session.prompt_file)?;
-    let preamble = defaults.completion(view.background);
+    let preamble = match session.catalog.preamble_line() {
+        Some(catalog) => format!("{}\n\n{catalog}", defaults.completion(view.background)),
+        None => defaults.completion(view.background),
+    };
     let tool_schema = session.tools.static_tool_defs();
     let current = match view.background {
         Some(BackgroundRun::Scheduled) => {
@@ -396,6 +400,8 @@ pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
     } = run;
     let job = background == Some(BackgroundRun::Job);
     let background = background.is_some();
+    let selection = Arc::new(ToolSelection::default());
+    let selection_scope: Arc<dyn std::any::Any + Send + Sync> = selection.clone();
     let mut context = ToolContext::new()
         .with_scope(Arc::new(writer))
         .with_scope(Arc::new(tasks))
@@ -404,7 +410,8 @@ pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
         .with_scope(Arc::new(memory))
         .with_scope(Arc::new(ChannelPolicy { background }))
         .with_scope(Arc::new(CompletionNotifications(tx.clone())))
-        .with_scope(Arc::new(RetryLimit(max_retries)));
+        .with_scope(Arc::new(RetryLimit(max_retries)))
+        .with_scope(selection_scope);
     if let Some(direct) = &direct {
         context = context.with_scope(Arc::new(direct.clone()));
     }
@@ -427,6 +434,7 @@ pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
             latest_estimate: Arc::clone(&latest_estimate),
             job,
             direct,
+            selection: Arc::clone(&selection),
             answered_failures: AtomicUsize::new(0),
         });
     let run = if let Some(params) = reasoning_params {
@@ -490,6 +498,7 @@ pub(super) async fn collect_summary(
             latest_estimate: Arc::clone(&latest_estimate),
             job: false,
             direct: None,
+            selection: Arc::new(ToolSelection::default()),
             answered_failures: AtomicUsize::new(0),
         });
     let mut streamed = run.stream();

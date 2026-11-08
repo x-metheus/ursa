@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rig::agent::{
     AgentHook, DispatchAction, DispatchEvent, HookContext, ModelTurnAction, ModelTurnFinished,
-    OutcomeAction, OutcomeEvent,
+    OutcomeAction, OutcomeEvent, StepEventKind,
 };
 use rig::completion::{CompletionRequest, FinishReason, Message, ToolDefinition};
-use rig::effect::EffectKind;
+use rig::effect::{EffectKind, RetrieveQuery};
 use rig::providers::openai::wire::OpenAIConfig;
 use rig::tool::ToolExecutionError;
 use rig::wire::{Body, Mode, Wire};
@@ -18,6 +18,7 @@ use serde_json::Value;
 use server::CompletionEvent;
 use server::context::{ContextBudget, estimate_tokens, tokenizer_name};
 
+use super::catalog::{DISCOVER_TOOLS, ToolSelection};
 use super::text::RetryDispatches;
 use super::tools::{ASK_USER_TOOL, JOBS_TOOL};
 
@@ -152,6 +153,10 @@ pub(super) struct BudgetHook {
     pub(super) job: bool,
     /// Revokes old continuation dispatch, without revoking already-issued tools.
     pub(super) direct: Option<server::DirectRun>,
+    /// Groups this run loaded through `discover_tools`. The retrieval dispatch
+    /// carries them as a filter, and the run's catalog advertises exactly the
+    /// names it resolves to. Created per run, so it cannot leak into another.
+    pub(super) selection: Arc<ToolSelection>,
     /// Retryable tool failures this run has already answered, bounded by
     /// [`RECOVERABLE_TOOL_FAILURES`].
     pub(super) answered_failures: AtomicUsize,
@@ -190,7 +195,13 @@ pub(super) const RECOVERABLE_TOOL_FAILURES: usize = 3;
 fn is_local_tool(name: &str) -> bool {
     matches!(
         name,
-        "memory" | "scheduled_tasks" | "write_text" | "direct_calls" | JOBS_TOOL | ASK_USER_TOOL
+        "memory"
+            | "scheduled_tasks"
+            | "write_text"
+            | "direct_calls"
+            | JOBS_TOOL
+            | ASK_USER_TOOL
+            | DISCOVER_TOOLS
     )
 }
 
@@ -246,12 +257,43 @@ impl BudgetHook {
 }
 
 impl AgentHook for BudgetHook {
+    /// Retrieval is observe-only for hooks by default; this run steers the
+    /// tool index with its selection, so opt in to those dispatches.
+    fn observes(&self, kind: StepEventKind) -> bool {
+        kind == StepEventKind::RetrieveDispatch
+            || !matches!(
+                kind,
+                StepEventKind::EmbedDispatch
+                    | StepEventKind::RerankDispatch
+                    | StepEventKind::MemoryDispatch
+                    | StepEventKind::CustomDispatch
+            )
+    }
+
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         if self.direct.as_ref().is_some_and(|run| !run.is_current()) {
             return DispatchAction::stop("the old answer may not dispatch further actions");
         }
+        if let EffectKind::Retrieve {
+            query: RetrieveQuery::TopNIds { req },
+        } = event.kind
+            && let Some(patched) = self.selection.retrieval_patch(req)
+        {
+            // This session's only retrieval index selects tools; memory context
+            // is passed in the prompt, not through an index. The run's selected
+            // groups travel as the query filter, so a concurrent run cannot
+            // read another run's selection.
+            return DispatchAction::Patch(EffectKind::Retrieve {
+                query: RetrieveQuery::TopNIds { req: patched },
+            });
+        }
         let Some(request) = event.completion_request() else {
-            if self.direct.as_ref().is_some_and(|run| run.result_only()) {
+            // Retrieval only picks which tool definitions the request
+            // advertises; it performs no work, so a facts-only answer may still
+            // resolve its catalog. Every tool call below stays gated.
+            if self.direct.as_ref().is_some_and(|run| run.result_only())
+                && !matches!(event.kind, EffectKind::Retrieve { .. })
+            {
                 let read_only = match event.kind {
                     EffectKind::ToolCall { name, args, .. } => {
                         let action = serde_json::from_str::<Value>(args).ok();

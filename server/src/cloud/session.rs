@@ -1,10 +1,11 @@
 //! Session assembly: the one Rig agent, its tool registry and the MCP seam.
 
+use std::sync::Arc;
+
 use rig::agent::{
     Agent, AgentBuilder, AgentHook, HookContext, InvalidToolCallAction, InvalidToolCallContext,
     InvalidToolCallReason,
 };
-use rig::core::tool::{ManagedToolSink, ManagedToolToken};
 use rig::providers::openai::wire::OpenAIConfig;
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::ToolServer;
@@ -20,6 +21,7 @@ use server::context::ContextBudget;
 use crate::config::{Config, Endpoint};
 
 use super::budget::RequestTokenCounter;
+use super::catalog::{DiscoverTools, McpCatalog, OwnedTools, RETRIEVAL_SAMPLE, ToolRetriever};
 use super::prompts;
 use super::text::{RecoverModel, RetryDispatches};
 use super::tools::{AskUser, Jobs, Memory, ScheduledTasks, WriteText};
@@ -39,12 +41,15 @@ pub(super) struct AgentSession {
     pub(super) budget: ContextBudget,
     pub(super) token_counter: RequestTokenCounter,
     pub(super) tools: rig::tool::server::ToolServerHandle,
+    /// Live MCP groups and their bounded discovery records.
+    pub(super) catalog: Arc<McpCatalog>,
     pub(super) max_retries: usize,
 }
 
 pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, String> {
     config.context_budget.validate()?;
     prompts::Defaults::load(&config.system_prompt_file)?;
+    let catalog = Arc::new(McpCatalog::default());
     let tools = ToolServer::new()
         .tool(WriteText)
         .tool(ScheduledTasks)
@@ -52,9 +57,23 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
         .tool(AskUser)
         .tool(Memory)
         .tool(DirectCallsTool)
+        .tool(DiscoverTools::new(Arc::clone(&catalog)))
+        .retrieved_tools_handler(
+            RETRIEVAL_SAMPLE,
+            ToolRetriever::new(Arc::clone(&catalog)),
+            rig::tool::ToolSet::default(),
+        )
         .run();
+    catalog.attach(tools.clone());
     let mcp = match config.mcp_url.as_deref() {
-        Some(url) => connect_mcp(url, config.mcp_token.as_deref(), tools.clone()).await,
+        Some(url) => {
+            connect_mcp(
+                url,
+                config.mcp_token.as_deref(),
+                OwnedTools::new(tools.clone(), Arc::clone(&catalog)),
+            )
+            .await
+        }
         None => None,
     };
 
@@ -100,6 +119,7 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
         budget: config.context_budget,
         token_counter: RequestTokenCounter::default(),
         tools,
+        catalog,
         max_retries: config.max_retries,
     })
 }
@@ -142,39 +162,6 @@ impl AgentHook for InvalidToolCallHook {
                 "工具调用无效，请检查工具名与参数后重试。",
             )),
         }
-    }
-}
-
-/// MCP refresh still owns registry generations and liveness. Every actual
-/// external body, including refreshed tools, crosses the same ownership seam.
-#[derive(Clone)]
-struct OwnedTools(rig::tool::server::ToolServerHandle);
-
-impl ManagedToolSink for OwnedTools {
-    fn add_managed_tools(
-        &self,
-        tools: Vec<DynamicTool>,
-    ) -> std::collections::HashMap<String, ManagedToolToken> {
-        self.0.add_managed_tools(
-            tools
-                .into_iter()
-                .map(|tool| owned_tool(RegisteredTool::from_dynamic(tool)))
-                .collect(),
-        )
-    }
-
-    fn reconcile_managed_tools(
-        &self,
-        expected: std::collections::HashMap<String, ManagedToolToken>,
-        tools: Vec<DynamicTool>,
-    ) -> std::collections::HashMap<String, ManagedToolToken> {
-        self.0.reconcile_managed_tools(
-            expected,
-            tools
-                .into_iter()
-                .map(|tool| owned_tool(RegisteredTool::from_dynamic(tool)))
-                .collect(),
-        )
     }
 }
 
@@ -255,7 +242,7 @@ impl Tool for DirectCallsTool {
 async fn connect_mcp(
     url: &str,
     token: Option<&str>,
-    tools: rig::tool::server::ToolServerHandle,
+    sink: OwnedTools,
 ) -> Option<RunningService<rmcp::service::RoleClient, McpClientHandler<OwnedTools>>> {
     tracing::info!(url, "MCP");
     let client_info = ClientInfo::new(
@@ -266,15 +253,16 @@ async fn connect_mcp(
     if let Some(token) = token {
         transport_config = transport_config.auth_header(token);
     }
-    match McpClientHandler::new(client_info, OwnedTools(tools.clone()))
+    match McpClientHandler::new(client_info, sink.clone())
         .connect(StreamableHttpClientTransport::from_config(transport_config))
         .await
     {
         Ok(mcp) => {
-            let names: Vec<_> = tools
+            let names: Vec<_> = sink
+                .tools
                 .static_tool_defs()
                 .into_iter()
-                .map(|def| def.name)
+                .map(|def| def.name.to_string())
                 .collect();
             tracing::info!(tools = %names.join(", "), "MCP 工具");
             Some(mcp)

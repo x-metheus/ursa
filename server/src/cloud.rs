@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub(crate) mod prompts;
 
 mod budget;
+mod catalog;
 mod session;
 mod speech;
 mod text;
