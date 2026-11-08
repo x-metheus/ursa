@@ -75,7 +75,7 @@ fn install(
     session: &AgentSession,
     tools: Vec<DynamicTool>,
 ) -> (OwnedTools, HashMap<String, ManagedToolToken>) {
-    let sink = OwnedTools::new(session.tools.clone(), Arc::clone(&session.catalog));
+    let sink = session.mcp_sink();
     let tokens = sink.add_managed_tools(tools);
     (sink, tokens)
 }
@@ -151,6 +151,11 @@ async fn a_large_group_is_hidden_until_discovered_then_executes() {
     assert!(
         !names.iter().any(|name| name == HA_LIGHT),
         "a large group must not spend schema tokens before discovery: {names:?}"
+    );
+    assert_eq!(
+        names.len(),
+        session.tools.static_tool_defs().len(),
+        "the admitted first request advertises exactly the static catalog"
     );
     assert!(!names.iter().any(|name| name == NTFY), "{names:?}");
     let preamble = system(&first.body);

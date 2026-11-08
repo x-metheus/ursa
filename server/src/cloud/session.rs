@@ -64,17 +64,6 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
         )
         .run();
     catalog.attach(tools.clone());
-    let mcp = match config.mcp_url.as_deref() {
-        Some(url) => {
-            connect_mcp(
-                url,
-                config.mcp_token.as_deref(),
-                OwnedTools::new(tools.clone(), Arc::clone(&catalog)),
-            )
-            .await
-        }
-        None => None,
-    };
 
     let endpoint = &config.text;
     let chat = |endpoint: &Endpoint| {
@@ -110,19 +99,32 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
     }
     let mut reply = reply.build();
     reply.set_model_label("recoverable");
-    Ok(AgentSession {
+    let mut session = AgentSession {
         reply,
         retries,
         summary: summary.build(),
         summary_params,
-        _mcp: mcp,
+        _mcp: None,
         prompt_file: config.system_prompt_file.clone(),
         budget: config.context_budget,
         token_counter: RequestTokenCounter::default(),
         tools,
         catalog,
         max_retries: config.max_retries,
-    })
+    };
+    if let Some(url) = config.mcp_url.as_deref() {
+        session._mcp = connect_mcp(url, config.mcp_token.as_deref(), session.mcp_sink()).await;
+    }
+    Ok(session)
+}
+
+impl AgentSession {
+    /// The MCP sink over this session's one registry. A gateway and a test that
+    /// installs synthetic MCP-like tools both cross this same managed sink, so
+    /// grouping, exposure and `owned_tool` execution have one production path.
+    pub(super) fn mcp_sink(&self) -> OwnedTools {
+        OwnedTools::new(self.tools.clone(), Arc::clone(&self.catalog))
+    }
 }
 #[derive(Clone)]
 struct InvalidToolCallHook;

@@ -173,7 +173,7 @@
 - [x] 动态刷新、断开、旧代次租约与后续调用一致；预算计数和实际发送使用同一工具目录。
 - [x] 问时间/天气不再携带无关家居和通知的完整 Schema，相关能力仍能被发现；原始工具内容不进入记忆压缩。
 
-进展：新增 `server/src/cloud/catalog.rs`。MCP 工具按网关服务名分组，定义总成本不超过 1500 token 的组（实测 time 551、搜索/抓取 1035）照常出现在每次请求；较大的组（通知 3059、Home Assistant 11009）通过 `ToolServer::retrieved_tools_handler` 注册为 Rig 可检索工具，模型用 `discover_tools` 按组加载。选择存放在每次运行新建的 `ToolSelection`，经 run hook 的 `Retrieve` 过滤器交给检索处理器，再用 `snapshot_with_dynamic` 固定本轮目录；执行仍走原有 `owned_tool`/`ToolCatalog`、代次租约与授权，未新建执行器。开发者提示词只带一条有界的“按需加载的工具组”记录，分组清单和工具说明都截断（单条工具说明 72 字符、每组 400 字符）。`server/src/cloud/tests/selective.rs` 覆盖发现后调用、跨运行不泄漏、未知分组、跨组授权、热更新、同名替换的旧代次执行、断开退役、选择后预算拦截、紧凑组首轮可调用和清单长度上界。本工作区 10 项选择性测试与 `cargo test -p server` 通过；尚未连接真实网关做在线对照，V4 的 12–14k 目标仍未测量。
+进展：新增 `server/src/cloud/catalog.rs`。MCP 工具按网关服务名分组，定义总成本不超过 1500 token 的组（实测 time 551、搜索/抓取 1035）照常出现在每次请求；较大的组（通知 3059、Home Assistant 11009）通过 `ToolServer::retrieved_tools_handler` 注册为 Rig 可检索工具，模型用 `discover_tools` 按组加载。选择存放在每次运行新建的 `ToolSelection`，经 run hook 的 `Retrieve` 过滤器交给检索处理器，再用 `snapshot_with_dynamic` 固定本轮目录；执行仍走原有 `owned_tool`/`ToolCatalog`、代次租约与授权，未新建执行器。开发者提示词只带一条有界的“按需加载的工具组”记录，分组清单和工具说明都截断（单条工具说明 72 字符、每组 400 字符）。`server/src/cloud/tests/selective.rs` 覆盖发现后调用、跨运行不泄漏、未知分组、跨组授权、热更新、同名替换的旧代次执行、断开退役、选择后预算拦截、紧凑组首轮可调用和清单长度上界。本工作区 10 项选择性测试与 `cargo test -p server` 通过；尚未连接真实网关做在线对照，V4 的 12–14k 目标仍未测量。V4 可用 `AgentSession::mcp_sink()` 按生产 `ManagedToolSink` 路径注册合成 MCP 工具（仍经 `owned_tool` 包装和同一分组/暴露规则），无需新增可见性或第二套注册表。
 
 验证：真实请求、MCP 热更新、无匹配、工具发现后的写操作授权、断线/打断回归；`cargo test -p server`。依赖：V1。预计范围：M，聚焦的工具选择模块、`cloud/session.rs`、`cloud/text.rs`、`cloud/budget.rs`、真实请求测试。
 
