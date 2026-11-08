@@ -625,12 +625,24 @@ async fn scenario_long_story() -> Result<ScenarioReport, String> {
 }
 
 async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
-    let limit = 4_000usize;
+    let limit = ContextBudget::from_env()?.app_input_tokens;
     let fixture = fixture("oversized-source", 1_000, Some(limit))?;
     let gate = crate::turn::TurnGate::new();
     let mut timings = Timings::default();
     let mut report = ScenarioReport::new("oversized_source");
-    let huge = format!("超长来源标记。{}", "这一段无法装进观察请求。".repeat(6_000));
+    // Size the source against the configured observation budget so the sample
+    // always needs more than one bounded batch on any local override.
+    let mut repeats = 1_000usize;
+    let huge = loop {
+        let candidate = format!(
+            "超长来源标记。{}",
+            "这一段无法装进观察请求。".repeat(repeats)
+        );
+        if estimate_tokens(&candidate) > limit.saturating_mul(3) / 2 {
+            break candidate;
+        }
+        repeats = repeats.saturating_mul(2);
+    };
     let foreground = Instant::now();
     let started = Instant::now();
     let huge_id = fixture
@@ -667,9 +679,27 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
     fixture.memory.quiesce().await;
     timings.maintenance_wait.record(started);
     let after_oversized = snapshot(&fixture).await?;
+    let (batches, failures, _) = fixture.maintenance.snapshot();
 
-    // The next short input is recorded, but the view cannot be fitted while
-    // the oversized unobserved source must be processed first.
+    // T1: the unobservable source was covered in bounded batches, so the next
+    // short input is no longer blocked by it.
+    report.check(
+        after_oversized.sources == 1,
+        "the acknowledged raw text stays stored once",
+    );
+    report.check(
+        after_oversized.observed_sources == 1,
+        "bounded batches observed the oversized source without failing",
+    );
+    report.check(
+        failures == 0,
+        "the synthetic maintenance boundary no longer aborts observation",
+    );
+    report.check(
+        batches >= 2,
+        "the source was split into more than one observation request",
+    );
+
     let short = "下一句很短";
     let foreground = Instant::now();
     let started = Instant::now();
@@ -684,30 +714,20 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
     let view = fixture.memory.view_for(short, Some(&short_id)).await;
     timings.view.record(started);
     report.check(
-        view.unobserved_source_ids.contains(&huge_id),
-        "the oversized source stays visible as unobserved",
+        view.unobserved_source_ids.is_empty(),
+        "the oversized source is no longer pending in the ordinary view",
     );
     let started = Instant::now();
-    let error = view
+    let fitted = view
         .fit(fixture.budget.app_input_tokens, |view| {
             Ok(view_estimate(view, short, fixture.budget.app_input_tokens))
         })
-        .await
-        .err();
+        .await;
     timings.fit.record(started);
     timings.foreground.record(foreground);
-    let first_error = error.clone().unwrap_or_default();
     report.check(
-        first_error.contains("synthetic maintenance limit"),
-        "a short next input still fails on the unobserved oversized source",
-    );
-    report.check(
-        after_oversized.observations == 0,
-        "the failed observation did not erase or fake an observation",
-    );
-    report.check(
-        after_oversized.observed_sources == 0,
-        "the oversized source is not marked observed",
+        fitted.is_ok(),
+        "the next short input fits after bounded observation",
     );
 
     let started = Instant::now();
@@ -723,8 +743,30 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
         pages == 1 && matches == 1,
         "the oversized original is still recallable",
     );
+    let tail_chars = huge.chars().count().saturating_sub(10);
+    let tail = fixture
+        .memory
+        .call(
+            json!({
+                "action": "recall",
+                "query": "超长来源标记",
+                "offset": tail_chars,
+                "max_chars": 10,
+            }),
+            None,
+        )
+        .await
+        .map_err(|error| format!("recall tail: {error}"))?;
+    let tail_heard_chars = tail["sources"][0]["heard_chars"].as_u64();
+    report.check(
+        tail_heard_chars == Some(huge.chars().count() as u64)
+            && tail["sources"][0]["heard"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+        "the tail of the stored original is readable by character offset",
+    );
 
-    // A restart must not turn the failure into an apparent success.
+    // A restart must keep the recovered state and the same working view.
     drop(fixture.memory);
     let (reopened, maintenance, budget) = open_at(&fixture.dir, 1_000, Some(limit))?;
     let restarted_short = "重启后的短句";
@@ -740,7 +782,7 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
         .await;
     timings.view.record(started);
     let started = Instant::now();
-    let restarted_error = restarted_view
+    let restarted_ok = restarted_view
         .fit(budget.app_input_tokens, |view| {
             Ok(view_estimate(
                 view,
@@ -749,15 +791,13 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
             ))
         })
         .await
-        .err()
-        .unwrap_or_default();
+        .is_ok();
     timings.fit.record(started);
     timings.foreground.record(foreground);
     report.check(
-        restarted_error.contains("synthetic maintenance limit"),
-        "the same short input still fails after reopening the JSON store",
+        restarted_ok,
+        "the same short input still works after reopening the JSON store",
     );
-    reopened.quiesce().await;
     let (restart_calls, restart_failures, _) = maintenance.snapshot();
     let snapshot = snapshot(&Fixture {
         dir: fixture.dir.clone(),
@@ -774,18 +814,18 @@ async fn scenario_oversized_source() -> Result<ScenarioReport, String> {
         snapshot,
         json!({
             "synthetic_maintenance_limit_tokens": limit,
+            "oversized_source_chars": huge.chars().count(),
             "oversized_source_tokens": estimate_tokens(&huge),
+            "observation_batches": batches,
+            "observation_failures": failures,
             "recall_pages": pages,
             "recall_total_matches": matches,
+            "tail_page_heard_chars": tail_heard_chars,
             "restart_maintenance_calls": restart_calls,
             "restart_maintenance_failures": restart_failures,
-            "known_failure": {
-                "stage": "next short input after an oversized completed source",
-                "first_error": first_error,
-                "after_restart_error": restarted_error,
-                "reproduced_by": "T1",
-                "scope": "local only; the maintenance limit is a synthetic request boundary",
-            },
+            "fixed_by": "T1",
+            "before_fix_log": "/tmp/ursa-memory-baseline-final3.json",
+            "before_fix_failure": "one unobservable pending source used to fail every later turn, before and after restart",
         }),
     );
     reopened.quiesce().await;

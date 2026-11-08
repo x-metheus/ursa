@@ -98,13 +98,17 @@ impl PendingForget {
             if removed {
                 // Mixed observations are removed, but surviving sources become
                 // available for extraction again rather than losing coverage.
+                // Their progress is reset too: a survivor must be extracted from
+                // its beginning, not from the tail after the covered prefix.
                 for id in &observation.source_ids {
                     next.observed.remove(id);
+                    next.coverage.remove(id);
                 }
             }
             !removed
         });
         next.observed.retain(|id| !ids.contains(id));
+        next.coverage.retain(|id, _| !ids.contains(id));
         next.profile_sources.retain(|id| !ids.contains(id));
         next.reflection.clear();
         next.generation = next

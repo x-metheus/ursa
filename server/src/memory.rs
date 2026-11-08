@@ -1,5 +1,5 @@
 //! Final inputs and acknowledged replies are authoritative; observations are disposable context.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,10 +15,12 @@ use crate::{BoxFuture, FinishedTurn, PromptView, Summarize, TextTarget};
 
 #[cfg(test)]
 mod baseline;
+mod chunk;
 mod forget;
+use chunk::Coverage;
 use forget::PendingForget;
 
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
 const MAX_RECALLED: usize = 5;
 const MAX_OBSERVATIONS: usize = 80;
 const QUIESCE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
@@ -103,6 +105,29 @@ impl MemorySource {
             reply: self.reply.clone(),
         }
     }
+
+    /// Keep the first `heard` and `reply` characters of this view copy. The
+    /// stored source is untouched; segment text follows the shortened reply so
+    /// the copy never claims text it does not show.
+    pub(crate) fn truncate(&mut self, heard: usize, reply: usize) {
+        self.heard = self.heard.chars().take(heard).collect();
+        self.reply = self.reply.chars().take(reply).collect();
+        let mut left = reply;
+        for segment in &mut self.segments {
+            if left == 0 {
+                segment.text.clear();
+                continue;
+            }
+            let count = segment.text.chars().count();
+            if count > left {
+                segment.text = segment.text.chars().take(left).collect();
+                left = 0;
+            } else {
+                left -= count;
+            }
+        }
+        self.segments.retain(|segment| !segment.text.is_empty());
+    }
     fn tokens(&self) -> usize {
         estimate_tokens(&self.heard)
             .saturating_add(estimate_tokens(&self.reply))
@@ -134,6 +159,10 @@ struct Document {
     generation: u64,
     sources: Vec<MemorySource>,
     observed: HashSet<String>,
+    /// Characters of a still-pending source already carried by successful
+    /// observation requests. Absent once the source is fully observed.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    coverage: HashMap<String, Coverage>,
     observations: Vec<Observation>,
     reflection: String,
     profile_sources: HashSet<String>,
@@ -156,6 +185,7 @@ impl Default for Document {
             generation: 0,
             sources: Vec::new(),
             observed: HashSet::new(),
+            coverage: HashMap::new(),
             observations: Vec::new(),
             reflection: String::new(),
             profile_sources: HashSet::new(),
@@ -254,13 +284,20 @@ impl MemoryStore {
             Ok(bytes) => {
                 let mut loaded = decode_document(&bytes)?;
                 for source in &mut loaded.sources {
-                    if source.state == SourceState::InProgress {
-                        source.state = SourceState::Restarted;
-                        source.revision = source
-                            .revision
-                            .checked_add(1)
-                            .ok_or_else(|| invalid("source revision exhausted"))?;
-                        loaded.observed.remove(&source.id);
+                    if source.state != SourceState::InProgress {
+                        continue;
+                    }
+                    source.state = SourceState::Restarted;
+                    source.revision = source
+                        .revision
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("source revision exhausted"))?;
+                    if loaded.observed.remove(&source.id) {
+                        let covered = Coverage {
+                            heard: source.heard.chars().count(),
+                            reply: source.reply.chars().count(),
+                        };
+                        loaded.coverage.insert(source.id.clone(), covered);
                     }
                 }
                 // A crash after the job invalidation left the deletion unfinished.
@@ -378,11 +415,16 @@ impl MemoryStore {
             hidden.observations.clear();
             hidden.reflection.clear();
             hidden.observed.clear();
+            hidden.coverage.clear();
             hidden
         } else {
             doc.clone()
         };
-        let recent_sources = select_recent(&readable, self.recent_budget())
+        let chunk::RecentView {
+            sources,
+            truncated_source_ids,
+        } = chunk::select_recent(&readable, self.recent_budget());
+        let recent_sources = sources
             .into_iter()
             .filter(|source| Some(source.id.as_str()) != current_source_id)
             .collect::<Vec<_>>();
@@ -431,6 +473,10 @@ impl MemoryStore {
             recent: recent_sources.iter().map(MemorySource::turn).collect(),
             recent_sources,
             unobserved_source_ids,
+            truncated_source_ids: truncated_source_ids
+                .into_iter()
+                .filter(|id| Some(id.as_str()) != current_source_id)
+                .collect(),
             summary,
             retrieved,
             persona,
@@ -454,7 +500,7 @@ impl MemoryStore {
         let memory = Arc::clone(self);
         job.task = Some(tokio::spawn(async move {
             loop {
-                let result = memory.maintain(false).await;
+                let result = memory.maintain(false, None).await;
                 if let Err(error) = &result {
                     tracing::warn!(%error,"memory maintenance deferred; sources and observations retained");
                 }
@@ -483,9 +529,27 @@ impl MemoryStore {
                     && !doc.observed.contains(&source.id)
             })
     }
-    async fn maintain(&self, force: bool) -> Result<(), String> {
+    /// What one observation request may spend on source fragments. The
+    /// envelope is measured without sources, and the reserve covers the
+    /// maintenance preamble, profile and request framing.
+    fn fragment_budget(&self, doc: &Document) -> usize {
+        let envelope = json!({
+            "phase": "observation",
+            "reflection": doc.reflection,
+            "observations": doc.observations,
+            "sources": [],
+            "observation_limit": MAX_OBSERVATIONS,
+            "observation_token_budget": self.reflection_budget() * 2,
+        })
+        .to_string();
+        self.budget
+            .app_input_tokens
+            .saturating_sub(estimate_tokens(&envelope))
+            .saturating_sub(chunk::MAINTENANCE_RESERVE_TOKENS)
+    }
+    async fn maintain(&self, force: bool, current: Option<&str>) -> Result<(), String> {
         let _single = self.maintenance.lock().await;
-        let (sources, snapshots, previous, epoch, supplied_ids, reflecting) = {
+        let (batch, previous, epoch, supplied_ids, reflecting) = {
             let mut doc = self.doc.lock().await;
             {
                 let _guard = self.text_commit.lock().expect("memory text");
@@ -496,42 +560,24 @@ impl MemoryStore {
                 })?;
             }
             let reflecting = self.needs_reflection(&doc);
-            let mut used = 0usize;
-            let sources: Vec<_> = doc
-                .sources
-                .iter()
-                .filter(|source| {
-                    !reflecting
-                        && (force || source.state != SourceState::InProgress)
-                        && !doc.observed.contains(&source.id)
-                })
-                .take_while(|s| {
-                    let fits = used == 0 || used.saturating_add(s.tokens()) <= self.recent_budget();
-                    if fits {
-                        used = used.saturating_add(s.tokens());
-                    }
-                    fits
-                })
-                .cloned()
-                .collect();
-            if sources.is_empty() && !reflecting {
+            let batch = if reflecting {
+                Vec::new()
+            } else {
+                chunk::select_batch(&doc, force, current, self.fragment_budget(&doc))
+            };
+            if batch.is_empty() && !reflecting {
                 return Ok(());
             }
-            let supplied_ids: HashSet<String> = sources
+            let supplied_ids: HashSet<String> = batch
                 .iter()
-                .map(|source| source.id.clone())
+                .map(|chunk| chunk.source_id.clone())
                 .chain(
                     doc.observations
                         .iter()
                         .flat_map(|observation| observation.source_ids.iter().cloned()),
                 )
                 .collect();
-            let snapshots: Vec<_> = doc
-                .sources
-                .iter()
-                .filter(|source| supplied_ids.contains(&source.id))
-                .map(|source| (source.id.clone(), source.revision))
-                .collect();
+            let sources: Vec<Value> = batch.iter().map(|chunk| chunk.value.clone()).collect();
             let previous = json!({
                 "phase": if reflecting { "reflection" } else { "observation" },
                 "reflection": doc.reflection,
@@ -541,14 +587,7 @@ impl MemoryStore {
                 "observation_token_budget": self.reflection_budget() * 2,
             })
             .to_string();
-            (
-                sources,
-                snapshots,
-                previous,
-                doc.generation,
-                supplied_ids,
-                reflecting,
-            )
+            (batch, previous, doc.generation, supplied_ids, reflecting)
         };
         let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
         let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
@@ -557,7 +596,7 @@ impl MemoryStore {
             if reflecting {
                 Vec::new()
             } else {
-                sources.iter().map(MemorySource::turn).collect()
+                batch.iter().map(chunk::Chunk::turn).collect()
             },
             persona,
             profile.clone(),
@@ -567,11 +606,14 @@ impl MemoryStore {
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");
         if doc.generation != epoch
-            || snapshots.iter().any(|(id, revision)| {
+            || batch.iter().any(|chunk| {
                 doc.sources
                     .iter()
-                    .find(|source| source.id == *id)
-                    .is_none_or(|source| source.revision != *revision)
+                    .find(|source| source.id == chunk.source_id)
+                    .is_none_or(|source| {
+                        source.revision != chunk.revision
+                            || Coverage::of(&doc, &source.id) != chunk.covered
+                    })
             })
         {
             return Ok(());
@@ -694,7 +736,26 @@ impl MemoryStore {
             }
             next.reflection = extraction.reflection;
         } else {
-            next.observed.extend(sources.iter().map(|s| s.id.clone()));
+            // Advance only the text this batch really carried. A source becomes
+            // observed only when every character it had is covered.
+            for chunk in &batch {
+                let Some(source) = next
+                    .sources
+                    .iter()
+                    .find(|source| source.id == chunk.source_id)
+                else {
+                    continue;
+                };
+                let after = chunk.after();
+                if after.heard >= source.heard.chars().count()
+                    && after.reply >= source.reply.chars().count()
+                {
+                    next.coverage.remove(&chunk.source_id);
+                    next.observed.insert(chunk.source_id.clone());
+                } else {
+                    next.coverage.insert(chunk.source_id.clone(), after);
+                }
+            }
         }
         if let Some(body) = extraction.profile {
             if body.chars().count() > crate::TEXT_CHAR_LIMIT {
@@ -708,7 +769,7 @@ impl MemoryStore {
                     body,
                 });
                 next.profile_sources
-                    .extend(sources.iter().map(|s| s.id.clone()));
+                    .extend(batch.iter().map(|chunk| chunk.source_id.clone()));
             }
         }
         commit(&self.file, &mut doc, next).map_err(|e| e.to_string())?;
@@ -820,7 +881,7 @@ impl MemoryStore {
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid("source revision exhausted"))?;
-        next.observed.remove(id);
+        unobserve(&mut next, id);
         commit(&self.file, &mut doc, next)?;
         drop(doc);
         self.spawn_maintenance();
@@ -991,6 +1052,7 @@ impl MemoryStore {
             }
             source.note_job(job);
         }
+        let reply_before = source.reply.chars().count();
         source.segments.push(MemorySegment {
             playback_id,
             text: text.to_owned(),
@@ -1004,7 +1066,15 @@ impl MemoryStore {
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid("source revision exhausted"))?;
-        next.observed.remove(id);
+        // Text confirmed after an earlier observation is not covered by it; the
+        // heard side keeps the progress it already had.
+        if next.observed.remove(id) {
+            let covered = Coverage {
+                heard: source.heard.chars().count(),
+                reply: reply_before,
+            };
+            next.coverage.insert(id.to_owned(), covered);
+        }
         commit(&self.file, &mut doc, next)?;
         drop(doc);
         if ended {
@@ -1059,7 +1129,7 @@ impl MemoryStore {
                                 .revision
                                 .checked_add(1)
                                 .ok_or_else(|| invalid("source revision exhausted"))?;
-                            next.observed.remove(id);
+                            unobserve(&mut next, id);
                         }
                         SourceState::Completed => {}
                         _ => return Ok(()),
@@ -1159,7 +1229,10 @@ impl MemoryStore {
             0,
             self.budget.app_input_tokens,
         )?;
-        loop {
+        let current_source_id = args.get("current_source_id").and_then(Value::as_str);
+        // The foreground may fund the view, not drain the whole backlog; the
+        // background worker owns the rest.
+        for _ in 0..2 {
             let pending = {
                 let mut doc = self.doc.lock().await;
                 {
@@ -1173,16 +1246,28 @@ impl MemoryStore {
             if !pending {
                 break;
             }
-            self.maintain(true).await?;
+            self.maintain(true, current_source_id).await?;
         }
         let doc = self.doc.lock().await;
         if doc.pending_forget.is_some() {
             return Err("a deletion is still pending; the old text is not available".into());
         }
-        let current_source_id = args.get("current_source_id").and_then(Value::as_str);
-        let recent_sources = select_recent(&doc, budget)
+        let chunk::RecentView {
+            sources,
+            truncated_source_ids,
+        } = chunk::select_recent(&doc, budget);
+        let recent_sources = sources
             .into_iter()
             .filter(|source| Some(source.id.as_str()) != current_source_id)
+            .collect::<Vec<_>>();
+        let unobserved_source_ids = recent_sources
+            .iter()
+            .filter(|source| !doc.observed.contains(&source.id))
+            .map(|source| source.id.clone())
+            .collect::<Vec<_>>();
+        let truncated_source_ids = truncated_source_ids
+            .into_iter()
+            .filter(|id| Some(id.as_str()) != current_source_id)
             .collect::<Vec<_>>();
         let summary = if doc.observations.is_empty() && doc.reflection.is_empty() {
             None
@@ -1191,7 +1276,7 @@ impl MemoryStore {
         };
         let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
         Ok(
-            json!({"summary":summary,"recent_sources":recent_sources,"unobserved_source_ids":[],"memory_epoch":doc.generation,"profile":profile}),
+            json!({"summary":summary,"recent_sources":recent_sources,"unobserved_source_ids":unobserved_source_ids,"truncated_source_ids":truncated_source_ids,"memory_epoch":doc.generation,"profile":profile}),
         )
     }
     async fn recall(&self, args: &Value) -> Result<Value, String> {
@@ -1448,21 +1533,22 @@ fn search_sources<'a>(
         .map(|(_, source)| source)
         .collect()
 }
-fn select_recent(doc: &Document, budget: usize) -> Vec<MemorySource> {
-    let mut sources = Vec::new();
-    let mut used = 0usize;
-    let mut full = false;
-    for source in doc.sources.iter().rev() {
-        let pending = !doc.observed.contains(&source.id);
-        if !pending && (full || used.saturating_add(source.tokens()) > budget) {
-            full = true;
-            continue;
-        }
-        used = used.saturating_add(source.tokens());
-        sources.push(source.clone());
+/// Stop treating a source as observed without resending text it already showed.
+fn unobserve(doc: &mut Document, id: &str) {
+    if !doc.observed.remove(id) {
+        return;
     }
-    sources.reverse();
-    sources
+    let covered = doc
+        .sources
+        .iter()
+        .find(|source| source.id == id)
+        .map(|source| Coverage {
+            heard: source.heard.chars().count(),
+            reply: source.reply.chars().count(),
+        });
+    if let Some(covered) = covered {
+        doc.coverage.insert(id.to_owned(), covered);
+    }
 }
 /// Decode and validate without applying restart recovery or writing either store.
 pub(crate) fn compatibility_sources(dir: &Path) -> std::io::Result<Vec<MemorySource>> {
@@ -1499,6 +1585,9 @@ fn decode_document(bytes: &[u8]) -> std::io::Result<Document> {
             }
             value["schema_version"] = json!(SCHEMA);
         }
+        // Schema 3 has no per-source coverage: every observed source is
+        // already fully covered, and a pending one starts from its beginning.
+        Some(3) => value["schema_version"] = json!(SCHEMA),
         Some(version) if version == u64::from(SCHEMA) => {}
         _ => {
             return Err(invalid(
@@ -1554,6 +1643,7 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
             .iter()
             .any(|o| !valid_counter(&o.id, "observation-"))
         || doc.observed.iter().any(|id| !ids.contains(id.as_str()))
+        || !chunk::validate(doc)
         || doc
             .profile_sources
             .iter()

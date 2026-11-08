@@ -243,6 +243,9 @@ pub struct PromptView {
     pub retrieved: Vec<String>,
     pub recent_sources: Vec<MemorySource>,
     pub unobserved_source_ids: Vec<String>,
+    /// Pending sources only partly included in `recent`. Their stored original
+    /// stays whole and is read through paginated `recall`.
+    pub truncated_source_ids: Vec<String>,
     /// The independently stored current input, excluded from recent history.
     pub current_source_id: Option<String>,
     /// A durable read or required compaction failed; do not claim memory is empty.
@@ -263,6 +266,20 @@ pub struct PromptView {
     pub(crate) direct: Option<DirectRun>,
     /// Current process-local returned tool facts, never user instructions.
     pub(crate) direct_results: Option<serde_json::Value>,
+}
+
+impl PromptView {
+    /// Tell the model which pending sources are incomplete instead of
+    /// presenting a truncated fragment as the whole 听写.
+    pub fn pending_notice(&self) -> Option<String> {
+        if self.truncated_source_ids.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Incomplete pending sources: {}. Only part of each is included here; the full original text is stored. Use the memory recall action with the source id and offset before claiming what was said.",
+            self.truncated_source_ids.join(", ")
+        ))
+    }
 }
 
 /// In-process doubles for 听写, completion, 合成, and observation extraction. They do not

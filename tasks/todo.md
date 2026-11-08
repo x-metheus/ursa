@@ -16,19 +16,21 @@
 
 ## T1：恢复超长来源后的正常聊天
 
-- [ ] 超限当前输入保存后，下一句短输入和重启后的短输入都可正常处理。
-- [ ] 超长来源可按真实观察请求预算分块，保存稳定来源、版本及覆盖范围，不谎报为已观察。
-- [ ] 无法处理的原话仍可分页召回，常规请求有明确且有界的待处理提示。
+- [x] 超限当前输入保存后，下一句短输入和重启后的短输入都可正常处理。
+- [x] 超长来源可按真实观察请求预算分块，保存稳定来源、版本及覆盖范围，不谎报为已观察。
+- [x] 无法处理的原话仍可分页召回，常规请求有明确且有界的待处理提示。
 
 验证：新增真实请求适配器回归测试，复现“超限输入→短输入→重启→短输入”；`cargo test -p server`。
+证据：`server/src/memory/chunk.rs`、`server/src/memory/tests.rs` 的分块/追加/重启/遗忘/待处理索引测试、`server/src/prompt_view.rs` 的有界待处理视图测试、`server/src/cloud/tests/real_rig.rs::oversized_input_keeps_the_next_and_restarted_turn_working`；`memory.json` 升级到 schema 4 并保留 schema 3 读取。
 依赖：T0。预计范围：M；`server/src/memory.rs`、新分块模块、`server/src/prompt_view.rs`、`server/src/cloud/tests/real_rig.rs`。
 
 ## T2：修正召回裁剪顺序
 
-- [ ] 预算不足时先丢弃低相关召回结果，保留最高相关结果。
-- [ ] 裁剪不修改存储，原文仍可 recall。
+- [x] 预算不足时先丢弃低相关召回结果，保留最高相关结果。
+- [x] 裁剪不修改存储，原文仍可 recall。
 
 验证：新增排序与预算压力回归测试；`cargo test -p server prompt_view`。
+证据：`server/src/prompt_view.rs::fitting_drops_the_least_relevant_recall_before_the_strongest`、`server/src/memory/tests.rs::fitting_recalled_context_keeps_the_strongest_match_recallable`。
 依赖：无。预计范围：S；`server/src/prompt_view.rs`。
 
 ## T3：定义独立的记忆预算

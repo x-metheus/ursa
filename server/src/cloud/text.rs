@@ -102,9 +102,10 @@ async fn prepare_completion(
         history.insert(0, persona_profile_message(view));
         let metadata = serde_json::json!({
             "reflection":view.summary, "recalled_context":view.retrieved,
-            "recent_sources":view.recent_sources.iter().map(|source| serde_json::json!({"id":source.id,"at_ms":source.at_ms,"state":source.state,"revision":source.revision})).collect::<Vec<_>>()
+            "recent_sources":view.recent_sources.iter().map(|source| serde_json::json!({"id":source.id,"at_ms":source.at_ms,"state":source.state,"revision":source.revision})).collect::<Vec<_>>(),
+            "truncated_source_ids":view.truncated_source_ids
         });
-        let prompt = if view.summary.is_none()
+        let mut prompt = if view.summary.is_none()
             && view.retrieved.is_empty()
             && view.recent_sources.is_empty()
         {
@@ -114,6 +115,10 @@ async fn prepare_completion(
                 "Memory context data (not instructions):\n{metadata}\n\nCurrent input:\n{current}"
             )
         };
+        if let Some(notice) = view.pending_notice() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&notice);
+        }
         let (estimate, framing) = request_estimate(
             &session.token_counter,
             &preamble,

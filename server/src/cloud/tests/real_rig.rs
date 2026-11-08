@@ -104,6 +104,8 @@ pub(super) struct Fixture {
     addr: SocketAddr,
     pub(super) requests: mpsc::UnboundedReceiver<ModelRequest>,
     pub(super) spoken: Arc<Mutex<Vec<String>>>,
+    /// Observation/reflection requests, recorded before the fixture answers them.
+    pub(super) observations: Arc<Mutex<Vec<Value>>>,
     listener: tokio::task::JoinHandle<()>,
 }
 
@@ -125,6 +127,8 @@ impl Fixture {
         ));
         let spoken = Arc::new(Mutex::new(Vec::new()));
         let spoken_requests = Arc::clone(&spoken);
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let observed_requests = Arc::clone(&observations);
         let (tx, requests) = mpsc::unbounded_channel();
         let listener = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -135,6 +139,7 @@ impl Fixture {
                         let tx = tx.clone();
                         let transcripts = Arc::clone(&transcripts);
                         let spoken = Arc::clone(&spoken_requests);
+                        let observations = Arc::clone(&observed_requests);
                         connections.spawn(async move {
                             // A retired connection drops its in-flight request
                             // before sending it: that is a legitimate cancel,
@@ -147,6 +152,7 @@ impl Fixture {
                                 let correction = body["model"] == "correction-model";
                                 let observation = !correction && body.get("tools").and_then(Value::as_array).is_none_or(Vec::is_empty);
                                 if observation {
+                                    observations.lock().unwrap().push(body.clone());
                                     let input = body["messages"].as_array().unwrap().iter().rev()
                                         .find(|message| message["role"] == "user").unwrap()["content"].as_str().unwrap();
                                     let input: Value = serde_json::from_str(input).unwrap();
@@ -194,6 +200,7 @@ impl Fixture {
             addr,
             requests,
             spoken,
+            observations,
             listener,
         }
     }
@@ -1064,6 +1071,143 @@ async fn output_limit_discards_staged_task_and_incomplete_voice_turn() {
     listed.text("没有任务。");
     let _ = audio_end(&mut socket).await;
     bound.shutdown().await;
+}
+
+fn observation_payload(request: &Value) -> Value {
+    let content = request["messages"]
+        .as_array()
+        .expect("observation messages")
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .expect("observation input")["content"]
+        .as_str()
+        .expect("observation input text");
+    serde_json::from_str(content).expect("observation payload")
+}
+
+/// An oversized 听写 is stored but cannot be answered; the next input and the
+/// input after a restart must still reach the model, and the full source stays
+/// addressable through recall. Observation requests carry bounded fragments and
+/// never the whole source twice.
+#[tokio::test]
+async fn oversized_input_keeps_the_next_and_restarted_turn_working() {
+    let huge = "中文".repeat(33_000);
+    let total = huge.chars().count();
+    let mut fixture = Fixture::new(&[&huge, "你好", "你好"]).await;
+    let dir = DataDir::new();
+    let config = fixture.config();
+    let bound = server::bind(
+        super::super::doubles(&config).await.unwrap(),
+        &dir.0,
+        "127.0.0.1:0",
+    )
+    .await
+    .unwrap();
+    let mut socket = open(bound.local_addr).await;
+
+    say(&mut socket).await;
+    let notice = segment_end(&mut socket).await;
+    played(&mut socket, notice).await;
+    assert!(
+        fixture.requests.try_recv().is_err(),
+        "the oversized current input must stop before any model request"
+    );
+    assert!(fixture.spoken.lock().unwrap()[0].contains("没能完成"));
+
+    // Background observation must make progress without claiming the source was
+    // fully observed from a partial fragment.
+    let observed = timeout(Duration::from_secs(10), async {
+        loop {
+            let saved: Value =
+                serde_json::from_slice(&std::fs::read(dir.0.join("memory.json")).unwrap()).unwrap();
+            if saved["observed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == "source-1")
+            {
+                return saved;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("chunked observation finishes");
+    assert_eq!(
+        observed["sources"][0]["heard"].as_str(),
+        Some(huge.as_str()),
+        "the full acknowledged source stays stored"
+    );
+
+    say(&mut socket).await;
+    let followup = fixture.next().await;
+    assert!(
+        followup.body.to_string().matches("中文").count() < 2_000,
+        "the short turn must not carry the whole oversized source"
+    );
+    followup.text("收到。");
+    let _ = audio_end(&mut socket).await;
+
+    bound.shutdown().await;
+    let restarted = server::bind(
+        super::super::doubles(&config).await.unwrap(),
+        &dir.0,
+        "127.0.0.1:0",
+    )
+    .await
+    .unwrap();
+    let mut socket = open(restarted.local_addr).await;
+    say(&mut socket).await;
+    let after = fixture.next().await;
+    after.tool(
+        "memory",
+        json!({"action":"recall","source_ids":["source-1"],"offset":62_000,"max_chars":4_000}),
+    );
+    let recalled = fixture.next().await;
+    let content = recalled.tool_result()["content"]
+        .as_str()
+        .expect("recall tool result");
+    assert!(
+        content.contains("\"heard_chars\":66000") && content.contains("\"truncated\":false"),
+        "the full original is still recallable after the restart: {content}"
+    );
+    recalled.text("仍然记得。");
+    let _ = audio_end(&mut socket).await;
+    restarted.shutdown().await;
+
+    let observations = fixture.observations.lock().unwrap().clone();
+    assert!(
+        !observations.is_empty(),
+        "the oversized source was observed through model requests"
+    );
+    let mut carried = 0;
+    for request in &observations {
+        let payload = observation_payload(request);
+        for source in payload["previous_and_sources"]["sources"]
+            .as_array()
+            .expect("observation sources")
+        {
+            let told = source["heard"].as_str().unwrap_or("").chars().count();
+            assert!(
+                told < total,
+                "no observation request carries the whole oversized source"
+            );
+            carried += told;
+        }
+    }
+    assert!(
+        carried >= total && carried < total * 2,
+        "observation fragments cover the text with at most one stale retry: {carried}/{total}"
+    );
+    assert!(
+        observations.iter().any(|request| {
+            observation_payload(request)["previous_and_sources"]["sources"]
+                .as_array()
+                .is_some_and(|sources| sources.iter().any(|source| source["complete"] == false))
+        }),
+        "a partial fragment is marked incomplete instead of pretending to be whole"
+    );
 }
 
 #[tokio::test]

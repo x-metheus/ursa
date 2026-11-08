@@ -454,7 +454,11 @@ async fn fitting_recalled_context_keeps_the_strongest_match_recallable() {
         .map(|source| source_value(source, 0, 1000).to_string())
         .collect::<Vec<_>>()
     };
-    assert_eq!(retrieved.len(), 3, "every stored match is a recall candidate");
+    assert_eq!(
+        retrieved.len(),
+        3,
+        "every stored match is a recall candidate"
+    );
     assert!(
         retrieved[0].contains("CA1234"),
         "retrieval must be highest relevance first: {retrieved:?}"
@@ -464,7 +468,9 @@ async fn fitting_recalled_context_keeps_the_strongest_match_recallable() {
         ..Default::default()
     };
     let (kept, view) = view
-        .fit(100, |view| Ok((view.retrieved.clone(), view.retrieved.len() <= 2)))
+        .fit(100, |view| {
+            Ok((view.retrieved.clone(), view.retrieved.len() <= 2))
+        })
         .await
         .unwrap();
     assert_eq!(kept.len(), 2);
@@ -1349,5 +1355,442 @@ async fn a_failed_job_write_leaves_memory_unchanged_and_reports_failure() {
         listed.contains("查询明天上海到北京的航班"),
         "the job stays when its write failed: {listed}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn open_chunked(name: &str, summarize: Summarize) -> (PathBuf, Arc<MemoryStore>) {
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-memory-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let memory =
+        Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("memory opens"));
+    (dir, memory)
+}
+
+fn stored_document(dir: &Path) -> Value {
+    serde_json::from_slice(&fs::read(dir.join("memory.json")).expect("memory file"))
+        .expect("memory json")
+}
+
+fn observation_sources(previous: &Value) -> Vec<Value> {
+    previous["sources"].as_array().cloned().unwrap_or_default()
+}
+
+/// The maintenance double records every request and extracts nothing, so the
+/// test observes coverage, not observation quality.
+fn chunk_summarize() -> (Summarize, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let summarize: Summarize = Arc::new(move |previous, _, _, _| {
+        let previous: Value = serde_json::from_str(previous.as_deref().unwrap_or("{}"))
+            .expect("observation envelope");
+        captured.lock().unwrap().push(previous);
+        Box::pin(async {
+            Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        })
+    });
+    (summarize, requests)
+}
+
+fn observed(saved: &Value, id: &str) -> bool {
+    saved["observed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|value| value == &json!(id))
+}
+
+#[tokio::test]
+async fn oversized_source_is_observed_in_bounded_chunks() {
+    let (summarize, requests) = chunk_summarize();
+    let (dir, memory) = open_chunked("chunked-oversized", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let heard = "中文".repeat(memory.budget.app_input_tokens);
+    let total = heard.chars().count();
+    let id = memory
+        .record_input(&heard, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+
+    memory.maintain(true, None).await.expect("first chunk");
+
+    let saved = stored_document(&dir);
+    assert_eq!(
+        saved["sources"][0]["heard"].as_str(),
+        Some(heard.as_str()),
+        "the acknowledged raw text stays authoritative"
+    );
+    let covered = saved["coverage"][&id]["heard"]
+        .as_u64()
+        .expect("the first chunk records its coverage") as usize;
+    assert!(
+        covered > 0 && covered < total,
+        "the first request covers only part of the source: {covered}/{total}"
+    );
+    assert!(
+        !observed(&saved, &id),
+        "a partial chunk must not claim the whole source was observed"
+    );
+    {
+        let requests = requests.lock().unwrap();
+        let source = &observation_sources(&requests[0])[0];
+        assert_eq!(source["complete"], json!(false));
+        assert_eq!(source["truncated"], json!(true));
+        assert!(
+            source["heard"].as_str().unwrap().chars().count() < total,
+            "the observation request carries only a bounded fragment"
+        );
+    }
+
+    let mut batches = 1;
+    while !observed(&stored_document(&dir), &id) {
+        memory.maintain(true, None).await.expect("next chunk");
+        batches += 1;
+        assert!(batches < 64, "chunked observation must terminate");
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        batches,
+        "each batch is one bounded observation request"
+    );
+    let carried: usize = requests
+        .iter()
+        .flat_map(observation_sources)
+        .map(|source| source["heard"].as_str().unwrap_or("").chars().count())
+        .sum();
+    assert_eq!(
+        carried, total,
+        "chunks partition the text instead of repeating it"
+    );
+    assert_eq!(
+        observation_sources(requests.last().unwrap())[0]["complete"],
+        json!(true),
+        "the final chunk says it completes the source"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_later_append_is_not_covered_by_an_earlier_heard_chunk() {
+    let (summarize, requests) = chunk_summarize();
+    let (dir, memory) = open_chunked("chunked-append", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let heard = "中文".repeat(memory.budget.app_input_tokens);
+    let id = memory
+        .record_input(&heard, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory.maintain(true, None).await.expect("first chunk");
+    let covered = stored_document(&dir)["coverage"][&id]["reply"]
+        .as_u64()
+        .expect("partial coverage is stored");
+    assert_eq!(covered, 0, "no reply had been confirmed yet");
+
+    memory
+        .append_segment(memory.epoch(), &id, "后来确认的应答")
+        .await
+        .unwrap();
+    memory.maintain(true, None).await.expect("next chunk");
+
+    let requests = requests.lock().unwrap();
+    let source = &observation_sources(requests.last().unwrap())[0];
+    assert_eq!(
+        source["reply_offset"],
+        json!(0),
+        "the appended reply was never covered by the heard chunk"
+    );
+    assert!(
+        source["reply"].as_str().unwrap().contains("后来确认的应答"),
+        "a later confirmed reply still reaches observation: {source}"
+    );
+    assert!(
+        source["heard_offset"].as_u64().unwrap() > 0,
+        "the heard tail continues where the first chunk stopped"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn restart_keeps_chunk_progress_and_retries_only_the_tail() {
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("chunked-restart", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let heard = "中文".repeat(memory.budget.app_input_tokens);
+    let total = heard.chars().count();
+    let id = memory
+        .record_input(&heard, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory.maintain(true, None).await.expect("first chunk");
+    let covered = stored_document(&dir)["coverage"][&id]["heard"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(covered > 0 && covered < total);
+    drop(memory);
+
+    let (summarize, restarted_requests) = chunk_summarize();
+    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
+    let saved = stored_document(&dir);
+    assert_eq!(
+        saved["coverage"][&id]["heard"].as_u64(),
+        Some(covered as u64),
+        "restart keeps the coverage the last batch committed"
+    );
+    assert!(
+        !observed(&saved, &id),
+        "a restart does not make a partially observed source look observed"
+    );
+
+    reopened
+        .maintain(false, None)
+        .await
+        .expect("next chunk after restart");
+    let requests = restarted_requests.lock().unwrap();
+    let source = &observation_sources(&requests[0])[0];
+    assert_eq!(
+        source["heard_offset"].as_u64(),
+        Some(covered as u64),
+        "only the uncovered tail is retried, not the whole source"
+    );
+    assert!(
+        source["heard"].as_str().unwrap().chars().count() <= total - covered,
+        "the retried fragment is the remaining tail"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn citing_summarize() -> Summarize {
+    Arc::new(|previous, _, _, _| {
+        let previous: Value =
+            serde_json::from_str(previous.as_deref().unwrap_or("{}")).expect("envelope");
+        let ids: Vec<String> = previous["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|source| source["id"].as_str().map(str::to_owned))
+            .collect();
+        Box::pin(async move {
+            let observations = if ids.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"text":"合并观察","kind":"fact","source_ids":ids})]
+            };
+            Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
+        })
+    })
+}
+
+#[tokio::test]
+async fn forget_after_partial_coverage_clears_progress_and_reextracts_the_survivor() {
+    let (dir, memory) = open_chunked("chunked-forget", citing_summarize());
+    let gate = crate::turn::TurnGate::new();
+    let giant = "中文".repeat(memory.budget.app_input_tokens);
+    let first = memory
+        .record_input(&giant, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory.maintain(true, None).await.expect("first chunk");
+    assert!(
+        stored_document(&dir)["coverage"].get(&first).is_some(),
+        "the giant source is only partially covered"
+    );
+    let second = memory
+        .record_input("短的原话", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory.maintain(true, None).await.expect("shared batch");
+
+    let saved = stored_document(&dir);
+    assert!(
+        observed(&saved, &second),
+        "the short source was observed with the giant fragment"
+    );
+    assert!(
+        saved["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|observation| observation["source_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == &second)),
+        "the short source shares an observation with the giant fragment"
+    );
+
+    memory
+        .forget(&json!({"source_ids":[first]}), None)
+        .await
+        .expect("explicit forget");
+
+    let saved = stored_document(&dir);
+    assert!(
+        saved["coverage"]
+            .as_object()
+            .is_none_or(|map| map.is_empty()),
+        "deleted and co-referenced sources keep no impossible progress: {}",
+        saved["coverage"]
+    );
+    assert!(
+        !observed(&saved, &second),
+        "the surviving source is extractable again instead of silently complete"
+    );
+
+    let (summarize, requests) = chunk_summarize();
+    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
+    reopened.maintain(false, None).await.expect("reextract");
+    let requests = requests.lock().unwrap();
+    let source = &observation_sources(&requests[0])[0];
+    assert_eq!(source["id"], json!(second));
+    assert_eq!(source["heard"], json!("短的原话"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_pending_oversized_source_is_a_bounded_index_with_a_clear_notice() {
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("pending-index", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let heard = "中文".repeat(memory.budget.app_input_tokens);
+    let total = heard.chars().count();
+    let id = memory
+        .record_input(&heard, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let view = memory.view_for("你好", None).await;
+    assert_eq!(view.recent_sources[0].id, id);
+    assert!(
+        view.recent_sources[0].heard.chars().count() <= chunk::PENDING_PREVIEW_CHARS,
+        "an ordinary request carries a bounded index, not the whole pending source"
+    );
+    assert_eq!(view.unobserved_source_ids, [id.as_str()]);
+    assert_eq!(view.truncated_source_ids, [id.as_str()]);
+    let notice = view
+        .pending_notice()
+        .expect("the model is told it is partial");
+    assert!(notice.contains(&id), "{notice}");
+    let available = memory.budget.app_input_tokens;
+    let fitted = view
+        .fit(available, |view| {
+            let used = view
+                .recent
+                .iter()
+                .map(|turn| {
+                    estimate_tokens(&turn.heard).saturating_add(estimate_tokens(&turn.reply))
+                })
+                .sum::<usize>()
+                .saturating_add(estimate_tokens(&view.retrieved.join("")))
+                .saturating_add(estimate_tokens(&view.profile))
+                .saturating_add(estimate_tokens("你好"));
+            Ok(((), used <= available))
+        })
+        .await
+        .expect("a bounded pending index fits");
+    drop(fitted);
+
+    // The whole original stays readable one bounded page at a time.
+    let mut pages = String::new();
+    for offset in (0..total).step_by(4_000) {
+        let page = memory
+            .recall(&json!({
+                "query": "中文",
+                "offset": offset,
+                "max_chars": 4_000,
+            }))
+            .await
+            .expect("recall page");
+        assert_eq!(
+            page["next_page_offset"],
+            json!(null),
+            "one long source is paged by character offset"
+        );
+        pages.push_str(page["sources"][0]["heard"].as_str().unwrap());
+    }
+    assert_eq!(pages, heard, "paginated recall returns the full original");
+    memory.abort_maintenance();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_failed_observation_keeps_chunk_progress_and_raw_text() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&calls);
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let summarize: Summarize = Arc::new(move |previous, _, _, _| {
+        let attempt = counted.fetch_add(1, Ordering::SeqCst);
+        if let Some(previous) = previous {
+            captured
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str::<Value>(&previous).expect("envelope"));
+        }
+        Box::pin(async move {
+            if attempt == 1 {
+                Err("maintenance model unavailable".into())
+            } else {
+                Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+            }
+        })
+    });
+    let (dir, memory) = open_chunked("chunked-failed", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let heard = "中文".repeat(memory.budget.app_input_tokens);
+    let total = heard.chars().count();
+    let id = memory
+        .record_input(&heard, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+
+    memory.maintain(true, None).await.expect("first chunk");
+    let committed = stored_document(&dir)["coverage"][&id]["heard"]
+        .as_u64()
+        .expect("progress") as usize;
+    assert!(committed > 0 && committed < total);
+
+    let failed = memory.maintain(true, None).await;
+    assert!(
+        failed
+            .expect_err("the model failure is reported")
+            .contains("unavailable"),
+        "the failure reaches its caller instead of being faked as observed"
+    );
+    let saved = stored_document(&dir);
+    assert_eq!(
+        saved["coverage"][&id]["heard"].as_u64(),
+        Some(committed as u64),
+        "a failed request commits no progress"
+    );
+    assert_eq!(
+        saved["sources"][0]["heard"].as_str(),
+        Some(heard.as_str()),
+        "the acknowledged raw text is untouched"
+    );
+    assert!(!observed(&saved, &id));
+
+    memory.maintain(true, None).await.expect("retry the tail");
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.last().unwrap()["sources"][0]["heard_offset"].as_u64(),
+        Some(committed as u64),
+        "the retry resumes at the committed offset"
+    );
+    memory.abort_maintenance();
     let _ = fs::remove_dir_all(&dir);
 }

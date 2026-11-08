@@ -47,6 +47,14 @@ impl PromptView {
                         .map_err(|error| format!("compact memory sources: {error}"))?;
                 let unobserved = serde_json::from_value(result["unobserved_source_ids"].clone())
                     .map_err(|error| format!("compact pending source IDs: {error}"))?;
+                let truncated: Vec<String> = result["truncated_source_ids"]
+                    .as_array()
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|id| id.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 self.writer().refresh_profile(&self.profile, &profile)?;
                 self.summary = result["summary"].as_str().map(str::to_string);
                 self.profile = profile;
@@ -59,16 +67,47 @@ impl PromptView {
                     .collect();
                 self.recent_sources = sources;
                 self.unobserved_source_ids = unobserved;
+                self.truncated_source_ids = truncated;
                 compacted = true;
             } else if !self.retrieved.is_empty() {
                 // Retrieval is ordered highest relevance first, so trimming takes the weakest.
                 self.retrieved.pop();
             } else if self.summary.is_some() {
                 self.summary = None;
+            } else if self.shrink_pending() {
+                // The stored source is never dropped or edited; only the copy in
+                // this request shrinks until it fits and says it is incomplete.
             } else {
                 return Err("context budget: acknowledged pending source cannot fit after observation; increase URSA_APP_INPUT_TOKENS or shorten current input".into());
             }
         }
+    }
+
+    /// Halve the oldest unobserved source's bounded preview. Its full text stays
+    /// in the store and is read through `recall`.
+    fn shrink_pending(&mut self) -> bool {
+        let Some(source) = self.recent_sources.first_mut() else {
+            return false;
+        };
+        let heard = source.heard.chars().count();
+        let reply = source.reply.chars().count();
+        if heard == 0 && reply == 0 {
+            return false;
+        }
+        let half = |chars: usize| if chars <= 1 { 0 } else { chars / 2 };
+        source.truncate(half(heard), half(reply));
+        let id = source.id.clone();
+        let turn = FinishedTurn {
+            heard: source.heard.clone(),
+            reply: source.reply.clone(),
+        };
+        if let Some(first) = self.recent.first_mut() {
+            *first = turn;
+        }
+        if !self.truncated_source_ids.contains(&id) {
+            self.truncated_source_ids.push(id);
+        }
+        true
     }
 }
 
@@ -150,6 +189,61 @@ mod tests {
             "预算不足时保留最高相关召回，先丢弃最弱的一条"
         );
         assert_eq!(view.retrieved, selected);
+    }
+
+    #[tokio::test]
+    async fn fitting_bounds_a_pending_source_instead_of_failing() {
+        let huge = "中文".repeat(33_000);
+        let oversized = huge.clone();
+        let view = PromptView {
+            recent: vec![crate::FinishedTurn {
+                heard: huge.clone(),
+                reply: String::new(),
+            }],
+            recent_sources: vec![source("source-1", &huge)],
+            unobserved_source_ids: vec!["source-1".into()],
+            memory: MemoryTools::from_handler(move |_| {
+                let oversized = oversized.clone();
+                Box::pin(async move {
+                    Ok(json!({
+                        "memory_epoch": 0,
+                        "profile": "",
+                        "summary": null,
+                        "recent_sources": [{
+                            "id":"source-1","at_ms":1,"heard":oversized,"reply":"",
+                            "revision":1,"state":"completed","segments":[],
+                        }],
+                        "unobserved_source_ids": ["source-1"],
+                        "truncated_source_ids": [],
+                    }))
+                })
+            }),
+            memory_epoch: 0,
+            ..Default::default()
+        };
+        let (_, fitted) = view
+            .fit(100, |view| {
+                let heard = view
+                    .recent
+                    .first()
+                    .map(|turn| turn.heard.len())
+                    .unwrap_or(0);
+                Ok((heard, heard <= 4_000))
+            })
+            .await
+            .expect("an oversized pending source must not fail the turn");
+        assert!(
+            fitted.recent_sources[0].heard.len() <= 4_000,
+            "the pending preview shrinks to the available budget"
+        );
+        assert_eq!(fitted.truncated_source_ids, ["source-1"]);
+        let notice = fitted
+            .pending_notice()
+            .expect("the model is told the source is partial");
+        assert!(
+            notice.contains("source-1") && notice.contains("Incomplete"),
+            "{notice}"
+        );
     }
 
     #[tokio::test]
