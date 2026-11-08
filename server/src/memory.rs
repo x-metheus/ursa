@@ -324,6 +324,10 @@ impl MemoryStore {
         let doc = match fs::read(&path) {
             Ok(bytes) => {
                 let mut loaded = decode_document(&bytes)?;
+                // Only the 观察 activation commit that carried the text advances
+                // 覆盖: a stored prefix is where the next request starts, and an
+                // 观察 mark still covers its whole source. Rebuilding either here
+                // would move the request cursor outside such a commit.
                 for source in &mut loaded.sources {
                     if source.state != SourceState::InProgress {
                         continue;
@@ -333,13 +337,6 @@ impl MemoryStore {
                         .revision
                         .checked_add(1)
                         .ok_or_else(|| invalid("source revision exhausted"))?;
-                    if loaded.observed.remove(&source.id) {
-                        let covered = Coverage {
-                            heard: source.heard.chars().count(),
-                            reply: source.reply.chars().count(),
-                        };
-                        loaded.coverage.insert(source.id.clone(), covered);
-                    }
                 }
                 // A crash after the job invalidation left the deletion unfinished.
                 // Finish it before anything can recall or prompt with the old text.

@@ -1599,6 +1599,171 @@ async fn restart_keeps_chunk_progress_and_retries_only_the_tail() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// An open 原话 the foreground already observed keeps that mark across a
+/// restart. Rebuilding 覆盖 from the current text at open instead would move
+/// the request cursor outside the batch commit that carried the text and drop
+/// the 观察 mark the source still holds.
+#[tokio::test]
+async fn a_restart_keeps_an_observed_open_source_covered_and_unsent() {
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("observed-open-restart", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input("今天天气不错", &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    // Out-of-room foreground maintenance observes a turn that is still open.
+    memory
+        .maintain(true, None)
+        .await
+        .expect("forced observation");
+    let saved = stored_document(&dir);
+    assert!(
+        observed(&saved, &id),
+        "the open source was observed: {saved}"
+    );
+    assert!(
+        saved["coverage"].get(&id).is_none(),
+        "a fully observed source stores no partial coverage: {saved}"
+    );
+    drop(memory);
+
+    let (summarize, restarted_requests) = chunk_summarize();
+    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
+    let saved = stored_document(&dir);
+    assert!(
+        observed(&saved, &id),
+        "the observation survives the restart: {saved}"
+    );
+    assert!(
+        saved["coverage"].get(&id).is_none(),
+        "restart records no coverage the last batch did not commit: {saved}"
+    );
+
+    reopened
+        .maintain(true, None)
+        .await
+        .expect("maintenance after restart");
+    assert!(
+        restarted_requests.lock().unwrap().is_empty(),
+        "an observed source with no uncovered text is not sent again"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A confirmed 应答 that arrived after a source was observed is uncovered text:
+/// a restart asks for that tail again instead of treating the source as done.
+#[tokio::test]
+async fn a_restart_sends_the_confirmed_append_an_observation_predates() {
+    let heard = "今天天气不错";
+    let appended = "后来确认的应答";
+    let (summarize, _) = chunk_summarize();
+    let (dir, memory) = open_chunked("observed-append-restart", summarize);
+    let gate = crate::turn::TurnGate::new();
+    let id = memory
+        .record_input(heard, &gate, gate.generation())
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .maintain(true, None)
+        .await
+        .expect("forced observation");
+    memory
+        .append_segment(memory.epoch(), &id, appended)
+        .await
+        .unwrap();
+    let saved = stored_document(&dir);
+    assert!(
+        !observed(&saved, &id),
+        "the appended reply is not covered by the earlier observation: {saved}"
+    );
+    assert_eq!(
+        saved["coverage"][&id],
+        json!({"heard": heard.chars().count(), "reply": 0}),
+        "the append records the prefix it leaves uncovered: {saved}"
+    );
+    drop(memory);
+
+    let (summarize, restarted_requests) = chunk_summarize();
+    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
+    let saved = stored_document(&dir);
+    assert!(
+        !observed(&saved, &id),
+        "a restart does not cover the append: {saved}"
+    );
+    assert_eq!(
+        saved["coverage"][&id],
+        json!({"heard": heard.chars().count(), "reply": 0}),
+        "restart keeps the committed prefix: {saved}"
+    );
+
+    reopened
+        .maintain(true, None)
+        .await
+        .expect("observation after restart");
+    let requests = restarted_requests.lock().unwrap();
+    let source = &observation_sources(&requests[0])[0];
+    assert_eq!(source["heard_offset"], json!(heard.chars().count()));
+    assert_eq!(
+        source["reply_offset"],
+        json!(0),
+        "the append starts where the earlier observation stopped"
+    );
+    assert_eq!(
+        source["reply"].as_str(),
+        Some(appended),
+        "the appended confirmed reply is observed after the restart: {source}"
+    );
+    assert_eq!(source["complete"], json!(true));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// One source cannot be both fully observed and partially covered: the file
+/// would no longer say which text the observation carried. Such a file is
+/// refused and kept, not applied as if the whole source were covered.
+#[tokio::test]
+async fn a_stored_prefix_beside_an_observed_mark_is_refused_on_open() {
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-memory-observed-prefix-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut doc = Document::default();
+    doc.next_id = 2;
+    let mut source = reflection_source("source-1", "还没说完的原话");
+    source.state = SourceState::InProgress;
+    doc.sources.push(source);
+    doc.observed.insert("source-1".into());
+    doc.coverage
+        .insert("source-1".into(), Coverage { heard: 2, reply: 0 });
+    let path = dir.join("memory.json");
+    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let stored = fs::read(&path).unwrap();
+
+    let error = match MemoryStore::open(&dir, summarize(), clock_at(9_000)) {
+        Ok(_) => panic!("a source that is observed and partially covered must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    assert!(
+        error.to_string().contains("restore a valid memory.json"),
+        "the operator is told to restore the file: {error}"
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        stored,
+        "the refused file is left for recovery"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The maintenance double that records every request and answers with one
 /// observation citing exactly the sources it read.
 fn citing_summarize() -> (Summarize, Arc<std::sync::Mutex<Vec<Value>>>) {
