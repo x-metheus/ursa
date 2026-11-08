@@ -96,21 +96,44 @@ impl McpCatalog {
         self.tools.set(tools).ok();
     }
 
-    /// Replace the records for the gateway's current tool list. Both the
-    /// initial install and every refresh pass the complete list.
-    fn record(&self, tools: &[DynamicTool]) {
+    /// Re-read the records that describe the gateway's live registrations.
+    ///
+    /// This runs after the canonical sink accepted (or rejected) a list, so a
+    /// rejected stale update never supplies the newer registration's metadata
+    /// or exposure: descriptions and the compact classification come from the
+    /// live definitions in the one registry, not from the refresh payload.
+    fn refresh_records(&self, installed: &[String]) {
+        let Some(tools) = self.tools.get() else {
+            return;
+        };
+        let snapshot = tools.snapshot();
+        let definitions: BTreeMap<&str, &ToolDefinition> = snapshot
+            .definitions()
+            .iter()
+            .map(|definition| (definition.name.as_str(), definition))
+            .collect();
         let mut records = self.records.lock().expect("tool catalog records");
+        records.managed.extend(installed.iter().cloned());
+        records
+            .managed
+            .retain(|name| definitions.contains_key(name.as_str()));
         records.descriptions.clear();
-        records.managed.clear();
-        records.compact = compact_groups(tools);
-        for tool in tools {
-            let definition = tool.definition();
-            records.descriptions.insert(
-                definition.name.to_string(),
-                bounded(&definition.description, MAX_TOOL_DESCRIPTION_CHARS),
-            );
-            records.managed.insert(definition.name.as_str().to_owned());
-        }
+        let managed: Vec<&ToolDefinition> = records
+            .managed
+            .iter()
+            .filter_map(|name| definitions.get(name.as_str()).copied())
+            .collect();
+        records.compact = compact_groups(managed.iter().copied());
+        let descriptions: Vec<(String, String)> = managed
+            .iter()
+            .map(|definition| {
+                (
+                    definition.name.to_string(),
+                    bounded(&definition.description, MAX_TOOL_DESCRIPTION_CHARS),
+                )
+            })
+            .collect();
+        records.descriptions.extend(descriptions);
     }
 
     fn live_names(&self) -> Vec<String> {
@@ -157,11 +180,15 @@ impl McpCatalog {
 
     /// Whether `group` is already visible without discovery.
     fn is_visible(&self, group: &str) -> bool {
-        self.records
+        // Drop the guard before `live_managed_names` locks the records again;
+        // a guard held through the `&&` would self-deadlock.
+        let compact = self
+            .records
             .lock()
             .expect("tool catalog records")
             .compact
-            .contains(group)
+            .contains(group);
+        compact
             && self
                 .live_managed_names()
                 .iter()
@@ -271,11 +298,10 @@ impl McpCatalog {
 
 /// Compact MCP groups advertised on every request; larger groups stay hidden
 /// behind the run's active-tool set until the model loads them.
-fn compact_groups(tools: &[DynamicTool]) -> BTreeSet<String> {
+fn compact_groups<'a>(definitions: impl Iterator<Item = &'a ToolDefinition>) -> BTreeSet<String> {
     let mut costs: BTreeMap<String, usize> = BTreeMap::new();
-    for tool in tools {
-        let definition = tool.definition();
-        let tokens = serde_json::to_string(&definition)
+    for definition in definitions {
+        let tokens = serde_json::to_string(definition)
             .map(|json| estimate_tokens(&json))
             .unwrap_or(0);
         *costs
@@ -288,7 +314,6 @@ fn compact_groups(tools: &[DynamicTool]) -> BTreeSet<String> {
         .map(|(group, _)| group)
         .collect()
 }
-
 /// The MCP sink: the canonical managed sink with the existing `owned_tool`
 /// wrappers around every gateway registration.
 #[derive(Clone)]
@@ -312,8 +337,13 @@ impl OwnedTools {
 
 impl ManagedToolSink for OwnedTools {
     fn add_managed_tools(&self, tools: Vec<DynamicTool>) -> HashMap<String, ManagedToolToken> {
-        self.catalog.record(&tools);
-        self.tools.add_managed_tools(Self::own(tools))
+        let installed: Vec<String> = tools
+            .iter()
+            .map(|tool| tool.name().as_str().to_owned())
+            .collect();
+        let tokens = self.tools.add_managed_tools(Self::own(tools));
+        self.catalog.refresh_records(&installed);
+        tokens
     }
 
     fn reconcile_managed_tools(
@@ -321,13 +351,19 @@ impl ManagedToolSink for OwnedTools {
         expected: HashMap<String, ManagedToolToken>,
         tools: Vec<DynamicTool>,
     ) -> HashMap<String, ManagedToolToken> {
-        self.catalog.record(&tools);
-        // The canonical sink keeps a newer same-name registration.
-        self.tools
-            .reconcile_managed_tools(expected, Self::own(tools))
+        let installed: Vec<String> = tools
+            .iter()
+            .map(|tool| tool.name().as_str().to_owned())
+            .collect();
+        // The canonical sink keeps a newer same-name registration; the record
+        // refresh reads whatever registrations survived, not this payload.
+        let tokens = self
+            .tools
+            .reconcile_managed_tools(expected, Self::own(tools));
+        self.catalog.refresh_records(&installed);
+        tokens
     }
 }
-
 /// The group names one run has loaded. Created per completion run, so a
 /// selection cannot survive into another run or 会话.
 #[derive(Clone, Default)]

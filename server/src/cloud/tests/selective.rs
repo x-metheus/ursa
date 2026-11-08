@@ -692,3 +692,74 @@ async fn discovery_pages_past_the_first_eight_groups() {
     fourth.text("可以查时间和搜索。");
     finish(run).await;
 }
+
+#[tokio::test]
+async fn discovering_an_already_visible_group_is_reported_not_loaded() {
+    let mut fixture = Fixture::new(&[]).await;
+    let (session, complete) = session(&fixture.config()).await;
+    install(&session, vec![compact_tool("time-get_current_time")]);
+
+    let run = start(&complete, "现在几点？");
+    let first = fixture.next().await;
+    assert!(
+        tool_names(&first.body)
+            .iter()
+            .any(|name| name == "time-get_current_time")
+    );
+    first.tool("discover_tools", json!({"groups":["time"]}));
+    let second = timeout(Duration::from_secs(2), fixture.next())
+        .await
+        .expect("discovering an already visible group must not deadlock");
+
+    let result: Value =
+        serde_json::from_str(second.tool_result()["content"].as_str().expect("result")).unwrap();
+    assert_eq!(result["loaded"], json!([]), "{result}");
+    assert_eq!(result["already_available"], json!(["time"]), "{result}");
+    assert!(result.get("error").is_none(), "{result}");
+    assert!(
+        tool_names(&second.body)
+            .iter()
+            .any(|name| name == "time-get_current_time"),
+        "the visible group stays advertised"
+    );
+    second.text("十点。");
+    finish(run).await;
+}
+
+#[tokio::test]
+async fn stale_refresh_metadata_follows_the_live_newer_registration() {
+    let fixture = Fixture::new(&[]).await;
+    let (session, _) = session(&fixture.config()).await;
+    let sink = session.mcp_sink();
+    let large = "home ".repeat(2_000);
+    let small = "查询当前时间。";
+    let live = || Arc::new(AtomicBool::new(true));
+    let hits = || Arc::new(AtomicUsize::new(0));
+
+    // A newer large body survives a stale small update: the group stays hidden.
+    let stale = sink.add_managed_tools(vec![mcp_tool("g1-tool", small, hits(), live())]);
+    let _newer = sink.add_managed_tools(vec![mcp_tool("g1-tool", &large, hits(), live())]);
+    sink.reconcile_managed_tools(stale, vec![mcp_tool("g1-tool", small, hits(), live())]);
+    let allowed = session.catalog.allowed_names(&[]);
+    assert!(
+        !allowed.iter().any(|name| name == "g1-tool"),
+        "the live large registration keeps its group hidden: {allowed:?}"
+    );
+    assert!(
+        session
+            .catalog
+            .preamble_line()
+            .is_some_and(|line| line.contains("g1")),
+        "the live registration's group is listed for discovery"
+    );
+
+    // A newer small body survives a stale large update: the group stays visible.
+    let stale = sink.add_managed_tools(vec![mcp_tool("g2-tool", &large, hits(), live())]);
+    let _newer = sink.add_managed_tools(vec![mcp_tool("g2-tool", small, hits(), live())]);
+    sink.reconcile_managed_tools(stale, vec![mcp_tool("g2-tool", &large, hits(), live())]);
+    let allowed = session.catalog.allowed_names(&[]);
+    assert!(
+        allowed.iter().any(|name| name == "g2-tool"),
+        "the live compact registration stays visible: {allowed:?}"
+    );
+}
