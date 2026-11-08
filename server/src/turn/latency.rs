@@ -47,7 +47,7 @@ impl Latency {
         generation: u64,
         stage: Stage,
         now: Instant,
-    ) -> Option<(Option<u128>, Option<u128>)> {
+    ) -> Option<(Option<u64>, Option<u64>)> {
         let flag = 1 << stage as u8;
         if generation != self.generation || self.seen & flag != 0 {
             return None;
@@ -58,7 +58,9 @@ impl Latency {
             Stage::Transcript => self.transcript = Some(now),
             _ => {}
         }
-        let elapsed = |at: Instant| now.saturating_duration_since(at).as_millis();
+        let elapsed = |at: Instant| {
+            u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
+        };
         Some((self.released.map(elapsed), self.transcript.map(elapsed)))
     }
 }

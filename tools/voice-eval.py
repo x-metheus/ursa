@@ -32,8 +32,8 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     groups = args.groups.split(",")
-    if args.count < 1 or len(set(groups)) != len(groups) or not set(groups) <= {"default", "low", "none", "selected", "final"}:
-        parser.error("count must be positive and groups must uniquely name supported comparisons")
+    if args.count < 20 or len(set(groups)) != len(groups) or not set(groups) <= {"default", "low", "none", "selected", "final"}:
+        parser.error("acceptance needs count >=20 and groups must uniquely name supported comparisons")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("URSA_")}
     for line in args.config.read_text().splitlines():
         key, separator, value = line.strip().partition("=")

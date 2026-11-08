@@ -592,6 +592,9 @@ impl FrameProcessor for Listen {
             return Ok(());
         }
         tracing::info!(characters = text.chars().count(), "听写完成");
+        // Keep correction and input persistence inside transcript-to-audio time.
+        self.gate
+            .milestone(generation, crate::turn::LatencyStage::Transcript);
         self.gate.begin_reply(generation);
         let text = if let Some(correct) = &self.options.correct {
             tokio::select! {
@@ -608,8 +611,6 @@ impl FrameProcessor for Listen {
         if generation != self.gate.generation() {
             return Ok(());
         }
-        self.gate
-            .milestone(generation, crate::turn::LatencyStage::Transcript);
         if let Some(id) = self.turns.take_source_older_than(generation)
             && let Err(error) = self
                 .memory

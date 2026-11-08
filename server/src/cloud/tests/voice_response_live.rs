@@ -1,6 +1,7 @@
 //! Opt-in real-model evaluation with synthetic tools and temporary session data.
 //! The optional configured TTS route only receives these synthetic sentences.
 mod fixtures;
+mod quality;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::super::{session, speech, text};
 use super::real_rig;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use rig::core::tool::ManagedToolSink;
 use rig::tool::RegisteredTool;
 use serde_json::{Value, json};
@@ -21,8 +22,11 @@ struct Measurements(Arc<Mutex<Vec<Value>>>, Arc<tokio::sync::Notify>);
 struct Fields(serde_json::Map<String, Value>);
 impl tracing::field::Visit for Fields {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().into(), json!(format!("{value:?}")));
+        let rendered = format!("{value:?}");
+        self.0.insert(
+            field.name().into(),
+            serde_json::from_str(&rendered).unwrap_or_else(|_| json!(rendered)),
+        );
     }
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         self.0.insert(field.name().into(), json!(value));
@@ -46,6 +50,21 @@ impl<S: tracing::Subscriber> Layer<S> for Measurements {
             )
         ) {
             fields.0.remove("message");
+            let optional = if fields.0.get("event").and_then(Value::as_str) == Some("model_usage") {
+                &[
+                    "provider_input_tokens",
+                    "provider_output_tokens",
+                    "provider_cached_input_tokens",
+                    "provider_reasoning_tokens",
+                ][..]
+            } else if fields.0.get("event").and_then(Value::as_str) == Some("voice_milestone") {
+                &["since_release_ms", "since_transcript_ms"][..]
+            } else {
+                &[][..]
+            };
+            for field in optional {
+                fields.0.entry(*field).or_insert(Value::Null);
+            }
             let played =
                 fields.0.get("stage").and_then(Value::as_str) == Some("playback_confirmed");
             self.0.lock().unwrap().push(Value::Object(fields.0));
@@ -88,6 +107,9 @@ async fn sample(group: &str, number: usize, events: &Measurements) -> Value {
         config.system_prompt_file = scratch.0.join("baseline.md");
         std::fs::write(&config.system_prompt_file, baseline.stdout).unwrap();
     }
+    let prompt_hash = blake3::hash(&std::fs::read(&config.system_prompt_file).unwrap())
+        .to_hex()
+        .to_string();
     let effort = match group {
         "default" => "default",
         "none" => "none",
@@ -113,6 +135,13 @@ async fn sample(group: &str, number: usize, events: &Measurements) -> Value {
         );
     }
     let ready = Arc::new(Mutex::new(None));
+    let failed = Arc::new(Mutex::new(None::<String>));
+    let failure_signal = Arc::new(tokio::sync::Notify::new());
+    let completion_failed = Arc::clone(&failed);
+    let completion_signal = Arc::clone(&failure_signal);
+    let tts_failed = Arc::clone(&failed);
+    let tts_signal = Arc::clone(&failure_signal);
+    let complete = text::complete(session);
     let mark = Arc::clone(&ready);
     let spoken = Arc::new(Mutex::new(Vec::new()));
     let speech = Arc::clone(&spoken);
@@ -131,16 +160,32 @@ async fn sample(group: &str, number: usize, events: &Measurements) -> Value {
             *mark.lock().unwrap() = Some(Instant::now());
             Box::pin(async move { Ok(transcript.into()) })
         }),
-        complete: text::complete(session),
+        complete: Arc::new(move |input, view| {
+            let failed = Arc::clone(&completion_failed);
+            let signal = Arc::clone(&completion_signal);
+            Box::pin(complete(input, view).inspect(move |event| {
+                if let Err(error) = event {
+                    *failed.lock().unwrap() = Some(error.clone());
+                    signal.notify_one();
+                }
+            }))
+        }),
         synthesize: Arc::new(move |text, heard, generation| {
             speech.lock().unwrap().push(text.clone());
             let tts = Arc::clone(&tts);
+            let failed = Arc::clone(&tts_failed);
+            let signal = Arc::clone(&tts_signal);
             Box::pin(async move {
-                if mock_tts {
+                let result = if mock_tts {
                     Ok(vec![1i16; 320])
                 } else {
                     tts(text, heard, generation).await
+                };
+                if let Err(error) = &result {
+                    *failed.lock().unwrap() = Some(error.clone());
+                    signal.notify_one();
                 }
+                result
             })
         }),
         summarize: server::Summarize::unmeasured(Arc::new(|_, _, _, _| {
@@ -157,7 +202,7 @@ async fn sample(group: &str, number: usize, events: &Measurements) -> Value {
     let started = Instant::now();
     real_rig::say(&mut socket).await;
     let mut first_packet = None;
-    let result = tokio::time::timeout(Duration::from_secs(90), async {
+    let audio = async {
         while let Some(frame) = socket.next().await {
             match frame.map_err(|e| e.to_string())? {
                 Message::Binary(_) => {
@@ -179,12 +224,20 @@ async fn sample(group: &str, number: usize, events: &Measurements) -> Value {
                         return Err(text.to_string());
                     }
                 }
+                Message::Close(_) => {
+                    return Err("connection closed before final audio marker".into());
+                }
                 _ => {}
             }
         }
         Err("connection closed before final audio marker".into())
-    })
-    .await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::select! { biased;
+            _ = failure_signal.notified() => Err(failed.lock().unwrap().clone().unwrap_or_else(||"pipeline failed".into())),
+            result = audio => result,
+        }
+    }).await;
     let confirmed = if matches!(&result, Ok(Ok(()))) {
         tokio::time::timeout(Duration::from_secs(2), events.1.notified())
             .await
@@ -194,14 +247,30 @@ async fn sample(group: &str, number: usize, events: &Measurements) -> Value {
     };
     let elapsed = started.elapsed().as_millis();
     bound.shutdown().await;
-    let error = match result {
+    let mut error = match result {
         Ok(Ok(())) if confirmed => None,
         Ok(Ok(())) => Some("playback receipt confirmation not observed".into()),
         Ok(Err(e)) => Some(e),
         Err(_) => Some("sample timed out".into()),
     };
     let measurements = events.0.lock().unwrap()[offset..].to_vec();
-    json!({"group":group,"number":number,"case":case,"reasoning":effort,"tts":if mock_tts {"mock"} else {"configured"},"ok":error.is_none(),"error":error,"client_first_packet_since_transcript_ms":first_packet,"complete_ms":elapsed,"spoken":*spoken.lock().unwrap(),"calls":*calls.lock().unwrap(),"measurements":measurements})
+    let calls = calls.lock().unwrap().clone();
+    let spoken = spoken.lock().unwrap().clone();
+    let quality = quality::assess(case, &calls, &spoken);
+    let advertised_tools = measurements
+        .iter()
+        .filter(|m| m["event"] == "model_dispatch")
+        .map(|m| m["tools"].clone())
+        .collect::<Vec<_>>();
+    if advertised_tools.is_empty() {
+        error = Some("sample issued no real provider request".into());
+    }
+    if !matches!(group, "selected" | "final") && advertised_tools.first() != Some(&json!(37)) {
+        error = Some(
+            "full-catalog baseline did not advertise all 30 synthetic and 7 local tools".into(),
+        );
+    }
+    json!({"group":group,"number":number,"case":case,"prompt_blake3":prompt_hash,"advertised_tools":advertised_tools,"quality":quality,"reasoning":effort,"tts":if mock_tts {"mock"} else {"configured"},"ok":error.is_none(),"error":error,"client_first_packet_since_transcript_ms":first_packet,"complete_ms":elapsed,"spoken":spoken,"calls":calls,"measurements":measurements})
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -214,6 +283,10 @@ async fn live_voice_response_comparison() {
         .unwrap_or_else(|_| "20".into())
         .parse()
         .unwrap();
+    assert!(
+        count >= 20,
+        "acceptance requires at least 20 samples per group"
+    );
     let groups = std::env::var("URSA_VOICE_EVAL_GROUPS")
         .unwrap_or_else(|_| "default,low,none,selected,final".into());
     let groups = groups.split(',').collect::<Vec<_>>();
@@ -222,9 +295,11 @@ async fn live_voice_response_comparison() {
             .iter()
             .all(|group| matches!(*group, "default" | "low" | "none" | "selected" | "final"))
     );
-    let mut output =
-        std::fs::File::create(std::env::var("URSA_VOICE_EVAL_OUTPUT").expect("output path"))
-            .unwrap();
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(std::env::var("URSA_VOICE_EVAL_OUTPUT").expect("output path"))
+        .unwrap();
     let mut errors = 0;
     for number in 0..count {
         // Rotate order each round to expose cache/network order effects.

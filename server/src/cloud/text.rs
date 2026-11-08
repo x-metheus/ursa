@@ -560,7 +560,7 @@ fn log_first_text(latest: &LatestEstimate) {
     {
         estimate.first_text = true;
         tracing::info!(event = "model_first_text", dispatch_id = %estimate.id,
-            elapsed_ms = estimate.started.elapsed().as_millis(), "模型首个可说文本");
+            elapsed_ms = u64::try_from(estimate.started.elapsed().as_millis()).unwrap_or(u64::MAX), "模型首个可说文本");
     }
 }
 
@@ -569,7 +569,7 @@ fn log_completion_usage(call: &rig::agent::CompletionCall, latest_estimate: &Lat
         tracing::info!(
             event = "model_usage",
             dispatch_id = %estimate.id,
-            elapsed_ms = estimate.started.elapsed().as_millis(),
+            elapsed_ms = u64::try_from(estimate.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             call_index = call.call_index,
             estimated_input_tokens = estimate.input,
             provider_input_tokens = call.usage.input_tokens,
