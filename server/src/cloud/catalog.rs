@@ -118,12 +118,45 @@ struct CatalogRecords {
 pub(super) struct McpCatalog {
     tools: OnceLock<ToolServerHandle>,
     records: Mutex<CatalogRecords>,
+    /// Deterministic seam between the canonical registry write and the
+    /// post-write record refresh. Test-only; absent from production builds.
+    #[cfg(test)]
+    install_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl McpCatalog {
     /// Point the catalog at the registry the MCP sink installs into.
     pub(super) fn attach(&self, tools: ToolServerHandle) {
         self.tools.set(tools).ok();
+    }
+
+    /// Publish incoming names as managed before the canonical sink touches the
+    /// registry. Until `refresh_records` classifies them they have no
+    /// discoverable entry, so a concurrent allow-list treats them as hidden,
+    /// never as local tools. Names, not metadata: no token or ownership state.
+    fn publish_managed(&self, installed: &[String]) {
+        self.records
+            .lock()
+            .expect("tool catalog records")
+            .managed
+            .extend(installed.iter().cloned());
+    }
+
+    #[cfg(test)]
+    fn run_install_hook(&self) {
+        let hook = self
+            .install_hook
+            .lock()
+            .expect("catalog install hook")
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_install_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.install_hook.lock().expect("catalog install hook") = Some(Arc::new(hook));
     }
 
     /// Re-read the records that describe the gateway's live registrations.
@@ -430,7 +463,10 @@ impl ManagedToolSink for OwnedTools {
             .iter()
             .map(|tool| tool.name().as_str().to_owned())
             .collect();
+        self.catalog.publish_managed(&installed);
         let tokens = self.tools.add_managed_tools(Self::own(tools));
+        #[cfg(test)]
+        self.catalog.run_install_hook();
         self.catalog.refresh_records(&installed);
         tokens
     }
@@ -444,11 +480,14 @@ impl ManagedToolSink for OwnedTools {
             .iter()
             .map(|tool| tool.name().as_str().to_owned())
             .collect();
+        self.catalog.publish_managed(&installed);
         // The canonical sink keeps a newer same-name registration; the record
         // refresh reads whatever registrations survived, not this payload.
         let tokens = self
             .tools
             .reconcile_managed_tools(expected, Self::own(tools));
+        #[cfg(test)]
+        self.catalog.run_install_hook();
         self.catalog.refresh_records(&installed);
         tokens
     }
