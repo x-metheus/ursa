@@ -161,9 +161,11 @@
 
 ## V1：按通道设置思考策略
 
-- [ ] 语音支持轻量思考与关闭思考对照，独立任务/定时执行及维护的策略独立配置。
-- [ ] 复用 per-run 请求参数；旧全局关闭仍优先，provider 不支持的档位有明确处理。
-- [ ] 验证真实请求体、隐藏推理不进入语音、工具授权与记忆来源保持正确。
+- [x] 语音支持轻量思考与关闭思考对照，独立任务/定时执行及维护的策略独立配置。
+- [x] 复用 per-run 请求参数；旧全局关闭仍优先，provider 不支持的档位有明确处理。
+- [x] 验证真实请求体、隐藏推理不进入语音、工具授权与记忆来源保持正确。
+
+进展：`URSA_VOICE_REASONING`、`URSA_BACKGROUND_REASONING`、`URSA_MAINTENANCE_REASONING` 独立配置；已适配 DeepSeek 型号的语音默认 low，后台/维护默认 provider 原值。none 仅切换 thinking，不向 DeepSeek 的 low/high/max effort 字段发送 none；旧全局关闭保留其兼容请求。未知型号默认不添加参数、显式不支持的档位启动报错。真实请求跨语音/后台/维护及全局关闭回归、workspace 707 项测试与服务端 Clippy 通过。当前项目 Ark 型号的三种设置均通过隔离 HTTP 烟测；性能与语言质量以 V4 多样本对照为准。
 
 验证：配置、请求适配器与独立任务回归；`cargo test -p server`。依赖：V0。预计范围：M，`config.rs`、`cloud/session.rs`、`cloud/text.rs`、真实请求测试、`.env.example`。
 

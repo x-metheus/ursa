@@ -371,6 +371,7 @@ pub(super) struct CompletionRun {
     pub(super) budget: ContextBudget,
     pub(super) retries: Option<RetryDispatches>,
     pub(super) max_retries: usize,
+    pub(super) reasoning_params: Option<Value>,
     pub(super) tx: tokio::sync::mpsc::UnboundedSender<Result<CompletionEvent, String>>,
 }
 
@@ -390,6 +391,7 @@ pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
         budget,
         retries,
         max_retries,
+        reasoning_params,
         tx,
     } = run;
     let job = background == Some(BackgroundRun::Job);
@@ -427,6 +429,11 @@ pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
             direct,
             answered_failures: AtomicUsize::new(0),
         });
+    let run = if let Some(params) = reasoning_params {
+        run.replace_additional_params(params)
+    } else {
+        run
+    };
     let mut streamed = run.stream();
     while let Some(item) = streamed.next().await {
         match item {
@@ -590,6 +597,13 @@ impl CompletionExecution {
                                 budget: session.budget,
                                 retries: Some(session.retries.clone()),
                                 max_retries: session.max_retries,
+                                reasoning_params: session.reasoning.params(
+                                    if view.background.is_some() {
+                                        session.reasoning.background
+                                    } else {
+                                        session.reasoning.voice
+                                    },
+                                ),
                                 tx,
                             },
                         )

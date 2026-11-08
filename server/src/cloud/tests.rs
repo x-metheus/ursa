@@ -189,6 +189,7 @@ async fn completion_http_error_is_a_stream_item() {
             budget: Default::default(),
             retries: None,
             max_retries: server::retry::MAX_RETRIES,
+            reasoning_params: None,
             tx,
         },
     )

@@ -94,6 +94,8 @@ pub struct Correction {
     pub terms: Vec<String>,
 }
 
+pub mod reasoning;
+
 /// Everything the server binary needs before it can open a 会话.
 pub struct Config {
     pub transcribe: Endpoint,
@@ -103,6 +105,7 @@ pub struct Config {
     pub synthesize_voice: Option<String>,
     /// Ask the text model not to spend the reply on a hidden thinking trace.
     pub disable_thinking: bool,
+    pub reasoning: reasoning::Reasoning,
     /// Numeric `ip:port` the 会话 socket listens on.
     pub bind_addr: String,
     /// Absolute developer-owned prompt path, resolved once and read every model run.
@@ -181,6 +184,7 @@ pub fn load() -> Result<Config, String> {
             .map(str::trim),
         Some("1" | "true" | "yes")
     );
+    let reasoning = reasoning::Reasoning::resolve(&text.model, disable_thinking, &get)?;
     let data_dir = parse_data_dir(env::var("URSA_DATA_DIR").ok().as_deref());
     let http_timeout = parse_positive_seconds(
         "URSA_HTTP_TIMEOUT_SECS",
@@ -202,6 +206,7 @@ pub fn load() -> Result<Config, String> {
         synthesize,
         synthesize_voice,
         disable_thinking,
+        reasoning,
         bind_addr,
         system_prompt_file: crate::cloud::prompts::configured_path()?,
         data_dir,

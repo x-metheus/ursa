@@ -77,7 +77,12 @@ pub(super) fn config() -> crate::config::Config {
         context_budget.app_input_tokens,
     )
     .unwrap();
+    let reasoning = crate::config::reasoning::Reasoning::resolve(&text.model, false, &|name| {
+        std::env::var(name).ok()
+    })
+    .unwrap();
     crate::config::Config {
+        reasoning,
         text,
         transcribe: unused.clone(),
         synthesize: unused,

@@ -234,6 +234,7 @@ impl Fixture {
             synthesize: super::endpoint(self.addr),
             synthesize_voice: None,
             disable_thinking: false,
+            reasoning: Default::default(),
             bind_addr: "127.0.0.1:0".into(),
             system_prompt_file: super::super::prompts::default_path(),
             data_dir: std::path::PathBuf::from("data"),
@@ -925,6 +926,38 @@ async fn persona_keeps_developer_rules_and_defaults_reload_next_turn() {
         "invalid defaults must fail clearly"
     );
     assert!(fixture.requests.try_recv().is_err());
+}
+
+mod reasoning;
+
+#[tokio::test]
+async fn deepseek_voice_uses_low_effort_without_changing_background() {
+    let mut fixture = Fixture::new(&[]).await;
+    let mut config = fixture.config();
+    config.text.model = "deepseek-v4.1-flash".into();
+    config.reasoning =
+        crate::config::reasoning::Reasoning::resolve(&config.text.model, false, &|_| None).unwrap();
+    let doubles = super::super::doubles(&config).await.unwrap();
+    let stream = (doubles.complete)("讲一句短话".into(), Default::default());
+    let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+    let request = fixture.next().await;
+    let voice_effort = request.body["reasoning_effort"].clone();
+    request.text("你好。 ");
+    assert!(response.await.unwrap().iter().all(Result::is_ok));
+    assert_eq!(voice_effort, json!("low"));
+
+    let mut view = server::PromptView::default();
+    view.background = Some(server::BackgroundRun::Job);
+    let stream = (doubles.complete)("读取隔离测试事实".into(), view);
+    let response = tokio::spawn(async move { stream.collect::<Vec<_>>().await });
+    let request = fixture.next().await;
+    let background_effort = request.body.get("reasoning_effort").cloned();
+    request.text("完成。");
+    assert!(response.await.unwrap().iter().all(Result::is_ok));
+    assert_eq!(
+        background_effort, None,
+        "background keeps provider defaults"
+    );
 }
 
 #[tokio::test]
@@ -2165,6 +2198,7 @@ async fn real_rig_read_retry_recovers_and_is_bounded() {
                     budget: Default::default(),
                     retries: None,
                     max_retries: server::retry::MAX_RETRIES,
+                    reasoning_params: None,
                     tx,
                 },
             )
@@ -2249,6 +2283,7 @@ async fn real_rig_unsafe_tool_error_never_repeats_external_effect() {
                 budget: Default::default(),
                 retries: None,
                 max_retries: server::retry::MAX_RETRIES,
+                reasoning_params: None,
                 tx,
             },
         )
