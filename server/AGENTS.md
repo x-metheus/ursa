@@ -33,7 +33,8 @@
 运行与服务：
 
 - `URSA_BIND_ADDR` 是监听地址，默认 `0.0.0.0:8080`。
-- `URSA_DATA_DIR` 是 `memory.json`、人格、档案、定时任务与独立任务的目录，默认 `data`。
+- `URSA_DATA_DIR` 是 记忆、人格、档案、定时任务与独立任务的目录，默认 `data`。
+- 新目录的 记忆 存在 `memory.sqlite3`；目录里已有 `memory.json` 时继续用它。两者同时存在时启动报错并保持两个文件不变，不自动导入、合并或删除（T9 暂缓）。
 - `URSA_HTTP_TIMEOUT_SECS` 是单次模型 HTTP 请求超时，默认 60 秒。
 - `URSA_MAX_RETRIES` 是瞬时失败后的重试次数，默认 2；`0` 表示不重试。
 - `URSA_MCP_URL` 是核心工具网关，有值时启动连接（可选配 `URSA_MCP_TOKEN` 支持 Bearer Token 认证），连不上只记一条警告，应答照常走。
