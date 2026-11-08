@@ -21,7 +21,7 @@ use server::context::ContextBudget;
 use crate::config::{Config, Endpoint};
 
 use super::budget::RequestTokenCounter;
-use super::catalog::{DiscoverTools, McpCatalog, OwnedTools, RETRIEVAL_SAMPLE, ToolRetriever};
+use super::catalog::{DiscoverTools, McpCatalog, OwnedTools};
 use super::prompts;
 use super::text::{RecoverModel, RetryDispatches};
 use super::tools::{AskUser, Jobs, Memory, ScheduledTasks, WriteText};
@@ -57,11 +57,6 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
         .tool(Memory)
         .tool(DirectCallsTool)
         .tool(DiscoverTools::new(Arc::clone(&catalog)))
-        .retrieved_tools_handler(
-            RETRIEVAL_SAMPLE,
-            ToolRetriever::new(Arc::clone(&catalog)),
-            rig::tool::ToolSet::default(),
-        )
         .run();
     catalog.attach(tools.clone());
 

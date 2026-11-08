@@ -2151,6 +2151,7 @@ async fn real_rig_read_retry_recovers_and_is_bounded() {
         let response = tokio::spawn(async move {
             super::super::text::push_completion(
                 &agent,
+                None,
                 super::super::text::CompletionRun {
                     prompt: "Recall plans".into(),
                     history: Vec::new(),
@@ -2235,6 +2236,7 @@ async fn real_rig_unsafe_tool_error_never_repeats_external_effect() {
     let response = tokio::spawn(async move {
         super::super::text::push_completion(
             &agent,
+            None,
             super::super::text::CompletionRun {
                 prompt: "Write record".into(),
                 history: Vec::new(),

@@ -154,8 +154,11 @@ async fn a_large_group_is_hidden_until_discovered_then_executes() {
     );
     assert_eq!(
         names.len(),
-        session.tools.static_tool_defs().len(),
-        "the admitted first request advertises exactly the static catalog"
+        session
+            .catalog
+            .initial_definitions(session.tools.static_tool_defs())
+            .len(),
+        "the admitted first request advertises exactly the initial filtered catalog"
     );
     assert!(!names.iter().any(|name| name == NTFY), "{names:?}");
     let preamble = system(&first.body);
@@ -552,5 +555,140 @@ async fn the_discovery_listing_stays_bounded() {
     assert_eq!(result["loaded"], json!([]));
     assert!(!tool_names(&second.body).iter().any(|name| name == HA_LIGHT));
     second.text("可以查时间和搜索。");
+    finish(run).await;
+}
+
+#[tokio::test]
+async fn a_stale_managed_refresh_preserves_a_newer_same_name_registration() {
+    let fixture = Fixture::new(&[]).await;
+    let (session, _) = session(&fixture.config()).await;
+    let sink = session.mcp_sink();
+    let live = || Arc::new(AtomicBool::new(true));
+
+    // A newer registration exists; a stale refresh that no longer lists the
+    // name must not remove it.
+    let old_hits = Arc::new(AtomicUsize::new(0));
+    let newer_hits = Arc::new(AtomicUsize::new(0));
+    let stale = sink.add_managed_tools(vec![mcp_tool(
+        "time-lookup",
+        "查询当前时间。",
+        Arc::clone(&old_hits),
+        live(),
+    )]);
+    let _newer = sink.add_managed_tools(vec![mcp_tool(
+        "time-lookup",
+        "查询当前时间。",
+        Arc::clone(&newer_hits),
+        live(),
+    )]);
+    sink.reconcile_managed_tools(stale, Vec::new());
+    let result = session
+        .tools
+        .execute("time-lookup", "{}", &mut ToolContext::new())
+        .await;
+    assert!(result.error().is_none(), "{result:?}");
+    assert_eq!(
+        newer_hits.load(Ordering::SeqCst),
+        1,
+        "the newer same-name registration keeps ownership of a stale removal"
+    );
+    assert_eq!(old_hits.load(Ordering::SeqCst), 0);
+
+    // A stale refresh that still lists the name must not overwrite the newer
+    // handler with its older body.
+    let old_hits = Arc::new(AtomicUsize::new(0));
+    let newer_hits = Arc::new(AtomicUsize::new(0));
+    let stale_hits = Arc::new(AtomicUsize::new(0));
+    let stale = sink.add_managed_tools(vec![mcp_tool(
+        "time-refresh",
+        "查询当前时间。",
+        Arc::clone(&old_hits),
+        live(),
+    )]);
+    let _newer = sink.add_managed_tools(vec![mcp_tool(
+        "time-refresh",
+        "查询当前时间。",
+        Arc::clone(&newer_hits),
+        live(),
+    )]);
+    sink.reconcile_managed_tools(
+        stale,
+        vec![mcp_tool(
+            "time-refresh",
+            "查询当前时间。",
+            Arc::clone(&stale_hits),
+            live(),
+        )],
+    );
+    let result = session
+        .tools
+        .execute("time-refresh", "{}", &mut ToolContext::new())
+        .await;
+    assert!(result.error().is_none(), "{result:?}");
+    assert_eq!(
+        newer_hits.load(Ordering::SeqCst),
+        1,
+        "a stale update keeps the newer same-name registration"
+    );
+    assert_eq!(stale_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(old_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn discovery_pages_past_the_first_eight_groups() {
+    let mut fixture = Fixture::new(&[]).await;
+    let (session, complete) = session(&fixture.config()).await;
+    let long = "home ".repeat(2_000);
+    let tools = (0..10)
+        .map(|index| {
+            mcp_tool(
+                &format!("g{index}-tool"),
+                &long,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(true)),
+            )
+        })
+        .collect();
+    install(&session, tools);
+
+    let run = start(&complete, "你能做什么？");
+    let first = fixture.next().await;
+    first.tool("discover_tools", json!({}));
+
+    let second = fixture.next().await;
+    let first_page: Value =
+        serde_json::from_str(second.tool_result()["content"].as_str().expect("page")).unwrap();
+    assert_eq!(
+        first_page["groups"].as_array().expect("groups").len(),
+        8,
+        "one page stays bounded: {first_page}"
+    );
+    assert_eq!(first_page["total_groups"], 10);
+    assert_eq!(first_page["next_offset"], 8);
+    second.tool("discover_tools", json!({"offset": 8}));
+
+    let third = fixture.next().await;
+    let second_page: Value =
+        serde_json::from_str(third.tool_result()["content"].as_str().expect("page")).unwrap();
+    assert_eq!(
+        second_page["groups"].as_array().expect("groups").len(),
+        2,
+        "later groups remain discoverable: {second_page}"
+    );
+    assert!(second_page.get("next_offset").is_none());
+    assert!(
+        second_page["groups"].to_string().contains("g9"),
+        "{second_page}"
+    );
+    third.tool("discover_tools", json!({"groups": ["g9"]}));
+
+    let fourth = fixture.next().await;
+    let names = tool_names(&fourth.body);
+    assert!(
+        names.iter().any(|name| name == "g9-tool"),
+        "an exact later group loads: {names:?}"
+    );
+    assert!(!names.iter().any(|name| name == "g0-tool"));
+    fourth.text("可以查时间和搜索。");
     finish(run).await;
 }

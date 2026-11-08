@@ -28,7 +28,7 @@ use super::budget::{
     BudgetHook, LatestEstimate, OutputReserve, RequestTokenCounter, log_budget_parts,
     request_estimate, request_json,
 };
-use super::catalog::ToolSelection;
+use super::catalog::{McpCatalog, ToolSelection};
 use super::prompts;
 use super::session::AgentSession;
 use super::tools::{ChannelPolicy, CompletionNotifications, RetryLimit};
@@ -52,7 +52,9 @@ async fn prepare_completion(
         Some(catalog) => format!("{}\n\n{catalog}", defaults.completion(view.background)),
         None => defaults.completion(view.background),
     };
-    let tool_schema = session.tools.static_tool_defs();
+    let tool_schema = session
+        .catalog
+        .initial_definitions(session.tools.static_tool_defs());
     let current = match view.background {
         Some(BackgroundRun::Scheduled) => {
             format!("Saved background command (not current user speech):\n{transcript}")
@@ -379,7 +381,11 @@ pub(super) struct CompletionRun {
 }
 
 /// Stream one 应答. A provider error is sent to the caller and the task returns.
-pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
+pub(super) async fn push_completion(
+    agent: &Agent,
+    catalog: Option<Arc<McpCatalog>>,
+    run: CompletionRun,
+) {
     let CompletionRun {
         prompt,
         history,
@@ -433,6 +439,7 @@ pub(super) async fn push_completion(agent: &Agent, run: CompletionRun) {
             job,
             direct,
             selection: Arc::clone(&selection),
+            catalog,
             answered_failures: AtomicUsize::new(0),
         });
     let mut streamed = run.stream();
@@ -492,6 +499,7 @@ pub(super) async fn collect_summary(
             job: false,
             direct: None,
             selection: Arc::new(ToolSelection::default()),
+            catalog: None,
             answered_failures: AtomicUsize::new(0),
         });
     let mut streamed = run.stream();
@@ -585,6 +593,7 @@ impl CompletionExecution {
                     Ok((prompt, history, preamble, view)) => {
                         push_completion(
                             &session.reply,
+                            Some(Arc::clone(&session.catalog)),
                             CompletionRun {
                                 prompt,
                                 history,
