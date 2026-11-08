@@ -16,7 +16,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use super::{ConfirmedFragment, MemoryBudget, MemoryStore, SourceState};
+use super::{ConfirmedFragment, MemoryBudget, MemorySource, MemoryStore, SourceState};
 use crate::context::{ContextBudget, estimate_tokens};
 use crate::{PromptView, Summarize};
 
@@ -1130,6 +1130,352 @@ async fn scenario_corrections(backend: Backend) -> Result<ScenarioReport, String
     Ok(report)
 }
 
+/// The 记忆 sizes T10 reports: 原话 still waiting for 观察, the active 观察 log,
+/// and what the log compressed them to. Sizes only; no sample text.
+async fn memory_sizes(fixture: &Fixture) -> Value {
+    let doc = fixture.memory.doc.lock().await;
+    let pending = super::pending_raw_tokens(&doc);
+    let observations = super::observation_tokens(&doc);
+    let raw: usize = doc.sources.iter().map(MemorySource::raw_tokens).sum();
+    json!({
+        "pending_raw_tokens": pending,
+        "observation_tokens": observations,
+        "raw_tokens": raw,
+        "retained_raw_tokens": fixture.memory_budget.retained_raw_tokens,
+        "compression_ratio": if raw == 0 { 0.0 } else { round(observations as f64 / raw as f64) },
+        "prepared_batch": doc.prepared.is_some(),
+        "prepared_reflection": doc.prepared_reflection.is_some(),
+    })
+}
+
+/// The quality sample set T10 asks for, run on the T0 harness: facts, negation,
+/// numbers, a story continuation, a cross-day correction, an interruption and a
+/// 遗忘. Every assertion is about what the deterministic maintenance double
+/// receives and what the store keeps. None of them is a language-understanding
+/// or latency measurement: no model is contacted.
+async fn scenario_quality_samples(backend: Backend) -> Result<ScenarioReport, String> {
+    let day_ms = 86_400_000u64;
+    let fixture = fixture("quality", backend, day_ms, None, None)?;
+    let gate = crate::turn::TurnGate::new();
+    let mut timings = Timings::default();
+    let mut report = ScenarioReport::new("quality_samples");
+    let samples = [
+        ("我家的雨伞是蓝色的", "记住你的雨伞是蓝色。"),
+        ("不要把糖加进茶里", "茶里不加糖。"),
+        ("明早七点四十分叫我", "七点四十分叫你。"),
+        ("接着刚才的故事，旅人走到了山顶", "旅人到了山顶。"),
+        ("其实雨伞是红色的", "已更正为红色。"),
+    ];
+    let mut ids = Vec::new();
+    for (index, (heard, reply)) in samples.iter().enumerate() {
+        let turn = run_turn(
+            &fixture,
+            &gate,
+            index as u64 + 1,
+            heard,
+            reply,
+            &mut timings,
+        )
+        .await
+        .map_err(|error| format!("sample {}: {error}", index + 1))?;
+        ids.push(turn.id);
+    }
+    // Five short turns sit below the 观察 interval; fund one bounded pass the way
+    // a foreground request would, so the samples below check what maintenance
+    // receives instead of the cadence.
+    fixture
+        .memory
+        .maintain(true, None)
+        .await
+        .map_err(|error| format!("forced observation: {error}"))?;
+    let inputs = fixture.maintenance.inputs();
+    let carried = |needle: &str| inputs.iter().any(|input| input.contains(needle));
+
+    let before_forget = snapshot(&fixture).await?;
+    report.check(
+        before_forget.sources == samples.len(),
+        "every quality sample is retained as 原话",
+    );
+    for (needle, what) in [
+        ("我家的雨伞是蓝色的", "a plain fact"),
+        ("不要把糖加进茶里", "a negation"),
+        ("七点四十分", "a number"),
+        ("旅人走到了山顶", "a story continuation"),
+        ("其实雨伞是红色的", "a cross-day correction"),
+    ] {
+        report.check(
+            carried(needle),
+            format!("the 观察 request carries {what} verbatim"),
+        );
+    }
+    let day: i64 = {
+        let doc = fixture.memory.doc.lock().await;
+        doc.sources
+            .last()
+            .map(|source| source.at_ms)
+            .unwrap_or_default() as i64
+            - doc
+                .sources
+                .first()
+                .map(|source| source.at_ms)
+                .unwrap_or_default() as i64
+    };
+    report.check(
+        day >= samples.len() as i64 * day_ms as i64,
+        "the correction is recorded on a later day than the first fact",
+    );
+    let correction = {
+        let doc = fixture.memory.doc.lock().await;
+        doc.observations.iter().any(|observation| {
+            observation.kind == "correction"
+                && observation.source_ids.iter().any(|id| id == &ids[4])
+        })
+    };
+    report.check(correction, "the correction is observed as a correction");
+    let red = fixture
+        .memory
+        .call(
+            json!({"action":"recall","query":"红色","limit":2,"max_chars":500}),
+            None,
+        )
+        .await
+        .map_err(|error| format!("recall red: {error}"))?;
+    let blue = fixture
+        .memory
+        .call(
+            json!({"action":"recall","query":"蓝色","limit":2,"max_chars":500}),
+            None,
+        )
+        .await
+        .map_err(|error| format!("recall blue: {error}"))?;
+    report.check(
+        red["total_matches"].as_u64() == Some(1) && blue["total_matches"].as_u64() == Some(1),
+        "both the corrected and the pre-correction wording stay recallable",
+    );
+    let tea = fixture
+        .memory
+        .call(
+            json!({"action":"recall","query":"不加糖","limit":2,"max_chars":500}),
+            None,
+        )
+        .await
+        .map_err(|error| format!("recall negation: {error}"))?;
+    report.check(
+        tea["total_matches"].as_u64() == Some(1),
+        "a negation stays recallable as it was said",
+    );
+
+    // An interrupted turn is 原话 that no 观察 covered. It stays visible and
+    // untouched instead of being dropped or claimed as observed.
+    let interrupted = fixture
+        .memory
+        .record_input("这句话只说了一半", &gate, gate.generation())
+        .await
+        .map_err(|error| format!("record interrupted input: {error}"))?
+        .ok_or_else(|| "the interrupted input was not committed".to_owned())?;
+    let view = fixture.memory.view_for("", None).await;
+    let interrupted_doc = {
+        let doc = fixture.memory.doc.lock().await;
+        (
+            doc.observed.contains(&interrupted),
+            doc.sources
+                .iter()
+                .find(|source| source.id == interrupted)
+                .is_some_and(|source| source.state == SourceState::InProgress),
+        )
+    };
+    report.check(
+        !interrupted_doc.0 && interrupted_doc.1,
+        "an interrupted turn stays pending and unobserved",
+    );
+    report.check(
+        view.recent_sources
+            .iter()
+            .any(|source| source.id == interrupted),
+        "the interrupted 原话 is still visible in the ordinary view",
+    );
+
+    // 遗忘 removes the source, the 观察 that cites it, and nothing else.
+    let forgotten = fixture
+        .memory
+        .call(json!({"action":"forget","source_ids":[ids[1]]}), None)
+        .await
+        .map_err(|error| format!("forget the negation: {error}"))?;
+    let after_forget = snapshot(&fixture).await?;
+    let gone = fixture
+        .memory
+        .call(
+            json!({"action":"recall","query":"不加糖","limit":2,"max_chars":500}),
+            None,
+        )
+        .await
+        .map_err(|error| format!("recall after forget: {error}"))?;
+    report.check(
+        after_forget.sources == samples.len(),
+        "遗忘 removes exactly the named source",
+    );
+    report.check(
+        forgotten["forgotten"] == json!([ids[1]]),
+        "the 遗忘 names one removed source",
+    );
+    report.check(
+        gone["total_matches"].as_u64() == Some(0),
+        "the forgotten wording is no longer recallable",
+    );
+    report.check(
+        {
+            let doc = fixture.memory.doc.lock().await;
+            !doc.observations
+                .iter()
+                .chain(doc.archived.iter())
+                .any(|observation| observation.source_ids.iter().any(|id| id == &ids[1]))
+        },
+        "no 观察 or archived 观察 still cites the forgotten source",
+    );
+    let sizes = memory_sizes(&fixture).await;
+
+    report.metrics = scenario_metrics(
+        &fixture.maintenance,
+        &timings,
+        samples.len(),
+        after_forget,
+        json!({
+            "sizes": sizes,
+            "interrupted_source": interrupted,
+            "provider_usage": Value::Null,
+        }),
+    );
+    fixture.close().await;
+    Ok(report)
+}
+
+/// A quarter-sized 记忆 profile: the same sample set, a much smaller cadence.
+fn small_profile(app_input_tokens: usize) -> MemoryBudget {
+    MemoryBudget {
+        app_input_tokens,
+        raw_activation_tokens: 2_000,
+        observation_interval_tokens: 1_000,
+        retained_raw_tokens: 2_000,
+        observation_batch_tokens: 4_000,
+        reflection_precompute_tokens: 2_000,
+        reflection_activation_tokens: 4_000,
+        reflection_target_tokens: 2_000,
+        reflection_body_tokens: 1_024,
+    }
+}
+
+/// One 30-turn story under one 记忆 budget. Returns the metrics and the checks
+/// both profiles have to pass, so the comparison is like for like.
+async fn story_profile(backend: Backend, label: &str, budget: Option<MemoryBudget>) -> Value {
+    let turns = 30usize;
+    let Ok(fixture) = fixture(&format!("budget-{label}"), backend, 1_000, None, budget) else {
+        return json!({"profile": label, "error": "fixture"});
+    };
+    let gate = crate::turn::TurnGate::new();
+    let mut timings = Timings::default();
+    let mut last = None;
+    let mut error = None;
+    for index in 1..=turns {
+        let (heard, reply) = story_turn(index);
+        match run_turn(&fixture, &gate, index as u64, &heard, &reply, &mut timings).await {
+            Ok(turn) => last = Some(turn),
+            Err(reason) => {
+                error = Some(reason);
+                break;
+            }
+        }
+    }
+    let snapshot = match snapshot(&fixture).await {
+        Ok(snapshot) => snapshot,
+        Err(reason) => {
+            error = Some(reason);
+            Snapshot {
+                sources: 0,
+                observations: 0,
+                observed_sources: 0,
+                reflection_chars: 0,
+                store_bytes: 0,
+            }
+        }
+    };
+    let sizes = memory_sizes(&fixture).await;
+    let (recall_pages, matches) = recall_pages(&fixture.memory, "山路", 2, &mut timings)
+        .await
+        .unwrap_or((0, 0));
+    let (calls, failures, batches) = fixture.maintenance.snapshot();
+    let kept_whole = last
+        .as_ref()
+        .is_some_and(|turn| turn.fit_estimate <= fixture.budget.app_input_tokens);
+    let report = json!({
+        "profile": label,
+        "error": error,
+        "quality": {
+            "all_sources_retained": snapshot.sources == turns,
+            "view_fits_app_input": kept_whole,
+            "recall_returns_every_source": matches == turns as u64 && recall_pages >= 1,
+            "observed_sources": snapshot.observed_sources,
+        },
+        "maintenance_calls": calls,
+        "maintenance_failures": failures,
+        "maintenance_input_batches": batches,
+        "sizes": sizes,
+        "timings": {
+            "foreground": timings.foreground.json(),
+            "maintenance_wait": timings.maintenance_wait.json(),
+            "fit": timings.fit.json(),
+        },
+    });
+    fixture.close().await;
+    report
+}
+
+/// T10: the default 30k/40k thresholds against a quarter-sized profile on the
+/// same 30-turn story. Quality is the same set of local assertions in both; the
+/// difference is how many maintenance calls and how much foreground wait the
+/// cadence costs. No model is contacted, so no latency or understanding number
+/// is claimed here.
+async fn scenario_budget_comparison(backend: Backend) -> Result<ScenarioReport, String> {
+    let limit = ContextBudget::from_env()?.app_input_tokens;
+    let mut report = ScenarioReport::new("budget_comparison");
+    let default_run = story_profile(backend, "default", None).await;
+    let small_run = story_profile(backend, "small", Some(small_profile(limit))).await;
+    for run in [&default_run, &small_run] {
+        let label = run["profile"].as_str().unwrap_or("?");
+        report.check(
+            run["error"].is_null(),
+            format!(
+                "{label}: the story sample ran without an error: {}",
+                run["error"]
+            ),
+        );
+        for check in [
+            "all_sources_retained",
+            "view_fits_app_input",
+            "recall_returns_every_source",
+        ] {
+            report.check(
+                run["quality"][check] == json!(true),
+                format!("{label}: {check}"),
+            );
+        }
+        report.check(
+            run["maintenance_failures"] == json!(0),
+            format!("{label}: no maintenance failure"),
+        );
+    }
+    report.check(
+        small_run["maintenance_calls"].as_u64().unwrap_or(0)
+            > default_run["maintenance_calls"].as_u64().unwrap_or(0),
+        "the smaller cadence spends more 观察 requests on the same story",
+    );
+    report.metrics = json!({
+        "runs": [default_run, small_run],
+        "provider_usage": Value::Null,
+        "idle_trigger_enabled": false,
+    });
+    Ok(report)
+}
+
 fn write_log(report: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(report).map_err(|error| error.to_string())?;
     match std::env::var_os("URSA_MEMORY_BASELINE_OUT") {
@@ -1171,6 +1517,14 @@ async fn run_scenarios(backend: Backend) -> Vec<ScenarioReport> {
         match scenario_corrections(backend).await {
             Ok(report) => report,
             Err(error) => failed("corrections", error),
+        },
+        match scenario_quality_samples(backend).await {
+            Ok(report) => report,
+            Err(error) => failed("quality_samples", error),
+        },
+        match scenario_budget_comparison(backend).await {
+            Ok(report) => report,
+            Err(error) => failed("budget_comparison", error),
         },
     ]
 }
@@ -1216,6 +1570,15 @@ async fn reports_current_memory_baseline() {
             "app_input_tokens": budget.app_input_tokens,
             "model_context_tokens": budget.model_context_tokens,
             "output_tokens": budget.output_tokens,
+            "maintenance_output_tokens": budget.maintenance_output_tokens,
+        },
+        // T10 reports local sizes, calls and waits only. A provider's own usage
+        // and any language-understanding result need an isolated run against a
+        // real model, which this harness does not do.
+        "t10": {
+            "provider_usage": Value::Null,
+            "language_understanding": "not measured: the maintenance double returns synthetic text and no provider is contacted",
+            "idle_trigger_enabled": false,
         },
         "runs": runs,
         "default_model_window": window.json(),
@@ -1251,6 +1614,21 @@ async fn baseline_tool_result_boundary_is_not_memory_input() {
         let report = scenario_tool_result_boundary(backend)
             .await
             .expect("tool boundary scenario");
+        assert!(
+            report.passed,
+            "{}: {}",
+            backend.label(),
+            report.assertions.join("\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn baseline_quality_samples_reach_the_maintenance_request() {
+    for backend in Backend::ALL {
+        let report = scenario_quality_samples(backend)
+            .await
+            .expect("quality sample scenario");
         assert!(
             report.passed,
             "{}: {}",
