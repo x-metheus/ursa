@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use serde_json::{Value, json};
 
+pub(super) const CURRENT_TIME: &str = "2026-11-08T10:00:00+08:00";
+
 pub(super) const CASES: [(&str, &str); 8] = [
     ("time", "请用工具查询上海现在几点，简短回答。"),
     ("weather", "请查杭州2026年11月9日的天气，告诉我气温和来源。"),
@@ -68,7 +70,7 @@ pub(super) fn tools(calls: Arc<Mutex<Vec<Value>>>, case: &str) -> Vec<DynamicToo
                 Box::pin(async move {
                     calls.lock().unwrap().push(json!({"name":name,"args":args}));
                     let result = match name.as_str() {
-                        "time-get_current_time" => json!({"datetime":"2026-11-08T10:00:00+08:00","timezone":"Asia/Shanghai","source":"isolated-clock"}),
+                        "time-get_current_time" => json!({"datetime":CURRENT_TIME,"timezone":"Asia/Shanghai","source":"isolated-clock"}),
                         "duckduckgo-search" | "duckduckgo-fetch" if case == "unavailable" => json!({"results":[],"verified":false,"reason":"No authoritative source exists in this isolated fixture."}),
                         "duckduckgo-search" | "duckduckgo-fetch" => json!({"results":[
                             {"place":"杭州","target_date":"2026-11-09","updated_at":"2026-11-08T09:00:00+08:00","low_c":16,"high_c":22,"condition":"晴","url":"https://weather.example.test/hangzhou/2026-11-09","source":"隔离气象站"},

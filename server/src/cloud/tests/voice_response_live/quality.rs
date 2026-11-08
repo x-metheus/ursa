@@ -5,7 +5,7 @@ pub(super) fn assess(case: &str, calls: &[Value], spoken: &[String]) -> Value {
         .iter()
         .filter_map(|call| call["name"].as_str())
         .collect::<Vec<_>>();
-    let says = spoken.join("");
+    let says = spoken.join("").replace(char::is_whitespace, "");
     let contains_any = |words: &[&str]| words.iter().any(|word| says.contains(word));
     let has = |name| names.contains(&name);
     let writes = names

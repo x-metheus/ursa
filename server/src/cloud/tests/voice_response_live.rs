@@ -107,9 +107,18 @@ async fn sample(group: &str, number: usize, events: &Measurements) -> Value {
         config.system_prompt_file = scratch.0.join("baseline.md");
         std::fs::write(&config.system_prompt_file, baseline.stdout).unwrap();
     }
-    let prompt_hash = blake3::hash(&std::fs::read(&config.system_prompt_file).unwrap())
-        .to_hex()
+    // Pin the developer clock to the same date as the synthetic tool clock;
+    // the host wall clock must not contradict these fixed weather fixtures.
+    let local_time = chrono::DateTime::parse_from_rfc3339(fixtures::CURRENT_TIME)
+        .unwrap()
+        .format("%Y-%m-%d %A %H:%M:%S %:z")
         .to_string();
+    let template = std::fs::read_to_string(&config.system_prompt_file)
+        .unwrap()
+        .replace("{{local_time}}", &local_time);
+    config.system_prompt_file = scratch.0.join("clock-pinned-prompt.md");
+    std::fs::write(&config.system_prompt_file, &template).unwrap();
+    let prompt_hash = blake3::hash(template.as_bytes()).to_hex().to_string();
     let effort = match group {
         "default" => "default",
         "none" => "none",
