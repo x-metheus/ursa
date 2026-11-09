@@ -2,3 +2,9 @@
 resolver = "2"
 members = ["protocol", "server", "client", "provision", "loopback"]
 exclude = ["firmware"]
+
+# Development keeps full debug info; release artifacts must not include it.
+[profile.release]
+debug = 0
+incremental = false
+strip = "symbols"

@@ -21,6 +21,7 @@ Ursa 是装在 ESP32-S3 语音板上的语音客户端，以及接待它、连�
 | 检查 Rust 格式 | `cargo fmt --all -- --check` |
 | 运行服务端 | `cargo run -p server` |
 | 运行电脑客户端 | `URSA_SESSION_URL=ws://127.0.0.1:8080/session cargo run -p client --bin client` |
+| 运行客户端界面 | `cargo run -p client --bin ui --features ui` |
 | 安装管理页依赖 | `npm --prefix web ci` |
 | 检查管理页类型与组件 | `npm --prefix web run check` |
 | 构建管理页 | `npm --prefix web run build` |
@@ -57,6 +58,8 @@ Ursa 是装在 ESP32-S3 语音板上的语音客户端，以及接待它、连�
 - 沿用目标模块已有的错误处理、日志和测试写法。注释说明约束、兼容问题和取舍，避免复述代码。
 - 修改行为时添加能复现问题或验证新行为的测试。不要跳过测试、删断言或放宽验收条件来获得通过结果。
 - `Cargo.lock` 和 `web/package-lock.json` 随相应依赖变更更新。构建产物由构建命令生成，不手工修改 `web/dist/` 或 `target/`。
+- 依赖尽量使用 `default-features = false`，只启用代码实际使用的能力；新增或调整 feature 时用 `cargo tree -e features` 检查，避免把 `full`、未使用的界面后端或重复 TLS provider 带进构建。传递依赖强制的 feature 不能只靠本仓库清单关闭，应记录来源。
+- 开发 profile 保留调试信息；发布构建使用 `cargo build --release`，根目录的 release profile 不包含调试信息，且 Cargo 不会编译 dev-dependencies。客户端的 Slint 界面和构建工具由 `ui` feature 控制，默认客户端构建不会编译它们。
 - `.env`、`data/` 中的用户数据、网络凭据和模型密钥不得进入提交、日志或测试样例。
 
 ## 验证要求

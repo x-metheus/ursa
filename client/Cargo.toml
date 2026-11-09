@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-ui = ["dep:slint", "dep:image"]
+ui = ["dep:slint", "dep:image", "dep:slint-build"]
 face-debug = []
 face-30fps = []
 
@@ -15,7 +15,7 @@ path = "src/bin/ui.rs"
 required-features = ["ui"]
 
 [dependencies]
-slint = { version = "1.18", optional = true, features = ["renderer-software"] }
+slint = { version = "1.18", optional = true, default-features = false, features = ["backend-winit", "compat-1-18", "renderer-software"] }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 cpal = "0.15"
 futures = "0.3"
@@ -29,4 +29,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 i-slint-backend-testing = { version = "1.18", default-features = false, features = ["renderer-software"] }
 
 [build-dependencies]
-slint-build = "1.18"
+slint-build = { version = "1.18", optional = true, default-features = false, features = ["compat-1-18", "renderer-software"] }
