@@ -241,6 +241,7 @@ fn the_reflection_prompt_limits_its_body_in_tokens() {
 
 mod real_rig;
 mod streaming;
+mod tts_stream_live;
 mod voice_response_live;
 
 mod background;
