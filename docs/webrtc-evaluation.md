@@ -6,7 +6,7 @@
 
 `protocol/src/lib.rs` 定义 16kHz、16bit、单声道、20ms PCM 帧，每帧640字节；裸音频每个方向256kbps（不含WebSocket/TCP开销）。设备通过 ESP-IDF WebSocket 客户端接收音频，`ursa-loopback::JitterBuffer` 已有300ms音频水位、短音频开播超时、欠载补音与淡入淡出，`segment_end`/`audio_end` 按真实DMA播放进度确认。
 
-此前缓冲 TTS 的测量中，服务端合成完成到首个成功 socket 发送的本地计时约 1–4ms。这只证明服务端下发队列很短，不是设备端网络、Wi-Fi丢包或实际开声延迟的测量。现有隔离样本与原始真实对话中，ASR、模型/工具往返和收齐整句TTS占主要等待；没有证据表明改传输协议即可省掉这些计算等待。
+此前缓冲 TTS 的测量中，服务端合成完成到首个成功 socket 发送的本地计时约 1–4ms。出处是 `~/.cache/ursa/voice-baseline/absolute-date-final-20261108.jsonl` 的20个样本：`first_audio_sent` 减 `first_synthesis_complete`，最小1ms、中位2.5ms、最大4ms；不是本次TTS三组对照的测量字段。这只证明服务端下发队列很短，不是设备端网络、Wi-Fi丢包或实际开声延迟的测量。现有隔离样本与原始真实对话中，ASR、模型/工具往返和收齐整句TTS占主要等待；没有证据表明改传输协议即可省掉这些计算等待。
 
 ## WebRTC 可能带来的收益
 
