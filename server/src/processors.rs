@@ -9,7 +9,8 @@
 //! could not travel with it.
 //!
 //! One number is taken at speech onset and travels in every frame of that turn
-//! (`Heard` → `HeardText` → `AnswerText`/`AnswerEnd` → `PlaybackAudio`). A stage
+//! (`Heard` → `HeardText` → `AnswerText`/`AnswerEnd` → `PlaybackChunk` and
+//! `PlaybackSentenceEnd`). A stage
 //! drops its work when the number is no longer live, so nothing produced for a
 //! cancelled 应答 can be mistaken for the next one. The gate marks the turn busy
 //! from onset, and `replying` from its 听写 on, until the client confirms
@@ -24,14 +25,15 @@ use flowcat_core::Result;
 use flowcat_core::agent::text_filter::{SimpleTextAggregator, TextAggregator};
 use flowcat_core::processor::frame::{CustomFrame, Frame, FrameClass};
 use flowcat_core::processor::{Envelope, FrameProcessor, Link};
+use futures::StreamExt;
 use tokio::sync::mpsc;
 
 use crate::memory::MemoryStore;
 use crate::response::{AnswerOutput, Answers, spoken_chars, spoken_reply};
 use crate::turn::TurnGate;
 use crate::{
-    CompletionStream, FinishedTurn, PendingPlayback, PromptView, Synthesize, Transcribe, TurnSlot,
-    protocol_frame,
+    CompletionStream, FinishedTurn, PendingPlayback, PromptView, StreamingSynthesize, Synthesize,
+    Transcribe, TurnSlot, protocol_frame,
 };
 
 /// One failure notice the client hears instead of an 应答.
@@ -132,11 +134,18 @@ pub(crate) struct DeliveryEnd {
     pub(crate) reply: String,
 }
 
-/// One sentence's 合成 audio.
+/// One playable chunk of a sentence's 合成 audio.
 #[derive(Debug)]
-pub(crate) struct PlaybackAudio {
+pub(crate) struct PlaybackChunk {
     pub(crate) generation: u64,
     pub(crate) pcm: Vec<i16>,
+}
+
+/// The last frame of a sentence whose 合成 completed: the tail is padded and the
+/// text is announced for its playback confirmation.
+#[derive(Debug)]
+pub(crate) struct PlaybackSentenceEnd {
+    pub(crate) generation: u64,
     pub(crate) text: String,
 }
 
@@ -173,7 +182,8 @@ custom_frame!(AnswerBoundary, FrameClass::Data);
 custom_frame!(AnswerEnd, FrameClass::Control);
 custom_frame!(DeliveryText, FrameClass::Data);
 custom_frame!(DeliveryEnd, FrameClass::Control);
-custom_frame!(PlaybackAudio, FrameClass::Data);
+custom_frame!(PlaybackChunk, FrameClass::Data);
+custom_frame!(PlaybackSentenceEnd, FrameClass::Data);
 custom_frame!(ResponseFailed, FrameClass::Control);
 
 /// What the socket task should send for one pipeline event.
@@ -786,11 +796,13 @@ impl FrameProcessor for Answer {
 
 /// Splits the 应答 into sentences and awaits 合成 for each, in order.
 ///
-/// 合成 returns a whole sentence's PCM at once, so this buffers per sentence and
-/// only the wait is cancellable.
+/// 合成 streams the sentence's PCM in order, so each chunk can start playing
+/// before the sentence is complete. Only a normal end of stream marks the
+/// sentence finished and hands its text to the playback confirmation; the wait
+/// for the next chunk stays cancellable.
 struct SpeakSentences {
     aggregate: SimpleTextAggregator,
-    synthesize: Synthesize,
+    synthesize: StreamingSynthesize,
     gate: Arc<TurnGate>,
     /// The 应答 whose text is arriving, and whether it already failed. A text
     /// from another turn starts a new buffer, so an unfinished sentence of a
@@ -813,55 +825,89 @@ impl SpeakSentences {
         self.gate
             .milestone(generation, crate::turn::LatencyStage::Sentence);
         tracing::info!(generation, characters = text.chars().count(), "开始合成");
+        let mut emitted = 0usize;
         let mut attempt = 0;
-        let pcm = loop {
-            let result = tokio::select! {
-                biased;
-                _ = self.gate.stale(generation) => return true,
-                pcm = (self.synthesize)(text.clone(), heard.to_string(), generation) => pcm,
-            };
-            match result {
-                Err(error) if crate::retry::is_transient(&error) && attempt < self.max_retries => {
-                    attempt += 1;
-                    self.gate
-                        .present(generation, protocol::BusinessState::Error, true);
-                    tokio::select! {
-                        biased;
-                        _ = self.gate.stale(generation) => return true,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(250 * attempt as u64)) => {}
+        'retry: loop {
+            let mut chunks = (self.synthesize)(text.clone(), heard.to_string(), generation);
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = self.gate.stale(generation) => return true,
+                    item = chunks.next() => item,
+                };
+                match item {
+                    // Normal end of stream: the provider reported the sentence
+                    // complete, so its text may be announced for confirmation.
+                    None => {
+                        if emitted == 0 {
+                            // Asked to speak a sentence and got no audio: the 应答 would be
+                            // incomplete, so it must not be stored as if it played.
+                            tracing::error!("合成结果为空");
+                            return false;
+                        }
+                        if generation != self.gate.generation() {
+                            return true;
+                        }
+                        self.gate
+                            .milestone(generation, crate::turn::LatencyStage::Audio);
+                        tracing::info!(generation, samples = emitted, "合成完成");
+                        tokio::select! {
+                            biased;
+                            _ = self.gate.stale(generation) => return true,
+                            _ = link.push_down(Frame::Custom(Arc::new(PlaybackSentenceEnd {
+                                generation,
+                                text,
+                            }))) => {}
+                        }
+                        return true;
                     }
-                    self.gate.resume_processing(generation);
+                    Some(Ok(chunk)) if chunk.is_empty() => continue,
+                    Some(Ok(chunk)) => {
+                        if generation != self.gate.generation() {
+                            return true;
+                        }
+                        if emitted == 0 {
+                            self.gate
+                                .milestone(generation, crate::turn::LatencyStage::AudioChunk);
+                        }
+                        emitted += chunk.len();
+                        tokio::select! {
+                            biased;
+                            _ = self.gate.stale(generation) => return true,
+                            _ = link.push_down(Frame::Custom(Arc::new(PlaybackChunk {
+                                generation,
+                                pcm: chunk,
+                            }))) => {}
+                        }
+                    }
+                    Some(Err(error)) => {
+                        // Replaying after any audio went out would make the client hear
+                        // the same words twice, so a retry is only allowed before the
+                        // first chunk.
+                        if emitted == 0
+                            && crate::retry::is_transient(&error)
+                            && attempt < self.max_retries
+                        {
+                            attempt += 1;
+                            self.gate
+                                .present(generation, protocol::BusinessState::Error, true);
+                            tokio::select! {
+                                biased;
+                                _ = self.gate.stale(generation) => return true,
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(250 * attempt as u64)) => {}
+                            }
+                            self.gate.resume_processing(generation);
+                            // Dropping this stream cancels the failed wait; the whole
+                            // sentence is requested again from the start.
+                            continue 'retry;
+                        }
+                        tracing::error!(%error, "合成失败");
+                        link.push_error(format!("tts: {error}"), false).await;
+                        return false;
+                    }
                 }
-                result => break result,
             }
-        };
-        let pcm = match pcm {
-            Ok(pcm) => pcm,
-            Err(err) => {
-                tracing::error!(%err, "合成失败");
-                link.push_error(format!("tts: {err}"), false).await;
-                return false;
-            }
-        };
-        if generation != self.gate.generation() {
-            return true;
         }
-        if pcm.is_empty() {
-            // Asked to speak a sentence and got no audio: the 应答 would be
-            // incomplete, so it must not be stored as if it played.
-            tracing::error!("合成结果为空");
-            return false;
-        }
-        self.gate
-            .milestone(generation, crate::turn::LatencyStage::Audio);
-        tracing::info!(generation, samples = pcm.len(), "合成完成");
-        link.push_down(Frame::Custom(Arc::new(PlaybackAudio {
-            generation,
-            pcm,
-            text,
-        })))
-        .await;
-        true
     }
 
     async fn fail(&mut self, generation: u64, link: &Link) {
@@ -1107,24 +1153,36 @@ impl FrameProcessor for Downlink {
         let Frame::Custom(custom) = &env.frame else {
             return Ok(());
         };
-        if let Some(audio) = custom.as_any().downcast_ref::<PlaybackAudio>() {
+        if let Some(chunk) = custom.as_any().downcast_ref::<PlaybackChunk>() {
             // Audio of a cancelled 应答 is dropped without touching the bytes
             // of the turn that replaced it.
-            if audio.generation != self.gate.generation() {
+            if chunk.generation != self.gate.generation() {
                 return Ok(());
             }
-            let generation = audio.generation;
+            let generation = chunk.generation;
             // A partial frame left by an earlier 应答 must not be joined to this
             // one's audio.
             if self.generation != Some(generation) {
                 self.pending.clear();
                 self.generation = Some(generation);
             }
-            self.push_pcm(generation, &audio.pcm);
+            // A chunk is playable as it is; only a sentence end pads its tail.
+            self.push_pcm(generation, &chunk.pcm);
+            return Ok(());
+        }
+        if let Some(end) = custom.as_any().downcast_ref::<PlaybackSentenceEnd>() {
+            if end.generation != self.gate.generation() {
+                return Ok(());
+            }
+            let generation = end.generation;
+            if self.generation != Some(generation) {
+                self.pending.clear();
+                self.generation = Some(generation);
+            }
             self.flush_tail(generation);
             let _ = self.tx.send(DownlinkMessage::SegmentEnded {
                 generation,
-                text: audio.text.clone(),
+                text: end.text.clone(),
             });
             return Ok(());
         }
@@ -1219,8 +1277,28 @@ pub(crate) fn answer(
     })
 }
 
+/// Adapt the buffered 合成 seam to the chunked one: the whole sentence as a
+/// single chunk followed by normal EOF.
+pub(crate) fn buffered_as_stream(buffered: Synthesize) -> StreamingSynthesize {
+    Arc::new(move |text, heard, generation| {
+        let buffered = Arc::clone(&buffered);
+        Box::pin(futures::stream::once(async move {
+            (buffered)(text, heard, generation).await
+        }))
+    })
+}
+
+/// The 合成 seam the sentence speaker consumes: the configured chunked seam, or
+/// the buffered one as a one-chunk stream, so every 应答 uses one delivery path.
+pub(crate) fn synthesize_seam(
+    streaming: Option<StreamingSynthesize>,
+    buffered: Synthesize,
+) -> StreamingSynthesize {
+    streaming.unwrap_or_else(|| buffered_as_stream(buffered))
+}
+
 pub(crate) fn speak_sentences(
-    synthesize: Synthesize,
+    synthesize: StreamingSynthesize,
     gate: Arc<TurnGate>,
     max_retries: usize,
 ) -> Box<dyn FrameProcessor> {

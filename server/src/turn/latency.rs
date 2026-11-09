@@ -8,6 +8,10 @@ pub(crate) enum Stage {
     Text,
     Sentence,
     Audio,
+    /// The first playable chunk of the first sentence, before that sentence's
+    /// synthesis finished. Separate from [`Stage::Audio`], which still records
+    /// the whole sentence.
+    AudioChunk,
     Sent,
     Played,
 }
@@ -20,6 +24,7 @@ impl Stage {
             Self::Text => "first_spoken_text",
             Self::Sentence => "first_synthesis_request",
             Self::Audio => "first_synthesis_complete",
+            Self::AudioChunk => "first_audio_chunk",
             Self::Sent => "first_audio_sent",
             Self::Played => "playback_confirmed",
         }

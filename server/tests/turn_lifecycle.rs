@@ -12,7 +12,8 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use server::{
-    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, Summarize, sync1, sync3, sync4,
+    CompletionStream, ONSET_SPEECH, STOP_SILENCE, SessionDoubles, StreamingSynthesize, Summarize,
+    SynthesisStream, sync1, sync3, sync4,
 };
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -133,6 +134,24 @@ async fn ack(socket: &mut Socket, id: u64) {
         .send(Message::Text(protocol::played_text(id).into()))
         .await
         .unwrap();
+}
+
+/// Wait for a `segment_end` marker and return its id.
+async fn segment_end(socket: &mut Socket) -> u64 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let message = timeout(left, socket.next())
+            .await
+            .expect("timed out waiting for segment_end")
+            .expect("session closed before segment_end")
+            .unwrap();
+        if let Message::Text(text) = message
+            && let Some(id) = protocol::parse_segment_end(&text)
+        {
+            return id;
+        }
+    }
 }
 
 fn turns_on_disk(dir: &Path) -> Vec<(String, String)> {
@@ -447,6 +466,212 @@ async fn hung_first_chunk_is_dropped_and_the_next_turn_answers() {
 
     bound.shutdown().await;
     release.notify_waiters();
+}
+
+/// 合成 whose audio only exists after `release`. The buffered seam waits for the
+/// whole sentence; the chunked seam yields its first frame immediately, so a
+/// client can start playing before the provider tail arrives.
+fn first_chunk_then_blocked_tail(release: Arc<Notify>) -> (SessionDoubles, StreamingSynthesize) {
+    let doubles = SessionDoubles {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
+            Ok(if pcm.iter().all(|sample| *sample == 0) {
+                String::new()
+            } else {
+                FIRST_TRANSCRIPT.to_string()
+            })
+        }),
+        complete: Arc::new(|_transcript, _view| {
+            Box::pin(futures::stream::iter(std::iter::once(Ok(FIRST_REPLY
+                .to_string()
+                .into())))) as CompletionStream
+        }),
+        synthesize: {
+            let release = Arc::clone(&release);
+            Arc::new(move |_text: String, _heard: String, _generation: u64| {
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    release.notified().await;
+                    Ok(vec![0x1E61i16; 640])
+                }) as BoxFuture<Result<Vec<i16>, String>>
+            })
+        },
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        })),
+    };
+    let streaming: StreamingSynthesize = Arc::new(move |_text, _heard, _generation| {
+        let release = Arc::clone(&release);
+        let head = futures::stream::once(async { Ok(vec![0x1E61i16; 320]) });
+        let tail = futures::stream::once(async move {
+            release.notified().await;
+            Ok(vec![0x2E62i16; 320])
+        });
+        Box::pin(head.chain(tail)) as SynthesisStream
+    });
+    (doubles, streaming)
+}
+
+/// The first chunk is playable while the provider still holds the rest of the
+/// sentence; the sentence ends only after the tail arrives and is confirmed.
+#[tokio::test]
+async fn first_chunk_reaches_the_client_while_the_provider_tail_is_still_blocked() {
+    let release = Arc::new(Notify::new());
+    let (doubles, streaming) = first_chunk_then_blocked_tail(Arc::clone(&release));
+    let dir = memory_dir();
+    let bound = server::bind_with_options(
+        doubles,
+        &dir,
+        "127.0.0.1:0",
+        server::SessionOptions {
+            synthesize_streaming: Some(streaming),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut socket = open(bound.local_addr).await;
+
+    say(&mut socket, SPEECH).await;
+    let first = timeout(Duration::from_secs(2), next_binary(&mut socket))
+        .await
+        .expect("the first chunk must reach the client while the provider tail is blocked")
+        .expect("session closed before the first chunk");
+    assert_eq!(first, first_pcm(), "the first chunk is playable on its own");
+
+    // Releasing the tail finishes the sentence; nothing already sent repeats.
+    release.notify_one();
+    let second = timeout(Duration::from_secs(2), next_binary(&mut socket))
+        .await
+        .expect("the rest of the sentence follows the released tail")
+        .expect("session closed before the rest of the sentence");
+    assert_eq!(
+        second,
+        repeated_pcm(0x62, 0x2E),
+        "the tail is new audio, not a replay"
+    );
+
+    let id = audio_end(&mut socket).await;
+    ack(&mut socket, id).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let turns = turns_on_disk(&dir);
+        if !turns.is_empty() {
+            assert_eq!(
+                turns,
+                vec![(FIRST_TRANSCRIPT.to_string(), FIRST_REPLY.to_string())],
+                "a streamed sentence is committed only after playback is confirmed"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "an acked streamed turn was not committed to memory"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    bound.shutdown().await;
+}
+
+/// A sentence confirmed before a later sentence's stream fails stays committed;
+/// the failed turn never becomes a complete reply.
+#[tokio::test]
+async fn a_failed_later_sentence_keeps_the_acknowledged_one() {
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dir = memory_dir();
+    let doubles = SessionDoubles {
+        transcribe: sync1(|pcm: Arc<[i16]>| {
+            Ok(if pcm.iter().all(|sample| *sample == 0) {
+                String::new()
+            } else {
+                FIRST_TRANSCRIPT.to_string()
+            })
+        }),
+        complete: Arc::new(|_transcript, _view| {
+            Box::pin(futures::stream::iter(std::iter::once(Ok(format!(
+                "{FIRST_REPLY} Beta."
+            )
+            .into())))) as CompletionStream
+        }),
+        synthesize: sync3(|_text: String, _: String, _: u64| Ok(vec![0x1E61i16; 320])),
+        summarize: Summarize::unmeasured(sync4(|_previous, _fallen, _persona, _profile| {
+            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
+        })),
+    };
+    let stream_release = Arc::clone(&release);
+    let streaming: StreamingSynthesize = Arc::new(move |_text, _heard, _generation| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(futures::stream::once(async { Ok(vec![0x1E61i16; 320]) }))
+                as SynthesisStream;
+        }
+        let release = Arc::clone(&stream_release);
+        let head = futures::stream::once(async { Ok(vec![0x3C3Ci16; 320]) });
+        let tail = futures::stream::once(async move {
+            release.notified().await;
+            Err("tts: refused".to_string())
+        });
+        Box::pin(head.chain(tail)) as SynthesisStream
+    });
+    let bound = server::bind_with_options(
+        doubles,
+        &dir,
+        "127.0.0.1:0",
+        server::SessionOptions {
+            synthesize_streaming: Some(streaming),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut socket = open(bound.local_addr).await;
+
+    say(&mut socket, SPEECH).await;
+    let first = timeout(Duration::from_secs(2), next_binary(&mut socket))
+        .await
+        .expect("timed out waiting for the first sentence")
+        .expect("session closed before the first sentence");
+    assert_eq!(first, first_pcm());
+    let segment = segment_end(&mut socket).await;
+    // The second sentence is still synthesizing, so this confirmation lands
+    // while the turn is live.
+    ack(&mut socket, segment).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let turns = support::turns(&dir);
+        if turns.first().is_some_and(|turn| !turn.reply.is_empty()) {
+            assert_eq!(turns[0].reply, FIRST_REPLY);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the acknowledged sentence was not recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    release.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let turns = support::turns(&dir);
+        if turns.first().is_some_and(|turn| turn.state == "failed") {
+            assert_eq!(turns[0].heard, FIRST_TRANSCRIPT);
+            assert_eq!(
+                turns[0].reply, FIRST_REPLY,
+                "the failed second sentence must not be stored"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the failed stream did not mark its source failed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    bound.shutdown().await;
 }
 
 #[tokio::test]

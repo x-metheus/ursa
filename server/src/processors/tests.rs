@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use flowcat_core::pipeline::{Pipeline, PipelineTask, PipelineTaskParams};
 use flowcat_core::processor::frame::AudioFrame;
+use futures::StreamExt;
+use tokio::sync::Notify;
 
-use crate::Complete;
+use crate::{Complete, SynthesisStream};
 
 /// The far end of a test pipeline: records every frame that arrives.
 struct Tail {
@@ -154,10 +156,13 @@ fn answer_text_frame(generation: u64, text: &str) -> Frame {
     })
 }
 
-fn playback_audio_frame(generation: u64, pcm: Vec<i16>, text: &str) -> Frame {
-    custom(PlaybackAudio {
+fn playback_chunk_frame(generation: u64, pcm: Vec<i16>) -> Frame {
+    custom(PlaybackChunk { generation, pcm })
+}
+
+fn playback_sentence_end_frame(generation: u64, text: &str) -> Frame {
+    custom(PlaybackSentenceEnd {
         generation,
-        pcm,
         text: text.to_string(),
     })
 }
@@ -287,6 +292,64 @@ fn synthesize_logged(log: Arc<std::sync::Mutex<Vec<(String, u64)>>>) -> Synthesi
             .expect("the 合成 log")
             .push((text.clone(), generation));
         Box::pin(async move { Ok(vec![7i16; 8]) })
+    })
+}
+
+/// Chunked 合成 that yields `chunks` in order and then ends normally.
+fn synthesize_chunks(chunks: Vec<Vec<i16>>) -> StreamingSynthesize {
+    Arc::new(move |_text: String, _heard: String, _generation: u64| {
+        Box::pin(futures::stream::iter(chunks.clone().into_iter().map(Ok))) as SynthesisStream
+    })
+}
+
+/// Chunked 合成 that yields `chunks` and then the cloud error, counting calls.
+fn synthesize_chunks_then_err(
+    chunks: Vec<Vec<i16>>,
+    error: &'static str,
+    calls: Arc<AtomicUsize>,
+) -> StreamingSynthesize {
+    Arc::new(move |_text: String, _heard: String, _generation: u64| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let items: Vec<std::result::Result<Vec<i16>, String>> = chunks
+            .clone()
+            .into_iter()
+            .map(Ok)
+            .chain(std::iter::once(Err(error.to_string())))
+            .collect();
+        Box::pin(futures::stream::iter(items)) as SynthesisStream
+    })
+}
+
+/// Chunked 合成 that fails transiently first and succeeds on the retry.
+fn synthesize_transient_once(calls: Arc<AtomicUsize>) -> StreamingSynthesize {
+    Arc::new(move |_text: String, _heard: String, _generation: u64| {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        if first {
+            Box::pin(futures::stream::iter(std::iter::once(Err(
+                crate::retry::transient("tts busy"),
+            )))) as SynthesisStream
+        } else {
+            Box::pin(futures::stream::iter(std::iter::once(Ok(vec![4i16; 8])))) as SynthesisStream
+        }
+    })
+}
+
+/// Chunked 合成 that yields `first`, waits for `release`, then yields `rest`.
+fn synthesize_gated(first: Vec<i16>, rest: Vec<i16>, release: Arc<Notify>) -> StreamingSynthesize {
+    Arc::new(move |_text: String, _heard: String, _generation: u64| {
+        let release = Arc::clone(&release);
+        let head = futures::stream::once({
+            let first = first.clone();
+            async move { Ok(first) }
+        });
+        let tail = futures::stream::once({
+            let rest = rest.clone();
+            async move {
+                release.notified().await;
+                Ok(rest)
+            }
+        });
+        Box::pin(head.chain(tail)) as SynthesisStream
     })
 }
 
@@ -742,7 +805,7 @@ async fn completed_sentences_are_synthesized_in_order() {
     let gate = Arc::new(TurnGate::new());
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut harness = Harness::start(vec![speak_sentences(
-        synthesize_logged(Arc::clone(&log)),
+        buffered_as_stream(synthesize_logged(Arc::clone(&log))),
         Arc::clone(&gate),
         2,
     )]);
@@ -766,16 +829,19 @@ async fn completed_sentences_are_synthesized_in_order() {
         ],
         "the tail of the last sentence is spoken at the end of the 应答"
     );
-    let audio = of::<PlaybackAudio>(&seen);
-    assert_eq!(audio.len(), 2);
-    assert_eq!(audio[0].text, "第一句。");
-    assert_eq!(audio[1].text, "接第二句。");
-    assert_eq!(audio[0].generation, generation);
+    let chunks = of::<PlaybackChunk>(&seen);
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].generation, generation);
     assert_eq!(
-        audio[0].pcm,
+        chunks[0].pcm,
         vec![7i16; 8],
         "the 合成 audio goes on as it is"
     );
+    let ends = of::<PlaybackSentenceEnd>(&seen);
+    assert_eq!(ends.len(), 2);
+    assert_eq!(ends[0].text, "第一句。");
+    assert_eq!(ends[1].text, "接第二句。");
+    assert!(ends.iter().all(|end| end.generation == generation));
     assert_eq!(of::<AnswerEnd>(&seen).len(), 1, "the end still goes on");
     harness.finish().await;
 }
@@ -786,7 +852,7 @@ async fn a_boundary_flushes_the_pending_sentence() {
     let gate = Arc::new(TurnGate::new());
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut harness = Harness::start(vec![speak_sentences(
-        synthesize_logged(Arc::clone(&log)),
+        buffered_as_stream(synthesize_logged(Arc::clone(&log))),
         Arc::clone(&gate),
         2,
     )]);
@@ -803,7 +869,7 @@ async fn a_boundary_flushes_the_pending_sentence() {
         vec![("半句话".to_string(), generation)],
         "spoken once at the boundary, not again at the end"
     );
-    let audio = of::<PlaybackAudio>(&seen);
+    let audio = of::<PlaybackSentenceEnd>(&seen);
     assert_eq!(audio.len(), 1);
     assert_eq!(audio[0].text, "半句话");
     harness.finish().await;
@@ -815,7 +881,7 @@ async fn text_from_a_cancelled_answer_is_not_spoken() {
     let gate = Arc::new(TurnGate::new());
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut harness = Harness::start(vec![speak_sentences(
-        synthesize_logged(Arc::clone(&log)),
+        buffered_as_stream(synthesize_logged(Arc::clone(&log))),
         Arc::clone(&gate),
         2,
     )]);
@@ -832,7 +898,8 @@ async fn text_from_a_cancelled_answer_is_not_spoken() {
         log.lock().expect("the 合成 log").is_empty(),
         "nothing of the cancelled 应答 was synthesized"
     );
-    assert!(of::<PlaybackAudio>(&seen).is_empty());
+    assert!(of::<PlaybackChunk>(&seen).is_empty());
+    assert!(of::<PlaybackSentenceEnd>(&seen).is_empty());
     harness.finish().await;
 }
 
@@ -841,7 +908,7 @@ async fn text_from_a_cancelled_answer_is_not_spoken() {
 async fn a_synthesis_failure_marks_the_answer_failed() {
     let gate = Arc::new(TurnGate::new());
     let mut harness = Harness::start(vec![speak_sentences(
-        synthesize_err("tts: rejected"),
+        buffered_as_stream(synthesize_err("tts: rejected")),
         Arc::clone(&gate),
         2,
     )]);
@@ -857,7 +924,134 @@ async fn a_synthesis_failure_marks_the_answer_failed() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].generation, generation);
     assert!(!failed[0].announce, "the failure notice is the caller's");
-    assert!(of::<PlaybackAudio>(&seen).is_empty());
+    assert!(of::<PlaybackChunk>(&seen).is_empty());
+    assert!(of::<PlaybackSentenceEnd>(&seen).is_empty());
+    harness.finish().await;
+}
+
+/// The first chunk reaches the far end while the provider still holds the
+/// rest; the sentence is not marked complete until the stream ends.
+#[tokio::test]
+async fn streamed_chunks_are_forwarded_before_the_sentence_ends() {
+    let gate = Arc::new(TurnGate::new());
+    let release = Arc::new(Notify::new());
+    let mut harness = Harness::start(vec![speak_sentences(
+        synthesize_gated(vec![1i16; 8], vec![2i16; 8], Arc::clone(&release)),
+        Arc::clone(&gate),
+        2,
+    )]);
+    let generation = gate.generation();
+    harness
+        .push(answer_text_frame(generation, "一句。再"))
+        .await;
+
+    harness
+        .until(|frame| frame_of::<PlaybackChunk>(frame).is_some())
+        .await;
+    let before = harness.take();
+    assert_eq!(of::<PlaybackChunk>(&before).len(), 1);
+    assert!(
+        of::<PlaybackSentenceEnd>(&before).is_empty(),
+        "the sentence is not complete while its audio is still arriving"
+    );
+
+    release.notify_one();
+    harness
+        .until(|frame| frame_of::<PlaybackSentenceEnd>(frame).is_some())
+        .await;
+    let after = harness.take();
+    let chunks = of::<PlaybackChunk>(&after);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].pcm, vec![2i16; 8]);
+    let ends = of::<PlaybackSentenceEnd>(&after);
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].text, "一句。");
+    harness.finish().await;
+}
+
+/// Once any audio went out, even a transient failure is final: replaying the
+/// sentence would make the client hear it twice.
+#[tokio::test]
+async fn a_mid_stream_error_does_not_replay_what_already_played() {
+    let gate = Arc::new(TurnGate::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut harness = Harness::start(vec![speak_sentences(
+        synthesize_chunks_then_err(
+            vec![vec![1i16; 8]],
+            "transient: tts busy",
+            Arc::clone(&calls),
+        ),
+        Arc::clone(&gate),
+        2,
+    )]);
+    let generation = gate.generation();
+    harness
+        .push(answer_text_frame(generation, "一句。再"))
+        .await;
+    harness
+        .until(|frame| frame_of::<ResponseFailed>(frame).is_some())
+        .await;
+    let seen = harness.take();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a retry after audio was forwarded would replay it"
+    );
+    assert_eq!(of::<PlaybackChunk>(&seen).len(), 1);
+    assert!(of::<PlaybackSentenceEnd>(&seen).is_empty());
+    let failed = of::<ResponseFailed>(&seen);
+    assert_eq!(failed.len(), 1);
+    assert!(!failed[0].announce, "the failure notice is the caller's");
+    harness.finish().await;
+}
+
+/// A transient failure before any audio is retried; the retry completes the
+/// sentence normally.
+#[tokio::test]
+async fn a_transient_failure_before_audio_is_retried() {
+    let gate = Arc::new(TurnGate::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut harness = Harness::start(vec![speak_sentences(
+        synthesize_transient_once(Arc::clone(&calls)),
+        Arc::clone(&gate),
+        2,
+    )]);
+    let generation = gate.generation();
+    harness.push(answer_text_frame(generation, "一句。")).await;
+    harness.push(answer_end_frame(generation, "在吗")).await;
+    harness
+        .until(|frame| frame_of::<AnswerEnd>(frame).is_some())
+        .await;
+    let seen = harness.take();
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the first failure retried");
+    assert_eq!(of::<PlaybackChunk>(&seen).len(), 1);
+    let ends = of::<PlaybackSentenceEnd>(&seen);
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].text, "一句。");
+    harness.finish().await;
+}
+
+/// A stream with no audio at all is the same failure as an empty result: the
+/// 应答 cannot be stored as if it played.
+#[tokio::test]
+async fn an_empty_stream_fails_like_an_empty_result() {
+    let gate = Arc::new(TurnGate::new());
+    let mut harness = Harness::start(vec![speak_sentences(
+        synthesize_chunks(Vec::new()),
+        Arc::clone(&gate),
+        2,
+    )]);
+    let generation = gate.generation();
+    harness
+        .push(answer_text_frame(generation, "一句。再"))
+        .await;
+    harness
+        .until(|frame| frame_of::<ResponseFailed>(frame).is_some())
+        .await;
+    let seen = harness.take();
+    assert!(of::<PlaybackChunk>(&seen).is_empty());
+    assert!(of::<PlaybackSentenceEnd>(&seen).is_empty());
+    assert_eq!(of::<ResponseFailed>(&seen).len(), 1);
     harness.finish().await;
 }
 
@@ -865,7 +1059,8 @@ async fn a_synthesis_failure_marks_the_answer_failed() {
 // Downlink — "downlink"
 // ---------------------------------------------------------------------------
 
-/// One 合成 result becomes whole 20 ms frames; the last one is zero-padded.
+/// A sentence's audio becomes whole 20 ms frames; the last one is zero-padded
+/// when its sentence end arrives.
 #[tokio::test]
 async fn playback_audio_is_framed_in_20ms_chunks_with_a_zero_padded_tail() {
     let dir = TempDir::new("downlink-frames");
@@ -883,8 +1078,9 @@ async fn playback_audio_is_framed_in_20ms_chunks_with_a_zero_padded_tail() {
     pcm.extend_from_slice(&[4i16; protocol::SAMPLES_PER_FRAME / 2]);
     let mut padded = vec![4i16; protocol::SAMPLES_PER_FRAME / 2];
     padded.resize(protocol::SAMPLES_PER_FRAME, 0);
+    harness.push(playback_chunk_frame(generation, pcm)).await;
     harness
-        .push(playback_audio_frame(generation, pcm, "一句。"))
+        .push(playback_sentence_end_frame(generation, "一句。"))
         .await;
     match next_message(&mut messages).await {
         DownlinkMessage::Pcm {
@@ -923,6 +1119,61 @@ async fn playback_audio_is_framed_in_20ms_chunks_with_a_zero_padded_tail() {
     harness.finish().await;
 }
 
+/// Arbitrary chunk lengths are joined as they are: no zeros between chunks, and
+/// only the sentence tail is padded to a whole frame.
+#[tokio::test]
+async fn chunks_are_joined_without_padding_until_the_sentence_ends() {
+    let dir = TempDir::new("downlink-join");
+    let gate = Arc::new(TurnGate::new());
+    let (tx, mut messages) = downlink_channel();
+    let harness = Harness::start(vec![downlink(
+        tx,
+        Arc::clone(&gate),
+        Arc::new(TurnSlot::new()),
+        memory_at(dir.path()),
+        synthesize_pcm(vec![0]),
+    )]);
+    let generation = gate.generation();
+    harness
+        .push(playback_chunk_frame(generation, vec![1i16; 100]))
+        .await;
+    harness
+        .push(playback_chunk_frame(generation, vec![2i16; 220]))
+        .await;
+    let mut joined = vec![1i16; 100];
+    joined.extend_from_slice(&[2i16; 220]);
+    match next_message(&mut messages).await {
+        DownlinkMessage::Pcm { bytes, .. } => assert_eq!(
+            bytes,
+            protocol_frame(&joined),
+            "chunks are joined without inserted zeros"
+        ),
+        other => panic!("expected one joined frame, got {}", message_name(&other)),
+    }
+
+    harness
+        .push(playback_chunk_frame(generation, vec![3i16; 100]))
+        .await;
+    harness
+        .push(playback_sentence_end_frame(generation, "一句。"))
+        .await;
+    let mut padded = vec![3i16; 100];
+    padded.resize(320, 0);
+    match next_message(&mut messages).await {
+        DownlinkMessage::Pcm { bytes, .. } => assert_eq!(
+            bytes,
+            protocol_frame(&padded),
+            "only the sentence tail is padded"
+        ),
+        other => panic!("expected the padded tail, got {}", message_name(&other)),
+    }
+    match next_message(&mut messages).await {
+        DownlinkMessage::SegmentEnded { text, .. } => assert_eq!(text, "一句。"),
+        other => panic!("expected the segment end, got {}", message_name(&other)),
+    }
+    harness.finish().await;
+}
+
 /// Audio of a cancelled 应答 is dropped; the live turn's bytes are untouched.
 #[tokio::test]
 async fn audio_from_a_cancelled_answer_is_dropped() {
@@ -938,7 +1189,10 @@ async fn audio_from_a_cancelled_answer_is_dropped() {
     )]);
     let generation = gate.generation();
     harness
-        .push(playback_audio_frame(generation + 2, vec![9; 480], "旧句。"))
+        .push(playback_chunk_frame(generation + 2, vec![9; 480]))
+        .await;
+    harness
+        .push(playback_sentence_end_frame(generation + 2, "旧句。"))
         .await;
     // An end with nothing staged is the barrier: it still reports Aborted, so
     // seeing it first proves the cancelled audio emitted no frame at all.
@@ -974,7 +1228,10 @@ async fn answer_end_emits_audio_ended_with_the_staged_turn() {
         },
     );
     harness
-        .push(playback_audio_frame(generation, vec![9i16; 320], "你好。"))
+        .push(playback_chunk_frame(generation, vec![9i16; 320]))
+        .await;
+    harness
+        .push(playback_sentence_end_frame(generation, "你好。"))
         .await;
     harness.push(answer_end_frame(generation, "在吗")).await;
     match next_message(&mut messages).await {

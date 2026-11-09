@@ -268,6 +268,13 @@ pub(crate) fn build_pipeline(
         vad_params,
     );
     let max_retries = options.max_retries.unwrap_or(retry::MAX_RETRIES);
+    // One 合成 seam for 应答 sentences: the configured chunked producer, or the
+    // buffered double adapted to a one-chunk stream. `listen` and `downlink`
+    // keep the buffered seam for their short atomic failure notices.
+    let synthesize_streaming = processors::synthesize_seam(
+        options.synthesize_streaming.clone(),
+        Arc::clone(&doubles.synthesize),
+    );
     let processors: Vec<Box<dyn FrameProcessor>> = vec![
         // 打断 is a generation advance owned by the turn gate. flowcat's VAD
         // default also broadcasts `Interruption` on barge-in; that second copy
@@ -292,11 +299,7 @@ pub(crate) fn build_pipeline(
             Arc::clone(&turns),
             Arc::clone(&gate),
         ),
-        processors::speak_sentences(
-            Arc::clone(&doubles.synthesize),
-            Arc::clone(&gate),
-            max_retries,
-        ),
+        processors::speak_sentences(synthesize_streaming, Arc::clone(&gate), max_retries),
         processors::downlink(
             downlink,
             gate,

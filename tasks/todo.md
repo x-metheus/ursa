@@ -203,8 +203,11 @@
 
 ## S0：逐片 PCM 下发与完整句确认
 
-- [ ] 用尾段阻塞夹具先复现首片被整句等待拦住，再接入可选流式合成与单一播放路径。
-- [ ] 分片间不填零、句末仅一次确认；部分失败不重放，未完成/未确认整句不写记忆；覆盖打断和旧尾段隔离。
+- [x] 用尾段阻塞夹具先复现首片被整句等待拦住，再接入可选流式合成与单一播放路径。
+- [x] 分片间不填零、句末仅一次确认；部分失败不重放，未完成/未确认整句不写记忆；覆盖打断和旧尾段隔离。
+
+完成：新增 `SynthesisStream`、`StreamingSynthesize` 与 `SessionOptions.synthesize_streaming`；缓冲 `Synthesize` 经单段流适配，仍走唯一的 `SpeakSentences`/`Downlink`/socket/`played` 路径，`Synthesize` 与全部夹具字面量保留。`PlaybackAudio` 拆为 `PlaybackChunk`（每片立即下发，不补尾、不标记句末）和 `PlaybackSentenceEnd`（正常 EOF 后才补尾并发既有 `segment_end`）。首片记 `Stage::AudioChunk`（`first_audio_chunk`），既有 `Stage::Audio`（`first_synthesis_complete`）仍是整句完成，未改指标含义。仅在任何非空 PCM 下发前保留瞬时重试；空流按空结果失败；旧分片与取消的流被丢弃。尾段阻塞夹具先红（2 秒内收不到首片）后绿；部分失败不重放、已确认前句保留。协议、固件、界面与生产 TTS 适配未改。
+验证：`cargo test -p server`、根 `cargo test`、`cargo fmt --all -- --check`、`cargo clippy` 均通过。S1 真实火山流式适配与 S2 评估未实施。
 
 ## S1：真实 TTS 流式适配
 

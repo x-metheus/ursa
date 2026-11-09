@@ -60,6 +60,18 @@ pub type Complete = Arc<dyn Fn(String, PromptView) -> CompletionStream + Send + 
 pub type Synthesize =
     Arc<dyn Fn(String, String, u64) -> BoxFuture<Result<Vec<i16>, String>> + Send + Sync>;
 
+/// Chunked 合成 results, in order, as 16 kHz mono PCM (the socket rate).
+///
+/// A chunk may be any length. Concatenating every chunk of one sentence is the
+/// audio a normal EOF makes playable. `Err` means that sentence will not finish
+/// and no item follows it; normal EOF appears only when the provider reported
+/// completion, so a transport cut short must yield `Err` instead.
+pub type SynthesisStream = Pin<Box<dyn Stream<Item = Result<Vec<i16>, String>> + Send>>;
+
+/// 合成 seam, chunked: one 应答 sentence, the 听写 it answers, and the turn
+/// number → PCM chunks in order. Dropping the stream cancels the local wait.
+pub type StreamingSynthesize = Arc<dyn Fn(String, String, u64) -> SynthesisStream + Send + Sync>;
+
 /// The extraction half of the 记忆 maintenance seam: the previous envelope, the
 /// acknowledged turns, current 人格 and 档案 → the structured observation and
 /// profile extraction.
@@ -134,6 +146,10 @@ pub struct SessionOptions {
     pub before_job_dir_sync: Option<JobDirectorySyncHook>,
     /// Transient retries for 听写 and 合成. Unset keeps [`crate::retry::MAX_RETRIES`].
     pub max_retries: Option<usize>,
+    /// Chunked 合成 for 应答 sentences. Unset runs the buffered
+    /// [`SessionDoubles::synthesize`] as a one-chunk stream through the same
+    /// speaker, so no caller needs a second delivery path.
+    pub synthesize_streaming: Option<StreamingSynthesize>,
     /// 记忆 thresholds resolved by the startup entry. Unset keeps the defaults,
     /// for callers that do not read the production configuration.
     pub memory_budget: Option<crate::MemoryBudget>,

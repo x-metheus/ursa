@@ -52,9 +52,9 @@ pub use test_support::{ready, sync1, sync3, sync4};
 pub use types::{
     BackgroundRun, BoxFuture, Complete, CompletionEvent, CompletionStream, CorrectTranscript,
     FinishedTurn, JobAfterSaveHook, JobDirectorySyncHook, MaintenanceFits, ONSET_SPEECH,
-    ProfileRefresh, PromptView, STOP_SILENCE, SessionDoubles, SessionOptions, Summarize,
-    SummarizeExtract, Synthesize, TEXT_CHAR_LIMIT, TextTarget, TextWrite, TextWriter, Transcribe,
-    WriteOutcome,
+    ProfileRefresh, PromptView, STOP_SILENCE, SessionDoubles, SessionOptions, StreamingSynthesize,
+    Summarize, SummarizeExtract, SynthesisStream, Synthesize, TEXT_CHAR_LIMIT, TextTarget,
+    TextWrite, TextWriter, Transcribe, WriteOutcome,
 };
 pub mod voice_samples;
 pub mod volcengine;
