@@ -45,6 +45,28 @@ pub async fn doubles(config: &Config) -> Result<server::SessionDoubles, String> 
     })
 }
 
+/// The optional chunked 合成 seam for the production entry.
+///
+/// Only the Volcengine unidirectional HTTP route streams. Every other route
+/// returns `None`, so the session keeps [`server::SessionDoubles::synthesize`]
+/// adapted to a one-chunk stream.
+pub fn synthesize_streaming(
+    config: &Config,
+) -> Result<Option<server::StreamingSynthesize>, String> {
+    if !speech::streams_volc_http(&config.synthesize) {
+        return Ok(None);
+    }
+    let http = reqwest::Client::builder()
+        .timeout(config.http_timeout)
+        .build()
+        .map_err(|err| format!("http client: {err}"))?;
+    Ok(Some(speech::synthesize_streaming(
+        http,
+        config.synthesize.clone(),
+        config.synthesize_voice.clone(),
+    )))
+}
+
 #[cfg(test)]
 #[path = "job_control_live.rs"]
 mod job_control_live;

@@ -211,8 +211,11 @@
 
 ## S1：真实 TTS 流式适配
 
-- [ ] 复用实际火山路由，逐行/逐帧请求和解析 16kHz PCM；处理完成码、截断、奇数字节、错误、资源上限和取消。
-- [ ] 生产入口接入，分开记录首段 PCM 与整句完成；未知兼容 provider 维持明确的缓冲适配。
+- [x] 复用实际火山 HTTP 单向路由，逐行请求并解析 16kHz PCM；处理完成码、截断、奇数字节、错误、资源上限和取消。WS `/stream` 路线仍走既有整句回退，未做逐帧 PCM。
+- [x] 生产入口接入，分开记录首段 PCM 与整句完成；未知兼容 provider 与 WS 路线维持明确的单段缓冲适配。
+
+完成：新增 `server::volcengine::tts::synthesize_volc_http_streaming`：请求 `format:pcm`、`sample_rate:16000`，增量读取 `text/plain` JSON 行，`code:0,data:<base64>` 为音频，`code:0,data:null` 为句元数据，显式 `code:20000000,data:null` 才正常结束；终止行携带 data 时先产出音频再 EOF。新增 `cloud::speech::synthesize_streaming` 与生产入口 `cloud::synthesize_streaming`，`main.rs` 设置 `SessionOptions.synthesize_streaming`；仍走唯一 `SpeakSentences`/`Downlink`/`played` 路径。失败提示、非火山 provider 与 WS `/stream` 继续用既有缓冲单段回退。上限：单行 256KiB、响应体 8MiB、单句解码音频 8MiB；每句只做一次 20ms 淡入；无额外常驻任务，drop 流即取消。
+验证：新增 16 个适配与集成测试（终止行被持有前的首片到达真实会话客户端、任意网络分片与 UTF-8、句元数据、终止 null/data、malformed/类型/base64/奇数字节/非零码/截断/限长、首个音频前瞬时重试、已有音频后不重放、drop 关闭 provider 响应）；`cargo test -p server`、根 `cargo test`、格式、Clippy、构建均通过。S2 未做。
 
 ## S2：评估与本地切换
 

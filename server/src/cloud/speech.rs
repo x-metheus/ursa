@@ -68,6 +68,56 @@ pub(super) fn synthesize(
     })
 }
 
+/// 合成 that streams one sentence's PCM as the provider produces it.
+///
+/// The Volcengine unidirectional HTTP route streams PCM blocks. Every other
+/// route keeps its verified whole-sentence result and is adapted to a one-chunk
+/// stream, so the session has one speaker path either way.
+pub(super) fn synthesize_streaming(
+    http: reqwest::Client,
+    endpoint: Endpoint,
+    voice: Option<String>,
+) -> server::StreamingSynthesize {
+    let buffered = synthesize(http.clone(), endpoint.clone(), voice.clone());
+    Arc::new(move |text, heard, generation| {
+        if text.is_empty() {
+            return Box::pin(futures::stream::once(async { Ok(Vec::new()) }))
+                as server::SynthesisStream;
+        }
+        if streams_volc_http(&endpoint) {
+            let voice = voice
+                .as_deref()
+                .unwrap_or(server::volcengine::tts::DEFAULT_VOLC_TTS_VOICE);
+            let volc_ep = server::volcengine::tts::VolcTtsEndpoint {
+                url: endpoint.base_url.clone(),
+                api_key: endpoint.api_key.clone(),
+                resource_id: endpoint.model.clone(),
+                voice_type: voice.to_string(),
+            };
+            return server::volcengine::tts::synthesize_volc_http_streaming(
+                &http,
+                &volc_ep,
+                &text,
+                &heard,
+                &generation.to_string(),
+            );
+        }
+        let buffered = Arc::clone(&buffered);
+        Box::pin(futures::stream::once(async move {
+            (buffered)(text, heard, generation).await
+        })) as server::SynthesisStream
+    })
+}
+
+/// Whether this route is the Volcengine unidirectional HTTP stream (not its
+/// `/stream` WebSocket variant and not an OpenAI-compatible endpoint).
+pub(super) fn streams_volc_http(endpoint: &Endpoint) -> bool {
+    endpoint.is_volc_agent_plan()
+        && !endpoint.base_url.starts_with("ws://")
+        && !endpoint.base_url.starts_with("wss://")
+        && !endpoint.base_url.ends_with("/stream")
+}
+
 pub(super) async fn transcribe_http(
     http: &reqwest::Client,
     endpoint: &Endpoint,

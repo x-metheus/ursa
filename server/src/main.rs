@@ -97,6 +97,7 @@ async fn run(config: config::Config) -> Result<(), String> {
             .map(|config| correction::build(reqwest::Client::new(), config)),
         voice_samples: samples,
         max_retries: Some(config.max_retries),
+        synthesize_streaming: cloud::synthesize_streaming(&config)?,
         before_job_start: None,
         memory_budget: Some(config.memory_budget),
         ..Default::default()
