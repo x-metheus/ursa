@@ -117,9 +117,9 @@
 证据：`server/src/memory/store.rs`（按目录选择后端；`sources`/`segments`/`observations`/`observation_sources`/`observed`/`coverage`/`profile_sources`/`meta`/`texts` 表与索引；每次提交在一个事务里只写变化的行；打开时按 256 行分页读取；`retry` 用 `commit_seq` 核对可见提交）、`server/src/memory/store/tests.rs`（追加不重写 `heard` 历史、重复提交、事务回滚、可见未同步与 `retry`、拒绝的提交点、重启读回片段/来源关系/准备批次与反思候选、遗忘清理来源与观察边、分页、损坏库、缺格式标记、异格式、自相矛盾文档和双库目录的拒绝、同一串记忆变更后两个后端持有同一份文档）、`server/src/memory/tests.rs` 的 SQLite 后端行为与既有 JSON 故障注入测试、`server/tests/session_memory.rs::a_new_session_store_is_sqlite_and_a_restart_keeps_the_confirmed_turn`（真实 WebSocket 会话：新目录建 SQLite、重启后读回已确认应答、显式遗忘后无残留）、`server/tests/{button_finish,button_interrupt,turn_lifecycle,retrieve}.rs` 经 `server/tests/support/mod.rs` 读取所选后端。`docs/memory-baseline.md` 记录同条件 JSON/SQLite 对比，并明确仍保留全量内存驻留。
 依赖：T0、T7。预计范围：M；新记忆存储模块及其测试、`server/src/memory.rs`。
 
-## T9：导入旧记忆并切换存储（暂缓）
+## T9：导入旧记忆并切换存储（自动导入暂缓，本机已清空切换）
 
-用户已明确暂缓本任务；本轮不执行、不标记完成，也不作为最终验收的阻塞项。以下验收保留供后续使用。
+通用的旧 JSON 校验、事务导入与中断恢复仍未实施，不标记完成，也不作为验收阻塞项。用户随后明确授权清理本机旧记忆：正常停服务后删除 `data/memory.json`，不导入、不保留旧记忆副本，由现有程序新建 `memory.sqlite3`；档案、定时任务和独立任务文件保留。SQLite 完整性检查通过，来源和观察为空，新服务在当前 Herdr 标签页下方 t46 监听 8080，客户端已接入。现有新目录 SQLite 回归 1 项通过。以下自动迁移验收保留供其他旧数据目录需要时使用。
 
 - [ ] 校验并事务导入现有 JSON；导入与旧文件清理都有可恢复状态，不产生两套权威数据。
 - [ ] 旧 JSON 清理完成前不开放新会话；迁移中断重启不会重复导入、丢数据或遗忘后复活。
