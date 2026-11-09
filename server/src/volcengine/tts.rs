@@ -9,6 +9,8 @@
 use std::collections::VecDeque;
 use std::pin::Pin;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use futures::{SinkExt, Stream, StreamExt, stream};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
@@ -32,6 +34,8 @@ const STREAM_MAX_LINE_BYTES: usize = 256 * 1024;
 const STREAM_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// One sentence's decoded PCM, bounded across all blocks.
 const STREAM_MAX_AUDIO_BYTES: usize = 8 * 1024 * 1024;
+/// Audio chunks that may wait for the consumer from one network read.
+const STREAM_MAX_QUEUED_CHUNKS: usize = 64;
 /// 20 ms at 16 kHz: the short fade-in applied once per sentence.
 const STREAM_FADE_SAMPLES: usize = 320;
 
@@ -428,10 +432,10 @@ impl VolcHttpStream {
             if let Some(body) = self.body.as_mut() {
                 match body.next().await {
                     Some(Ok(bytes)) => {
-                        self.body_bytes = self.body_bytes.saturating_add(bytes.len());
-                        if self.body_bytes > STREAM_MAX_BODY_BYTES {
+                        if bytes.len() > STREAM_MAX_BODY_BYTES.saturating_sub(self.body_bytes) {
                             return Some(self.fail("火山 TTS 响应超过长度上限"));
                         }
+                        self.body_bytes += bytes.len();
                         self.feed(&bytes);
                     }
                     Some(Err(message)) => return Some(self.fail(message)),
@@ -439,7 +443,7 @@ impl VolcHttpStream {
                         if self.terminal {
                             return None;
                         }
-                        return Some(self.fail("火山 TTS 在终止标记前结束响应"));
+                        self.finish_eof();
                     }
                 }
             } else {
@@ -505,12 +509,49 @@ impl VolcHttpStream {
                     return;
                 }
             }
-            if self.failed {
+            if self.failed || self.terminal {
                 return;
             }
         }
+        if self.failed || self.terminal {
+            return;
+        }
         if self.line.len() > STREAM_MAX_LINE_BYTES {
             self.push_failure("火山 TTS 响应行超过长度上限");
+        }
+    }
+
+    /// The network body ended. A final terminal record is allowed without a
+    /// trailing newline; any other leftover is a truncated sentence.
+    fn finish_eof(&mut self) {
+        if self.terminal || self.failed {
+            return;
+        }
+        if self.line.is_empty() {
+            self.push_failure("火山 TTS 在终止标记前结束响应");
+            return;
+        }
+        let mut raw = std::mem::take(&mut self.line);
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        if raw.len() > STREAM_MAX_LINE_BYTES {
+            self.push_failure("火山 TTS 响应行超过长度上限");
+            return;
+        }
+        let line = match std::str::from_utf8(&raw) {
+            Ok(line) => line,
+            Err(_) => {
+                self.push_failure("火山 TTS 响应行不是 UTF-8");
+                return;
+            }
+        };
+        if let Err(message) = self.handle_line(line) {
+            self.push_failure(message);
+            return;
+        }
+        if !self.terminal {
+            self.push_failure("火山 TTS 在终止标记前结束响应");
         }
     }
 
@@ -528,7 +569,7 @@ impl VolcHttpStream {
         if code == VOLC_TTS_TERMINAL_CODE {
             match value.get("data") {
                 None | Some(Value::Null) => {}
-                Some(Value::String(data)) => self.push_audio(&decode_base64_strict(data)?)?,
+                Some(Value::String(data)) => self.push_audio(&decode_audio(data)?)?,
                 Some(_) => return Err("火山 TTS 终止行 data 类型无效".into()),
             }
             if self.carry.is_some() {
@@ -539,7 +580,7 @@ impl VolcHttpStream {
         } else if code == 0 {
             match value.get("data") {
                 None | Some(Value::Null) => Ok(()),
-                Some(Value::String(data)) => self.push_audio(&decode_base64_strict(data)?),
+                Some(Value::String(data)) => self.push_audio(&decode_audio(data)?),
                 Some(_) => Err("火山 TTS 音频行 data 类型无效".into()),
             }
         } else {
@@ -570,6 +611,9 @@ impl VolcHttpStream {
         }
         self.apply_fade(&mut samples);
         if !samples.is_empty() {
+            if self.queue.len() >= STREAM_MAX_QUEUED_CHUNKS {
+                return Err("火山 TTS 音频排队超过上限".into());
+            }
             self.queue.push_back(Ok(samples));
         }
         Ok(())
@@ -596,62 +640,12 @@ fn stream_status_error(status: reqwest::StatusCode) -> String {
     }
 }
 
-/// Strict standard base64. Padding and alphabet are validated so a truncated or
-/// corrupted block cannot decode into plausible audio.
-fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !bytes.len().is_multiple_of(4) {
-        return Err("火山 TTS base64 长度不是 4 的倍数".into());
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for (index, chunk) in bytes.chunks(4).enumerate() {
-        let last = index + 1 == bytes.len() / 4;
-        let pad = if chunk[3] == b'=' {
-            if !last {
-                return Err("火山 TTS base64 填充出现在中间".into());
-            }
-            if chunk[2] == b'=' { 2 } else { 1 }
-        } else {
-            if chunk[2] == b'=' {
-                return Err("火山 TTS base64 填充无效".into());
-            }
-            0
-        };
-        let mut value = 0u32;
-        for (position, byte) in chunk.iter().enumerate() {
-            let six = if *byte == b'=' {
-                if position < 2 || !last {
-                    return Err("火山 TTS base64 填充位置无效".into());
-                }
-                0
-            } else {
-                base64_six(*byte)?
-            };
-            value = (value << 6) | u32::from(six);
-        }
-        out.push((value >> 16) as u8);
-        if pad < 2 {
-            out.push((value >> 8) as u8);
-        }
-        if pad < 1 {
-            out.push(value as u8);
-        }
-    }
-    Ok(out)
-}
-
-fn base64_six(byte: u8) -> Result<u8, String> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err("火山 TTS base64 含无效字符".into()),
-    }
+/// Canonical standard base64 for one streamed audio block: the crate validates
+/// the alphabet, padding and trailing pad bits.
+fn decode_audio(input: &str) -> Result<Vec<u8>, String> {
+    STANDARD
+        .decode(input)
+        .map_err(|_| "火山 TTS base64 解码失败".to_string())
 }
 
 fn smooth_fade_in(mut pcm: Vec<i16>) -> Vec<i16> {
@@ -725,12 +719,13 @@ mod tests {
     }
 
     #[test]
-    fn strict_base64_validates_padding_and_alphabet() {
-        assert_eq!(decode_base64_strict("AQID").unwrap(), vec![1, 2, 3]);
-        assert_eq!(decode_base64_strict("AQ==").unwrap(), vec![1]);
-        assert!(decode_base64_strict("@@@@").is_err());
-        assert!(decode_base64_strict("AQI").is_err());
-        assert!(decode_base64_strict("A=ID").is_err());
+    fn decode_audio_requires_canonical_standard_base64() {
+        assert_eq!(decode_audio("AQID").unwrap(), vec![1, 2, 3]);
+        assert_eq!(decode_audio("AQ==").unwrap(), vec![1]);
+        assert!(decode_audio("@@@@").is_err());
+        assert!(decode_audio("AQI").is_err());
+        assert!(decode_audio("A=ID").is_err());
+        assert!(decode_audio("AB==").is_err(), "non-zero pad bits");
     }
 
     #[test]

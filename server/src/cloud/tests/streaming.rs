@@ -453,6 +453,80 @@ async fn a_line_over_the_limit_is_an_error() {
 }
 
 #[tokio::test]
+async fn eof_with_a_terminal_line_without_a_newline_is_accepted() {
+    let audio = vec![0x1000i16; 8];
+    let mut terminal = terminal_line();
+    terminal.pop();
+    let (addr, _requests) = serve(vec![Attempt::ok(vec![audio_line(&audio), terminal])]).await;
+    let items = collect(addr).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].as_ref().expect("audio"), &with_fade(&audio));
+}
+
+#[tokio::test]
+async fn eof_with_a_partial_nonterminal_record_is_an_error() {
+    let audio = vec![0x1000i16; 8];
+    let mut line = audio_line(&audio);
+    line.pop();
+    let (addr, _requests) = serve(vec![Attempt::ok(vec![line])]).await;
+    let items = collect(addr).await;
+    assert!(items.last().expect("an item").is_err());
+    assert!(
+        items
+            .last()
+            .and_then(|item| item.as_ref().err())
+            .is_some_and(|error| error.contains("终止标记"))
+    );
+}
+
+#[tokio::test]
+async fn records_after_the_terminal_line_are_ignored() {
+    let audio = vec![0x1000i16; 8];
+    let trailing = audio_line(&[0x2000i16; 8]);
+    let (addr, _requests) = serve(vec![Attempt::ok(vec![
+        audio_line(&audio),
+        terminal_line(),
+        trailing,
+    ])])
+    .await;
+    let items = collect(addr).await;
+    assert_eq!(items.len(), 1, "the terminal line stops parsing");
+    assert_eq!(items[0].as_ref().expect("audio"), &with_fade(&audio));
+}
+
+#[tokio::test]
+async fn a_network_read_cannot_queue_unbounded_audio() {
+    let mut body = Vec::new();
+    for _ in 0..65 {
+        body.extend_from_slice(&audio_line(&[0x1000i16, 0x1000i16]));
+    }
+    let (addr, _requests) = serve(vec![Attempt::ok(vec![body])]).await;
+    let items = collect(addr).await;
+    assert!(
+        items
+            .last()
+            .and_then(|item| item.as_ref().err())
+            .is_some_and(|error| error.contains("排队")),
+        "one network read may not queue unlimited chunks"
+    );
+}
+
+#[tokio::test]
+async fn the_body_limit_is_checked_before_growing() {
+    let big = "a".repeat(250_000);
+    let metadata = line(&json!({"code": 0, "data": null, "message": big}));
+    let chunks = std::iter::repeat_n(metadata, 40).collect();
+    let (addr, _requests) = serve(vec![Attempt::ok(chunks)]).await;
+    let items = collect(addr).await;
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0]
+            .as_ref()
+            .is_err_and(|error| error.contains("长度上限"))
+    );
+}
+
+#[tokio::test]
 async fn dropping_the_stream_closes_the_provider_response() {
     let gate = Arc::new(Notify::new());
     let closed = Arc::new(Notify::new());
