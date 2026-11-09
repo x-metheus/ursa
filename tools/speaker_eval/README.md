@@ -26,7 +26,7 @@ CPU torch/torchaudio 固定匹配版本，避免下载 CUDA 和新版本 API 变
 
 ECAPA 采用官方 `from_hparams` 中的配置/Pretrainer 加载路径，直接读取本地配置，避免其默认查找仓库不存在的 custom.py。保留官方 pretrainer 的分类器、label encoder 和 embedding normalization checkpoint，身份推断只用 embedding，不使用训练分类头或训练类别。两模型的 PCM16 除以 32768 转 float32；只接受正确 16kHz 单声道 PCM16 WAV，不静默重采样或裁片，不用人工 overlap/truth 标签帮助推断。embedding 单位化后逐人无权均值，再单位化成为独立模板，比较余弦；余弦不是身份概率。
 
-两模型卡均声明权重 Apache-2.0；FunASR 代码 MIT，SpeechBrain 代码 Apache-2.0。模型卡和配置一起下载并记录 SHA-256。模型仓库未提供独立 LICENSE/NOTICE；不能把代码许可当作权重分发材料已核验。本工具不重新分发权重。更多许可证和预处理证据见 [调研](../../docs/research/003-local-speaker-recognition.md)。
+两模型卡均声明权重 Apache-2.0；FunASR 代码 MIT，SpeechBrain 代码 Apache-2.0。模型卡和配置一起下载并记录 SHA-256。模型仓库未提供独立 LICENSE/NOTICE；不能把代码许可当作权重分发材料已核验。本工具不重新分发权重。
 
 ## 准备和真实模型烟测
 

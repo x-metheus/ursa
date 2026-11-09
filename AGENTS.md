@@ -1,56 +1,81 @@
-# Ursa
+# Ursa agent 指南
 
-装在语音板上的语音客户端，以及接待它、连接云端语音模型的服务端。在这台电脑上跑的是同一份客户端。术语以 `GLOSSARY.md` 为准。
+Ursa 是装在 ESP32-S3 语音板上的语音客户端，以及接待它、连接云端语音模型的服务端。电脑上也运行同一份客户端界面。
 
-根 workspace 的成员是 `protocol`、`server`、`client`、`provision`。`firmware/` 被排除在外，规则在 `firmware/AGENTS.md`。服务端的运行和测试在 `server/AGENTS.md`。
+本文件记录仓库约定。修改服务端前读取 [server/AGENTS.md](server/AGENTS.md)，修改板端代码前读取 [firmware/AGENTS.md](firmware/AGENTS.md)。通用工程流程按任务加载 `.agents/skills/` 中的技能。
 
-`provision` 是配网里不依赖板子的部分：热点地址、DNS、已保存网络、扫描节奏、自动加入与失败恢复，以及设备共用的服务端地址。固件调用它；管理行为的主机测试也在这里。
+## 术语
 
-`web/` 是设备管理页前端（Svelte + TypeScript + Vite + daisyUI）。它不在根 workspace 里：`npm --prefix web ci`，`npm --prefix web run build` 产出 `web/dist`，再由 `firmware/build.rs` 编进固件。
+使用 [GLOSSARY.md](GLOSSARY.md) 中的名称，遵守各条目的 Avoid 列表。连接、会话、记忆、档案、打断和独立任务各有明确含义；代码、测试和文档都应使用同一套词。
 
-## 构建、测试、lint
+## 环境与命令
 
-在仓库根目录：
+除另有说明，命令都在仓库根目录执行。根 Rust workspace 使用主机工具链；固件使用独立的 `esp` 工具链。
 
-- `cargo build`
-- `cargo test`
-- `cargo clippy`
+| 任务 | 命令 |
+| --- | --- |
+| 构建 workspace | `cargo build` |
+| 测试 workspace | `cargo test` |
+| 测试单个包 | `cargo test -p server`，按需替换包名 |
+| Rust lint | `cargo clippy` |
+| 检查 Rust 格式 | `cargo fmt --all -- --check` |
+| 运行服务端 | `cargo run -p server` |
+| 运行电脑客户端 | `URSA_SESSION_URL=ws://127.0.0.1:8080/session cargo run -p client --bin client` |
+| 安装管理页依赖 | `npm --prefix web ci` |
+| 检查管理页类型与组件 | `npm --prefix web run check` |
+| 构建管理页 | `npm --prefix web run build` |
 
-这三条只覆盖 workspace 成员，不编译 `firmware/`。`cargo clippy` 会打印已有 warning，仍以状态码 0 结束；不要加 `-D warnings`。
+根目录的 Cargo 命令覆盖 `protocol`、`server`、`client`、`provision`、`loopback`，不构建 `firmware/` 或 `web/`。当前 `cargo clippy` 存在已有 warning，检查仍以状态码 0 结束；不要加 `-D warnings`。
 
-## 代码风格
+服务端配置模板在 [.env.example](.env.example)。电脑客户端从运行环境读取 `URSA_SESSION_URL`，不自动读取 `.env`。
 
-- 没有 `rustfmt.toml` 或 `clippy.toml`。格式用默认 rustfmt。
-- 命名用 `GLOSSARY.md` 里的词。不要用该条目 Avoid 下列出的说法。
-- 界面是 `client/ui/app.slint`。固件编译同一份文件。
+## 仓库结构
 
-## 工作区与构建缓存
+| 路径 | 职责 |
+| --- | --- |
+| `protocol/` | 客户端与服务端共用的消息、语音交互和界面状态定义 |
+| `server/` | 云端模型接入、应答、会话、记忆、定时任务和独立任务 |
+| `client/` | 电脑客户端、音频处理，以及客户端共用的 Slint 界面 |
+| `provision/` | 不依赖板子的配网、网络管理、扫描、自动加入与服务端地址逻辑；包名 `ursa-provision` |
+| `loopback/` | 不依赖板子的环回、音量档和四路峰值逻辑；包名 `ursa-loopback` |
+| `firmware/` | ESP32-S3 客户端、板级组件和设备 HTTP 服务；独立包 `ursa-firmware` |
+| `web/` | 手机管理页；Svelte、TypeScript、Vite、daisyUI |
+| `tools/speaker_eval/` | 独立的本地声纹离线评估工具 |
+| `docs/` | 长期规格、架构决策、调研和运行说明，入口为 [docs/README.md](docs/README.md) |
 
-- 附加 worktree 放在仓库根目录的 `.worktrees/`，用 `git worktree add/remove` 管理；子代理的自动工作区若不能使用该目录，就手动创建并指定其工作目录。任务结束后清理自己创建的 worktree。
-- 根 workspace 的 Rust 构建共用主工作区的 `target/`；在附加 worktree 中将 `CARGO_TARGET_DIR` 设为该目录的绝对路径。共用缓存的 Cargo 构建顺序运行，并清理任务生成的其他构建目录。固件仍按 `firmware/` 的构建规则执行。
+## 架构边界
 
-## 分支与提交
+- 协议变更应同时检查服务端、电脑客户端和固件的收发路径。共用定义放在 `protocol/`。
+- 电脑和板端共用 [client/ui/app.slint](client/ui/app.slint)，固件在构建时编译这份界面。修改时考虑软件渲染和板端资源限制。
+- 配网和环回中可在主机验证的逻辑放在 `provision/`、`loopback/`；ESP-IDF、NVS 和驱动适配留在 `firmware/`。
+- `web/` 构建生成 `web/dist/`；`firmware/build.rs` 将其编进固件。修改管理接口时同时检查前端与固件处理代码。
+- 云端模型与工具接入由服务端负责。板级采集、播放和回声处理由客户端负责。
 
-- `cargo test` 通过之后才提交或合并。
-- 测试失败就修代码或如实报告。不要改测试来凑过。
+## 代码标准
 
-## 什么时候用哪个技能
+- Rust 使用默认 rustfmt；仓库没有自定义 `rustfmt.toml` 或 `clippy.toml`。
+- 沿用目标模块已有的错误处理、日志和测试写法。注释说明约束、兼容问题和取舍，避免复述代码。
+- 修改行为时添加能复现问题或验证新行为的测试。不要跳过测试、删断言或放宽验收条件来获得通过结果。
+- `Cargo.lock` 和 `web/package-lock.json` 随相应依赖变更更新。构建产物由构建命令生成，不手工修改 `web/dist/` 或 `target/`。
+- `.env`、`data/` 中的用户数据、网络凭据和模型密钥不得进入提交、日志或测试样例。
 
-- 新功能或修 bug：`tdd`，然后 `implement`
-- 改界面（`.slint` 或 Slint 接线）：`slint`
-- 排查失败、报错或变慢：`diagnosing-bugs`
-- 审查分支或 PR：`code-review`
+## 验证要求
 
-## Agent skills
+- 修改 Rust 后先运行相关包或测试的检查，再执行适用的 workspace 检查。提交或合并前必须通过根目录的 `cargo test`。
+- 修改管理页后执行 `npm --prefix web run check` 和 `npm --prefix web run build`；交互与布局变化还应在浏览器中验证。
+- 修改固件按其子目录指南构建。主机测试、固件编译、板上运行是不同的验证结果，分别报告。
+- 仅修改文档时检查路径、链接和命令与当前代码是否一致。
+- 失败时定位并修复问题，或如实报告阻塞原因。报告实际执行的命令和结果，明确尚未完成的验证。
 
-### Issue tracker
+## 计划与文档
 
-Issues live as markdown files under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+- 通用工作流程以已加载的技能为准，本文件补充项目特有的路径与限制。
+- 当前实施计划默认写入 `tasks/plan.md`，任务清单写入 `tasks/todo.md`。创建前检查已有任务，保留其他未完成工作的状态。
+- 长期文档按 [docs/README.md](docs/README.md) 的约定按需创建。更新行为时同步更新对应说明，链接到当前有效的代码与验证依据。
 
-### Triage labels
+## 工作区与提交
 
-The five canonical roles, each label matching its name (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+- 修改前检查 `git status`，保留用户已有改动，保持变更范围与当前任务一致。
+- 附加 worktree 放在仓库根目录的 `.worktrees/`，使用 `git worktree add/remove` 管理，结束后清理自己创建的 worktree。
+- 附加 worktree 的根 workspace 构建将 `CARGO_TARGET_DIR` 设为主工作区 `target/` 的绝对路径。共享缓存的 Cargo 构建顺序运行；固件按自己的构建配置执行。
+- 提交、推送和合并按用户授权执行。提交应围绕一个完整改动，并说明目的与验证结果。

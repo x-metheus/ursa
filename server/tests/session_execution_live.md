@@ -53,27 +53,14 @@ observed before fixture shutdown, which separately stops remaining test work.
 
 A passing state assertion is insufficient: inspect **every** printed reply against
 actual effects for clarification, factual results and honest uncertainty. Preserve
-all trial logs in OS temp and record their inputs/outcomes in the feature's
-[verification record](../../.scratch/session-owned-execution/verification.md).
-Never label an unchanged ambiguous state as semantic success without a real
-clarifying question. Never connect a business MCP to improve a sample's outcome.
+all trial logs in OS temp and include their paths, inputs and outcomes in the
+current task's verification notes. Never label an unchanged ambiguous state as
+semantic success without a real clarifying question. Never connect a business MCP
+to improve a sample's outcome.
 
-## Current validation status (2026-11-06)
+## Reporting validation
 
-The actual-model matrices have **not executed for this feature**: the checkout has
-no `.env` and the environment lacks `URSA_TEXT_PROVIDER`, `URSA_TEXT_BASE_URL` and
-`URSA_TEXT_MODEL` (therefore no referenced application key can be resolved). The
-launcher reports a sanitized blocker and exits 2. No model/provider was substituted.
-
-The local protocol smoke
-`live_session_fixture_reaches_real_body_cancellation_over_websocket` drives the
-same new harness through a real Rig call, socket interruption, real local body
-cancellation and reply confirmation. It first failed because inspection used a
-closed capability; the fixture now observes before close and the smoke passes.
-This proves harness wiring **only**, not natural-language understanding. A second protocol smoke establishes both ambiguity candidates through two
-ordinary inputs, then checks both real bodies remain running after scripted
-clarification; it avoids requiring parallel calls in a single model response.
-Neither smoke proves language understanding. All seven branches remain untried
-against an actual model. The historical Job
-samples in `job_control_live.md` predate this feature and do not satisfy its live
-acceptance. No hardware, board playback or acoustic guarantee is made.
+Record the command, configured model, cases attempted, outcomes and any blocker
+for the current run. Protocol smoke tests establish harness wiring; only actual
+model trials with semantic review provide evidence about language understanding.
+Report hardware, board playback and acoustic validation separately.
