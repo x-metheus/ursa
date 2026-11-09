@@ -8,6 +8,8 @@ python3 tools/voice-eval.py /absolute/path/to/project/.env --count 20
 
 脚本只转发项目文本/语音路由、相应 provider 凭据、tokenizer 和预算设置。它不转发生产 MCP 地址、数据目录、提示词覆盖或听写纠错路由。每个样本使用新的临时目录和合成输入；天气、时钟、家居、通知均为内存中的测试工具，不会访问网关、控制真实设备或发送真实通知。文本模型与默认合成使用项目配置的真实 provider；全局关闭思考仍优先，使用该覆盖时三个思考组不能用于比较档位。
 
+这个 V0–V4 比较夹具继续使用缓冲合成接缝，便于复跑原有思考、Schema 和提示词对照；它不代表后续生产入口的逐片 TTS。首段下发的独立三组对照使用 `python3 tools/tts-eval.py /absolute/path/to/project/.env --count 20`，范围与结果见[流式 TTS 说明](../../docs/tts-streaming.md)。
+
 默认每组至少 20 个样本（脚本与测试同时校验），按轮次轮换组别顺序。需要更多稳定性证据时增加 `--count`。`--groups` 可选逗号分隔的子集；`--tts mock` 只检查文本模型和协议，此时不得将首包时间当作真实合成/播音性能。
 
 | 组名 | 思考 | MCP Schema | 提示词 |
