@@ -1,6 +1,6 @@
 # 当前任务：设备动画与界面
 
-状态：两条独立工作线实现及复审修正已整合，主机与固件构建检查通过；父会话最终整合复审和板上运行待执行。下方记忆 OM 的未完成状态完整保留。依据见 [plan.md](plan.md)、[能力地图](../CAPABILITY-MAP-device-ui.md)、[动画规格](../SPEC-bear-animation.md) 与 [设置规格](../SPEC-device-settings.md)。
+状态：实现、独立复审、整合及主机/固件检查已完成，实现提交为 `b5dffae`；用户随后授权刷入默认固件，已完成烧录与真实启动检查。板上交互和性能验收仍待执行。下方记忆 OM 的未完成状态完整保留。依据见 [plan.md](plan.md)、[能力地图](../CAPABILITY-MAP-device-ui.md)、[动画规格](../SPEC-bear-animation.md) 与 [设置规格](../SPEC-device-settings.md)。
 
 ## UI-0：准备隔离与共同边界
 
@@ -31,7 +31,7 @@
 - [x] 整合 Slint、主机回调及测试，保留动画几何、透明合成、短态、极端姿态、隐藏/恢复与复用帧缓冲断言；旧布局断言改为新布局的完整宽度、间隔和安全圆检查。
 - [x] 根 `cargo test -p protocol` 65 passed；`cargo test -p client --features ui` 和 `--features ui,face-30fps` 各 75 passed；根 `cargo test` 771 passed / 5 既有 ignored / 0 failed。
 - [x] 电脑界面构建、`cargo clippy`、根与固件格式检查退出 0；固件普通、`face-debug`、`face-debug,face-30fps` 三种配置均编译通过。
-- [x] 离线生成三种应用镜像，均可容纳现有 6 MiB 分区（最大 4,723,424 B，75.08%）；未烧录。
+- [x] 离线生成三种应用镜像，均可容纳现有 6 MiB 分区（最大 4,723,424 B，75.08%）；集成阶段只做离线验证，后续默认固件刷入见 UI-5。
 - [x] 观察主屏、控件、More、Wi-Fi 占位卡和充电文案；生成七态/停顿/舒展关键帧，以及普通/降档各 25 秒 Listening 与 18 秒七态切换片段；更新根规格和文档入口。
 - [x] 父会话对最终整合 diff 独立复核：检查调度/过渡、手势仲裁、共享档位和固件回调，独立核对实际测试日志、字体 name/cmap、镜像大小和主屏/设置/配网渲染；未发现新的必要修正。
 - [x] 父会话已清理本次两个 worktree 和临时分支；清理前逐字节确认原始最终 diff 与归档补丁一致，没有未知未跟踪文件。主工作区与实际渲染产物保留。
@@ -45,7 +45,22 @@
 - [ ] 实际验证圆屏观感、设置触摸、二维码扫码、熄屏唤醒和语音并行表现。
 - [ ] 普通与降档场景采集真实 FPS、绘制/传输 p95、自动降档观感和峰值内存，对照规格门槛。
 
-未执行烧录、固件运行或板上操作。编译与离线镜像大小不能替代板上验收，也未宣称 BA-07 全部通过。
+默认固件已按用户授权刷入并通过基本启动检查，详见 UI-5；上述实际交互、扫码、音频和性能测试仍未执行，未宣称 BA-07 全部通过。
+
+## UI-5：提交、刷入与启动检查（2026-11-10）
+
+- [x] 提交实现与验证文档：`b5dffae`（`feat: enrich bear animation and improve device settings`），未推送。
+- [x] 在 `firmware/` 使用独立 `esp` 工具链执行 `cargo build`，构建默认配置；通过 USB JTAG `/dev/ttyACM0` 刷入并校验成功，镜像使用现有 16 MiB Flash 与 6 MiB factory 分区。
+- [x] 发现 ESP-IDF 版本标签沿用缓存后，按固件构建缓存流程使 `esp-idf-sys` 构建脚本重新执行并重建；再次刷入后的真实日志显示 `App version: b5dffae`，ELF SHA256 前缀 `b0a8473ee` 与本机待刷镜像一致。
+- [x] 约 26 秒串口观察期内进入 `app_main`，设备管理服务与喇叭初始化成功，只有一个启动周期，没有 panic、看门狗或回溯标记；监视结束后释放串口。
+
+烧录命令在 `firmware/` 执行：
+
+```sh
+espflash flash --port /dev/ttyACM0 --chip esp32s3 --before usb-reset --flash-size 16mb --partition-table partitions.csv --target-app-partition factory --non-interactive target/xtensa-esp32s3-espidf/debug/ursa-firmware
+```
+
+设备已取得网络地址，但配置的语音服务端端口未监听，未能建立语音连接。未更改设备保存的网络或服务端配置。构建、烧录及启动证据保存在本机 `/tmp/ursa-firmware-flash-b5dffae/`；原始串口中的网络标识在保留日志时脱敏，不写入仓库。
 
 ---
 
