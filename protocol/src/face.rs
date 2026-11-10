@@ -29,6 +29,73 @@ pub struct FaceFrame {
 
 const H: f32 = 1. / 120.;
 const BLINK_DURATION: f64 = 0.24;
+/// Natural blink starts are 3-7 s apart.
+const BLINK_GAP_MIN: f64 = 3.;
+const BLINK_GAP_SECONDS: f64 = 4.;
+/// The second start of a double blink; it never overlaps the first.
+const DOUBLE_BLINK_GAP: f64 = 0.32;
+/// Quiet Listening rests 2-6 s between small actions.
+const QUIET_PAUSE_MIN: f64 = 2.;
+const QUIET_PAUSE_SECONDS: f64 = 4.;
+/// A visible stretch may not start again before this much quiet time.
+const STRETCH_INTERVAL_MIN: f64 = 12.;
+
+const BUSINESS_STATES: [BusinessState; 7] = [
+    BusinessState::Offline,
+    BusinessState::Connecting,
+    BusinessState::Listening,
+    BusinessState::Thinking,
+    BusinessState::Working,
+    BusinessState::Speaking,
+    BusinessState::Error,
+];
+
+/// Clips that rotate in one state's bag; the quiet set keeps its stretch separate.
+fn bag_len(state: BusinessState) -> usize {
+    match state {
+        BusinessState::Offline | BusinessState::Error => 3,
+        BusinessState::Listening => clips::QUIET_SMALL_CLIPS,
+        BusinessState::Connecting
+        | BusinessState::Thinking
+        | BusinessState::Working
+        | BusinessState::Speaking => 4,
+    }
+}
+
+/// A named motion family. Different families must be visible, not renamed copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ActionFamily {
+    /// Scheduled natural blink; not a clip.
+    Blink,
+    GlanceHold,
+    CuriousPeer,
+    HeadTilt,
+    EarSettle,
+    Stretch,
+    Doze,
+    Sway,
+    Roll,
+    Search,
+    Perk,
+    Wait,
+    Notice,
+    PonderSweep,
+    PonderSettle,
+    Deliberate,
+    PonderTilt,
+    Scan,
+    Turn,
+    Check,
+    Verify,
+    Pulse,
+    Nod,
+    Lift,
+    Answer,
+    Entry,
+    Shake,
+    Collapse,
+    Retreat,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Expression {
@@ -110,6 +177,7 @@ struct Event {
     kind: EventKind,
 }
 struct Clip {
+    family: ActionFamily,
     name: &'static str,
     duration: f64,
     head: &'static [Key<3>],
@@ -321,20 +389,26 @@ fn working_turn(clip: &Clip, rng: &mut u32) -> f32 {
 }
 #[derive(Clone, Copy)]
 struct Bag {
-    order: [usize; 3],
+    order: [usize; 5],
     index: usize,
     last: usize,
+    len: usize,
 }
 impl Bag {
-    const EMPTY: Self = Self {
-        order: [0, 1, 2],
-        index: 3,
-        last: 3,
-    };
+    const fn new(len: usize) -> Self {
+        Self {
+            order: [0, 1, 2, 3, 4],
+            index: 5,
+            last: 5,
+            len,
+        }
+    }
     fn next(&mut self, rng: &mut u32) -> usize {
-        if self.index == 3 {
-            self.order = [0, 1, 2];
-            for i in (1..3).rev() {
+        if self.index >= self.len {
+            for (index, slot) in self.order.iter_mut().enumerate().take(self.len) {
+                *slot = index;
+            }
+            for i in (1..self.len).rev() {
                 let j = ((splitmix32(rng) * (i + 1) as f32) as usize).min(i);
                 self.order.swap(i, j);
             }
@@ -347,6 +421,48 @@ impl Bag {
         self.index += 1;
         self.last = result;
         result
+    }
+}
+/// Scheduled blink rhythm. Its generator is separate from clip selection, so a
+/// state change or a new quiet action never shifts the blink cadence.
+#[derive(Clone, Copy)]
+struct BlinkPlan {
+    rng: u32,
+    /// Start of the blink group that is scheduled next.
+    group_start: f64,
+    /// Earliest start that has not fired yet; the group start, or its second blink.
+    next: f64,
+    /// Second start of that group when it is a double blink.
+    second: Option<f64>,
+}
+impl BlinkPlan {
+    fn new(seed: u32, after: f64) -> Self {
+        let mut plan = Self {
+            rng: seed ^ 0x2C1B_3C6D,
+            group_start: after,
+            next: after,
+            second: None,
+        };
+        plan.schedule_group(after);
+        plan
+    }
+    /// The next group starts 3-7 s after `group_start`; some groups double up
+    /// 0.32 s later, which still counts as one blink event.
+    fn schedule_group(&mut self, group_start: f64) {
+        let next =
+            group_start + BLINK_GAP_MIN + BLINK_GAP_SECONDS * f64::from(splitmix32(&mut self.rng));
+        self.group_start = next;
+        self.next = next;
+        self.second = (splitmix32(&mut self.rng) < 0.15).then_some(next + DOUBLE_BLINK_GAP);
+    }
+    fn consume_earliest(&mut self) {
+        if self.next != self.group_start {
+            self.schedule_group(self.group_start);
+        } else if let Some(second) = self.second.take() {
+            self.next = second;
+        } else {
+            self.schedule_group(self.group_start);
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -371,32 +487,21 @@ impl Blink {
         }
     }
 }
-fn slot_blinks(seed: u32, slot: u32) -> [Option<f64>; 2] {
-    let mixed = seed ^ slot.wrapping_mul(0x27D4_EB2F);
-    let mut first = mixed;
-    let mut second = mixed ^ 0x68E3_1DA4;
-    let start = f64::from(slot) * 3.2 + 0.4 + f64::from(splitmix32(&mut first));
-    [
-        Some(start),
-        if splitmix32(&mut second) < 0.15 {
-            Some(start + 0.32)
-        } else {
-            None
-        },
-    ]
-}
-
 /// Stateful playback. State changes take effect on the next `advance` call.
 pub struct FaceAnimation {
     state: BusinessState,
     pending_state: Option<BusinessState>,
-    seed: u32,
     rng: u32,
     working_rng: u32,
     working_turn: f32,
     bag: [Bag; 7],
     clock: f64,
-    schedule_clock: f64,
+    blink: BlinkPlan,
+    /// Hold before the loaded quiet action starts moving; Listening only.
+    rest: f64,
+    rest_rng: u32,
+    /// Quiet Listening seconds since the last stretch became visible.
+    quiet: f64,
     clip: &'static Clip,
     clip_time: f64,
     event_index: usize,
@@ -415,6 +520,10 @@ pub struct FaceAnimation {
     all_starts: Vec<(f64, f64)>,
     #[cfg(test)]
     iterations: usize,
+    #[cfg(test)]
+    action_starts: Vec<(f64, ActionFamily, f64)>,
+    #[cfg(test)]
+    pauses: Vec<(f64, f64)>,
 }
 impl FaceAnimation {
     pub fn new(state: BusinessState, seed: u32) -> Self {
@@ -423,7 +532,7 @@ impl FaceAnimation {
     fn at_clock(state: BusinessState, seed: u32, clock: f64) -> Self {
         let expression = default_expression(state);
         let mut rng = seed;
-        let mut bag = [Bag::EMPTY; 7];
+        let mut bag = core::array::from_fn(|index| Bag::new(bag_len(BUSINESS_STATES[index])));
         let clip = if state == BusinessState::Error {
             &clips::ERROR_ENTRY
         } else {
@@ -435,13 +544,15 @@ impl FaceAnimation {
         let mut animation = Self {
             state,
             pending_state: None,
-            seed,
             rng,
             working_rng,
             working_turn,
             bag,
             clock,
-            schedule_clock: clock,
+            blink: BlinkPlan::new(seed, clock),
+            rest: 0.,
+            rest_rng: seed ^ 0x51ED_270B,
+            quiet: 0.,
             clip,
             clip_time,
             event_index: 0,
@@ -460,6 +571,10 @@ impl FaceAnimation {
             all_starts: Vec::new(),
             #[cfg(test)]
             iterations: 0,
+            #[cfg(test)]
+            action_starts: Vec::new(),
+            #[cfg(test)]
+            pauses: Vec::new(),
         };
         // Events before a random starting phase establish expression, without replaying old blinks.
         while animation.event_index < clip.events.len()
@@ -470,6 +585,7 @@ impl FaceAnimation {
             }
             animation.event_index += 1;
         }
+        animation.record_action(clock);
         animation
     }
     #[cfg(test)]
@@ -507,8 +623,15 @@ impl FaceAnimation {
         if let Some(state) = self.pending_state.take() {
             self.state = state;
             self.gaze_gain.target = gain(state);
+            if state == BusinessState::Listening {
+                // A brief interruption must not swallow the settle in front of the next
+                // quiet action, and it does not count as quiet time either.
+                self.begin_pause(self.clock);
+            } else {
+                self.rest = 0.;
+            }
             self.request_expression(default_expression(state), self.clock);
-            self.load_clip(state == BusinessState::Error, self.clock);
+            self.load_action(state == BusinessState::Error, self.clock);
         }
         // Even a zero advance runs one fixed spring substep, as specified by max(1, ceil(dt/h)).
         let steps = (dt / H).ceil().max(1.) as usize;
@@ -516,6 +639,9 @@ impl FaceAnimation {
         for _ in 0..steps {
             let old_clock = self.clock;
             let next_clock = old_clock + delta;
+            if self.state == BusinessState::Listening {
+                self.quiet += delta;
+            }
             self.update_blink(old_clock);
             self.advance_tracks(delta, old_clock);
             self.dispatch_schedule(next_clock);
@@ -570,11 +696,29 @@ impl FaceAnimation {
             None
         };
     }
-    fn load_clip(&mut self, entry: bool, at: f64) {
+    /// Picks the next action. Quiet Listening rotates its four small families and
+    /// inserts the stretch when its future visible start meets the 12 s minimum.
+    /// `rest` is consumed before stretch_visible resets quiet and record_action logs
+    /// that start; checking quiet alone would delay selection by another full action.
+    fn select_clip(&mut self) -> &'static Clip {
+        let all = clips::clips(self.state);
+        let index = state_index(self.state);
+        let bag = &mut self.bag[index];
+        if self.state == BusinessState::Listening && self.quiet + self.rest >= STRETCH_INTERVAL_MIN
+        {
+            // The stretch stays out of the bag, so it never lands twice in a row.
+            return all
+                .iter()
+                .find(|clip| clip.family == ActionFamily::Stretch)
+                .expect("the quiet set has a stretch clip");
+        }
+        &all[bag.next(&mut self.rng)]
+    }
+    fn load_action(&mut self, entry: bool, at: f64) {
         self.clip = if entry {
             &clips::ERROR_ENTRY
         } else {
-            &clips::clips(self.state)[self.bag[state_index(self.state)].next(&mut self.rng)]
+            self.select_clip()
         };
         self.working_turn = working_turn(self.clip, &mut self.working_rng);
         self.clip_time = 0.;
@@ -584,6 +728,38 @@ impl FaceAnimation {
         if self.bridge.is_none() {
             self.dispatch_events(0., at);
         }
+        if self.rest <= 0. {
+            self.stretch_visible();
+            self.record_action(at);
+        }
+    }
+    /// Test log: the clock at which the loaded action actually starts moving.
+    fn record_action(&mut self, at: f64) {
+        #[cfg(test)]
+        {
+            self.action_starts
+                .push((at, self.clip.family, self.clip.duration));
+        }
+        #[cfg(not(test))]
+        let _ = at;
+    }
+    /// The stretch clock only restarts once a stretch is on screen.
+    fn stretch_visible(&mut self) {
+        if self.clip.family == ActionFamily::Stretch {
+            self.quiet = 0.;
+        }
+    }
+    /// Quiet Listening holds the settled pose before each action; the gaze drift in
+    /// `frame` keeps small eye movement alive during the settle.
+    fn begin_pause(&mut self, at: f64) {
+        self.rest =
+            QUIET_PAUSE_MIN + QUIET_PAUSE_SECONDS * f64::from(splitmix32(&mut self.rest_rng));
+        #[cfg(test)]
+        {
+            self.pauses.push((at, self.rest));
+        }
+        #[cfg(not(test))]
+        let _ = at;
     }
     fn advance_tracks(&mut self, mut dt: f64, clock: f64) {
         let mut start_clock = clock;
@@ -607,6 +783,23 @@ impl FaceAnimation {
             self.bridge = None;
             self.dispatch_events(0., start_clock);
         }
+        // A quiet settle holds the loaded action's opening pose.
+        if self.rest > 0. {
+            let spent = dt.min(self.rest);
+            self.rest -= spent;
+            dt -= spent;
+            start_clock += spent;
+            if self.rest > 0. {
+                return;
+            }
+            // The settle ended, so the loaded action starts moving now.
+            self.rest = 0.;
+            self.stretch_visible();
+            self.record_action(start_clock);
+            if dt <= 0. {
+                return;
+            }
+        }
         let old = self.clip_time;
         let until_end = self.clip.duration - old;
         let advance = dt.min(until_end);
@@ -614,11 +807,16 @@ impl FaceAnimation {
         self.dispatch_events(self.clip_time, start_clock - old);
         self.displayed = self.sample_clip(self.clip_time);
         if dt >= until_end {
-            // maxAdvance is 0.1s; the shortest clip is 1.2s, so at most one change is possible.
-            self.load_clip(false, start_clock + until_end);
+            let end_clock = start_clock + until_end;
+            // maxAdvance is 0.1s; the shortest clip is 1.2s and the shortest settle is
+            // 2.0s, so one end-of-clip decision per advance is enough.
+            if self.state == BusinessState::Listening {
+                self.begin_pause(end_clock);
+            }
+            self.load_action(false, end_clock);
             let remaining = dt - until_end;
             if remaining > 0. {
-                self.advance_tracks(remaining, start_clock + until_end);
+                self.advance_tracks(remaining, end_clock);
             }
         }
     }
@@ -687,18 +885,19 @@ impl FaceAnimation {
         if self.active_blink.is_some() || (!expression && at - self.last_blink_start < 0.5) {
             return false;
         }
-        // Fixed scheduled slots have priority: defer expression blinks and skip commands that would overlap them.
+        // The scheduled blink has priority: defer expression blinks and skip
+        // commands that would overlap the next scheduled start.
         if gain(self.state) == 1. {
-            let slot = (at / 3.2).floor() as u32;
-            for n in [slot, slot.wrapping_add(1)] {
-                #[cfg(test)]
-                {
-                    self.iterations += 2;
-                }
-                for start in slot_blinks(self.seed, n).into_iter().flatten() {
-                    if start < at + duration && start + BLINK_DURATION > at {
-                        return false;
-                    }
+            #[cfg(test)]
+            {
+                self.iterations += 2;
+            }
+            for start in [Some(self.blink.next), self.blink.second]
+                .into_iter()
+                .flatten()
+            {
+                if start < at + duration && start + BLINK_DURATION > at {
+                    return false;
                 }
             }
         }
@@ -723,29 +922,19 @@ impl FaceAnimation {
         let _ = scheduled;
     }
     fn dispatch_schedule(&mut self, through: f64) {
-        let old = self.schedule_clock;
-        if through < old {
-            return;
-        }
-        self.schedule_clock = through;
-        let slot = (through / 3.2).floor() as u32;
-        // Two slots cover a crossed boundary, with a fixed four-start upper bound.
-        for n in [slot.checked_sub(1), Some(slot)] {
-            let Some(n) = n else {
-                continue;
-            };
+        while self.blink.next <= through {
+            let at = self.blink.next;
             #[cfg(test)]
             {
                 self.iterations += 2;
             }
-            for start in slot_blinks(self.seed, n).into_iter().flatten() {
-                if start > old && start <= through && gain(self.state) == 1. {
-                    self.update_blink(start);
-                    if self.active_blink.is_none() {
-                        self.start_blink(start, BLINK_DURATION, true);
-                    }
+            if gain(self.state) == 1. {
+                self.update_blink(at);
+                if self.active_blink.is_none() {
+                    self.start_blink(at, BLINK_DURATION, true);
                 }
             }
+            self.blink.consume_earliest();
         }
     }
     /// Actual scheduled blink starts only; clip/command/expression blinks are excluded.
@@ -756,6 +945,16 @@ impl FaceAnimation {
     #[cfg(test)]
     pub fn all_blink_starts(&self) -> &[(f64, f64)] {
         &self.all_starts
+    }
+    /// Action start on screen, its family, and its authored duration.
+    #[cfg(test)]
+    pub fn action_starts(&self) -> &[(f64, ActionFamily, f64)] {
+        &self.action_starts
+    }
+    /// Quiet pauses: settle time and length. Listening only.
+    #[cfg(test)]
+    pub fn pauses(&self) -> &[(f64, f64)] {
+        &self.pauses
     }
     #[cfg(test)]
     pub fn iteration_count(&self) -> usize {

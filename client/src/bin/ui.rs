@@ -14,16 +14,14 @@ mod face_ui;
 mod ui_settings;
 
 use protocol::BusinessState;
-use ui_settings::{set_setting_detail, toggle_setting_detail};
+use ui_settings::{
+    DEFAULT_BRIGHTNESS, DEFAULT_VOLUME, next_clock_format, step_brightness, step_volume,
+};
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// 设置里的音量档，与 `ursa_loopback::VOLUME_STEPS` 同一组；从满格往下走。
-const VOLUME_STEPS: [i32; 6] = [100, 80, 60, 40, 20, 0];
-/// 设置里的亮度档。
-const BRIGHTNESS_STEPS: [i32; 5] = [100, 80, 60, 40, 20];
 /// 闲置这么久没有触控和音频就熄屏；`URSA_UI_IDLE_SECS` 只用于手工验证。
 fn idle_sleep() -> Duration {
     let seconds = std::env::var("URSA_UI_IDLE_SECS")
@@ -33,8 +31,6 @@ fn idle_sleep() -> Duration {
     Duration::from_secs(seconds)
 }
 
-static VOLUME: AtomicI32 = AtomicI32::new(100);
-static BRIGHTNESS: AtomicI32 = AtomicI32::new(80);
 static AWAKE: AtomicBool = AtomicBool::new(true);
 static LAST_ACTIVITY: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
 
@@ -53,7 +49,9 @@ fn main() {
         eprintln!("{err}");
         std::process::exit(1);
     });
-    set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
+    ui.set_intercom_mode(protocol::intercom_mode().as_str().into());
+    ui.set_volume(DEFAULT_VOLUME);
+    ui.set_screen_brightness(DEFAULT_BRIGHTNESS);
     ui.on_intercom_mode_tapped({
         let weak = ui.as_weak();
         move || {
@@ -61,38 +59,21 @@ fn main() {
                 return;
             };
             let mode = protocol::toggle_intercom_mode();
-            set_setting_detail(&ui, "对讲模式", mode.as_str());
+            ui.set_intercom_mode(mode.as_str().into());
         }
     });
-    ui.on_volume_tapped({
-        let weak = ui.as_weak();
-        move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let volume = step(&VOLUME, &VOLUME_STEPS);
-            set_setting_detail(&ui, "喇叭音量", &volume.to_string());
-        }
-    });
+    ui.on_volume_up(volume_step(&ui, true));
+    ui.on_volume_down(volume_step(&ui, false));
+    ui.on_brightness_up(brightness_step(&ui, true));
+    ui.on_brightness_down(brightness_step(&ui, false));
     ui.on_clock_format_tapped({
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            toggle_setting_detail(&ui, "时钟", "24小时制", "12小时制");
-        }
-    });
-    ui.on_brightness_tapped({
-        let weak = ui.as_weak();
-        move || {
-            let Some(ui) = weak.upgrade() else {
-                return;
-            };
-            let brightness = step(&BRIGHTNESS, &BRIGHTNESS_STEPS);
-            ui.set_screen_brightness(brightness);
-            set_setting_detail(&ui, "屏幕亮度", &format!("{brightness}%"));
-            note_activity(&ui);
+            let next = next_clock_format(ui.get_clock_format().as_str());
+            ui.set_clock_format(next.into());
         }
     });
     ui.on_screen_wake({
@@ -136,7 +117,11 @@ fn main() {
     }
     if std::env::var("URSA_UI_WIFI").ok().as_deref() == Some("1") {
         ui.set_page(1);
-        ui.set_wifi_open(true);
+        ui.set_settings_level(SettingsLevel::Wifi);
+    }
+    if std::env::var("URSA_UI_MORE").ok().as_deref() == Some("1") {
+        ui.set_page(1);
+        ui.set_settings_level(SettingsLevel::More);
     }
     if let Ok(battery) = std::env::var("URSA_UI_BATTERY") {
         ui.set_battery_status(battery.into());
@@ -144,7 +129,6 @@ fn main() {
     if std::env::var("URSA_UI_CHARGING").ok().as_deref() == Some("1") {
         ui.set_battery_charging(true);
     }
-    ui.set_screen_brightness(BRIGHTNESS.load(Ordering::Relaxed));
 
     if let Some(path) = screenshot {
         ui.window().set_size(slint::LogicalSize::new(360.0, 360.0));
@@ -199,13 +183,13 @@ fn main() {
                         timer.set_interval(interval);
                     }
                 }
-                let visible = ui.window().is_visible()
-                    && ui.get_page() == 0
-                    && !ui.get_wifi_open()
-                    && !ui.get_screen_asleep();
+                let visible = face_ui::face_visible(&ui);
+                let seconds = epoch.elapsed().as_secs_f64();
                 face_ui::set_visible(visible);
                 if visible {
-                    render_scene(&ui, &mut driver, &mut scene, epoch.elapsed().as_secs_f64());
+                    render_scene(&ui, &mut driver, &mut scene, seconds);
+                } else {
+                    driver.skip(seconds);
                 }
             },
         );
@@ -328,16 +312,31 @@ fn save_snapshot(ui: &AppWindow, path: &std::path::Path) {
     .unwrap_or_else(|err| preview_error(err.to_string()));
 }
 
-/// 一档一档地走；未接上的值落到第一档。
-fn step(value: &AtomicI32, steps: &[i32]) -> i32 {
-    let current = value.load(Ordering::Relaxed);
-    let next = steps
-        .iter()
-        .position(|step| *step == current)
-        .map(|index| steps[(index + 1) % steps.len()])
-        .unwrap_or(steps[0]);
-    value.store(next, Ordering::Relaxed);
-    next
+/// 设置里的音量按钮：按一下走一档，界面自己按当前值决定按钮是否可用。
+/// 改档也是一次活动，和亮度一样要把闲置熄屏的计时清零。
+fn volume_step(ui: &AppWindow, up: bool) -> impl Fn() + 'static {
+    let weak = ui.as_weak();
+    move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let volume = step_volume(ui.get_volume(), up);
+        ui.set_volume(volume);
+        note_activity(&ui);
+    }
+}
+
+/// 设置里的亮度按钮：改档同时算一次活动，熄着屏也亮起来。
+fn brightness_step(ui: &AppWindow, up: bool) -> impl Fn() + 'static {
+    let weak = ui.as_weak();
+    move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let brightness = step_brightness(ui.get_screen_brightness(), up);
+        ui.set_screen_brightness(brightness);
+        note_activity(&ui);
+    }
 }
 
 /// 触控或按键：清零闲置计时，熄屏了就恢复背光。
@@ -345,7 +344,7 @@ fn note_activity(ui: &AppWindow) {
     *LAST_ACTIVITY.lock().expect("idle") = Instant::now();
     if !AWAKE.swap(true, Ordering::Relaxed) {
         ui.set_screen_asleep(false);
-        eprintln!("屏幕唤醒 亮度{}%", BRIGHTNESS.load(Ordering::Relaxed));
+        eprintln!("屏幕唤醒 亮度{}%", ui.get_screen_brightness());
     }
 }
 
@@ -361,5 +360,54 @@ fn poll_idle(ui: &AppWindow) {
     if idle >= idle_sleep() && AWAKE.swap(false, Ordering::Relaxed) {
         ui.set_screen_asleep(true);
         eprintln!("闲置熄屏");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> AppWindow {
+        let options = i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        };
+        slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+            options,
+        )))
+        .expect("测试后端");
+        AppWindow::new().expect("界面")
+    }
+
+    /// 把上次活动时间推到熄屏门限之前，用来确认调节真的把计时清零了。
+    fn age_idle() {
+        *LAST_ACTIVITY.lock().expect("idle") = Instant::now() - idle_sleep();
+    }
+
+    fn idle_age() -> Duration {
+        LAST_ACTIVITY.lock().expect("idle").elapsed()
+    }
+
+    #[test]
+    fn settings_changes_refresh_the_idle_deadline() {
+        let ui = app();
+        ui.on_volume_up(volume_step(&ui, true));
+        ui.on_brightness_up(brightness_step(&ui, true));
+        ui.set_volume(80);
+        ui.set_screen_brightness(60);
+
+        age_idle();
+        ui.invoke_volume_up();
+        assert_eq!(ui.get_volume(), 100, "音量按一下走一档");
+        assert!(
+            idle_age() < Duration::from_secs(1),
+            "音量调节要算一次活动，不能刚调完就熄屏"
+        );
+
+        age_idle();
+        ui.invoke_brightness_up();
+        assert_eq!(ui.get_screen_brightness(), 80, "亮度按一下走一档");
+        assert!(idle_age() < Duration::from_secs(1), "亮度调节要算一次活动");
     }
 }

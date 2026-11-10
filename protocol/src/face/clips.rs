@@ -1,5 +1,5 @@
 //! Ursa's authored tracks. Missing leading keys interpolate from the track default.
-use super::{BusinessState, Clip, Event, EventKind, Expression, Key};
+use super::{ActionFamily, BusinessState, Clip, Event, EventKind, Expression, Key};
 
 const fn k<const N: usize>(at: f64, value: [f32; N]) -> Key<N> {
     Key { at, value }
@@ -12,8 +12,9 @@ const EARS: [f32; 5] = [0., -1.5, 1., 1.025, 0.22];
 const SLUMP: [f32; 5] = [0., 4., 1.035, 0.94, -0.45];
 const WORK: [f32; 5] = [0., -3., 0.975, 1.035, 0.30];
 macro_rules! clip {
-    ($name:literal, $duration:literal, $head:expr, $body:expr, $lids:expr, $events:expr) => {
+    ($family:expr, $name:literal, $duration:literal, $head:expr, $body:expr, $lids:expr, $events:expr) => {
         Clip {
+            family: $family,
             name: $name,
             duration: $duration,
             head: $head,
@@ -23,8 +24,12 @@ macro_rules! clip {
         }
     };
 }
+/// The first four Listening clips rotate as small actions; the fifth is the
+/// stretch, which the quiet interval schedules instead of the bag.
+pub(super) const QUIET_SMALL_CLIPS: usize = 4;
 const OFFLINE: [Clip; 3] = [
     clip!(
+        ActionFamily::Doze,
         "O_A",
         6.0,
         &[k(0., [0., -4., 0.]), k(6., [0., -4., 0.])],
@@ -38,6 +43,7 @@ const OFFLINE: [Clip; 3] = [
         &[]
     ),
     clip!(
+        ActionFamily::Sway,
         "O_B",
         7.0,
         &[
@@ -58,6 +64,7 @@ const OFFLINE: [Clip; 3] = [
         &[]
     ),
     clip!(
+        ActionFamily::Roll,
         "O_C",
         6.5,
         &[
@@ -78,8 +85,9 @@ const OFFLINE: [Clip; 3] = [
         &[]
     ),
 ];
-const CONNECTING: [Clip; 3] = [
+const CONNECTING: [Clip; 4] = [
     clip!(
+        ActionFamily::Search,
         "C_A",
         3.2,
         &[
@@ -103,6 +111,7 @@ const CONNECTING: [Clip; 3] = [
         &[]
     ),
     clip!(
+        ActionFamily::Perk,
         "C_B",
         2.8,
         &[
@@ -123,6 +132,7 @@ const CONNECTING: [Clip; 3] = [
         &[e(1.6, EventKind::Blink)]
     ),
     clip!(
+        ActionFamily::Wait,
         "C_C",
         3.0,
         &[
@@ -141,73 +151,162 @@ const CONNECTING: [Clip; 3] = [
         &[k(0., [0.]), k(0.4, [0.5]), k(1.4, [0.5]), k(3., [0.])],
         &[]
     ),
-];
-const LISTENING: [Clip; 3] = [
+    // 留意：突然抬眼留意一处，停住，再轻轻收回。
     clip!(
-        "L_A",
-        4.0,
-        &[
-            k(0., [0., 2., 0.]),
-            k(0.6, [0., -6., 0.]),
-            k(2.6, [0., -6., 0.]),
-            k(4., [0., 2., 0.])
-        ],
-        &[
-            k(0., EARS),
-            k(0.6, [0., -6., 0.92, 1.08, 0.7]),
-            k(2.6, [0., -6., 0.92, 1.08, 0.7]),
-            k(4., EARS)
-        ],
-        &[],
-        &[e(2.9, EventKind::Expr(Expression::Calm))]
-    ),
-    clip!(
-        "L_B",
-        4.5,
-        &[
-            k(0., [0., 2., 0.]),
-            k(0.4, [15., 2., 8.]),
-            k(1.6, [15., 2., 8.]),
-            k(2., [-15., 2., -8.]),
-            k(3.4, [-15., 2., -8.]),
-            k(4.5, [0., 2., 0.])
-        ],
-        &[
-            k(0., EARS),
-            k(0.4, [8., 0., 0.94, 1.06, 0.65]),
-            k(1.6, [8., 0., 0.94, 1.06, 0.65]),
-            k(2., [-8., 0., 1.06, 0.94, -0.65]),
-            k(3.4, [-8., 0., 1.06, 0.94, -0.65]),
-            k(4.5, EARS)
-        ],
-        &[],
-        &[e(0., EventKind::Expr(Expression::Calm))]
-    ),
-    clip!(
-        "L_C",
+        ActionFamily::Notice,
+        "C_N",
         3.6,
         &[
-            k(0., [0., 2., 0.]),
-            k(0.25, [0., -10., 0.]),
-            k(0.45, [0., 6., 0.]),
-            k(0.65, [0., -10., 0.]),
-            k(0.85, [0., 2., 0.]),
-            k(3.6, [0., 2., 0.])
+            k(0., [0., 0., 0.]),
+            k(0.3, [-6., -14., 0.]),
+            k(1.5, [-6., -14., 0.]),
+            k(2.1, [4., -6., 0.]),
+            k(2.7, [0., 0., 0.]),
+            k(3.6, [0., 0., 0.])
         ],
         &[
-            k(0., EARS),
-            k(0.25, [0., -6., 0.95, 1.05, 0.65]),
-            k(0.45, [0., 6., 1.05, 0.95, -0.65]),
-            k(0.65, [0., -6., 0.95, 1.05, 0.65]),
-            k(1., EARS),
-            k(3.6, EARS)
+            k(0., REST),
+            k(0.3, [-3., -8., 0.95, 1.06, 0.6]),
+            k(1.5, [-3., -8., 0.95, 1.06, 0.6]),
+            k(2.1, [2., -2., 1.02, 0.98, 0.2]),
+            k(2.7, REST),
+            k(3.6, REST)
         ],
         &[],
         &[]
     ),
 ];
-const THINKING: [Clip; 3] = [
+/// Shared pose every quiet Listening clip starts and ends on.
+pub(super) const LISTENING_HEAD: [f32; 3] = [0., 2., 0.];
+const LISTENING: [Clip; 5] = [
+    // 视线停留：眼神小幅移开、停住，再回中；身体几乎不动。
     clip!(
+        ActionFamily::GlanceHold,
+        "L_G",
+        4.4,
+        &[
+            k(0., LISTENING_HEAD),
+            k(0.5, [-8., 0., 0.]),
+            k(1.9, [-8., 0., 0.]),
+            k(3., [5., 1., 0.]),
+            k(3.6, [5., 1., 0.]),
+            k(4.4, LISTENING_HEAD)
+        ],
+        &[
+            k(0., EARS),
+            k(0.5, [0., -2.5, 0.99, 1.01, 0.3]),
+            k(1.9, [0., -2.5, 0.99, 1.01, 0.3]),
+            k(3., EARS),
+            k(4.4, EARS)
+        ],
+        &[
+            k(0., [0.]),
+            k(0.7, [0.25]),
+            k(2.6, [0.25]),
+            k(3.4, [0.]),
+            k(4.4, [0.])
+        ],
+        &[]
+    ),
+    // 好奇张望：明确看向一侧、短暂停留，再回中；身体只轻轻偏一点。
+    clip!(
+        ActionFamily::CuriousPeer,
+        "L_P",
+        4.2,
+        &[
+            k(0., LISTENING_HEAD),
+            k(0.6, [22., 0., 0.]),
+            k(1.8, [22., 0., 0.]),
+            k(2.9, LISTENING_HEAD),
+            k(4.2, LISTENING_HEAD)
+        ],
+        &[
+            k(0., EARS),
+            k(0.6, [6., -2., 0.97, 1.03, 0.4]),
+            k(1.8, [6., -2., 0.97, 1.03, 0.4]),
+            k(2.9, EARS),
+            k(4.2, EARS)
+        ],
+        &[],
+        &[]
+    ),
+    // 偏头留意：眼神和整体姿态一起偏头，停住再偏向另一侧。
+    clip!(
+        ActionFamily::HeadTilt,
+        "L_T",
+        4.6,
+        &[
+            k(0., LISTENING_HEAD),
+            k(0.6, [10., 1., 7.]),
+            k(1.8, [10., 1., 7.]),
+            k(2.6, [-10., 1., -7.]),
+            k(3.7, [-10., 1., -7.]),
+            k(4.6, LISTENING_HEAD)
+        ],
+        &[
+            k(0., EARS),
+            k(0.6, [4., 0., 0.96, 1.04, 0.5]),
+            k(1.8, [4., 0., 0.96, 1.04, 0.5]),
+            k(2.6, [-4., 0., 1.04, 0.96, -0.5]),
+            k(3.7, [-4., 0., 1.04, 0.96, -0.5]),
+            k(4.6, EARS)
+        ],
+        &[],
+        &[]
+    ),
+    // 收耳放松：耳朵与顶部轮廓松下来，眼睑放低，然后恢复注意力。
+    clip!(
+        ActionFamily::EarSettle,
+        "L_E",
+        5.0,
+        &[
+            k(0., LISTENING_HEAD),
+            k(0.8, [0., -3., 0.]),
+            k(2.7, [0., -3., 0.]),
+            k(3.9, LISTENING_HEAD),
+            k(5., LISTENING_HEAD)
+        ],
+        &[
+            k(0., EARS),
+            k(0.8, [0., 2., 0.96, 1.03, 0.85]),
+            k(2.7, [0., 2., 0.96, 1.03, 0.85]),
+            k(3.9, EARS),
+            k(5., EARS)
+        ],
+        &[k(0., [0.]), k(0.9, [0.45]), k(2.8, [0.45]), k(3.9, [0.])],
+        &[
+            e(1.4, EventKind::Expr(Expression::Calm)),
+            e(3.6, EventKind::Expr(Expression::Attentive))
+        ]
+    ),
+    // 轻轻舒展：先压缩，再轻轻拉长，最后回到安定姿态。
+    clip!(
+        ActionFamily::Stretch,
+        "L_S",
+        5.2,
+        &[
+            k(0., LISTENING_HEAD),
+            k(0.8, [0., 7., 0.]),
+            k(1.6, [0., -9., 0.]),
+            k(3., [0., -9., 0.]),
+            k(4.2, LISTENING_HEAD),
+            k(5.2, LISTENING_HEAD)
+        ],
+        &[
+            k(0., EARS),
+            k(0.8, [0., 7., 0.92, 1.08, -0.2]),
+            k(1.6, [0., -9., 1.08, 0.92, -0.75]),
+            k(3., [0., -9., 1.08, 0.92, -0.75]),
+            k(4.2, EARS),
+            k(5.2, EARS)
+        ],
+        &[k(0., [0.]), k(1.9, [0.3]), k(3.2, [0.3]), k(4.4, [0.])],
+        &[]
+    ),
+];
+const THINKING: [Clip; 4] = [
+    clip!(
+        ActionFamily::PonderSweep,
         "T_A",
         4.0,
         &[
@@ -229,6 +328,7 @@ const THINKING: [Clip; 3] = [
         &[]
     ),
     clip!(
+        ActionFamily::PonderSettle,
         "T_B",
         4.2,
         &[
@@ -251,6 +351,7 @@ const THINKING: [Clip; 3] = [
         &[e(0., EventKind::Expr(Expression::Ponder))]
     ),
     clip!(
+        ActionFamily::Deliberate,
         "T_C",
         3.8,
         &[
@@ -271,9 +372,32 @@ const THINKING: [Clip; 3] = [
         &[k(0., [0.]), k(0.4, [0.6]), k(2.8, [0.6]), k(3.8, [0.])],
         &[e(1.4, EventKind::Blink)]
     ),
-];
-const WORKING: [Clip; 3] = [
+    // 停想：偏向一侧、抬眼看上方并停住两秒，再慢慢回到思考姿态。
     clip!(
+        ActionFamily::PonderTilt,
+        "T_D",
+        4.6,
+        &[
+            k(0., [-16., 12., -4.]),
+            k(0.6, [-18., 20., -8.]),
+            k(2.6, [-18., 20., -8.]),
+            k(3.8, [-16., 12., -4.]),
+            k(4.6, [-16., 12., -4.])
+        ],
+        &[
+            k(0., REST),
+            k(0.6, [-4., -8., 0.96, 1.05, 0.55]),
+            k(2.6, [-4., -8., 0.96, 1.05, 0.55]),
+            k(3.8, REST),
+            k(4.6, REST)
+        ],
+        &[],
+        &[e(0., EventKind::Expr(Expression::Ponder))]
+    ),
+];
+const WORKING: [Clip; 4] = [
+    clip!(
+        ActionFamily::Scan,
         "W_A",
         3.2,
         &[
@@ -304,6 +428,7 @@ const WORKING: [Clip; 3] = [
         &[]
     ),
     clip!(
+        ActionFamily::Turn,
         "W_B",
         3.6,
         &[
@@ -332,6 +457,7 @@ const WORKING: [Clip; 3] = [
         &[e(2.6, EventKind::Blink)]
     ),
     clip!(
+        ActionFamily::Check,
         "W_C",
         2.6,
         &[
@@ -349,9 +475,36 @@ const WORKING: [Clip; 3] = [
         &[],
         &[e(0., EventKind::Expr(Expression::Concentrate))]
     ),
-];
-const SPEAKING: [Clip; 3] = [
+    // 核对：向下、向左看一眼并停住，再看向右侧，两处都核对完才回正。
     clip!(
+        ActionFamily::Verify,
+        "W_D",
+        3.6,
+        &[
+            k(0., [0., -6., 0.]),
+            k(0.4, [-10., -13., 0.]),
+            k(1.2, [-10., -13., 0.]),
+            k(1.6, [10., -13., 0.]),
+            k(2.4, [10., -13., 0.]),
+            k(3., [0., -6., 0.]),
+            k(3.6, [0., -6., 0.])
+        ],
+        &[
+            k(0., WORK),
+            k(0.4, [-4., -4., 0.97, 1.03, 0.5]),
+            k(1.2, [-4., -4., 0.97, 1.03, 0.5]),
+            k(1.6, [4., -4., 1.03, 0.97, -0.6]),
+            k(2.4, [4., -4., 1.03, 0.97, -0.6]),
+            k(3., WORK),
+            k(3.6, WORK)
+        ],
+        &[],
+        &[]
+    ),
+];
+const SPEAKING: [Clip; 4] = [
+    clip!(
+        ActionFamily::Pulse,
         "S_A",
         2.4,
         &[
@@ -390,6 +543,7 @@ const SPEAKING: [Clip; 3] = [
         &[]
     ),
     clip!(
+        ActionFamily::Nod,
         "S_B",
         2.4,
         &[
@@ -419,6 +573,7 @@ const SPEAKING: [Clip; 3] = [
         ]
     ),
     clip!(
+        ActionFamily::Lift,
         "S_C",
         2.2,
         &[
@@ -446,8 +601,33 @@ const SPEAKING: [Clip; 3] = [
         ],
         &[]
     ),
+    // 回应：眼神先应一声，短停一下，再轻轻偏回，身体几乎不动。
+    clip!(
+        ActionFamily::Answer,
+        "S_D",
+        2.6,
+        &[
+            k(0., [0., 0., 0.]),
+            k(0.4, [-8., 4., 0.]),
+            k(1., [-8., 4., 0.]),
+            k(1.5, [6., -2., 0.]),
+            k(1.9, [6., -2., 0.]),
+            k(2.6, [0., 0., 0.])
+        ],
+        &[
+            k(0., REST),
+            k(0.4, [-3., -2., 0.98, 1.02, 0.3]),
+            k(1., [-3., -2., 0.98, 1.02, 0.3]),
+            k(1.5, [3., 1., 1.02, 0.98, -0.3]),
+            k(1.9, [3., 1., 1.02, 0.98, -0.3]),
+            k(2.6, REST)
+        ],
+        &[k(0., [0.]), k(0.5, [0.2]), k(0.9, [0.]), k(2.6, [0.])],
+        &[]
+    ),
 ];
 pub(super) const ERROR_ENTRY: Clip = clip!(
+    ActionFamily::Entry,
     "E_0",
     1.2,
     &[k(0., [0., 0., 0.]), k(0.7, [0., -4., 0.])],
@@ -464,6 +644,7 @@ pub(super) const ERROR_ENTRY: Clip = clip!(
 );
 const ERROR: [Clip; 3] = [
     clip!(
+        ActionFamily::Shake,
         "E_A",
         4.0,
         &[
@@ -496,6 +677,7 @@ const ERROR: [Clip; 3] = [
         &[]
     ),
     clip!(
+        ActionFamily::Collapse,
         "E_B",
         4.5,
         &[
@@ -514,6 +696,7 @@ const ERROR: [Clip; 3] = [
         &[e(1.5, EventKind::SlowBlink)]
     ),
     clip!(
+        ActionFamily::Retreat,
         "E_C",
         4.0,
         &[

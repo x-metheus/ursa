@@ -14,7 +14,7 @@ mod face_ui;
 #[path = "../../client/src/ui_settings.rs"]
 mod ui_settings;
 
-use ui_settings::{set_setting_detail, toggle_setting_detail};
+use ui_settings::next_clock_format;
 
 slint::include_modules!();
 
@@ -28,25 +28,34 @@ fn main() {
     let ui = AppWindow::new().expect("界面");
     let _face_animation = face_ui::start(&ui);
     let weak = ui.as_weak();
-    set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
+    ui.set_intercom_mode(protocol::intercom_mode().as_str().into());
     battery::refresh(&ui);
-    set_setting_detail(&ui, "屏幕亮度", &screen::detail(screen::brightness()));
     ui.set_screen_brightness(screen::brightness());
+    ui.set_volume(volume::volume());
     let weak_intercom = weak.clone();
     ui.on_intercom_mode_tapped(move || {
         let Some(ui) = weak_intercom.upgrade() else {
             return;
         };
         let mode = protocol::toggle_intercom_mode();
-        set_setting_detail(&ui, "对讲模式", mode.as_str());
+        ui.set_intercom_mode(mode.as_str().into());
     });
     let weak_volume = weak.clone();
-    ui.on_volume_tapped(move || {
+    ui.on_volume_up(move || {
         let Some(ui) = weak_volume.upgrade() else {
             return;
         };
-        if let Some(detail) = volume::step_volume() {
-            set_setting_detail(&ui, "喇叭音量", &detail);
+        if let Some(volume) = volume::step(true) {
+            ui.set_volume(volume);
+        }
+    });
+    let weak_volume = weak.clone();
+    ui.on_volume_down(move || {
+        let Some(ui) = weak_volume.upgrade() else {
+            return;
+        };
+        if let Some(volume) = volume::step(false) {
+            ui.set_volume(volume);
         }
     });
     let weak_clock = weak.clone();
@@ -54,16 +63,24 @@ fn main() {
         let Some(ui) = weak_clock.upgrade() else {
             return;
         };
-        toggle_setting_detail(&ui, "时钟", "24小时制", "12小时制");
+        let next = next_clock_format(ui.get_clock_format().as_str());
+        ui.set_clock_format(next.into());
     });
     let weak_brightness = weak.clone();
-    ui.on_brightness_tapped(move || {
+    ui.on_brightness_up(move || {
         let Some(ui) = weak_brightness.upgrade() else {
             return;
         };
-        let level = screen::step_brightness();
-        ui.set_screen_brightness(screen::brightness());
-        set_setting_detail(&ui, "屏幕亮度", &level);
+        let level = screen::step_brightness(true);
+        ui.set_screen_brightness(level);
+    });
+    let weak_brightness = weak.clone();
+    ui.on_brightness_down(move || {
+        let Some(ui) = weak_brightness.upgrade() else {
+            return;
+        };
+        let level = screen::step_brightness(false);
+        ui.set_screen_brightness(level);
     });
     let weak_wake = weak.clone();
     ui.on_screen_wake(move || {
@@ -129,9 +146,9 @@ fn main() {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            set_setting_detail(&ui, "对讲模式", protocol::intercom_mode().as_str());
-            if let Some(detail) = volume::take_volume_detail() {
-                set_setting_detail(&ui, "喇叭音量", &detail);
+            ui.set_intercom_mode(protocol::intercom_mode().as_str().into());
+            if let Some(level) = volume::take_volume() {
+                ui.set_volume(level);
             }
             let refresh = provision::poll();
             if let Some(image) = refresh.qr {
@@ -156,4 +173,3 @@ fn main() {
     }
     std::mem::forget(timer);
 }
-

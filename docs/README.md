@@ -10,6 +10,7 @@
 | 服务端配置与验证 | [服务端 agent 指南](../server/AGENTS.md) |
 | 配置变量与默认值 | [.env.example](../.env.example)、[配置解析](../server/src/config.rs) |
 | 固件工具链、构建与板级验证 | [固件 agent 指南](../firmware/AGENTS.md) |
+| 设备动画与界面（已实现，板上验收待执行） | [能力地图](../CAPABILITY-MAP-device-ui.md)、[小熊形象与动画规格](../SPEC-bear-animation.md)、[设置页与导航规格](../SPEC-device-settings.md)、[实际检查状态](../tasks/todo.md) |
 | 在线模型样本 | [Job 控制](../server/tests/job_control_live.md)、[会话执行](../server/tests/session_execution_live.md) |
 | 本地声纹离线评估 | [工具使用说明](../tools/speaker_eval/README.md) |
 

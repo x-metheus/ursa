@@ -195,7 +195,13 @@ fn clips_are_replayable_finite_and_keep_capsules_inside_the_bear() {
             let mut twin = FaceAnimation::new(state, SEED);
             let mut rng = 0x1020_3040;
             let mut elapsed = 0.;
-            while elapsed < 40. {
+            // Quiet Listening spaces its five families with pauses.
+            let span = if state == BusinessState::Listening {
+                80.
+            } else {
+                40.
+            };
+            while elapsed < span {
                 let frame = animation.frame();
                 assert_eq!(frame, twin.frame());
                 assert_bounds(frame, state, elapsed);
@@ -220,7 +226,7 @@ fn clips_are_replayable_finite_and_keep_capsules_inside_the_bear() {
                 } else {
                     1. / 120.
                 };
-                let dt = dt.min((40. - elapsed) as f32);
+                let dt = dt.min((span - elapsed) as f32);
                 animation.advance(dt);
                 twin.advance(dt);
                 elapsed += f64::from(dt);
@@ -393,7 +399,7 @@ fn working_turn_randomness_preserves_clip_selection_and_scheduled_blinks() {
         replay(&mut thinking, 12.);
         assert_eq!(working.frame(), thinking.frame());
         assert_eq!(working.blink_starts(), thinking.blink_starts());
-        assert!(working.blink_starts().len() >= 3);
+        assert!(working.blink_starts().len() >= 2);
     }
 }
 
@@ -415,16 +421,19 @@ fn state_jitter_does_not_reset_the_global_blink_schedule() {
             .blink_starts()
             .iter()
             .copied()
-            .filter(|start| (10.0..=30.0).contains(start))
+            .filter(|start| *start <= 30.0)
             .collect::<Vec<_>>()
     };
     let starts = relevant(&a);
-    assert!(starts.len() >= 6, "schedule witness must not be empty");
+    assert!(starts.len() >= 4, "schedule witness must not be empty");
     assert_eq!(starts, relevant(&b));
 }
 
 #[test]
-fn scheduled_blinks_have_bounded_intervals_and_no_blinks_overlap() {
+fn natural_blinks_start_three_to_seven_seconds_apart_and_never_overlap() {
+    // Spec §5.2 replaces the earlier fixed 3.2 s blink slots: a natural blink now
+    // starts 3-7 s after the previous one, and a double blink is one event.
+    let mut doubles = 0;
     for state in STATES {
         let mut animation = FaceAnimation::new(state, SEED);
         for _ in 0..14400 {
@@ -434,27 +443,21 @@ fn scheduled_blinks_have_bounded_intervals_and_no_blinks_overlap() {
         if matches!(state, BusinessState::Offline | BusinessState::Error) {
             assert!(starts.is_empty());
         } else {
-            let mut first_in_slot = Vec::new();
-            for &start in starts {
-                let slot = (start / 3.2).floor() as u32;
-                if first_in_slot.last().is_none_or(|&(n, _)| n != slot) {
-                    first_in_slot.push((slot, start));
+            assert!(starts.len() >= 16, "{state:?}: {}", starts.len());
+            let mut events = vec![starts[0]];
+            for &start in &starts[1..] {
+                if (start - events[events.len() - 1] - 0.32).abs() < 1e-6 {
+                    doubles += 1;
+                } else {
+                    events.push(start);
                 }
             }
-            assert_eq!(
-                first_in_slot.len(),
-                38,
-                "{state:?}: a first blink in every slot"
-            );
-            for pair in first_in_slot.windows(2) {
-                assert_eq!(pair[1].0, pair[0].0 + 1);
-                let gap = pair[1].1 - pair[0].1;
-                assert!((2.2 - 1e-6..=4.2 + 1e-6).contains(&gap), "{state:?}: {gap}");
-            }
-            for pair in starts.windows(2) {
-                if (pair[0] / 3.2).floor() == (pair[1] / 3.2).floor() {
-                    assert!((pair[1] - pair[0] - 0.32).abs() < 1e-6);
-                }
+            for pair in events.windows(2) {
+                let gap = pair[1] - pair[0];
+                assert!(
+                    (3.0 - 1e-6..=7.0 + 1e-6).contains(&gap),
+                    "{state:?}: blink events {gap} s apart"
+                );
             }
         }
         for pair in animation.all_blink_starts().windows(2) {
@@ -464,13 +467,501 @@ fn scheduled_blinks_have_bounded_intervals_and_no_blinks_overlap() {
             );
         }
     }
+    assert!(doubles > 0, "some blinks must double up");
 }
 
-// Seed 1 selects T_C -> W_A -> T_A, so this witnesses focus/busy/focus,
+#[test]
+fn consecutive_seeds_vary_the_quiet_order_and_the_settle_lengths() {
+    let mut orders = Vec::new();
+    let mut settles = Vec::new();
+    for seed in [SEED, SEED ^ 0x1111, SEED ^ 0x2222] {
+        let mut animation = FaceAnimation::new(BusinessState::Listening, seed);
+        replay(&mut animation, 60.);
+        orders.push(
+            animation
+                .action_starts()
+                .iter()
+                .map(|(_, family, _)| *family)
+                .collect::<Vec<_>>(),
+        );
+        settles.push(animation.pauses().to_vec());
+    }
+    assert_ne!(orders[0], orders[1], "a different seed changes the order");
+    assert_ne!(orders[1], orders[2], "a different seed changes the order");
+    assert_ne!(
+        settles[0], settles[1],
+        "a different seed changes the settles"
+    );
+}
+
+/// 一次调度回放的观察结果：可见动作、停顿，以及被证实真的合上的眨眼。
+#[derive(Default)]
+struct QuietTrace {
+    actions: Vec<(f64, ActionFamily, f64)>,
+    settles: Vec<(f64, f64)>,
+    visible_blinks: usize,
+}
+
+/// 按 120 Hz 推进并记录调度；blink 的“可见”以眼睑高度真的塌下去为准。
+fn quiet_trace(state: BusinessState, seed: u32, seconds: f64) -> QuietTrace {
+    let mut animation = FaceAnimation::new(state, seed);
+    let mut trace = QuietTrace::default();
+    let mut verified_starts = 0;
+    let mut pending: Option<(f32, f32)> = None;
+    let mut previous_height = f32::INFINITY;
+    for _ in 0..(seconds * 120.).floor() as usize {
+        animation.advance(1. / 120.);
+        let frame = animation.frame();
+        let height = frame.left_eye.height.min(frame.right_eye.height);
+        if animation.blink_starts().len() > verified_starts {
+            verified_starts = animation.blink_starts().len();
+            pending = Some((previous_height, f32::INFINITY));
+        }
+        if let Some((open, low)) = pending {
+            let low = low.min(height);
+            if animation.active_blink.is_none() {
+                assert!(
+                    low < 0.6 * open,
+                    "{state:?} seed {seed}: a scheduled blink must close the lids"
+                );
+                trace.visible_blinks += 1;
+                pending = None;
+            } else {
+                pending = Some((open, low));
+            }
+        }
+        previous_height = height;
+    }
+    trace.actions = animation.action_starts().to_vec();
+    trace.settles = animation.pauses().to_vec();
+    trace
+}
+
+/// 相邻两个动作之间可看见的停顿；动作在停顿结束后才动起来。
+fn settle_before(actions: &[(f64, ActionFamily, f64)], index: usize) -> f64 {
+    let (at, _, _) = actions[index];
+    let (previous_at, _, previous_duration) = actions[index - 1];
+    at - previous_at - previous_duration
+}
+
+#[test]
+fn quiet_listening_replays_all_quiet_families_with_visible_settles_and_blinks() {
+    for seed in [SEED, 3, 0x1234_5678] {
+        let trace = quiet_trace(BusinessState::Listening, seed, 180.);
+        let actions = &trace.actions;
+        assert!(
+            actions.len() >= 18,
+            "seed {seed}: {} actions",
+            actions.len()
+        );
+        let mut seen: std::collections::BTreeSet<ActionFamily> =
+            actions.iter().map(|(_, family, _)| *family).collect();
+        assert_eq!(
+            seen,
+            authored_families(BusinessState::Listening),
+            "seed {seed}"
+        );
+        assert_eq!(seen.len(), 5, "seed {seed}: five authored quiet actions");
+        // 第六类安静动作是自然眨眼；只有眼睑真的合上才算。
+        seen.insert(ActionFamily::Blink);
+        assert_eq!(seen.len(), 6, "seed {seed}");
+        assert!(
+            trace.visible_blinks >= 20,
+            "seed {seed}: {} visible blinks",
+            trace.visible_blinks
+        );
+
+        for (at, length) in &trace.settles {
+            assert!(
+                (2.0 - 1e-9..=6.0 + 1e-9).contains(length),
+                "seed {seed}: {length} s settle at {at}"
+            );
+        }
+        for index in 1..actions.len() {
+            let settle = settle_before(actions, index);
+            assert!(
+                (2.0 - 1e-6..=6.0 + 1e-6).contains(&settle),
+                "seed {seed}: action {index} settles for {settle} s"
+            );
+        }
+    }
+}
+
+#[test]
+fn quiet_listening_keeps_its_settle_and_stretch_clock_across_an_interruption() {
+    let mut pause_lengths = [false; 16];
+    for seed in [SEED, 5, 0xBEEF].into_iter().chain(0..256) {
+        let mut animation = FaceAnimation::new(BusinessState::Listening, seed);
+        replay(&mut animation, 30.);
+        let stretches_before = animation
+            .action_starts()
+            .iter()
+            .filter(|(_, family, _)| *family == ActionFamily::Stretch)
+            .count();
+        assert!(
+            stretches_before >= 1,
+            "the quiet run must have stretched once"
+        );
+
+        // 短暂打断：此时可能正处在一次停顿里。
+        let interrupted_at = animation.clock;
+        animation.set_state(BusinessState::Speaking);
+        animation.advance(0.);
+        replay(&mut animation, 0.3);
+        animation.set_state(BusinessState::Listening);
+        animation.advance(0.);
+        let returned_at = animation.clock;
+        replay(&mut animation, 30.);
+
+        let actions = animation.action_starts();
+        let after = actions
+            .iter()
+            .find(|(at, _, _)| *at > returned_at)
+            .expect("a quiet action follows the interruption");
+        // 打断回来后，下一个安静动作前面仍有一次 2–6 秒的停顿；进入时还有 350ms 衔接，
+        // 所以从回到 Listening 到动作开始允许再多出这段衔接时间。
+        let entry_settle = animation
+            .pauses()
+            .iter()
+            .find(|(at, _)| (*at - returned_at).abs() < 1e-6)
+            .map(|(_, length)| *length)
+            .expect("the interruption must not swallow the settle");
+        assert!(
+            (2.0 - 1e-9..=6.0 + 1e-9).contains(&entry_settle),
+            "entry settle {entry_settle} s"
+        );
+        pause_lengths[(((entry_settle - 2.0) * 4.0).floor() as usize).min(15)] = true;
+        let gap = after.0 - returned_at;
+        assert!(
+            (2.0 - 1e-6..=6.0 + 0.35 + 1e-6).contains(&gap),
+            "the first action after the interruption waits {gap} s"
+        );
+
+        let stretches: Vec<f64> = actions
+            .iter()
+            .filter(|(_, family, _)| *family == ActionFamily::Stretch)
+            .map(|(at, _, _)| *at)
+            .collect();
+        assert!(
+            stretches.len() >= stretches_before + 1,
+            "the stretch clock must keep running after the interruption: {stretches:?}"
+        );
+        for pair in stretches.windows(2) {
+            let gap = pair[1] - pair[0];
+            let interrupted = (pair[1].min(returned_at) - pair[0].max(interrupted_at)).max(0.0);
+            let quiet_gap = gap - interrupted;
+            assert!(
+                quiet_gap >= 12.0 - 1e-6,
+                "seed {seed}: stretches {gap} s apart, only {quiet_gap} s quiet after interruption"
+            );
+        }
+    }
+    assert!(
+        pause_lengths.into_iter().all(|covered| covered),
+        "entry pauses must cover all 16 quarter-second ranges"
+    );
+}
+
+fn assert_pause_drift(at: f64, range: f32) {
+    // 停顿期间只允许低幅度眼神变化，不能是另一个身体动作。
+    assert!((0.5..=10.).contains(&range), "pause at {at}: {range}");
+}
+
+#[test]
+fn active_states_keep_their_own_rhythm_without_quiet_pauses() {
+    for state in STATES {
+        if state == BusinessState::Listening {
+            continue;
+        }
+        let mut animation = FaceAnimation::new(state, SEED);
+        replay(&mut animation, 60.);
+        assert!(animation.pauses().is_empty(), "{state:?}: quiet pause");
+        let starts = animation.action_starts();
+        assert!(starts.len() >= 9, "{state:?}: {} actions", starts.len());
+        // 第一次切换前的间隔取决于初始动作的随机相位，从第二个动作开始量。
+        for pair in starts.windows(2).skip(1) {
+            let (previous_at, _, previous_duration) = pair[0];
+            let gap = pair[1].0 - previous_at - previous_duration;
+            assert!(
+                gap.abs() < 1e-6,
+                "{state:?}: active states must not pause between actions: {gap}"
+            );
+        }
+    }
+}
+
+#[test]
+fn quiet_pauses_hold_the_settled_pose_with_only_small_eye_drift() {
+    let mut animation = FaceAnimation::new(BusinessState::Listening, SEED);
+    let baseline = clips::clips(BusinessState::Listening)[0].sample(0.);
+    let mut held = 0;
+    let mut pause: Option<(f64, (f32, f32))> = None;
+    for _ in 0..7200 {
+        animation.advance(1. / 120.);
+        let Some(&(at, length)) = animation.pauses().last() else {
+            continue;
+        };
+        if animation.clock < at + 0.3 || animation.clock > at + length - 0.3 {
+            continue;
+        }
+        assert_eq!(
+            animation.displayed.body, baseline.body,
+            "{}",
+            animation.clock
+        );
+        assert_eq!(
+            animation.displayed.head, baseline.head,
+            "{}",
+            animation.clock
+        );
+        assert_eq!(animation.displayed.lids, baseline.lids);
+        let center = mean_x(animation.frame());
+        match pause {
+            Some((current, (low, high))) if current == at => {
+                pause = Some((current, (low.min(center), high.max(center))));
+            }
+            Some((current, (low, high))) => {
+                assert_pause_drift(current, high - low);
+                pause = Some((at, (center, center)));
+            }
+            None => pause = Some((at, (center, center))),
+        }
+        held += 1;
+    }
+    assert!(held > 600, "quiet pauses must be visible: {held}");
+}
+
+#[test]
+fn stretch_selection_waits_out_the_pause_before_its_visible_start() {
+    for rest in [2.0, 4.0, 6.0] {
+        let mut animation = FaceAnimation::new(BusinessState::Listening, SEED);
+        // Represent a quiet decision just below, then exactly at the next visible
+        // stretch's minimum interval, including the pause still to be consumed.
+        animation.rest = rest;
+        animation.quiet = 12.0 - rest - 0.001;
+        assert_ne!(animation.select_clip().family, ActionFamily::Stretch);
+        animation.quiet = 12.0 - rest;
+        let quiet_before = animation.quiet;
+        let selected_at = animation.clock;
+        animation.action_starts.clear();
+        animation.load_action(false, selected_at);
+        assert_eq!(animation.clip.family, ActionFamily::Stretch);
+        assert_eq!(
+            animation.quiet, quiet_before,
+            "selection must not reset quiet"
+        );
+        assert!(
+            animation.action_starts().is_empty(),
+            "selection is not visibility"
+        );
+
+        replay(&mut animation, rest - 0.01);
+        assert!(
+            animation.action_starts().is_empty(),
+            "pause must elapse first"
+        );
+        assert!(animation.quiet > quiet_before, "pause counts as quiet time");
+        replay(&mut animation, 0.4);
+        let &(visible_at, family, _) = animation.action_starts().first().unwrap();
+        assert_eq!(family, ActionFamily::Stretch);
+        let waited = visible_at - selected_at;
+        assert!((rest - 1e-6..=rest + 0.35 + 1e-6).contains(&waited));
+        let gap = quiet_before + waited;
+        assert!(
+            (12.0 - 1e-6..=12.35 + 1e-6).contains(&gap),
+            "visible gap {gap}"
+        );
+        assert!(
+            animation.quiet < 0.4,
+            "only visible onset resets the quiet clock"
+        );
+    }
+}
+
+#[test]
+fn gentle_stretches_start_twelve_to_twenty_five_seconds_apart() {
+    let mut pause_lengths = [false; 16];
+    for seed in [SEED, 5, 0xBEEF].into_iter().chain(0..256) {
+        let mut animation = FaceAnimation::new(BusinessState::Listening, seed);
+        replay(&mut animation, 180.);
+        for &(_, length) in animation.pauses() {
+            assert!((2.0..=6.0).contains(&length), "seed {seed}: pause {length}");
+            let quarter_second = ((length - 2.0) * 4.0).floor() as usize;
+            pause_lengths[quarter_second.min(15)] = true;
+        }
+        let stretches = animation
+            .action_starts()
+            .iter()
+            .filter(|(_, family, _)| *family == ActionFamily::Stretch)
+            .map(|(at, _, _)| *at)
+            .collect::<Vec<_>>();
+        assert!(stretches.len() >= 6, "seed {seed}: {stretches:?}");
+        for pair in stretches.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                (12.0 - 1e-6..=25.0 + 1e-6).contains(&gap),
+                "seed {seed}: stretches {gap} s apart"
+            );
+        }
+    }
+    assert!(
+        pause_lengths.into_iter().all(|covered| covered),
+        "replay must exercise every quarter-second pause range from 2 to 6 s"
+    );
+}
+
+#[test]
+fn quiet_families_rotate_without_repeating_a_neighbour() {
+    for seed in [SEED, 0, 1, 9] {
+        let mut animation = FaceAnimation::new(BusinessState::Listening, seed);
+        replay(&mut animation, 120.);
+        let actions = animation.action_starts();
+        let small = actions
+            .iter()
+            .filter(|(_, family, _)| *family != ActionFamily::Stretch)
+            .map(|(_, family, _)| *family)
+            .collect::<Vec<_>>();
+        for pair in small.windows(2) {
+            assert_ne!(pair[0], pair[1], "seed {seed}: {small:?}");
+        }
+        // Each rotation shows all four small families before any of them returns.
+        for chunk in small.as_chunks::<4>().0 {
+            let distinct = chunk.iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(distinct.len(), 4, "seed {seed}: {chunk:?}");
+        }
+        let tail = &small[small.len() - small.len() % 4..];
+        let distinct = tail.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), tail.len(), "seed {seed}: {tail:?}");
+        for pair in actions.windows(2) {
+            assert!(
+                !(pair[0].1 == ActionFamily::Stretch && pair[1].1 == ActionFamily::Stretch),
+                "seed {seed}: stretch must not repeat: {actions:?}"
+            );
+        }
+        // 舒展之间至少隔 12 秒安静时间，而不是紧邻出现。
+        let stretches = actions
+            .iter()
+            .filter(|(_, family, _)| *family == ActionFamily::Stretch)
+            .map(|(at, _, _)| *at)
+            .collect::<Vec<_>>();
+        for pair in stretches.windows(2) {
+            assert!(pair[1] - pair[0] >= 12.0 - 1e-6, "seed {seed}");
+        }
+    }
+}
+
+/// 作者编排的动作族。自然眨眼由 `quiet_trace` 按眼睑变化单独证实，不在这里
+/// 用 `gain(state) == 1` 之类的调度条件充数。
+fn authored_families(state: BusinessState) -> std::collections::BTreeSet<ActionFamily> {
+    let mut families = clips::clips(state)
+        .iter()
+        .map(|clip| clip.family)
+        .collect::<std::collections::BTreeSet<_>>();
+    if state == BusinessState::Error {
+        families.insert(clips::ERROR_ENTRY.family);
+    }
+    families
+}
+
+#[test]
+fn every_state_offers_its_specified_number_of_recognizable_families() {
+    for (state, minimum) in [
+        (BusinessState::Offline, 3),
+        (BusinessState::Connecting, 4),
+        (BusinessState::Listening, 5),
+        (BusinessState::Thinking, 4),
+        (BusinessState::Working, 4),
+        (BusinessState::Speaking, 4),
+    ] {
+        let families = authored_families(state);
+        assert_eq!(
+            families.len(),
+            minimum,
+            "{state:?}: {} authored families {families:?}",
+            families.len()
+        );
+    }
+    // Error: one entry reaction plus three sustained combinations.
+    let error = clips::clips(BusinessState::Error)
+        .iter()
+        .map(|clip| clip.family)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!error.contains(&ActionFamily::Entry));
+    assert_eq!(clips::ERROR_ENTRY.family, ActionFamily::Entry);
+    assert_eq!(error.len(), 3);
+    // Quiet families stay out of the states that need their own rhythm.
+    for state in [
+        BusinessState::Connecting,
+        BusinessState::Thinking,
+        BusinessState::Working,
+        BusinessState::Speaking,
+    ] {
+        for family in [
+            ActionFamily::GlanceHold,
+            ActionFamily::CuriousPeer,
+            ActionFamily::HeadTilt,
+            ActionFamily::EarSettle,
+            ActionFamily::Stretch,
+        ] {
+            assert!(
+                !authored_families(state).contains(&family),
+                "{state:?}: {family:?}"
+            );
+        }
+    }
+    // Quiet Listening reaches six only with the natural blink, and the blink is
+    // verified by eye-lid collapse in `quiet_trace`, not by a scheduler label.
+    assert_eq!(
+        authored_families(BusinessState::Listening).len() + 1,
+        6,
+        "five quiet actions plus the verified natural blink"
+    );
+}
+
+#[test]
+fn thinking_and_working_stay_visibly_different() {
+    let sample = |state| {
+        let mut animation = FaceAnimation::new(state, SEED);
+        let mut yaw = 0.0_f32;
+        let mut lids = 0.0_f32;
+        let mut asymmetry = 0.0_f32;
+        let mut occluded = false;
+        for _ in 0..2400 {
+            animation.advance(1. / 120.);
+            let frame = animation.frame();
+            if animation.bridge.is_none() {
+                yaw = yaw.max(animation.displayed.head[0].abs());
+                lids = lids.max(animation.displayed.lids);
+                asymmetry = asymmetry
+                    .max((frame.left_eye.height - frame.right_eye.height).abs())
+                    .max((frame.left_eye.width - frame.right_eye.width).abs());
+                occluded |= frame.left_eye.opacity < 0.5 || frame.right_eye.opacity < 0.5;
+            }
+        }
+        (yaw, lids, asymmetry, occluded)
+    };
+    let (thinking_yaw, thinking_lids, thinking_asymmetry, thinking_hidden) =
+        sample(BusinessState::Thinking);
+    let (working_yaw, working_lids, _, working_hidden) = sample(BusinessState::Working);
+    // Thinking: modest tilt, lowered lids, asymmetric eyes, both eyes shown.
+    assert!(thinking_yaw <= 20., "thinking turn {thinking_yaw}");
+    assert!(thinking_lids >= 0.5, "thinking lids {thinking_lids}");
+    assert!(
+        thinking_asymmetry >= 3.,
+        "thinking asymmetry {thinking_asymmetry}"
+    );
+    assert!(!thinking_hidden, "thinking must keep both eyes");
+    // Working: wide head turns that hide the far eye, no sleepy lids.
+    assert!(working_yaw >= 60., "working turn {working_yaw}");
+    assert!(working_lids == 0., "working lids {working_lids}");
+    assert!(working_hidden, "working must hide the far eye while turned");
+}
+
+// Seed 32 selects T_C -> W_A -> T_A, so this witnesses focus/busy/focus,
 // with no scheduled blink in [11.2,11.859] and no T_B lids or ponder asymmetry.
 #[test]
 fn real_chat_short_working_state_is_visible_before_it_is_interrupted() {
-    let mut animation = FaceAnimation::with_clock(BusinessState::Offline, 1, 10.);
+    let mut animation = FaceAnimation::with_clock(BusinessState::Offline, 32, 10.);
     animation.set_state(BusinessState::Thinking);
     replay(&mut animation, 1.2);
     assert_eq!(animation.clip.name, "T_C");
@@ -529,7 +1020,7 @@ fn real_chat_short_working_state_is_visible_before_it_is_interrupted() {
 #[test]
 fn speaking_entry_pulse_is_visible_after_a_state_switch() {
     // These seeds select each distinct Speaking clip after Offline -> Thinking.
-    for (seed, name) in [(1, "S_A"), (0, "S_B"), (4, "S_C")] {
+    for (seed, name) in [(10, "S_A"), (3, "S_B"), (1, "S_C"), (5, "S_D")] {
         let mut animation = FaceAnimation::with_clock(BusinessState::Offline, seed, 10.);
         animation.set_state(BusinessState::Thinking);
         replay(&mut animation, 1.2);
@@ -777,7 +1268,16 @@ fn authored_clip_tables_have_strict_keys_holds_and_working_scan_range() {
 fn authored_bag_clips_close_at_a_shared_state_baseline_with_visible_amplitude() {
     for state in STATES {
         let bag = clips::clips(state);
-        assert_eq!(bag.len(), 3, "{state:?}: E_0 is separate from the bag");
+        let expected = match state {
+            BusinessState::Offline | BusinessState::Error => 3,
+            BusinessState::Listening => 5,
+            _ => 4,
+        };
+        assert_eq!(
+            bag.len(),
+            expected,
+            "{state:?}: E_0 is separate from the bag"
+        );
         let baseline = bag[0].sample(0.);
         let mut upper_displacement = false;
         let mut upper_scale = false;
@@ -871,16 +1371,73 @@ fn authored_motifs_retain_their_requested_peaks_and_rhythms() {
     assert_eq!((landing.scale_x, landing.scale_y), (1.07, 0.93));
     assert_eq!(connecting[2].sample(0.4).head[1], -8.);
     assert_eq!(connecting[2].sample(0.4).body.scale_y, 1.05);
-
-    let listening = clips::clips(BusinessState::Listening);
-    let lean = listening[0].sample(0.6);
-    assert_eq!((lean.body.y, lean.head[1]), (-6., -6.));
-    assert_eq!(listening[1].sample(0.4).head[2], 8.);
-    assert_eq!(listening[1].sample(2.).head[2], -8.);
-    for at in [0.25, 0.65] {
-        assert_eq!(listening[2].sample(at).head[1], -10.);
+    let notice = &connecting[3];
+    assert_eq!(notice.family, ActionFamily::Notice);
+    for at in [0.3, 1.5] {
+        assert_eq!(notice.sample(at).head[1], -14.);
     }
-    assert!(listening[2].sample(0.45).head[1] > 0.);
+    assert_eq!(notice.sample(0.3).body.y, -8.);
+    assert_eq!(notice.sample(2.1).body.scale_x, 1.02);
+
+    // The quiet Listening set was rechoreographed for the six families in spec
+    // §4.2; these peaks and holds replace the earlier leans and nods.
+    let listening = clips::clips(BusinessState::Listening);
+    let glance = &listening[0];
+    assert_eq!(glance.family, ActionFamily::GlanceHold);
+    assert_eq!(glance.sample(0.5).head, [-8., 0., 0.]);
+    assert_eq!(glance.sample(1.9).head, [-8., 0., 0.]);
+    assert_eq!(
+        glance.sample(0.5).body,
+        BodyPose {
+            x: 0.,
+            y: -2.5,
+            scale_x: 0.99,
+            scale_y: 1.01,
+            morph: 0.3
+        }
+    );
+    assert_eq!(glance.sample(1.).lids, 0.25);
+    let peer = &listening[1];
+    assert_eq!(peer.family, ActionFamily::CuriousPeer);
+    assert_eq!(peer.sample(0.6).head[0], 22.);
+    assert_eq!(peer.sample(1.8).head[0], 22.);
+    assert_eq!(peer.sample(0.6).body.x, 6.);
+    assert_eq!(peer.sample(2.9).head, clips::LISTENING_HEAD);
+    let tilt = &listening[2];
+    assert_eq!(tilt.family, ActionFamily::HeadTilt);
+    for at in [0.6, 1.8] {
+        assert_eq!(tilt.sample(at).head[2], 7.);
+    }
+    for at in [2.6, 3.7] {
+        assert_eq!(tilt.sample(at).head[2], -7.);
+    }
+    assert_eq!(tilt.sample(2.6).body.x, -4.);
+    let settle = &listening[3];
+    assert_eq!(settle.family, ActionFamily::EarSettle);
+    assert_eq!(settle.sample(0.8).body.morph, 0.85);
+    assert_eq!(settle.sample(2.7).body.morph, 0.85);
+    assert_eq!(settle.sample(1.5).lids, 0.45);
+    assert_eq!(settle.sample(3.9).body, listening[0].sample(0.).body);
+    let stretch = &listening[4];
+    assert_eq!(stretch.family, ActionFamily::Stretch);
+    assert_eq!(stretch.sample(0.8).body.y, 7.);
+    assert_eq!(
+        (
+            stretch.sample(0.8).body.scale_x,
+            stretch.sample(0.8).body.scale_y
+        ),
+        (0.92, 1.08)
+    );
+    assert_eq!(stretch.sample(1.6).body.y, -9.);
+    assert_eq!(
+        (
+            stretch.sample(1.6).body.scale_x,
+            stretch.sample(1.6).body.scale_y
+        ),
+        (1.08, 0.92)
+    );
+    assert_eq!(stretch.sample(3.).head[1], -9.);
+    assert!(stretch.sample(0.8).body.y > 0. && stretch.sample(1.6).body.y < 0.);
 
     let thinking = clips::clips(BusinessState::Thinking);
     assert_eq!(thinking[0].sample(1.9).head, [15., 13., 4.]);
@@ -889,6 +1446,13 @@ fn authored_motifs_retain_their_requested_peaks_and_rhythms() {
     assert_eq!(thinking[2].sample(0.4).body.x, -8.);
     assert_eq!(thinking[2].sample(1.8).body.x, 8.);
     assert!(thinking[2].sample(1.8).lids >= 0.5);
+    let ponder_tilt = &thinking[3];
+    assert_eq!(ponder_tilt.family, ActionFamily::PonderTilt);
+    for at in [0.6, 2.6] {
+        assert_eq!(ponder_tilt.sample(at).head, [-18., 20., -8.]);
+    }
+    assert_eq!(ponder_tilt.sample(0.6).body.scale_x, 0.96);
+    assert_eq!(ponder_tilt.sample(3.8).head, [-16., 12., -4.]);
 
     let working = clips::clips(BusinessState::Working);
     for (at, x) in [(0.2, -10.), (0.6, 10.), (1., -10.), (1.4, 10.)] {
@@ -918,6 +1482,16 @@ fn authored_motifs_retain_their_requested_peaks_and_rhythms() {
     let stretch = working[2].sample(1.3).body;
     assert_eq!((squash.scale_x, squash.scale_y), (1.08, 0.92));
     assert_eq!((stretch.scale_x, stretch.scale_y), (0.92, 1.08));
+    let verify = &working[3];
+    assert_eq!(verify.family, ActionFamily::Verify);
+    for at in [0.4, 1.2] {
+        assert_eq!(verify.sample(at).head[0..2], [-10., -13.]);
+    }
+    for at in [1.6, 2.4] {
+        assert_eq!(verify.sample(at).head[0..2], [10., -13.]);
+    }
+    assert_eq!(verify.sample(1.6).body.scale_x, 1.03);
+    assert_eq!(verify.sample(3.).head, [0., -6., 0.]);
 
     let speaking = clips::clips(BusinessState::Speaking);
     for at in [0.15, 0.45, 0.75, 1.05, 1.35, 1.65, 1.95, 2.25] {
@@ -929,6 +1503,16 @@ fn authored_motifs_retain_their_requested_peaks_and_rhythms() {
     assert_eq!(speaking[1].sample(1.2).body.x, -8.);
     assert_eq!(speaking[2].sample(0.45).head[1..], [10., -8.]);
     assert_eq!(speaking[2].sample(1.2).head[1..], [-10., 8.]);
+    let answer = &speaking[3];
+    assert_eq!(answer.family, ActionFamily::Answer);
+    for at in [0.4, 1.] {
+        assert_eq!(answer.sample(at).head[0], -8.);
+    }
+    for at in [1.5, 1.9] {
+        assert_eq!(answer.sample(at).head[0], 6.);
+    }
+    assert_eq!(answer.sample(0.5).lids, 0.2);
+    assert_eq!(answer.sample(1.9).body.morph, -0.3);
 
     let error = clips::clips(BusinessState::Error);
     for (at, yaw) in [
@@ -958,7 +1542,7 @@ fn shuffle_bags_survive_state_exits_and_do_not_repeat_across_refills() {
             replay(&mut animation, 1.6);
         }
         let mut selected = vec![animation.clip.name];
-        for _ in 1..12 {
+        for _ in 1..13 {
             let away = if state == BusinessState::Offline {
                 BusinessState::Connecting
             } else {
@@ -977,13 +1561,19 @@ fn shuffle_bags_survive_state_exits_and_do_not_repeat_across_refills() {
             }
             selected.push(animation.clip.name);
         }
-        for bag in selected.as_chunks::<3>().0 {
-            assert!(
-                bag[0] != bag[1] && bag[0] != bag[2] && bag[1] != bag[2],
+        let rotation = match state {
+            BusinessState::Offline | BusinessState::Error => 3,
+            _ => 4,
+        };
+        for bag in selected.chunks(rotation) {
+            let distinct = bag.iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                distinct.len(),
+                bag.len(),
                 "{state:?}: leaving the state must preserve remaining clips: {selected:?}"
             );
         }
-        for boundary in [3, 6, 9] {
+        for boundary in [rotation, rotation * 2, rotation * 3] {
             assert_ne!(
                 selected[boundary - 1],
                 selected[boundary],
@@ -995,14 +1585,14 @@ fn shuffle_bags_survive_state_exits_and_do_not_repeat_across_refills() {
 
 #[test]
 fn expression_requests_share_an_upcoming_peak_but_wait_after_a_passed_peak() {
-    // Seed 1 enters L_C, which has no expression event to override attentive.
+    // Seed 1 enters L_G, which has no expression event to override attentive.
     for (request_at, shares_blink) in [(0.06, true), (0.15, false)] {
         let mut animation = FaceAnimation::with_clock(BusinessState::Offline, 1, 11.);
         animation.blink();
         replay(&mut animation, request_at);
         animation.set_state(BusinessState::Listening);
         animation.advance(0.);
-        assert_eq!(animation.clip.name, "L_C");
+        assert_eq!(animation.clip.name, "L_G");
         assert_eq!(animation.expression, Expression::Sleepy);
         if shares_blink {
             replay(&mut animation, 0.04);
@@ -1050,35 +1640,37 @@ fn expression_requests_share_an_upcoming_peak_but_wait_after_a_passed_peak() {
 }
 
 #[test]
-fn entering_a_scheduled_state_preserves_an_already_active_offline_blink() {
-    // Spec pending: an Offline blink can span a newly enabled scheduled slot.
-    // Preserve its duration and skip that slot; scheduling resumes at the next slot.
-    let mut animation = FaceAnimation::with_clock(BusinessState::Offline, 1, 0.9);
+fn a_manual_offline_blink_survives_state_entry_and_never_overlaps_the_next_one() {
+    // Offline has no scheduled blink, so a manual blink there can run into the
+    // first Listening blink. Keep its duration, skip the colliding start, and
+    // resume the 3-7 s rhythm from the next event.
+    let mut animation = FaceAnimation::with_clock(BusinessState::Offline, 1, 3.0);
     animation.blink();
-    assert_eq!(animation.all_blink_starts(), &[(0.9, 0.24)]);
+    assert_eq!(animation.all_blink_starts(), &[(3.0, 0.24)]);
     animation.set_state(BusinessState::Listening);
-    replay(&mut animation, 0.4);
-    assert!(
-        animation.blink_starts().is_empty(),
-        "the .9883938 slot overlaps the Offline blink"
-    );
+    replay(&mut animation, 12.);
     assert_eq!(
         animation.all_blink_starts()[0],
-        (0.9, 0.24),
+        (3.0, 0.24),
         "state entry must not restart or truncate it"
     );
-    replay(&mut animation, 3.5);
     let starts = animation.blink_starts();
-    assert!(
-        !starts.is_empty(),
-        "scheduled blinking must resume in the next slot"
-    );
-    assert!(starts.iter().all(|start| (3.2..6.4).contains(start)));
+    assert!(!starts.is_empty(), "scheduled blinking must resume");
     for pair in animation.all_blink_starts().windows(2) {
         assert!(
             pair[1].0 + 1e-6 >= pair[0].0 + pair[0].1,
             "state entry must not overlap existing blinks: {pair:?}"
         );
+    }
+    let mut events = vec![starts[0]];
+    for &start in &starts[1..] {
+        if (start - events[events.len() - 1] - 0.32).abs() >= 1e-6 {
+            events.push(start);
+        }
+    }
+    for pair in events.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!((3.0 - 1e-6..=7.0 + 1e-6).contains(&gap), "{gap}");
     }
 }
 
@@ -1086,9 +1678,9 @@ fn entering_a_scheduled_state_preserves_an_already_active_offline_blink() {
 fn short_working_entry_converges_from_every_settled_thinking_expression() {
     // These seeds select authored source clips, rather than a favorable blink phase.
     for (seed, source, working_clip, expression) in [
-        (11, "T_A", "W_A", Expression::Focus),
-        (0, "T_B", "W_B", Expression::Ponder),
-        (1, "T_C", "W_A", Expression::Focus),
+        (11, "T_A", "W_B", Expression::Focus),
+        (4, "T_B", "W_B", Expression::Ponder),
+        (15, "T_C", "W_A", Expression::Focus),
     ] {
         let mut animation = FaceAnimation::with_clock(BusinessState::Offline, seed, 10.);
         animation.set_state(BusinessState::Thinking);

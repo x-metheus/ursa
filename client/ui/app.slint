@@ -1,10 +1,17 @@
-import { Palette } from "std-widgets.slint";
 import { FaceSkin } from "@face-skin";
 import "./fonts/NotoSansSC-subset.otf";
 
-export struct SettingItem {
-    title: string,
-    detail: string,
+// 共用配色：主屏小熊与设置页共用一套，改色只改这里。
+// 二维码仍由宿主画成浅底深码，不跟随主题反色。
+export global Theme {
+    out property <color> background: #141B24;
+    // 卡片与控件的表面色：比背景略亮，深色主题下仍能分辨层次。
+    out property <color> surface: #1E2833;
+    out property <color> bear: #F4F1E8;
+    out property <color> eyes: #1C222B;
+    out property <color> text: #E6E8EC;
+    out property <color> muted: #AEB6C2;
+    out property <color> accent: #D6AE68;
 }
 
 export enum UiBusinessState { offline, connecting, listening, thinking, working, speaking, error }
@@ -33,7 +40,7 @@ component WhiteEye inherits Path {
     viewbox-width: 2 * root.half-width;
     viewbox-height: 2 * root.half-height;
     fit: fill;
-    fill: #ffffff.transparentize(1 - root.pose.opacity);
+    fill: Theme.eyes.transparentize(1 - root.pose.opacity);
     // Bake rotation into the vector contour: the software renderer ignores transforms.
     MoveTo {
         x: 40 - root.run * root.dx - root.radius * root.dy;
@@ -77,7 +84,7 @@ component BodyContourPart inherits Rectangle {
         height: root.skin-height;
         image-fit: fill;
         source: root.skin;
-        colorize: #08090b;
+        colorize: Theme.bear;
     }
 }
 
@@ -94,7 +101,7 @@ component BodyContour inherits Rectangle {
         y: root.top - 1px;
         width: root.right - root.left + 2px;
         height: root.bottom - root.top + 2px;
-        background: #08090b;
+        background: Theme.bear;
     }
     BodyContourPart {
         x: 0px; y: 0px; width: root.width; height: root.top + 1px;
@@ -142,7 +149,7 @@ component UrsaFace inherits Rectangle {
 component ChatPage inherits Rectangle {
     in property <FaceFrame> frame;
     in property <FaceBody> body;
-    background: Palette.background;
+    background: Theme.background;
     UrsaFace { body: root.body; frame: root.frame; }
 }
 
@@ -161,7 +168,7 @@ component BatteryIndicator inherits HorizontalLayout {
         height: 12px;
         border-radius: 3px;
         border-width: 1px;
-        border-color: Palette.foreground.transparentize(0.4);
+        border-color: Theme.muted.transparentize(0.3);
         cross-axis-self-alignment: center;
 
         Rectangle {
@@ -170,39 +177,73 @@ component BatteryIndicator inherits HorizontalLayout {
             width: root.percent / 100 * (parent.width - 2 * self.x);
             height: parent.height - 2 * self.y;
             border-radius: parent.border-radius - parent.border-width;
-            background: root.charging ? #10b981 : Palette.foreground.transparentize(0.3);
+            background: root.charging ? #10b981 : Theme.muted;
         }
     }
 
     Text {
         text: root.charging ? "充电中" : root.status == "" ? "未知" : root.status;
         font-size: 0.8rem;
-        color: Palette.foreground.transparentize(0.4);
+        color: Theme.muted;
         vertical-alignment: center;
     }
 }
 
+// 设置控件与返回胶囊的命中矩形；`AppWindow` 与测试读同一份几何。
+export struct HitRect { x: length, y: length, width: length, height: length }
+
+export struct SettingsHitAreas {
+    volume-down: HitRect,
+    volume-up: HitRect,
+    brightness-down: HitRect,
+    brightness-up: HitRect,
+    more-entry: HitRect,
+    more-back: HitRect,
+    wifi-entry: HitRect,
+    intercom-entry: HitRect,
+    clock-entry: HitRect,
+    wifi-back: HitRect,
+}
+
+// 设置的层级：控件层、次级页、配网页。
+export enum SettingsLevel { controls, more, wifi }
+// 命中到的那一个控件；`none` 表示这一点不属于任何控件。
+export enum SettingControl {
+    none,
+    volume-down,
+    volume-up,
+    brightness-down,
+    brightness-up,
+    more-entry,
+    more-back,
+    wifi-entry,
+    intercom-entry,
+    clock-entry,
+    wifi-back,
+}
+
+// 设置里的一行：标题、当前值与可选的箭头；整行就是命中区。
 component SettingRow inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <bool> pressed: false;
     in property <bool> show-chevron: false;
+    out property <HitRect> area: { x: root.x, y: root.y, width: root.width, height: root.height };
     width: 240px;
-    height: 42px;
-    border-radius: 14px;
-    background: root.pressed ? Palette.alternate-background : Palette.control-background;
+    height: 52px;
+    border-radius: 18px;
+    background: root.pressed ? Theme.accent : Theme.surface;
     animate background { duration: 150ms; easing: ease-out; }
 
     HorizontalLayout {
-        padding-left: 16px;
+        padding-left: 18px;
         padding-right: 16px;
         spacing: 8px;
 
         Text {
             text: root.title;
             font-size: 0.95rem;
-            color: Palette.foreground;
-            horizontal-alignment: left;
+            color: root.pressed ? Theme.background : Theme.text;
             vertical-alignment: center;
             horizontal-stretch: 1;
         }
@@ -210,178 +251,355 @@ component SettingRow inherits Rectangle {
         Text {
             text: root.detail;
             font-size: 0.85rem;
-            color: Palette.foreground.transparentize(0.4);
+            color: root.pressed ? Theme.background : Theme.muted;
             horizontal-alignment: right;
             vertical-alignment: center;
+            overflow: elide;
         }
 
         if root.show-chevron: Text {
             text: "›";
             font-size: 1.15rem;
-            color: Palette.foreground.transparentize(0.4);
+            color: root.pressed ? Theme.background : Theme.muted;
             vertical-alignment: center;
         }
     }
 }
 
-// 设置页：顶部电池状态，下面 5 张卡片。卡片固定在圆屏安全区内，不用滚动。
+// 二级页的「返回」：80×44 的胶囊，绘制区就是命中区。
+component BackButton inherits Rectangle {
+    in property <bool> pressed: false;
+    out property <HitRect> area: { x: root.x, y: root.y, width: root.width, height: root.height };
+    width: 80px;
+    height: 44px;
+    border-radius: 22px;
+    background: root.pressed ? Theme.accent : Theme.surface;
+    animate background { duration: 120ms; easing: ease-out; }
+
+    Text {
+        text: "‹ 返回";
+        font-size: 0.9rem;
+        color: root.pressed ? Theme.background : Theme.accent;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// 直接调节按钮：64×44，绘制区就是命中区。端点处只留描边并变暗，明确不可再调。
+component StepButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> available: true;
+    in property <bool> pressed: false;
+    border-radius: 14px;
+    border-width: root.available ? 0px : 1px;
+    border-color: Theme.text.transparentize(0.55);
+    background: !root.available ? #00000000
+        : root.pressed ? Theme.accent
+        : Theme.surface.brighter(0.25);
+    animate background { duration: 120ms; easing: ease-out; }
+
+    Text {
+        text: root.glyph;
+        font-size: 1.4rem;
+        color: !root.available ? Theme.muted.transparentize(0.3)
+            : root.pressed ? Theme.background
+            : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// 一张可调节卡片：左上标题、右上当前值，下面两个直接调节按钮。
+component ValueCard inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <string> unit: "";
+    in property <bool> can-decrease: true;
+    in property <bool> can-increase: true;
+    in property <bool> decrease-pressed: false;
+    in property <bool> increase-pressed: false;
+    // 按钮的命中区跟着这里的常量和卡片位置走，视觉和判定不会分家。
+    out property <HitRect> decrease-area: {
+        x: root.x + root.inset,
+        y: root.y + root.button-y,
+        width: root.button-width,
+        height: root.button-height,
+    };
+    out property <HitRect> increase-area: {
+        x: root.x + root.width - root.inset - root.button-width,
+        y: root.y + root.button-y,
+        width: root.button-width,
+        height: root.button-height,
+    };
+    width: 240px;
+    height: 88px;
+    border-radius: 20px;
+    background: Theme.surface;
+
+    private property <length> inset: 16px;
+    private property <length> button-y: 38px;
+    private property <length> button-width: 64px;
+    private property <length> button-height: 44px;
+
+    Text {
+        x: root.inset;
+        y: 8px;
+        width: 100px;
+        height: 22px;
+        text: root.title;
+        font-size: 0.9rem;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+
+    Text {
+        x: root.width - root.inset - 120px;
+        y: 2px;
+        width: 120px;
+        height: 32px;
+        text: root.value + root.unit;
+        font-size: 1.7rem;
+        color: Theme.accent;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+
+    StepButton {
+        x: root.inset;
+        y: root.button-y;
+        width: root.button-width;
+        height: root.button-height;
+        glyph: "-";
+        available: root.can-decrease;
+        pressed: root.decrease-pressed;
+    }
+
+    StepButton {
+        x: root.width - root.inset - root.button-width;
+        y: root.button-y;
+        width: root.button-width;
+        height: root.button-height;
+        glyph: "+";
+        available: root.can-increase;
+        pressed: root.increase-pressed;
+    }
+}
+
+// 设置的第一层：音量与亮度优先，其余入口进次级页。
 component SettingsPage inherits Rectangle {
-    background: Palette.background;
-    in property <[SettingItem]> items;
-    in property <string> wifi-detail: "未接上";
-    in property <bool> wifi-pressed: false;
+    background: Theme.background;
+    in property <int> volume: 100;
+    in property <int> brightness: 80;
     in property <string> battery-status;
     in property <bool> battery-charging: false;
+    in property <SettingControl> pressed-control: SettingControl.none;
 
-    // 5 张卡片：宽 240、高 42、间距 6；第一张 y = 62，最后一张收在 y = 296。
-    // 命中框直接读这里的几何，卡片挪动时命中区跟着走。
-    out property <length> row-x: rows.absolute-position.x;
-    out property <length> row-y: rows.absolute-position.y;
-    out property <length> row-w: 240px;
-    out property <length> row-h: 42px;
-    out property <length> row-step: 48px;
+    out property <HitRect> volume-down: volume-card.decrease-area;
+    out property <HitRect> volume-up: volume-card.increase-area;
+    out property <HitRect> brightness-down: brightness-card.decrease-area;
+    out property <HitRect> brightness-up: brightness-card.increase-area;
+    out property <HitRect> more-entry: more-row.area;
 
-    // 标题栏也收在圆屏的安全内切区里：y 30..54 时左右各让到 x ≥ 82。
-    HorizontalLayout {
-        x: 0;
-        y: 30px;
-        width: 100%;
-        height: 24px;
-        padding-left: 82px;
-        padding-right: 82px;
-        spacing: 8px;
-
-        Text {
-            text: "设置";
-            font-size: 1.1rem;
-            font-weight: 600;
-            color: Palette.foreground;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-        }
-
-        BatteryIndicator {
-            status: root.battery-status;
-            charging: root.battery-charging;
-        }
+    // 标题栏收在圆屏的内切区里：y 32..60 时左右各让到 x ≥ 72。
+    Text {
+        x: 96px;
+        y: 32px;
+        width: 168px;
+        height: 28px;
+        text: "设置";
+        font-size: 1.15rem;
+        font-weight: 600;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 
-    rows := Rectangle {
-        x: 60px;
-        y: 62px;
-        width: 240px;
-        height: 234px;
+    BatteryIndicator {
+        x: 206px;
+        y: 36px;
+        width: 74px;
+        height: 24px;
+        status: root.battery-status;
+        charging: root.battery-charging;
+    }
 
-        for item[index] in root.items: SettingRow {
-            y: index * 48px;
-            title: item.title;
-            detail: index == 0 ? root.wifi-detail : item.detail;
-            show-chevron: index == 0;
-            pressed: index == 0 && root.wifi-pressed;
-        }
+    volume-card := ValueCard {
+        x: 60px;
+        y: 66px;
+        title: "音量";
+        value: root.volume;
+        can-decrease: root.volume > 0;
+        can-increase: root.volume < 100;
+        decrease-pressed: root.pressed-control == SettingControl.volume-down;
+        increase-pressed: root.pressed-control == SettingControl.volume-up;
+    }
+
+    brightness-card := ValueCard {
+        x: 60px;
+        y: 160px;
+        title: "亮度";
+        value: root.brightness;
+        unit: "%";
+        can-decrease: root.brightness > 20;
+        can-increase: root.brightness < 100;
+        decrease-pressed: root.pressed-control == SettingControl.brightness-down;
+        increase-pressed: root.pressed-control == SettingControl.brightness-up;
+    }
+
+    more-row := SettingRow {
+        x: 60px;
+        y: 254px;
+        height: 44px;
+        title: "Wi-Fi / 对讲 / 时钟";
+        detail: "";
+        show-chevron: true;
+        pressed: root.pressed-control == SettingControl.more-entry;
     }
 }
 
-// 配网：二维码与网络状态，点返回或向右轻扫回设置页。
+// 设置的次级页：Wi-Fi、对讲模式、时钟。
+component MorePage inherits Rectangle {
+    background: Theme.background;
+    in property <string> wifi-name: "未接上";
+    in property <string> intercom-mode: "按键";
+    in property <string> clock-format: "24小时制";
+    in property <SettingControl> pressed-control: SettingControl.none;
+
+    out property <HitRect> back: back-mark.area;
+    out property <HitRect> wifi-entry: wifi-row.area;
+    out property <HitRect> intercom-entry: intercom-row.area;
+    out property <HitRect> clock-entry: clock-row.area;
+
+    back-mark := BackButton {
+        x: 88px;
+        y: 40px;
+        pressed: root.pressed-control == SettingControl.more-back;
+    }
+
+    wifi-row := SettingRow {
+        x: 60px;
+        y: 96px;
+        title: "Wi-Fi";
+        detail: root.wifi-name;
+        show-chevron: true;
+        pressed: root.pressed-control == SettingControl.wifi-entry;
+    }
+
+    intercom-row := SettingRow {
+        x: 60px;
+        y: 156px;
+        title: "对讲模式";
+        detail: root.intercom-mode;
+        pressed: root.pressed-control == SettingControl.intercom-entry;
+    }
+
+    clock-row := SettingRow {
+        x: 60px;
+        y: 216px;
+        title: "时钟";
+        detail: root.clock-format;
+        pressed: root.pressed-control == SettingControl.clock-entry;
+    }
+}
+
+// 配网：二维码与网络状态。二维码固定深色码点配浅色底，不随主题反色。
 component WifiPage inherits Rectangle {
-    background: Palette.background;
+    background: Theme.background;
     in property <image> qr;
     in property <bool> qr-ready: false;
     in property <string> network-name: "未接上";
     in property <string> network-signal: "未接上";
     in property <string> portal-line: "打开";
-    out property <length> back-x: back-mark.absolute-position.x;
-    out property <length> back-y: back-mark.absolute-position.y;
-    out property <length> back-w: back-mark.width;
-    out property <length> back-h: back-mark.height;
+    in property <bool> back-pressed: false;
+    out property <HitRect> back: back-mark.area;
 
-    VerticalLayout {
-        padding-top: 24px;
-        padding-bottom: 24px;
-        spacing: 8px;
+    back-mark := BackButton {
+        x: 88px;
+        y: 36px;
+        pressed: root.back-pressed;
+    }
 
-        HorizontalLayout {
-            alignment: center;
-            height: 34px;
+    Text {
+        x: 80px;
+        y: 84px;
+        width: 200px;
+        height: 22px;
+        text: "Wi-Fi 配网";
+        font-size: 1rem;
+        font-weight: 600;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 
-            back-mark := Rectangle {
-                width: 72px;
-                height: 34px;
-                border-radius: 17px;
+    // 浅色卡片配合码点四周的留白：卡片内边距 12px，加上码图自带的留白，
+    // 保证扫码所需的安静区不被深色主题吞掉。
+    Rectangle {
+        x: 106px;
+        y: 112px;
+        width: 148px;
+        height: 148px;
+        border-radius: 10px;
+        background: Theme.bear;
 
-                Text {
-                    text: "返回";
-                    font-size: 0.95rem;
-                    color: Palette.accent-background;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
+        if root.qr-ready: Image {
+            x: 12px;
+            y: 12px;
+            width: 124px;
+            height: 124px;
+            source: root.qr;
+            image-fit: contain;
         }
 
-        Text {
-            text: "Wi-Fi 配网";
-            height: 24px;
-            font-size: 1.1rem;
-            font-weight: 600;
-            color: Palette.foreground;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-
-        Rectangle {
-            vertical-stretch: 1;
-
-            Rectangle {
-                width: 128px;
-                height: 128px;
-                border-radius: 16px;
-                background: Palette.control-background;
-
-                if root.qr-ready: Image {
-                    x: 8px;
-                    y: 8px;
-                    source: root.qr;
-                    width: 112px;
-                    height: 112px;
-                    image-fit: contain;
-                }
-                if !root.qr-ready: Text {
-                    text: "配网\n未接上";
-                    font-size: 0.85rem;
-                    color: Palette.foreground.transparentize(0.4);
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-        }
-
-        Text {
-            text: root.portal-line;
-            height: 18px;
+        if !root.qr-ready: Text {
+            x: 12px;
+            y: 12px;
+            width: 124px;
+            height: 124px;
+            text: "配网\n未接上";
             font-size: 0.85rem;
-            color: Palette.foreground;
+            color: Theme.eyes;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
+    }
 
-        Text {
-            text: "名字  " + root.network-name;
-            height: 18px;
-            font-size: 0.85rem;
-            color: Palette.foreground.transparentize(0.4);
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+    Text {
+        x: 80px;
+        y: 264px;
+        width: 200px;
+        height: 16px;
+        text: root.portal-line;
+        font-size: 0.8rem;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 
-        Text {
-            text: "信号  " + root.network-signal;
-            height: 18px;
-            font-size: 0.85rem;
-            color: Palette.foreground.transparentize(0.4);
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+    Text {
+        x: 80px;
+        y: 282px;
+        width: 200px;
+        height: 16px;
+        text: "名字  " + root.network-name;
+        font-size: 0.8rem;
+        color: Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: 80px;
+        y: 300px;
+        width: 200px;
+        height: 16px;
+        text: "信号  " + root.network-signal;
+        font-size: 0.8rem;
+        color: Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
     }
 }
 
@@ -390,49 +608,197 @@ export component AppWindow inherits Window {
     default-font-family: "Noto Sans CJK SC";
     width: 360px;
     height: 360px;
-    background: Palette.background.darker(0.55);
+    background: Theme.background.darker(0.45);
 
+    // 页面索引保持 0 = 小熊、1 = 设置；设置内部的层级单独表示。
     in-out property <int> page: 0;
-    in-out property <bool> wifi-open: false;
+    in-out property <SettingsLevel> settings-level: SettingsLevel.controls;
+    out property <bool> wifi-open: root.settings-level == SettingsLevel.wifi;
+
+    in-out property <int> volume: 100;
+    in-out property <int> screen-brightness: 80;
+    in-out property <string> intercom-mode: "按键";
+    in-out property <string> clock-format: "24小时制";
     in-out property <string> wifi-name: "未接上";
     in-out property <string> wifi-signal: "未接上";
+    in-out property <string> wifi-portal: "打开";
+    in-out property <image> wifi-qr;
+    in-out property <bool> qr-ready: false;
+    in-out property <string> battery-status;
+    in-out property <bool> battery-charging: false;
+    in-out property <bool> screen-asleep: false;
     in-out property <UiBusinessState> talk-state: UiBusinessState.offline;
     in-out property <FaceBody> face-body: { x: 0, y: 0, scale-x: 1, scale-y: 1, morph: 0 };
     in-out property <FaceFrame> face-frame: {
         left-eye: { x: -40, y: 0, width: 28, height: 5, rotation: 0, opacity: 1 },
         right-eye: { x: 40, y: 0, width: 28, height: 5, rotation: 0, opacity: 1 },
     };
-    in-out property <string> wifi-portal: "打开";
-    in-out property <image> wifi-qr;
-    in-out property <bool> qr-ready: false;
-    in-out property <string> battery-status;
-    in-out property <bool> battery-charging: false;
-    // 背光亮度档与熄屏状态：界面不画，宿主据此调背光。
-    in-out property <int> screen-brightness: 80;
-    in-out property <bool> screen-asleep: false;
 
     callback wifi-opened();
     callback wifi-closed();
-    callback volume-tapped();
+    callback volume-down();
+    callback volume-up();
+    callback brightness-down();
+    callback brightness-up();
     callback intercom-mode-tapped();
     callback clock-format-tapped();
-    callback brightness-tapped();
     callback screen-wake();
 
-    in-out property <[SettingItem]> settings: [
-        { title: "Wi-Fi", detail: "未接上" },
-        { title: "喇叭音量", detail: "80%" },
-        { title: "对讲模式", detail: "按键" },
-        { title: "时钟", detail: "24小时制" },
-        { title: "屏幕亮度", detail: "80%" },
-    ];
-
+    // 手势状态：按下期间位置即时跟手，松手后再用 220ms 收尾。
+    private property <bool> pressing: false;
+    private property <bool> following: false;
+    private property <bool> settling: false;
+    private property <bool> dragging: false;
+    private property <bool> vertical: false;
+    private property <length> pan: 0px;
     private property <length> press-x;
     private property <length> press-y;
-    private property <bool> wifi-pressed: false;
+    private property <length> sample-x;
+    private property <length> speed: 0px;
+    private property <SettingControl> pressed-control: SettingControl.none;
 
-    pure function hits(x: length, y: length, bx: length, by: length, bw: length, bh: length) -> bool {
-        x >= bx && x < bx + bw && y >= by && y < by + bh
+    // 手势阈值：方向 8px、完成 72px、短扫 26px 且每个 16ms 采样 12px、点击 14px。
+    private property <length> direction-start: 8px;
+    private property <length> commit-distance: 72px;
+    private property <length> fling-distance: 26px;
+    private property <length> fling-speed: 12px;
+    private property <length> tap-slop: 14px;
+
+    private property <int> level-index: root.page == 0 ? 0
+        : root.settings-level == SettingsLevel.wifi ? 3
+        : root.settings-level == SettingsLevel.more ? 2
+        : 1;
+    // 静止位置：跟着层级立刻变。跟手与收尾都算在 pan 上，松手时先补偿再滑到 0。
+    private property <length> index-x: -root.level-index * 360px;
+    // 跟手时立即生效；松手后的一拍（`settling` 结束）按 220ms 滑到静止位置。
+    animate pan { duration: root.following ? 0ms : 220ms; easing: ease-out; }
+
+    // 页面的实际横向位置：静止位置加上跟手/收尾偏移。
+    out property <length> pager-x: root.index-x + root.pan;
+
+    // 命中几何只有这一份：手势判定和测试都读这里。
+    out property <SettingsHitAreas> hit-areas: {
+        volume-down: settings-page.volume-down,
+        volume-up: settings-page.volume-up,
+        brightness-down: settings-page.brightness-down,
+        brightness-up: settings-page.brightness-up,
+        more-entry: settings-page.more-entry,
+        more-back: more-page.back,
+        wifi-entry: more-page.wifi-entry,
+        intercom-entry: more-page.intercom-entry,
+        clock-entry: more-page.clock-entry,
+        wifi-back: wifi-page.back,
+    };
+
+    pure function inside(x: length, y: length, area: HitRect) -> bool {
+        x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
+    }
+
+    // 当前层级上这一点落在哪个控件；端点按钮也拥有按下，不能被当作导航空白。
+    function control-at(x: length, y: length) -> SettingControl {
+        if root.page == 0 {
+            // 主屏点击留给以后的小熊互动。
+            return SettingControl.none;
+        }
+        if root.settings-level == SettingsLevel.wifi {
+            return root.inside(x, y, root.hit-areas.wifi-back) ? SettingControl.wifi-back : SettingControl.none;
+        }
+        if root.settings-level == SettingsLevel.more {
+            if root.inside(x, y, root.hit-areas.more-back) { return SettingControl.more-back; }
+            if root.inside(x, y, root.hit-areas.wifi-entry) { return SettingControl.wifi-entry; }
+            if root.inside(x, y, root.hit-areas.intercom-entry) { return SettingControl.intercom-entry; }
+            if root.inside(x, y, root.hit-areas.clock-entry) { return SettingControl.clock-entry; }
+            return SettingControl.none;
+        }
+        if root.inside(x, y, root.hit-areas.volume-down) { return SettingControl.volume-down; }
+        if root.inside(x, y, root.hit-areas.volume-up) { return SettingControl.volume-up; }
+        if root.inside(x, y, root.hit-areas.brightness-down) { return SettingControl.brightness-down; }
+        if root.inside(x, y, root.hit-areas.brightness-up) { return SettingControl.brightness-up; }
+        if root.inside(x, y, root.hit-areas.more-entry) { return SettingControl.more-entry; }
+        return SettingControl.none;
+    }
+
+    // 换一层：索引立刻生效，pan 补上差出来的距离，位置不跳变；
+    // 下一拍关掉跟手，再用 220ms 把 pan 滑到 0。
+    function navigate(target: int) {
+        let from = root.level-index;
+        let to = clamp(target, 0, 3);
+        if to == from {
+            return;
+        }
+        root.following = true;
+        root.move-to(to);
+        root.pan = root.pan + (to - from) * 360px;
+        root.settling = true;
+    }
+
+    function move-to(target: int) {
+        let was-wifi = root.settings-level == SettingsLevel.wifi;
+        if target == 0 {
+            root.page = 0;
+            root.settings-level = SettingsLevel.controls;
+        } else if target == 1 {
+            root.page = 1;
+            root.settings-level = SettingsLevel.controls;
+        } else if target == 2 {
+            root.page = 1;
+            root.settings-level = SettingsLevel.more;
+        } else {
+            root.page = 1;
+            root.settings-level = SettingsLevel.wifi;
+        }
+        if !was-wifi && root.settings-level == SettingsLevel.wifi {
+            root.wifi-opened();
+        } else if was-wifi && root.settings-level != SettingsLevel.wifi {
+            root.wifi-closed();
+        }
+    }
+
+    function activate(control: SettingControl) {
+        if control == SettingControl.volume-down && root.volume > 0 {
+            root.volume-down();
+        } else if control == SettingControl.volume-up && root.volume < 100 {
+            root.volume-up();
+        } else if control == SettingControl.brightness-down && root.screen-brightness > 20 {
+            root.brightness-down();
+        } else if control == SettingControl.brightness-up && root.screen-brightness < 100 {
+            root.brightness-up();
+        } else if control == SettingControl.intercom-entry {
+            root.intercom-mode-tapped();
+        } else if control == SettingControl.clock-entry {
+            root.clock-format-tapped();
+        } else if control == SettingControl.more-entry {
+            root.navigate(2);
+        } else if control == SettingControl.more-back {
+            root.navigate(1);
+        } else if control == SettingControl.wifi-entry {
+            root.navigate(3);
+        } else if control == SettingControl.wifi-back {
+            root.navigate(2);
+        }
+    }
+
+    // 松手结算：距离够或者短而快就完成翻页，否则留在原地等收尾动画滑回去。
+    function finish-drag(dx: length, speed: length) {
+        let forward = dx < 0px;
+        let fling = abs(dx) >= root.fling-distance && abs(speed) >= root.fling-speed
+            && (speed < 0px) == forward;
+        let delta = forward ? 1 : -1;
+        let target = clamp(root.level-index + delta, 0, 3);
+        if (abs(dx) >= root.commit-distance || fling) && target != root.level-index {
+            root.navigate(target);
+        } else {
+            root.settling = true;
+        }
+    }
+
+    // 指针被取消（离开窗口、系统接管）：回到静止位置，不完成翻页，不派发点击。
+    function cancel-gesture() {
+        root.pressing = false;
+        root.dragging = false;
+        root.vertical = false;
+        root.pressed-control = SettingControl.none;
+        root.settling = true;
     }
 
     face := Rectangle {
@@ -441,17 +807,13 @@ export component AppWindow inherits Window {
         height: 360px;
         border-radius: 180px;
         clip: true;
-        background: Palette.background;
+        background: Theme.background;
 
-        // 双主屏滑动容器：只在翻页时移动，拖拽过程中不动。
+        // 小熊、设置控件层、次级页、配网页排成一条横向序列。
         Rectangle {
-            width: 720px;
+            width: 1440px;
             height: 100%;
-            x: -root.page * 360px;
-            animate x {
-                duration: 220ms;
-                easing: ease-out;
-            }
+            x: root.pager-x;
 
             ChatPage {
                 x: 0px;
@@ -465,36 +827,42 @@ export component AppWindow inherits Window {
                 x: 360px;
                 width: 360px;
                 height: 100%;
-                items: root.settings;
-                wifi-detail: root.wifi-name;
-                wifi-pressed: root.wifi-pressed;
+                volume: root.volume;
+                brightness: root.screen-brightness;
                 battery-status: root.battery-status;
                 battery-charging: root.battery-charging;
+                pressed-control: root.pressed-control;
+            }
+
+            more-page := MorePage {
+                x: 720px;
+                width: 360px;
+                height: 100%;
+                wifi-name: root.wifi-name;
+                intercom-mode: root.intercom-mode;
+                clock-format: root.clock-format;
+                pressed-control: root.pressed-control;
+            }
+
+            wifi-page := WifiPage {
+                x: 1080px;
+                width: 360px;
+                height: 100%;
+                qr: root.wifi-qr;
+                qr-ready: root.qr-ready;
+                network-name: root.wifi-name;
+                network-signal: root.wifi-signal;
+                portal-line: root.wifi-portal;
+                back-pressed: root.pressed-control == SettingControl.wifi-back;
             }
         }
 
-        // Wi-Fi 二级页
-        wifi-page := WifiPage {
-            qr: root.wifi-qr;
-            qr-ready: root.qr-ready;
-            network-name: root.wifi-name;
-            network-signal: root.wifi-signal;
-            portal-line: root.wifi-portal;
-            x: root.wifi-open ? 0px : 360px;
-            width: 360px;
-            height: 100%;
-            animate x {
-                duration: 220ms;
-                easing: ease-out;
-            }
-        }
-
-        // 底部页面指示器
+        // 分页点只在顶层出现：二级页靠「返回」表明位置。
         HorizontalLayout {
-            y: parent.height - 40px;
+            y: parent.height - 52px;
             width: 100%;
             height: 12px;
-            visible: !root.wifi-open;
+            visible: root.settings-level == SettingsLevel.controls;
             alignment: center;
             spacing: 8px;
 
@@ -502,7 +870,7 @@ export component AppWindow inherits Window {
                 width: root.page == 0 ? 16px : 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: root.page == 0 ? Palette.accent-background : Palette.border;
+                background: root.page == 0 ? Theme.accent : Theme.muted.transparentize(0.7);
                 animate width { duration: 220ms; easing: ease-out; }
                 animate background { duration: 220ms; easing: ease-out; }
             }
@@ -511,7 +879,7 @@ export component AppWindow inherits Window {
                 width: root.page == 1 ? 16px : 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: root.page == 1 ? Palette.accent-background : Palette.border;
+                background: root.page == 1 ? Theme.accent : Theme.muted.transparentize(0.7);
                 animate width { duration: 220ms; easing: ease-out; }
                 animate background { duration: 220ms; easing: ease-out; }
             }
@@ -526,62 +894,97 @@ export component AppWindow inherits Window {
             if event.kind == PointerEventKind.down {
                 root.press-x = self.mouse-x;
                 root.press-y = self.mouse-y;
+                root.sample-x = self.mouse-x;
+                root.speed = 0px;
+                root.pressing = true;
+                root.following = true;
+                root.dragging = false;
+                root.vertical = false;
+                // 上一段收尾还没走完就再次按下：直接停到已经选定的页面。
+                root.settling = false;
+                root.pan = 0px;
+                // 控件自己拥有这次按下；主屏与空白处不认领任何控件。
+                root.pressed-control = root.control-at(self.mouse-x, self.mouse-y);
                 root.screen-wake();
-                root.wifi-pressed = root.page == 1 && !root.wifi-open && root.hits(self.mouse-x, self.mouse-y, settings-page.row-x, settings-page.row-y, settings-page.row-w, settings-page.row-h);
-            }
-            if event.kind == PointerEventKind.up {
-                root.wifi-pressed = false;
+            } else if event.kind == PointerEventKind.move {
+                if !root.pressing {
+                    return;
+                }
                 let dx = self.mouse-x - root.press-x;
                 let dy = self.mouse-y - root.press-y;
-
-                // 轻扫判定：水平位移超过 36px 且明显大于垂直位移。
-                if abs(dx) > 36px && abs(dx) > abs(dy) * 1.2 {
-                    if dx < 0px && root.page == 0 && !root.wifi-open {
-                        root.page = 1;
-                    } else if dx > 0px && root.wifi-open {
-                        root.wifi-open = false;
-                        root.wifi-closed();
-                    } else if dx > 0px && root.page == 1 {
-                        root.page = 0;
-                    }
-                } else if abs(dx) <= 15px && abs(dy) <= 15px {
-                    // 点击手势
-                    if root.wifi-open {
-                        if root.hits(self.mouse-x, self.mouse-y, wifi-page.back-x, wifi-page.back-y, wifi-page.back-w, wifi-page.back-h) {
-                            root.wifi-open = false;
-                            root.wifi-closed();
-                        }
-                    } else if root.page == 1 {
-                        if root.hits(self.mouse-x, self.mouse-y, settings-page.row-x, settings-page.row-y, settings-page.row-w, settings-page.row-h) {
-                            root.wifi-open = true;
-                            root.wifi-opened();
-                        } else if root.hits(self.mouse-x, self.mouse-y, settings-page.row-x, settings-page.row-y + settings-page.row-step, settings-page.row-w, settings-page.row-h) {
-                            root.volume-tapped();
-                        } else if root.hits(self.mouse-x, self.mouse-y, settings-page.row-x, settings-page.row-y + settings-page.row-step * 2, settings-page.row-w, settings-page.row-h) {
-                            root.intercom-mode-tapped();
-                        } else if root.hits(self.mouse-x, self.mouse-y, settings-page.row-x, settings-page.row-y + settings-page.row-step * 3, settings-page.row-w, settings-page.row-h) {
-                            root.clock-format-tapped();
-                        } else if root.hits(self.mouse-x, self.mouse-y, settings-page.row-x, settings-page.row-y + settings-page.row-step * 4, settings-page.row-w, settings-page.row-h) {
-                            root.brightness-tapped();
-                        }
+                if root.pressed-control == SettingControl.none && !root.dragging && !root.vertical {
+                    if abs(dx) > root.direction-start && abs(dx) > abs(dy) * 1.2 {
+                        root.dragging = true;
+                    } else if abs(dy) > root.direction-start && abs(dy) > abs(dx) * 1.2 {
+                        root.vertical = true;
                     }
                 }
+                if root.dragging {
+                    // 首尾边界只跟三分之一，明确表示不能再翻。
+                    if (dx < 0px && root.level-index < 3) || (dx > 0px && root.level-index > 0) {
+                        root.pan = dx;
+                    } else {
+                        root.pan = dx / 3;
+                    }
+                }
+            } else if event.kind == PointerEventKind.up {
+                if !root.pressing {
+                    return;
+                }
+                let dx = self.mouse-x - root.press-x;
+                let dy = self.mouse-y - root.press-y;
+                root.pressing = false;
+                if root.dragging {
+                    root.finish-drag(dx, root.speed);
+                } else if !root.vertical && abs(dx) <= root.tap-slop && abs(dy) <= root.tap-slop {
+                    let control = root.control-at(self.mouse-x, self.mouse-y);
+                    if control != SettingControl.none && control == root.pressed-control {
+                        root.activate(control);
+                    }
+                }
+                root.dragging = false;
+                root.vertical = false;
+                root.pressed-control = SettingControl.none;
+                if !root.settling {
+                    root.following = false;
+                    root.pan = 0px;
+                }
+            } else if event.kind == PointerEventKind.cancel {
+                root.cancel-gesture();
             }
+        }
+    }
+
+    // 松手后下一拍再收尾：这一拍先把位置接上，下一拍关掉跟手，
+    // pan 才会按 220ms 而不是 0ms 滑到静止位置。
+    settle-shot := Timer {
+        interval: 1ms;
+        running: root.settling;
+        triggered => {
+            root.settling = false;
+            root.following = false;
+            root.pan = 0px;
+        }
+    }
+
+    // 拖动期间每 16ms 采一次位移，松手时用它区分短而快的轻扫与慢慢拖动的不足。
+    sample := Timer {
+        interval: 16ms;
+        running: root.pressing && root.dragging;
+        triggered => {
+            root.speed = gesture.mouse-x - root.sample-x;
+            root.sample-x = gesture.mouse-x;
         }
     }
 
     keys := FocusScope {
         key-pressed(event) => {
             root.screen-wake();
-            if event.text == Key.RightArrow && !root.wifi-open {
-                root.page = 1;
-                accept
-            } else if event.text == Key.LeftArrow && root.wifi-open {
-                root.wifi-open = false;
-                root.wifi-closed();
+            if event.text == Key.RightArrow {
+                root.navigate(root.level-index + 1);
                 accept
             } else if event.text == Key.LeftArrow {
-                root.page = 0;
+                root.navigate(root.level-index - 1);
                 accept
             } else {
                 reject
@@ -590,7 +993,6 @@ export component AppWindow inherits Window {
     }
 
     init => {
-        Palette.color-scheme = ColorScheme.light;
         keys.focus();
     }
 }

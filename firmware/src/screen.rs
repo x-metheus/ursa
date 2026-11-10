@@ -11,12 +11,7 @@ pub const TICK_MS: u64 = 400;
 pub const IDLE_SLEEP_MS: u64 = 60_000;
 /// 60 秒换算成节拍。
 pub const IDLE_SLEEP_TICKS: u32 = (IDLE_SLEEP_MS / TICK_MS) as u32;
-/// 设置里的亮度档。
-pub const BRIGHTNESS_STEPS: [i32; 5] = [100, 80, 60, 40, 20];
-/// 开机那一档，跟 `ursa_board.c` 的 `bsp_display_brightness_set(80)` 对齐。
-pub const DEFAULT_BRIGHTNESS: i32 = 80;
-
-static BRIGHTNESS: AtomicI32 = AtomicI32::new(DEFAULT_BRIGHTNESS);
+static BRIGHTNESS: AtomicI32 = AtomicI32::new(crate::ui_settings::DEFAULT_BRIGHTNESS);
 static AWAKE: AtomicBool = AtomicBool::new(true);
 static IDLE_TICKS: AtomicU32 = AtomicU32::new(0);
 
@@ -24,13 +19,14 @@ unsafe extern "C" {
     fn bsp_display_brightness_set(brightness_percent: i32) -> i32;
 }
 
-/// 设置里的「屏幕亮度」被点一下：走一档，写进背光，并算一次活动。
-pub fn step_brightness() -> String {
-    let next = next_brightness(BRIGHTNESS.load(Ordering::Relaxed));
+/// 设置里的亮度按钮被按一下：在档位里走一档，到端点就停住，写进背光，并算一次活动。
+pub fn step_brightness(up: bool) -> i32 {
+    let next = crate::ui_settings::step_brightness(BRIGHTNESS.load(Ordering::Relaxed), up);
     BRIGHTNESS.store(next, Ordering::Relaxed);
     write_backlight(next);
     note_activity();
-    detail(next)
+    log::info!("屏幕亮度 {next}%");
+    next
 }
 
 /// 当前的亮度档。
@@ -63,19 +59,6 @@ pub fn tick(streaming: bool) {
         write_backlight(0);
         log::info!("闲置熄屏");
     }
-}
-
-/// 下一档亮度，循环。
-pub fn next_brightness(current: i32) -> i32 {
-    match BRIGHTNESS_STEPS.iter().position(|step| *step == current) {
-        Some(index) => BRIGHTNESS_STEPS[(index + 1) % BRIGHTNESS_STEPS.len()],
-        None => BRIGHTNESS_STEPS[0],
-    }
-}
-
-/// 设置那一行要显示的文本。
-pub fn detail(brightness: i32) -> String {
-    format!("{brightness}%")
 }
 
 fn write_backlight(percent: i32) {

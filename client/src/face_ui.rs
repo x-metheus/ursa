@@ -2,7 +2,6 @@
 
 use crate::{AppWindow, FaceBody, FaceEye, FaceFrame, UiBusinessState};
 use protocol::BusinessState;
-use protocol::face::FaceAnimation;
 use slint::ComponentHandle;
 
 impl From<BusinessState> for UiBusinessState {
@@ -54,6 +53,11 @@ pub fn is_reduced_quality() -> bool {
 
 pub fn timer_interval() -> Duration {
     Duration::from_millis(if is_reduced_quality() { 33 } else { 16 })
+}
+
+/// 角色只在主屏可见时采样：设置页、配网页和熄屏都不该推进动作。
+pub fn face_visible(ui: &AppWindow) -> bool {
+    ui.window().is_visible() && ui.get_page() == 0 && !ui.get_wifi_open() && !ui.get_screen_asleep()
 }
 
 /// Hidden periods break consecutive performance windows, never the quality latch.
@@ -114,7 +118,7 @@ fn debug_log(message: std::fmt::Arguments<'_>) {
 }
 
 pub struct FaceDriver {
-    animation: FaceAnimation,
+    animation: protocol::face::FaceAnimation,
     last_seconds: f64,
     reduced: bool,
 }
@@ -128,7 +132,7 @@ impl FaceDriver {
             LazyLock::force(&ANNOUNCED);
         }
         let reduced = is_reduced_quality();
-        let mut animation = FaceAnimation::new(state, 0x5552_5341);
+        let mut animation = protocol::face::FaceAnimation::new(state, 0x5552_5341);
         if reduced {
             animation.set_reduced_quality();
         }
@@ -136,6 +140,14 @@ impl FaceDriver {
             animation,
             last_seconds: 0.0,
             reduced,
+        }
+    }
+
+    /// 设置页、配网页或熄屏时角色不可见：这一帧不采样，时间基准直接跳到当前，
+    /// 重新可见时从屏幕上的姿态继续，不补播隐藏期间的动作。
+    pub fn skip(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds > self.last_seconds {
+            self.last_seconds = seconds;
         }
     }
 
@@ -191,13 +203,13 @@ pub fn start(ui: &AppWindow) -> std::rc::Rc<slint::Timer> {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let visible = ui.window().is_visible()
-            && ui.get_page() == 0
-            && !ui.get_wifi_open()
-            && !ui.get_screen_asleep();
+        let visible = face_visible(&ui);
+        let seconds = epoch.elapsed().as_secs_f64();
         set_visible(visible);
         if visible {
-            driver.render(&ui, epoch.elapsed().as_secs_f64());
+            driver.render(&ui, seconds);
+        } else {
+            driver.skip(seconds);
         }
         if let Some(timer) = weak_timer.upgrade() {
             let interval = timer_interval();
