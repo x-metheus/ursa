@@ -14,6 +14,17 @@ impl PromptView {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
+        if self.history().selected_snapshot().is_some() {
+            let (request, fits) = measure(&self)?;
+            return if fits {
+                Ok((request, self))
+            } else {
+                Err(
+                    "context budget: selected message history cannot fit; select a smaller window"
+                        .into(),
+                )
+            };
+        }
         let mut compacted = false;
         loop {
             let (request, fits) = measure(&self)?;

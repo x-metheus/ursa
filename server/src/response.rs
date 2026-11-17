@@ -82,9 +82,14 @@ impl Answers {
                 turns: Arc::clone(&self.turns),
             },
         );
+        let history = view.history();
         view.memory = self
             .memory
-            .tools(Some((Arc::clone(&self.gate), generation)));
+            .tools_with_snapshot(
+                Some((Arc::clone(&self.gate), generation)),
+                view.working_memory_scope.clone(),
+            )
+            .with_history(history);
         let direct = reserved.unwrap_or_else(|| {
             self.memory.direct.foreground(
                 &self.memory,
@@ -95,6 +100,8 @@ impl Answers {
                 false,
             )
         });
+        let history = direct.history().with_selection_from(&view.history());
+        view.memory = view.memory.with_history(history);
         view.direct_results = direct.facts();
         if heard.is_empty() && view.direct_results.is_none() {
             return None;
@@ -145,7 +152,9 @@ impl AnswerRun {
         loop {
             let next = tokio::select! {
                 biased;
-                _ = self.gate.stale(self.generation) => return Ok(None),
+                _ = self.gate.stale(self.generation) => {
+                    return Ok(None)
+                },
                 next = self.chunks.next() => next,
             };
             let Some(chunk) = next else {
@@ -214,9 +223,10 @@ impl AnswerRun {
 pub(crate) async fn background(
     complete: Complete,
     prompt: String,
-    view: PromptView,
+    mut view: PromptView,
     memory: Arc<MemoryStore>,
     tasks: Arc<crate::tasks::TaskStore>,
+    origin: crate::memory::ExecutionOrigin,
 ) -> Result<(String, Option<PendingPlayback>), String> {
     struct Staging(Arc<TurnSlot>);
     impl Drop for Staging {
@@ -224,7 +234,25 @@ pub(crate) async fn background(
             self.0.cancel_older_than(1);
         }
     }
+    let history = memory
+        .execution_history(origin.clone(), view.memory_epoch())
+        .await
+        .map_err(|error| format!("background execution history failed: {error}"))?;
+    let source_id = history
+        .source_id()
+        .or_else(|| {
+            if history.is_legacy() {
+                origin.parent_source_id()
+            } else {
+                None
+            }
+        })
+        .map(str::to_owned);
+    view.memory = view.memory.with_history(history);
     let staging = Staging(Arc::new(TurnSlot::new()));
+    if let Some(id) = source_id {
+        staging.0.set_source(0, id);
+    }
     let view = staging.0.prepare(0, view, memory, tasks);
     let mut chunks = complete(prompt, view);
     let mut output = String::new();

@@ -1,12 +1,10 @@
 //! Which durable 记忆 store a directory uses, and what one commit writes.
 //!
-//! A directory that already holds `memory.json` keeps the JSON file backend
-//! that wrote it. A new directory gets `memory.sqlite3`. The two never run as
-//! competing authorities, and a directory holding both is refused instead of
-//! merged, imported or shadowed by an empty database. This build has no
-//! migration: importing old JSON is T9 and is deferred.
+//! A fresh directory gets `memory.sqlite3` with current history identity and
+//! Working Memory. Unsupported JSON, old SQLite schemas, legacy profile files
+//! and pending migration directories are refused without modifying them.
 //!
-//! A JSON commit replaces one document. A SQLite commit diffs the in-memory
+//! A SQLite commit diffs the in-memory
 //! document against the stored rows inside one transaction, so appending a
 //! confirmed sentence inserts its segment row and updates that source's small
 //! bookkeeping, and reading a page reads only that page. The process still
@@ -23,11 +21,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::chunk::Coverage;
-use super::{
-    Document, MemorySegment, MemorySource, Observation, SourceState, decode_document, invalid,
-    validate_document,
-};
-use crate::durable::{DurableFile, SavePhase, WriteFailure};
+use super::{Document, MemorySegment, MemorySource, SourceState, invalid, validate_document};
+use crate::durable::{SavePhase, WriteFailure};
+
+mod history;
+mod identity;
+mod text_log;
+mod working_memory;
 
 pub(crate) const JSON_FILE: &str = "memory.json";
 pub(crate) const SQLITE_FILE: &str = "memory.sqlite3";
@@ -37,6 +37,44 @@ pub(crate) const SQLITE_FILE: &str = "memory.sqlite3";
 const STORE_FORMAT: i64 = 1;
 /// Rows read per query when a store is loaded, so no page reads all history.
 const LOAD_PAGE: usize = 256;
+
+const TEXT_OBSERVATION_SCHEMA_SQL: &str = "
+CREATE TABLE observation_text_blocks (
+    id INTEGER PRIMARY KEY,
+    epoch INTEGER NOT NULL,
+    raw TEXT NOT NULL,
+    text TEXT NOT NULL,
+    current_task TEXT,
+    suggested_response TEXT,
+    boundary TEXT NOT NULL
+);
+CREATE TABLE observation_text_ranges (
+    block_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    part_index INTEGER NOT NULL,
+    char_start INTEGER NOT NULL,
+    char_end INTEGER NOT NULL,
+    PRIMARY KEY (block_id, position)
+);
+CREATE INDEX observation_text_ranges_by_source ON observation_text_ranges(source_id);
+";
+
+const TEXT_OBSERVATION_QUEUE_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS observation_text_queue (
+    id INTEGER PRIMARY KEY,
+    epoch INTEGER NOT NULL,
+    raw TEXT NOT NULL,
+    text TEXT NOT NULL,
+    current_task TEXT,
+    suggested_response TEXT,
+    start_boundary TEXT NOT NULL,
+    boundary TEXT NOT NULL,
+    ranges TEXT NOT NULL
+);
+";
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -48,7 +86,9 @@ CREATE TABLE IF NOT EXISTS sources (
     revision INTEGER NOT NULL,
     state TEXT NOT NULL,
     job TEXT,
-    jobs TEXT NOT NULL
+    jobs TEXT NOT NULL,
+    user_sequence INTEGER NOT NULL DEFAULT 0,
+    assistant_sequence INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS segments (
     source_id TEXT NOT NULL,
@@ -88,52 +128,214 @@ CREATE INDEX IF NOT EXISTS observation_sources_by_source ON observation_sources(
 ";
 
 /// The durable 记忆 authority of one data directory.
-pub(crate) enum Store {
-    Json(DurableFile),
-    Sqlite(Sqlite),
-}
+pub(crate) struct Store(Sqlite);
 
 impl Store {
-    /// Choose the backend the directory already implies. A fresh directory
-    /// gets SQLite; an ambiguous one is an error, never a merge.
+    /// Refuse unsupported legacy authorities before opening the current store.
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".wm-migration-")
+            {
+                return Err(invalid(
+                    "unsupported pending profile migration directory; existing files were preserved",
+                ));
+            }
+        }
+        match fs::symlink_metadata(dir.join(crate::TextTarget::Profile.name())) {
+            Ok(_) => {
+                return Err(invalid(
+                    "unsupported legacy profile file; existing file was preserved",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let json = dir.join(JSON_FILE);
         let sqlite = dir.join(SQLITE_FILE);
-        match (json.exists(), sqlite.exists()) {
+        let present = |path: &Path| -> io::Result<bool> {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => Err(invalid(
+                    "symbolic-link memory authority is unsupported; existing files were preserved",
+                )),
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        };
+        let json_present = present(&json)?;
+        let sqlite_present = present(&sqlite)?;
+        match (json_present, sqlite_present) {
             (true, true) => Err(invalid(
                 "both memory.json and memory.sqlite3 exist; refusing to choose a 记忆 authority. This build neither imports, merges nor deletes either store; move one aside once that decision is recorded",
             )),
-            (true, false) => Ok(Self::Json(DurableFile::new(
-                json.clone(),
-                json.with_extension("tmp"),
-            ))),
-            (false, _) => Ok(Self::Sqlite(Sqlite::open(sqlite)?)),
+            (true, false) => Err(invalid(
+                "unsupported legacy memory.json; existing file was preserved",
+            )),
+            (false, _) => {
+                let fresh = !sqlite_present;
+                let store = Self(Sqlite::open(sqlite)?);
+                if fresh {
+                    store.initialize_working_memory().map_err(invalid)?;
+                }
+                Ok(store)
+            }
         }
     }
 
     pub(crate) fn path(&self) -> &Path {
-        match self {
-            Self::Json(file) => file.path(),
-            Self::Sqlite(sqlite) => &sqlite.path,
-        }
+        &self.0.path
     }
 
     /// Read the stored document without applying restart or forget recovery.
     pub(crate) fn load(&self) -> io::Result<Option<Document>> {
-        match self {
-            Self::Json(file) => match fs::read(file.path()) {
-                Ok(bytes) => Ok(Some(decode_document(&bytes)?)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error),
-            },
-            Self::Sqlite(sqlite) => sqlite.load(),
+        self.0.load()
+    }
+
+    /// Read the formal voice-message projection from the same durable rows.
+    pub(super) fn history_page(
+        &self,
+        after: Option<super::history::Cursor>,
+        limit: usize,
+        expected_epoch: Option<u64>,
+    ) -> io::Result<(Vec<super::history::Message>, u64)> {
+        let sqlite = &self.0;
+        sqlite.ensure_upgrade_verified()?;
+        let mut conn = sqlite.conn.lock().expect("memory sqlite");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sql)?;
+        working_memory::migration_guard(&tx)
+            .map_err(|_| invalid("working memory migration is incomplete or corrupt"))?;
+        working_memory::profile_intent_guard(&tx)?;
+        if let Some(epoch) = expected_epoch {
+            history::validate_epoch(&tx, epoch)?;
         }
+        let snapshot = uint(meta(&tx, "commit_seq")?.unwrap_or(0))?;
+        if after.is_some_and(|cursor| cursor.snapshot != snapshot) {
+            return Err(invalid("message history changed; restart pagination"));
+        }
+        let messages = history::page(&tx, after.map(|cursor| cursor.position), limit)?;
+        tx.commit().map_err(sql)?;
+        Ok((messages, snapshot))
+    }
+
+    #[cfg(test)]
+    pub(super) fn derived_source_ids(&self, ids: &[String]) -> io::Result<Vec<String>> {
+        self.derived_source_ids_with_snapshot(ids)
+            .map(|(ids, _)| ids)
+    }
+
+    pub(super) fn derived_source_ids_with_snapshot(
+        &self,
+        ids: &[String],
+    ) -> io::Result<(Vec<String>, Option<u64>)> {
+        let sqlite = &self.0;
+        sqlite.ensure_upgrade_verified()?;
+        let mut conn = sqlite.conn.lock().expect("memory sqlite");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sql)?;
+        let snapshot = commit_snapshot(&tx)?;
+        let expanded = history::derived_source_ids(&tx, ids)?;
+        tx.commit().map_err(sql)?;
+        Ok((expanded, Some(snapshot)))
+    }
+
+    /// The host-created execution sources for one origin channel, latest per
+    /// id. Read-only: it never changes the source graph or the stored tasks.
+    pub(super) fn execution_sources(
+        &self,
+        channel: &str,
+        ids: &[String],
+    ) -> io::Result<Vec<String>> {
+        let sqlite = &self.0;
+        sqlite.ensure_upgrade_verified()?;
+        let conn = sqlite.conn.lock().expect("memory sqlite");
+        history::execution_sources(&conn, channel, ids)
+    }
+
+    /// Test-only accessor for the stored history identity.
+    #[cfg(test)]
+    pub(crate) fn history_identity(&self) -> io::Result<(String, String)> {
+        let sqlite = &self.0;
+        sqlite.ensure_upgrade_verified()?;
+        let conn = sqlite.conn.lock().expect("memory sqlite");
+        identity::identity(&conn)
+    }
+
+    /// Probe without migrating old stores or treating broken schemas as legacy.
+    pub(crate) fn supports_history(&self) -> io::Result<bool> {
+        let sqlite = &self.0;
+        sqlite.ensure_upgrade_verified()?;
+        let conn = sqlite.conn.lock().expect("memory sqlite");
+        history::supports_history(&conn)
+    }
+
+    pub(super) fn record_tool(
+        &self,
+        scope: &super::history::ToolScope,
+        event: &super::history::ToolEvent,
+        at_ms: u64,
+        refs: &super::history::ToolRefs,
+    ) -> io::Result<(bool, String)> {
+        self.0.record_tool(scope, event, at_ms, refs)
     }
 
     /// Make `next` the stored document. The caller's `current` is the document
-    /// the store already holds, so a backend can write only what changed.
+    /// the store already holds, so the write can be limited to what changed.
     pub(crate) fn commit(&self, current: &mut Document, next: Document) -> io::Result<()> {
         match self.write(current, &next) {
+            Ok(()) => {
+                *current = next;
+                Ok(())
+            }
+            Err(failure) => {
+                if failure.visible() {
+                    *current = next;
+                }
+                Err(failure.into_io())
+            }
+        }
+    }
+
+    pub(super) fn commit_forget_intent(
+        &self,
+        current: &mut Document,
+        next: Document,
+        expected_snapshot: Option<u64>,
+    ) -> io::Result<()> {
+        let result = match expected_snapshot {
+            Some(snapshot) => self.0.write(current, &next, Some(snapshot)),
+            None => return Err(invalid("invalid forget snapshot for memory backend")),
+        };
+        match result {
+            Ok(()) => {
+                *current = next;
+                Ok(())
+            }
+            Err(failure) => {
+                if failure.visible() {
+                    *current = next;
+                }
+                Err(failure.into_io())
+            }
+        }
+    }
+
+    pub(crate) fn commit_execution(
+        &self,
+        current: &mut Document,
+        next: Document,
+        id: &str,
+        origin: &super::history::ExecutionOrigin,
+        epoch: u64,
+    ) -> io::Result<()> {
+        let result = self.0.write_execution(current, &next, id, origin, epoch);
+        match result {
             Ok(()) => {
                 *current = next;
                 Ok(())
@@ -155,87 +357,38 @@ impl Store {
         next: Document,
         commit_point: impl FnOnce() -> io::Result<bool>,
     ) -> Result<bool, WriteFailure> {
-        match self {
-            Self::Json(file) => {
-                let bytes = serde_json::to_vec_pretty(&next).map_err(|error| {
-                    WriteFailure::new(SavePhase::BeforeRename, io::Error::other(error), false)
-                })?;
-                let saved = file.replace_guarded(
-                    &bytes,
-                    |temporary, path| match commit_point()? {
-                        true => fs::rename(temporary, path).map(|()| true),
-                        false => Ok(false),
-                    },
-                    |_| Ok(()),
-                );
-                if saved
-                    .as_ref()
-                    .map_or_else(|failure| failure.visible(), |renamed| *renamed)
-                {
-                    *current = next;
-                }
-                saved
-            }
-            Self::Sqlite(sqlite) => sqlite.commit_guarded(current, next, commit_point),
-        }
+        self.0.commit_guarded(current, next, commit_point)
     }
 
     pub(crate) fn retry(&self) -> io::Result<()> {
-        match self {
-            Self::Json(file) => file.retry(),
-            Self::Sqlite(sqlite) => sqlite.retry(),
-        }
+        self.0.retry()
     }
 
     pub(crate) fn write(&self, current: &Document, next: &Document) -> Result<(), WriteFailure> {
-        match self {
-            Self::Json(file) => {
-                let bytes = serde_json::to_vec_pretty(next).map_err(|error| {
-                    WriteFailure::new(SavePhase::BeforeRename, io::Error::other(error), false)
-                })?;
-                file.replace(&bytes)
-            }
-            Self::Sqlite(sqlite) => sqlite.write(current, next),
-        }
+        self.0.write(current, next, None)
     }
 
     /// Test-only: make the next directory sync fail, which is the interval a
     /// committed write is visible before it is durable.
     #[cfg(test)]
     pub(crate) fn set_before_sync(&self, hook: Option<crate::JobDirectorySyncHook>) {
-        match self {
-            Self::Json(file) => file.set_before_sync(hook),
-            Self::Sqlite(sqlite) => *sqlite.before_sync.lock().expect("sqlite sync hook") = hook,
-        }
+        *self.0.before_sync.lock().expect("sqlite sync hook") = hook;
     }
 
     /// Test-only: fail inside the SQLite transaction before it can commit.
     #[cfg(test)]
     pub(crate) fn set_before_commit(&self, hook: Option<crate::JobDirectorySyncHook>) {
-        match self {
-            Self::Json(_) => {
-                assert!(
-                    hook.is_none(),
-                    "the JSON backend has no pre-rename hook; fail its sync instead"
-                );
-            }
-            Self::Sqlite(sqlite) => {
-                *sqlite.before_commit.lock().expect("sqlite commit hook") = hook
-            }
-        }
+        *self.0.before_commit.lock().expect("sqlite commit hook") = hook;
     }
 
     #[cfg(test)]
     pub(crate) fn has_pending(&self) -> bool {
-        match self {
-            Self::Json(file) => file.has_pending(),
-            Self::Sqlite(sqlite) => sqlite
-                .durability
-                .lock()
-                .expect("sqlite durability")
-                .awaiting_sync
-                .is_some(),
-        }
+        self.0
+            .durability
+            .lock()
+            .expect("sqlite durability")
+            .awaiting_sync
+            .is_some()
     }
 }
 
@@ -244,6 +397,7 @@ struct Durability {
     /// Commit sequence whose directory sync is still unconfirmed.
     awaiting_sync: Option<i64>,
     frozen: Option<String>,
+    upgrade_unverified: bool,
 }
 
 pub(crate) struct Sqlite {
@@ -256,8 +410,89 @@ pub(crate) struct Sqlite {
     before_sync: Mutex<Option<crate::JobDirectorySyncHook>>,
 }
 
+fn validate_current_schema(conn: &Connection) -> io::Result<()> {
+    for statement in [
+        "SELECT key, value FROM meta LIMIT 0",
+        "SELECT id, position, at_ms, heard, revision, state, job, jobs, user_sequence, assistant_sequence FROM sources LIMIT 0",
+        "SELECT source_id, position, playback_id, text, at_ms, jobs, result_prefixes FROM segments LIMIT 0",
+        "SELECT id, archived, position, text, kind, at_ms FROM observations LIMIT 0",
+        "SELECT observation_id, position, source_id FROM observation_sources LIMIT 0",
+        "SELECT source_id FROM observed LIMIT 0",
+        "SELECT source_id, heard, reply FROM coverage LIMIT 0",
+        "SELECT source_id FROM profile_sources LIMIT 0",
+        "SELECT name, body FROM texts LIMIT 0",
+    ] {
+        conn.prepare(statement)
+            .map_err(|_| invalid("unsupported SQLite schema; existing file was preserved"))?;
+    }
+    for index in [
+        "sources_by_position",
+        "observations_by_position",
+        "observation_sources_by_source",
+    ] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?1)",
+                [index],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !exists {
+            return Err(invalid(
+                "unsupported SQLite schema; existing file was preserved",
+            ));
+        }
+    }
+    match meta(conn, "format")? {
+        Some(STORE_FORMAT) => {}
+        None => {
+            return Err(invalid(
+                "memory.sqlite3 has no format marker; restore a valid memory store without deleting existing data",
+            ));
+        }
+        Some(format) => {
+            return Err(invalid(format!(
+                "unsupported memory.sqlite3 format {format}; keep the file and use a build that reads it without deleting existing data"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Sqlite {
     fn open(path: PathBuf) -> io::Result<Self> {
+        let fresh = !path.exists();
+        if !fresh {
+            let conn =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(sql)?;
+            validate_current_schema(&conn)?;
+            working_memory::migration_guard(&conn).map_err(|_| {
+                invalid("unsupported pending profile migration; existing files were preserved")
+            })?;
+            identity::identity(&conn).map_err(|_| {
+                invalid("unsupported SQLite memory format; existing file was preserved")
+            })?;
+            working_memory::check_current_format(&conn).map_err(|_| {
+                invalid(
+                    "unsupported or incomplete working memory format; existing file was preserved",
+                )
+            })?;
+            if !history::supports_history(&conn)? {
+                return Err(invalid(
+                    "unsupported SQLite message history; existing file was preserved",
+                ));
+            }
+        }
+        Self::open_raw(path, fresh)?.finish_open()
+    }
+
+    fn finish_open(self) -> io::Result<Self> {
+        self.initialize_history()?;
+        Ok(self)
+    }
+
+    fn open_raw(path: PathBuf, fresh: bool) -> io::Result<Self> {
         let conn = Connection::open(&path).map_err(io::Error::other)?;
         // One process owns a data directory, but a second reader (a test or an
         // inspection tool) may briefly hold the file; wait instead of failing.
@@ -266,6 +501,12 @@ impl Sqlite {
         conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")
             .map_err(io::Error::other)?;
         conn.execute_batch(SCHEMA_SQL).map_err(io::Error::other)?;
+        if fresh {
+            conn.execute_batch(TEXT_OBSERVATION_SCHEMA_SQL)
+                .map_err(io::Error::other)?;
+            conn.execute_batch(TEXT_OBSERVATION_QUEUE_SCHEMA_SQL)
+                .map_err(io::Error::other)?;
+        }
         Ok(Self {
             path,
             conn: Mutex::new(conn),
@@ -277,15 +518,68 @@ impl Sqlite {
         })
     }
 
+    fn initialize_history(&self) -> io::Result<()> {
+        self.retry()?;
+        self.durability
+            .lock()
+            .expect("sqlite durability")
+            .upgrade_unverified = false;
+        self.ensure_writable().map_err(WriteFailure::into_io)?;
+        // Validate the document before changing its schema or metadata.
+        self.load()?;
+        let seq = {
+            let mut conn = self.conn.lock().expect("memory sqlite");
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql)?;
+            let seq = identity::initialize(&tx)?;
+            if seq.is_some() {
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .before_commit
+                    .lock()
+                    .expect("sqlite commit hook")
+                    .clone()
+                {
+                    hook(&self.path)?;
+                }
+                tx.commit().map_err(sql)?;
+            }
+            seq
+        };
+        match seq {
+            Some(seq) => {
+                self.durability
+                    .lock()
+                    .expect("sqlite durability")
+                    .upgrade_unverified = true;
+                self.after_commit(seq).map_err(WriteFailure::into_io)?;
+                self.durability
+                    .lock()
+                    .expect("sqlite durability")
+                    .upgrade_unverified = false;
+                Ok(())
+            }
+            None => self.sync(),
+        }
+    }
+
     fn load(&self) -> io::Result<Option<Document>> {
+        self.ensure_upgrade_verified()?;
         let guard = self.conn.lock().expect("memory sqlite");
         let conn: &Connection = &guard;
+        identity::check_marker(conn)?;
         let Some(format) = meta(conn, "format")? else {
+            let has_identity = meta(conn, "history_upgrade")? == Some(1);
+            if has_identity {
+                identity::identity(conn)?;
+            }
             let rows: i64 = conn
                 .query_row(
                     "SELECT (SELECT COUNT(*) FROM sources) + (SELECT COUNT(*) FROM segments)
-                          + (SELECT COUNT(*) FROM observations) + (SELECT COUNT(*) FROM texts)",
-                    [],
+                          + (SELECT COUNT(*) FROM observations) + (SELECT COUNT(*) FROM texts WHERE name NOT IN ('history_thread', 'history_resource'))
+                          + CASE WHEN ?1 THEN 0 ELSE (SELECT COUNT(*) FROM texts WHERE name IN ('history_thread', 'history_resource')) END",
+                    [has_identity],
                     |row| row.get(0),
                 )
                 .map_err(sql)?;
@@ -312,8 +606,6 @@ impl Sqlite {
             ..Document::default()
         };
         load_sources(conn, &mut doc.sources)?;
-        load_observations(conn, false, &mut doc.observations)?;
-        load_observations(conn, true, &mut doc.archived)?;
 
         let mut statement = conn
             .prepare("SELECT source_id FROM observed")
@@ -346,21 +638,7 @@ impl Sqlite {
                 },
             );
         }
-        let mut statement = conn
-            .prepare("SELECT source_id FROM profile_sources")
-            .map_err(sql)?;
-        for id in statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(sql)?
-        {
-            doc.profile_sources.insert(id.map_err(sql)?);
-        }
-
-        doc.reflection = text_body(conn, "reflection")?.unwrap_or_default();
         doc.profile_commit = payload(conn, "profile_commit")?;
-        doc.prepared = payload(conn, "prepared")?;
-        doc.prepared_reflection = payload(conn, "prepared_reflection")?;
-        doc.reflection_attempt = payload(conn, "reflection_attempt")?;
         doc.pending_forget = payload(conn, "pending_forget")?;
 
         validate_document(&doc).map_err(|reason| {
@@ -371,7 +649,12 @@ impl Sqlite {
         Ok(Some(doc))
     }
 
-    pub(crate) fn write(&self, current: &Document, next: &Document) -> Result<(), WriteFailure> {
+    pub(crate) fn write(
+        &self,
+        current: &Document,
+        next: &Document,
+        expected_snapshot: Option<u64>,
+    ) -> Result<(), WriteFailure> {
         self.ensure_writable()?;
         let seq = {
             let mut guard = self.conn.lock().expect("memory sqlite");
@@ -389,6 +672,17 @@ impl Sqlite {
             let tx = guard
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| before(io::Error::other(error)))?;
+            identity::check_marker(&tx).map_err(before)?;
+            working_memory::migration_guard(&tx).map_err(|_| {
+                before(invalid("working memory migration is incomplete or corrupt"))
+            })?;
+            if let Some(expected) = expected_snapshot
+                && commit_snapshot(&tx).map_err(before)? != expected
+            {
+                return Err(before(invalid(
+                    "memory changed concurrently; reopen memory before retrying forget",
+                )));
+            }
             diff(&tx, current, next).map_err(before)?;
             let seq = next_commit_seq(&tx).map_err(before)?;
             tx.commit()
@@ -396,6 +690,88 @@ impl Sqlite {
             seq
         };
         self.after_commit(seq)
+    }
+
+    fn write_execution(
+        &self,
+        current: &Document,
+        next: &Document,
+        id: &str,
+        origin: &super::history::ExecutionOrigin,
+        epoch: u64,
+    ) -> Result<(), WriteFailure> {
+        self.ensure_writable()?;
+        let before = |error: io::Error| WriteFailure::new(SavePhase::BeforeRename, error, false);
+        let seq = {
+            let mut guard = self.conn.lock().expect("memory sqlite");
+            #[cfg(test)]
+            if let Some(hook) = self
+                .before_commit
+                .lock()
+                .expect("sqlite commit hook")
+                .clone()
+            {
+                hook(&self.path).map_err(before)?;
+            }
+            let tx = guard
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| before(io::Error::other(e)))?;
+            history::validate_epoch(&tx, epoch).map_err(before)?;
+            if let Some(parent) = origin.parent_source_id() {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sources WHERE id=?1)",
+                        params![parent],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| before(sql(error)))?;
+                if !exists {
+                    return Err(before(invalid(
+                        "execution history parent source is stale or missing",
+                    )));
+                }
+            }
+            if !history::supports_history(&tx).map_err(before)? {
+                return Err(before(invalid("message history requires SQLite upgrade")));
+            }
+            diff(&tx, current, next).map_err(before)?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS history_origins(source_id TEXT PRIMARY KEY, origin TEXT NOT NULL)").map_err(|e| before(sql(e)))?;
+            let encoded = serde_json::to_string(origin).map_err(|e| before(io::Error::other(e)))?;
+            tx.execute(
+                "INSERT INTO history_origins(source_id, origin) VALUES (?1, ?2)",
+                params![id, encoded],
+            )
+            .map_err(|e| before(sql(e)))?;
+            let seq = next_commit_seq(&tx).map_err(before)?;
+            tx.commit().map_err(|e| before(io::Error::other(e)))?;
+            seq
+        };
+        self.after_commit(seq)
+    }
+
+    fn record_tool(
+        &self,
+        scope: &super::history::ToolScope,
+        event: &super::history::ToolEvent,
+        at_ms: u64,
+        refs: &super::history::ToolRefs,
+    ) -> io::Result<(bool, String)> {
+        self.ensure_writable().map_err(WriteFailure::into_io)?;
+        let (created, status, seq) = {
+            let mut conn = self.conn.lock().expect("memory sqlite");
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql)?;
+            let (created, status) = history::record_tool(&tx, scope, event, at_ms, refs)?;
+            if !created {
+                return Ok((false, status));
+            }
+            let seq = next_commit_seq(&tx)?;
+            tx.commit().map_err(sql)?;
+            (created, status, seq)
+        };
+        self.after_commit(seq).map_err(WriteFailure::into_io)?;
+        Ok((created, status))
     }
 
     fn commit_guarded(
@@ -411,6 +787,10 @@ impl Sqlite {
             let tx = guard
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| before(io::Error::other(error)))?;
+            identity::check_marker(&tx).map_err(before)?;
+            working_memory::migration_guard(&tx).map_err(|_| {
+                before(invalid("working memory migration is incomplete or corrupt"))
+            })?;
             diff(&tx, current, &next).map_err(before)?;
             let seq = next_commit_seq(&tx).map_err(before)?;
             if !commit_point().map_err(before)? {
@@ -434,9 +814,25 @@ impl Sqlite {
         }
     }
 
+    fn ensure_upgrade_verified(&self) -> io::Result<()> {
+        if self
+            .durability
+            .lock()
+            .expect("sqlite durability")
+            .upgrade_unverified
+        {
+            return Err(invalid(
+                "message history upgrade durability is unverified; retry or reopen",
+            ));
+        }
+        Ok(())
+    }
+
     /// A write that could not be verified stops the store before the next
     /// transaction, as an unverified file replacement does for JSON.
     fn ensure_writable(&self) -> Result<(), WriteFailure> {
+        self.ensure_upgrade_verified()
+            .map_err(|error| WriteFailure::new(SavePhase::BeforeRename, error, false))?;
         let durability = self.durability.lock().expect("sqlite durability");
         match &durability.frozen {
             Some(reason) => Err(WriteFailure::new(
@@ -488,6 +884,7 @@ impl Sqlite {
         }
         self.sync()?;
         durability.awaiting_sync = None;
+        durability.upgrade_unverified = false;
         Ok(())
     }
 
@@ -549,6 +946,10 @@ fn set_counter(conn: &Connection, key: &str, current: u64, next: u64) -> io::Res
         return Ok(());
     }
     write_meta(conn, key, int(next)?)
+}
+
+fn commit_snapshot(conn: &Connection) -> io::Result<u64> {
+    uint(meta(conn, "commit_seq")?.ok_or_else(|| invalid("memory commit sequence is missing"))?)
 }
 
 fn next_commit_seq(conn: &Connection) -> io::Result<i64> {
@@ -709,80 +1110,10 @@ fn load_sources(conn: &Connection, sources: &mut Vec<MemorySource>) -> io::Resul
     }
 }
 
-fn observations_page(
-    conn: &Connection,
-    archived: bool,
-    offset: usize,
-    limit: usize,
-) -> io::Result<Vec<Observation>> {
-    let mut statement = conn
-        .prepare(
-            "SELECT id, text, kind, at_ms FROM observations
-             WHERE archived = ?1 ORDER BY position LIMIT ?2 OFFSET ?3",
-        )
-        .map_err(sql)?;
-    let rows = statement
-        .query_map(
-            params![i64::from(archived), int(limit as u64)?, int(offset as u64)?],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            },
-        )
-        .map_err(sql)?;
-    let mut observations = Vec::new();
-    for row in rows {
-        let (id, text, kind, at_ms) = row.map_err(sql)?;
-        let source_ids = observation_sources(conn, &id)?;
-        observations.push(Observation {
-            id,
-            text,
-            kind,
-            source_ids,
-            at_ms: uint(at_ms)?,
-        });
-    }
-    Ok(observations)
-}
-
-fn observation_sources(conn: &Connection, observation_id: &str) -> io::Result<Vec<String>> {
-    let mut statement = conn
-        .prepare(
-            "SELECT source_id FROM observation_sources WHERE observation_id = ?1 ORDER BY position",
-        )
-        .map_err(sql)?;
-    let ids = statement
-        .query_map(params![observation_id], |row| row.get::<_, String>(0))
-        .map_err(sql)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sql)?;
-    Ok(ids)
-}
-
-fn load_observations(
-    conn: &Connection,
-    archived: bool,
-    observations: &mut Vec<Observation>,
-) -> io::Result<()> {
-    let mut offset = 0;
-    loop {
-        let page = observations_page(conn, archived, offset, LOAD_PAGE)?;
-        offset += page.len();
-        let last = page.len() < LOAD_PAGE;
-        observations.extend(page);
-        if last {
-            return Ok(());
-        }
-    }
-}
-
 /// Write only what the stored rows lack. Everything one logical mutation
 /// touches is in this one transaction.
 fn diff(conn: &Connection, current: &Document, next: &Document) -> io::Result<()> {
+    working_memory::validate_intent_transition(conn, current, next)?;
     conn.execute(
         "INSERT OR IGNORE INTO meta(key, value) VALUES ('format', ?1)",
         params![STORE_FORMAT],
@@ -813,52 +1144,82 @@ fn diff(conn: &Connection, current: &Document, next: &Document) -> io::Result<()
             None => insert_source(conn, source)?,
         }
     }
+    let mut removed_source = false;
     for source in &current.sources {
         if !retained.contains(source.id.as_str()) {
             delete_source(conn, &source.id)?;
+            removed_source = true;
         }
     }
+    // The trigger is the forget's actual Working Memory replacement, not a
+    // non-empty source selection: a profile-only or Markdown-only forget with
+    // `source_ids: []` still replaces the body that every recorded snapshot
+    // carrier holds. A source-only forget with an empty replacement also
+    // replaces it. The intent is durable before this diff, so a later recovery
+    // failure cannot make the old snapshot readable again.
+    // The intent commit carries the pending forget in `next`; the recovery
+    // commit carries the same intent in `current` and the applied document in
+    // `next`. Both transitions must treat the Working Memory body as replaced.
+    let replaces_working_memory = next
+        .pending_forget
+        .as_ref()
+        .or(current.pending_forget.as_ref())
+        .is_some_and(|pending| pending.replaces_working_memory());
+    if (removed_source || replaces_working_memory) && history::tools_exist(conn)? {
+        // A forget removes every recorded Working Memory snapshot: the pre-forget
+        // Markdown is the most direct derived copy of what was just forgotten, and
+        // the model can re-read the current one through its own tool. The rows are
+        // marked rather than dropped so the forget's own pair can still complete
+        // truthfully; a marked row is never part of the model-visible page.
+        // Completed carriers lose their body outright: the stored outcome of a
+        // Working Memory read is the whole pre-forget Markdown. The real terminal
+        // status is kept — a failed or cancelled call must not be rewritten as a
+        // success — and removal is stated explicitly. A pending carrier keeps
+        // `outcome` NULL so its real terminal fact can still be written.
+        let completed: Vec<(String, i64, String, String)> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT source_id, run, call_id, outcome FROM history_tools WHERE outcome IS NOT NULL AND (source_id, run, call_id) IN (SELECT source_id, run, call_id FROM history_tool_refs WHERE kind='working_memory')",
+                )
+                .map_err(sql)?;
 
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(sql)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sql)?
+        };
+        for (source_id, run, call_id, outcome) in completed {
+            let stripped = history::strip_outcome_payload(&outcome)?;
+            conn.execute(
+                "UPDATE history_tools SET removed=1, arguments='{}', outcome=?1 WHERE source_id=?2 AND run=?3 AND call_id=?4",
+                params![stripped, source_id, run, call_id],
+            )
+            .map_err(sql)?;
+        }
+        conn.execute(
+            "UPDATE history_tools SET removed=1, arguments='{}' WHERE outcome IS NULL AND (source_id, run, call_id) IN (SELECT source_id, run, call_id FROM history_tool_refs WHERE kind='working_memory')",
+            [],
+        )
+        .map_err(sql)?;
+    }
+
+    text_log::forget_sources(conn, current, next, replaces_working_memory)?;
     sync_ids(conn, "observed", &current.observed, &next.observed)?;
     sync_coverage(conn, &current.coverage, &next.coverage)?;
-    sync_ids(
-        conn,
-        "profile_sources",
-        &current.profile_sources,
-        &next.profile_sources,
-    )?;
-    sync_observations(
-        conn,
-        &current.observations,
-        &current.archived,
-        &next.observations,
-        &next.archived,
-    )?;
 
-    sync_text(
-        conn,
-        "reflection",
-        Some(current.reflection.as_str()),
-        Some(next.reflection.as_str()),
-    )?;
     sync_payload(
         conn,
         "profile_commit",
         &current.profile_commit,
         &next.profile_commit,
-    )?;
-    sync_payload(conn, "prepared", &current.prepared, &next.prepared)?;
-    sync_payload(
-        conn,
-        "prepared_reflection",
-        &current.prepared_reflection,
-        &next.prepared_reflection,
-    )?;
-    sync_payload(
-        conn,
-        "reflection_attempt",
-        &current.reflection_attempt,
-        &next.reflection_attempt,
     )?;
     sync_payload(
         conn,
@@ -877,21 +1238,23 @@ fn insert_source(conn: &Connection, source: &MemorySource) -> io::Result<()> {
             |row| row.get(0),
         )
         .map_err(sql)?;
-    conn.execute(
-        "INSERT INTO sources(id, position, at_ms, heard, revision, state, job, jobs)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            source.id,
-            position,
-            int(source.at_ms)?,
-            source.heard,
-            int(source.revision)?,
-            state_text(source.state)?,
-            source.job,
-            serde_json::to_string(&source.jobs).map_err(io::Error::other)?,
-        ],
-    )
-    .map_err(sql)?;
+    if !history::insert_source(conn, source, position)? {
+        conn.execute(
+            "INSERT INTO sources(id, position, at_ms, heard, revision, state, job, jobs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                source.id,
+                position,
+                int(source.at_ms)?,
+                source.heard,
+                int(source.revision)?,
+                state_text(source.state)?,
+                source.job,
+                serde_json::to_string(&source.jobs).map_err(io::Error::other)?,
+            ],
+        )
+        .map_err(sql)?;
+    }
     for (index, segment) in source.segments.iter().enumerate() {
         insert_segment(conn, &source.id, index, segment)?;
     }
@@ -903,33 +1266,36 @@ fn update_source(
     previous: &MemorySource,
     source: &MemorySource,
 ) -> io::Result<()> {
-    // The user's 听写 is written once and never rewritten by a later append.
-    if previous.heard != source.heard {
-        conn.execute(
-            "UPDATE sources SET heard = ?1 WHERE id = ?2",
-            params![source.heard, source.id],
-        )
-        .map_err(sql)?;
-    }
-    if previous.at_ms != source.at_ms
-        || previous.revision != source.revision
-        || previous.state != source.state
-        || previous.job != source.job
-        || previous.jobs != source.jobs
-    {
-        conn.execute(
-            "UPDATE sources SET at_ms = ?1, revision = ?2, state = ?3, job = ?4, jobs = ?5
-             WHERE id = ?6",
-            params![
-                int(source.at_ms)?,
-                int(source.revision)?,
-                state_text(source.state)?,
-                source.job,
-                serde_json::to_string(&source.jobs).map_err(io::Error::other)?,
-                source.id,
-            ],
-        )
-        .map_err(sql)?;
+    // Legacy SQLite headers remain writable until the explicit M09 upgrade.
+    // New headers assign first-message sequences in the same bookkeeping row.
+    if !history::update_source(conn, previous, source)? {
+        if previous.heard != source.heard {
+            conn.execute(
+                "UPDATE sources SET heard = ?1 WHERE id = ?2",
+                params![source.heard, source.id],
+            )
+            .map_err(sql)?;
+        }
+        if previous.at_ms != source.at_ms
+            || previous.revision != source.revision
+            || previous.state != source.state
+            || previous.job != source.job
+            || previous.jobs != source.jobs
+        {
+            conn.execute(
+                "UPDATE sources SET at_ms = ?1, revision = ?2, state = ?3, job = ?4, jobs = ?5
+                 WHERE id = ?6",
+                params![
+                    int(source.at_ms)?,
+                    int(source.revision)?,
+                    state_text(source.state)?,
+                    source.job,
+                    serde_json::to_string(&source.jobs).map_err(io::Error::other)?,
+                    source.id,
+                ],
+            )
+            .map_err(sql)?;
+        }
     }
     let shared = previous
         .segments
@@ -979,6 +1345,39 @@ fn insert_segment(
 }
 
 fn delete_source(conn: &Connection, id: &str) -> io::Result<()> {
+    if history::origins_exist(conn)? {
+        conn.execute(
+            "DELETE FROM history_origins WHERE source_id = ?1",
+            params![id],
+        )
+        .map_err(sql)?;
+    }
+    if history::tools_exist(conn)? {
+        // Delete every pair the host recorded as reading this source. The edge is
+        // host-supplied, so a genuine read is removed whatever shape its output
+        // took, and an unrelated external result that merely quotes the id is
+        // preserved.
+        conn.execute(
+            "DELETE FROM history_tools WHERE (source_id, run, call_id) IN (SELECT r.source_id, r.run, r.call_id FROM history_tool_refs r WHERE r.kind='source' AND r.ref=?1 AND NOT EXISTS (SELECT 1 FROM history_tool_refs w WHERE w.source_id=r.source_id AND w.run=r.run AND w.call_id=r.call_id AND w.kind='working_memory'))",
+            params![id],
+        )
+        .map_err(sql)?;
+        conn.execute(
+            "DELETE FROM history_tool_refs WHERE kind='source' AND ref=?1",
+            params![id],
+        )
+        .map_err(sql)?;
+        conn.execute(
+            "DELETE FROM history_tools WHERE source_id = ?1",
+            params![id],
+        )
+        .map_err(sql)?;
+        conn.execute(
+            "DELETE FROM history_tool_refs WHERE source_id = ?1",
+            params![id],
+        )
+        .map_err(sql)?;
+    }
     for statement in [
         "DELETE FROM segments WHERE source_id = ?1",
         "DELETE FROM observed WHERE source_id = ?1",
@@ -1032,88 +1431,6 @@ fn sync_coverage(
                 int(coverage.reply as u64)?
             ])
             .map_err(sql)?;
-    }
-    Ok(())
-}
-
-fn sync_observations(
-    conn: &Connection,
-    current_active: &[Observation],
-    current_archived: &[Observation],
-    next_active: &[Observation],
-    next_archived: &[Observation],
-) -> io::Result<()> {
-    let previous: HashMap<&str, (&Observation, bool)> = current_active
-        .iter()
-        .map(|observation| (observation.id.as_str(), (observation, false)))
-        .chain(
-            current_archived
-                .iter()
-                .map(|observation| (observation.id.as_str(), (observation, true))),
-        )
-        .collect();
-    let mut retained = HashSet::new();
-    for (archived, observations) in [(false, next_active), (true, next_archived)] {
-        for (position, observation) in observations.iter().enumerate() {
-            retained.insert(observation.id.as_str());
-            conn.execute(
-                "INSERT INTO observations(id, archived, position, text, kind, at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET
-                     archived = excluded.archived, position = excluded.position,
-                     text = excluded.text, kind = excluded.kind, at_ms = excluded.at_ms
-                 WHERE observations.archived != excluded.archived
-                    OR observations.position != excluded.position
-                    OR observations.text != excluded.text
-                    OR observations.kind != excluded.kind
-                    OR observations.at_ms != excluded.at_ms",
-                params![
-                    observation.id,
-                    i64::from(archived),
-                    int(position as u64)?,
-                    observation.text,
-                    observation.kind,
-                    int(observation.at_ms)?,
-                ],
-            )
-            .map_err(sql)?;
-            let unchanged =
-                previous
-                    .get(observation.id.as_str())
-                    .is_some_and(|(before, was_archived)| {
-                        *was_archived == archived && before.source_ids == observation.source_ids
-                    });
-            if unchanged {
-                continue;
-            }
-            conn.execute(
-                "DELETE FROM observation_sources WHERE observation_id = ?1",
-                params![observation.id],
-            )
-            .map_err(sql)?;
-            let mut insert = conn
-                .prepare(
-                    "INSERT INTO observation_sources(observation_id, position, source_id)
-                     VALUES (?1, ?2, ?3)",
-                )
-                .map_err(sql)?;
-            for (position, source_id) in observation.source_ids.iter().enumerate() {
-                insert
-                    .execute(params![observation.id, int(position as u64)?, source_id])
-                    .map_err(sql)?;
-            }
-        }
-    }
-    for id in previous.keys() {
-        if !retained.contains(id) {
-            conn.execute("DELETE FROM observations WHERE id = ?1", params![id])
-                .map_err(sql)?;
-            conn.execute(
-                "DELETE FROM observation_sources WHERE observation_id = ?1",
-                params![id],
-            )
-            .map_err(sql)?;
-        }
     }
     Ok(())
 }

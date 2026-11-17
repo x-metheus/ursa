@@ -112,10 +112,10 @@ impl Fixture {
                                 "",
                                 "forget begins while the old ACK is still pending"
                             );
-                            std::fs::remove_dir(dir.join("memory.tmp")).unwrap();
+                            unblock_path(&dir.join("memory.tmp"));
                             let forgotten = view
                                 .memory()
-                                .call(json!({"action":"forget", "source_ids":["source-1"]}))
+                                .call(json!({"action":"forget", "source_ids":["source-1"], "expected_profile":"", "profile":""}))
                                 .await?;
                             queried.send((Value::Null, forgotten)).unwrap();
                             NEW_REPLY.to_owned()
@@ -126,9 +126,17 @@ impl Fixture {
                                 .jobs()
                                 .call(json!({"action":"get", "id":"job-1"}))
                                 .await?;
+                            let snapshot = recorded(&dir);
+                            let sources = snapshot["sources"].as_array().unwrap();
+                            let source = sources
+                                .iter()
+                                .find(|source| source["state"] == "interrupted")
+                                .or_else(|| sources.first())
+                                .and_then(|source| source["id"].as_str())
+                                .ok_or_else(|| "source missing".to_string())?;
                             let memory = view
                                 .memory()
-                                .call(json!({"action":"recall", "source_ids":[if inline {"source-1"} else {"source-2"}]}))
+                                .call(json!({"action":"recall", "source_ids":[source]}))
                                 .await?;
                             queried.send((job, memory)).unwrap();
                             FRESH_REPLY.to_owned()
@@ -156,9 +164,6 @@ impl Fixture {
                 Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
             })),
         };
-        // This fixture blocks `memory.tmp` and reads `memory.json` to observe
-        // the legacy file backend, so it starts on that backend explicitly.
-        crate::memory::seed_json_store(&dir).unwrap();
         let bound = crate::bind(doubles.clone(), &dir, "127.0.0.1:0")
             .await
             .unwrap();
@@ -447,12 +452,27 @@ async fn ended_result_does_not_restart_on_any_connection_or_server_open() {
 fn legacy_job(id: &str, status: &str) -> Value {
     json!({"id":id,"goal":"后台查询","status":status,"created_at":10,
         "started_at":20,"finished_at":if status == "succeeded" {Some(100)} else {None},
-        "result":if status == "succeeded" {Some(RESULT)} else {None},"error":null})
+        "result":if status == "succeeded" {Some(RESULT)} else {None},"error":null,
+        "presentation":if status == "succeeded" {Some("never_offered")} else {None}})
 }
 fn legacy_source(at: u64, state: &str, heard: &str, reply: &str, job: Option<&str>) -> Value {
     json!({"id":"source-1","at_ms":at,"heard":heard,"reply":reply,"revision":1,
         "state":state,"job":job,"segments":if reply.is_empty() {json!([])}
         else {json!([{"text":reply,"at_ms":at,"jobs":["job-1"],"result_prefixes":[reply]}])}})
+}
+fn seed_legacy_jobs(dir: &std::path::Path, _remaining: &str, running: bool) {
+    let mut jobs = vec![legacy_job("job-1", "succeeded")];
+    if running {
+        jobs.push(legacy_job("job-2", "running"));
+    }
+    std::fs::write(
+        dir.join("jobs.json"),
+        serde_json::to_vec(&json!({
+            "next_id":jobs.len(),"jobs":jobs
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 }
 fn seed_legacy(dir: &std::path::Path, remaining: &str, sources: Vec<Value>, running: bool) {
     let mut jobs = vec![legacy_job("job-1", "succeeded")];
@@ -481,7 +501,7 @@ fn seed_legacy(dir: &std::path::Path, remaining: &str, sources: Vec<Value>, runn
 }
 
 #[tokio::test]
-async fn legacy_started_presentations_keep_results_sources_and_observations_without_resuming() {
+async fn legacy_presentations_are_refused_without_changing_recorded_data() {
     for (heard, reply, remaining) in [
         ("", "", RESULT),
         ("", "第一项已经查到。第二项已经查到。", "第三项已经查到。"),
@@ -491,83 +511,35 @@ async fn legacy_started_presentations_keep_results_sources_and_observations_with
             "第三项已经查到。",
         ),
     ] {
-        let mut fixture = Fixture::new(true, false).await;
+        let fixture = Fixture::new(true, false).await;
         fixture.bound.shutdown().await;
         seed_legacy(
             &fixture.dir,
             remaining,
-            vec![legacy_source(
-                if heard.is_empty() { 200 } else { 5 },
-                "in_progress",
-                heard,
-                reply,
-                Some("job-1"),
-            )],
+            vec![legacy_source(5, "in_progress", heard, reply, Some("job-1"))],
             false,
         );
-        fixture.bound = crate::bind(fixture.doubles.clone(), &fixture.dir, "127.0.0.1:0")
-            .await
-            .unwrap();
-        let mut socket = fixture.connect().await;
-        quiet(&mut socket).await;
-        let mut other = fixture.connect().await;
-        quiet(&mut other).await;
-        other.close(None).await.unwrap();
-        // The original socket was permanently replaced, not promoted again.
-        let mut socket = fixture.connect().await;
-        say(&mut socket, 16_000).await;
-        let (_, id, audio) = response(&mut socket).await;
-        assert_eq!(audio, [frame(0x5555)]);
-        let (job, memory) = fixture.queried.recv().await.unwrap();
-        assert_eq!(job["result"], RESULT);
-        assert_eq!(memory["sources"][0]["id"], "source-1");
-        assert_eq!(memory["sources"][0]["reply"], reply);
-        assert_eq!(memory["sources"][0]["state"], "restarted");
-        let persisted: Value =
-            serde_json::from_slice(&std::fs::read(fixture.dir.join("memory.json")).unwrap())
-                .unwrap();
-        if !reply.is_empty() {
-            assert_eq!(
-                persisted["observations"][0]["source_ids"],
-                json!(["source-1"])
-            );
-        }
-        send(&mut socket, &protocol::played_text(id)).await;
-        quiet(&mut socket).await;
-        fixture.bound.shutdown().await;
-        fixture.bound = crate::bind(fixture.doubles.clone(), &fixture.dir, "127.0.0.1:0")
-            .await
-            .unwrap();
-        quiet(&mut fixture.connect().await).await;
-        fixture.finish().await;
-    }
-}
-
-#[tokio::test]
-async fn legacy_never_offered_final_result_survives_progress_and_ordinary_query_sources() {
-    for source in [
-        None,
-        Some(legacy_source(50, "interrupted", "", "", Some("job-1"))),
-        Some(legacy_source(200, "completed", "问进度", "", None)),
-        Some(legacy_source(5, "completed", "以前的话题", "", None)),
-    ] {
-        let mut fixture = Fixture::new(true, false).await;
-        fixture.bound.shutdown().await;
-        seed_legacy(&fixture.dir, RESULT, source.into_iter().collect(), false);
-        fixture.bound = crate::bind(fixture.doubles.clone(), &fixture.dir, "127.0.0.1:0")
-            .await
-            .unwrap();
-        let mut socket = fixture.connect().await;
-        let (_, id, audio) = response(&mut socket).await;
-        assert_eq!(audio, [frame(0x1111), frame(0x2222), frame(0x3333)]);
-        send(&mut socket, &protocol::played_text(id)).await;
-        quiet(&mut socket).await;
-        fixture.bound.shutdown().await;
-        fixture.bound = crate::bind(fixture.doubles.clone(), &fixture.dir, "127.0.0.1:0")
-            .await
-            .unwrap();
-        quiet(&mut fixture.connect().await).await;
-        fixture.finish().await;
+        let before_memory = std::fs::read(fixture.dir.join("memory.json")).unwrap();
+        let before_jobs = std::fs::read(fixture.dir.join("jobs.json")).unwrap();
+        let before_sqlite = std::fs::read(fixture.dir.join("memory.sqlite3")).unwrap();
+        assert!(
+            crate::bind(fixture.doubles.clone(), &fixture.dir, "127.0.0.1:0")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(fixture.dir.join("memory.json")).unwrap(),
+            before_memory
+        );
+        assert_eq!(
+            std::fs::read(fixture.dir.join("jobs.json")).unwrap(),
+            before_jobs
+        );
+        assert_eq!(
+            std::fs::read(fixture.dir.join("memory.sqlite3")).unwrap(),
+            before_sqlite
+        );
+        std::fs::remove_dir_all(fixture.dir).unwrap();
     }
 }
 
@@ -613,7 +585,9 @@ async fn ambiguous_or_corrupt_legacy_data_is_rejected_before_any_startup_recover
             Err(error) => error.to_string(),
         };
         assert!(
-            error.contains("job-1") || error.contains("unknown field"),
+            error.contains("job-1")
+                || error.contains("unknown field")
+                || error.contains("unsupported legacy job delivery layout"),
             "{error}"
         );
         assert!(
@@ -634,7 +608,7 @@ async fn failed_first_offering_write_prevents_speech_and_reopen_uses_the_visible
     for visible in [false, true] {
         let mut fixture = Fixture::new(true, false).await;
         fixture.bound.shutdown().await;
-        seed_legacy(&fixture.dir, RESULT, Vec::new(), false);
+        seed_legacy_jobs(&fixture.dir, RESULT, false);
         let attempted = Arc::new(Notify::new());
         let notify = attempted.clone();
         let options = crate::SessionOptions {
@@ -658,7 +632,7 @@ async fn failed_first_offering_write_prevents_speech_and_reopen_uses_the_visible
         .unwrap();
         let blocked = fixture.dir.join("jobs.json.tmp");
         if !visible {
-            std::fs::create_dir(&blocked).unwrap();
+            block_path(&blocked);
         }
         let mut socket = fixture.connect().await;
         if visible {
@@ -669,7 +643,7 @@ async fn failed_first_offering_write_prevents_speech_and_reopen_uses_the_visible
         quiet(&mut socket).await;
         fixture.bound.shutdown().await;
         if !visible {
-            std::fs::remove_dir(blocked).unwrap();
+            unblock_path(&blocked);
         }
         fixture.bound = crate::bind(fixture.doubles.clone(), &fixture.dir, "127.0.0.1:0")
             .await
@@ -702,7 +676,48 @@ async fn barrier(socket: &mut Socket) {
     .unwrap();
 }
 fn recorded(dir: &std::path::Path) -> Value {
-    serde_json::from_slice(&std::fs::read(dir.join("memory.json")).unwrap()).unwrap()
+    crate::memory::stored_document(dir).unwrap()
+}
+
+fn profile(dir: &std::path::Path) -> String {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: Value = serde_json::from_str(&body).unwrap();
+    let markdown = row["markdown"].as_str().unwrap();
+    let start = row["legacy_facts"]["body_start"].as_u64().unwrap() as usize;
+    let end = row["legacy_facts"]["body_end"].as_u64().unwrap() as usize;
+    markdown[start..end].to_owned()
+}
+
+fn block_path(path: &std::path::Path) {
+    if path.file_name().unwrap() == "memory.tmp" {
+        let conn = rusqlite::Connection::open(path.with_file_name("memory.sqlite3")).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_segment_insert BEFORE INSERT ON segments BEGIN SELECT RAISE(ABORT, 'injected memory failure'); END; CREATE TRIGGER reject_source_update BEFORE UPDATE ON sources BEGIN SELECT RAISE(ABORT, 'injected memory failure'); END;").unwrap();
+    } else {
+        std::fs::create_dir(path).unwrap();
+    }
+}
+
+fn unblock_path(path: &std::path::Path) {
+    if path.file_name().unwrap() == "memory.tmp" {
+        let conn = rusqlite::Connection::open(path.with_file_name("memory.sqlite3")).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER reject_segment_insert; DROP TRIGGER reject_source_update;",
+        )
+        .unwrap();
+    } else {
+        std::fs::remove_dir(path).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -716,7 +731,7 @@ async fn live_cumulative_ack_retries_its_entire_range_before_final_commit() {
     fixture.release.notify_one();
     let (segments, final_id, _) = response(&mut socket).await;
     let blocked = fixture.dir.join("memory.tmp");
-    std::fs::create_dir(&blocked).unwrap();
+    block_path(&blocked);
     // Only one cumulative confirmation is required; recovery must remember all
     // three sentences, even when its very first append cannot rename.
     send(&mut socket, &protocol::played_text(segments[2])).await;
@@ -726,9 +741,9 @@ async fn live_cumulative_ack_retries_its_entire_range_before_final_commit() {
         quiet(&mut socket).await;
         assert_eq!(recorded(&fixture.dir)["sources"][0]["reply"], "");
         assert!(!fixture.dir.join("人格").exists());
-        assert!(!fixture.dir.join("档案").exists());
+        assert_eq!(profile(&fixture.dir), "");
     }
-    std::fs::remove_dir(blocked).unwrap();
+    unblock_path(&blocked);
     quiet(&mut socket).await;
     let memory = recorded(&fixture.dir);
     assert_eq!(memory["sources"][0]["reply"], RESULT);
@@ -741,10 +756,7 @@ async fn live_cumulative_ack_retries_its_entire_range_before_final_commit() {
         std::fs::read_to_string(fixture.dir.join("人格")).unwrap(),
         "确认后的人格"
     );
-    assert_eq!(
-        std::fs::read_to_string(fixture.dir.join("档案")).unwrap(),
-        "确认后的档案"
-    );
+    assert_eq!(profile(&fixture.dir), "确认后的档案");
     let tasks: Value =
         serde_json::from_slice(&std::fs::read(fixture.dir.join("tasks.json")).unwrap()).unwrap();
     assert_eq!(tasks["tasks"].as_array().unwrap().len(), 1);
@@ -777,11 +789,11 @@ async fn final_commit_retries_after_memory_or_text_failure_without_repeating_spe
         assert_eq!(recorded(&fixture.dir)["sources"][0]["reply"], RESULT);
         assert!(!fixture.dir.join("人格").exists());
         let blocked = fixture.dir.join(name);
-        std::fs::create_dir(&blocked).unwrap();
+        block_path(&blocked);
         send(&mut socket, &protocol::played_text(final_id)).await;
         barrier(&mut socket).await;
         quiet(&mut socket).await;
-        std::fs::remove_dir(blocked).unwrap();
+        unblock_path(&blocked);
         quiet(&mut socket).await;
         assert_eq!(
             recorded(&fixture.dir)["sources"][0]["state"],
@@ -793,11 +805,7 @@ async fn final_commit_retries_after_memory_or_text_failure_without_repeating_spe
             "确认后的人格",
             "{name}"
         );
-        assert_eq!(
-            std::fs::read_to_string(fixture.dir.join("档案")).unwrap(),
-            "确认后的档案",
-            "{name}"
-        );
+        assert_eq!(profile(&fixture.dir), "确认后的档案", "{name}");
         let tasks: Value =
             serde_json::from_slice(&std::fs::read(fixture.dir.join("tasks.json")).unwrap())
                 .unwrap();
@@ -817,13 +825,13 @@ async fn disconnected_ack_recovery_preserves_heard_facts_and_discards_foreground
     fixture.release.notify_one();
     let (_, final_id, _) = response(&mut socket).await;
     let blocked = fixture.dir.join("memory.tmp");
-    std::fs::create_dir(&blocked).unwrap();
+    block_path(&blocked);
     send(&mut socket, &protocol::played_text(final_id)).await;
     barrier(&mut socket).await;
     socket.close(None).await.unwrap();
     let mut other = fixture.connect().await;
     quiet(&mut other).await;
-    std::fs::remove_dir(blocked).unwrap();
+    unblock_path(&blocked);
     quiet(&mut other).await;
     let memory = recorded(&fixture.dir);
     assert_eq!(memory["sources"][0]["reply"], RESULT);
@@ -833,7 +841,7 @@ async fn disconnected_ack_recovery_preserves_heard_facts_and_discards_foreground
     );
     assert_eq!(memory["sources"][0]["state"], "disconnected");
     assert!(!fixture.dir.join("人格").exists());
-    assert!(!fixture.dir.join("档案").exists());
+    assert_eq!(profile(&fixture.dir), "");
     let tasks: Value =
         serde_json::from_slice(&std::fs::read(fixture.dir.join("tasks.json")).unwrap()).unwrap();
     assert!(tasks["tasks"].as_array().unwrap().is_empty());
@@ -852,12 +860,12 @@ async fn repeated_spoken_text_keeps_distinct_confirmed_identities_across_cumulat
     let (segments, final_id, audio) = response(&mut socket).await;
     assert_eq!(audio, [frame(0x1212), frame(0x1212), frame(0x1212)]);
     let blocked = fixture.dir.join("memory.tmp");
-    std::fs::create_dir(&blocked).unwrap();
+    block_path(&blocked);
     send(&mut socket, &protocol::played_text(segments[2])).await;
     send(&mut socket, &protocol::played_text(final_id)).await;
     barrier(&mut socket).await;
     quiet(&mut socket).await;
-    std::fs::remove_dir(blocked).unwrap();
+    unblock_path(&blocked);
     quiet(&mut socket).await;
     send(&mut socket, &protocol::played_text(final_id)).await;
     send(&mut socket, &protocol::played_text(segments[1])).await;
@@ -875,7 +883,7 @@ async fn repeated_spoken_text_keeps_distinct_confirmed_identities_across_cumulat
 async fn middle_recording_failure_then_interrupt_keeps_the_complete_ack_without_commits() {
     let _guard = crate::memory::MEMORY_SAVE_HOOK_TEST.lock().await;
     let fixture = Fixture::with_recording(true, false, true).await;
-    let path = fixture.dir.join("memory.json");
+    let path = fixture.dir.join("memory.sqlite3");
     let blocked = fixture.dir.join("memory.tmp");
     let block = blocked.clone();
     let once = std::sync::atomic::AtomicBool::new(false);
@@ -884,7 +892,7 @@ async fn middle_recording_failure_then_interrupt_keeps_the_complete_ack_without_
             && recorded(saved.parent().unwrap())["sources"][0]["reply"] == "第一项已经查到。"
             && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            std::fs::create_dir(&block).unwrap();
+            block_path(&block);
         }
     })));
     let mut socket = fixture.connect().await;
@@ -906,7 +914,7 @@ async fn middle_recording_failure_then_interrupt_keeps_the_complete_ack_without_
     send(&mut socket, protocol::INTERRUPT_TEXT).await;
     clear(&mut socket).await;
     send(&mut socket, &protocol::played_text(segments[2])).await;
-    std::fs::remove_dir(blocked).unwrap();
+    unblock_path(&blocked);
     quiet(&mut socket).await;
     crate::set_after_memory_save(None);
     let source = &recorded(&fixture.dir)["sources"][0];
@@ -914,7 +922,7 @@ async fn middle_recording_failure_then_interrupt_keeps_the_complete_ack_without_
     assert_eq!(source["state"], "interrupted");
     assert_eq!(source["segments"].as_array().unwrap().len(), 3);
     assert!(!fixture.dir.join("人格").exists());
-    assert!(!fixture.dir.join("档案").exists());
+    assert_eq!(profile(&fixture.dir), "");
     utterance(&mut socket, 12_000).await;
     let (_, id, audio) = response(&mut socket).await;
     assert_eq!(audio, [frame(0x4444)]);
@@ -947,7 +955,7 @@ async fn pending_ack_forget_then_new_job_never_restores_old_text_or_advances_the
         timeout(Duration::from_secs(3), fixture.started.notified())
             .await
             .unwrap();
-        std::fs::create_dir(fixture.dir.join("memory.tmp")).unwrap();
+        block_path(&fixture.dir.join("memory.tmp"));
         if let Some(old) = old.as_mut() {
             // A closed peer may still buffer a write, but it cannot admit it.
             let _ = old
@@ -1010,7 +1018,7 @@ async fn shutdown_cancels_disconnected_recording_retries_with_a_persistent_fault
         .unwrap();
     fixture.release.notify_one();
     let (_, id, _) = response(&mut socket).await;
-    std::fs::create_dir(fixture.dir.join("memory.tmp")).unwrap();
+    block_path(&fixture.dir.join("memory.tmp"));
     send(&mut socket, &protocol::played_text(id)).await;
     barrier(&mut socket).await;
     socket.close(None).await.unwrap();
@@ -1025,11 +1033,11 @@ async fn ordinary_reply_confirmation_recovers_without_job_attribution() {
     let mut socket = fixture.connect().await;
     say(&mut socket, 12_000).await;
     let (_, id, _) = response(&mut socket).await;
-    std::fs::create_dir(fixture.dir.join("memory.tmp")).unwrap();
+    block_path(&fixture.dir.join("memory.tmp"));
     send(&mut socket, &protocol::played_text(id)).await;
     barrier(&mut socket).await;
     quiet(&mut socket).await;
-    std::fs::remove_dir(fixture.dir.join("memory.tmp")).unwrap();
+    unblock_path(&fixture.dir.join("memory.tmp"));
     quiet(&mut socket).await;
     send(&mut socket, &protocol::played_text(id)).await;
     barrier(&mut socket).await;

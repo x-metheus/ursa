@@ -10,6 +10,24 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Heard/assistant texts in the selected formal-history snapshot. The current
+/// combination reads turns from history, not from a document preview.
+fn history_texts(view: &server::PromptView, role: &str) -> Vec<String> {
+    let window = view
+        .memory()
+        .history()
+        .selected_snapshot()
+        .expect("selected history snapshot")
+        .clone();
+    window
+        .messages
+        .iter()
+        .filter(|message| message["role"] == role)
+        .flat_map(|message| message["parts"].as_array().cloned().unwrap_or_default())
+        .filter_map(|part| part["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
 async fn online(socket: &mut Socket) {
     socket.send(Message::Ping(Vec::new().into())).await.unwrap();
     timeout(Duration::from_secs(3), async {
@@ -125,7 +143,16 @@ async fn retired_queued_input_and_delayed_old_cleanup_cannot_touch_the_new_owner
             .unwrap()
             .as_nanos()
     ));
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    // This fixture asserts the legacy document view's recent sources; the
+    // public default bind is the current text combination.
+    let bound = server::bind_with_options(
+        doubles,
+        &dir,
+        "127.0.0.1:0",
+        server::SessionOptions::default(),
+    )
+    .await
+    .unwrap();
     let url = format!("ws://{}", bound.local_addr);
     let (mut old, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     say(&mut old, 8000).await;
@@ -149,7 +176,9 @@ async fn retired_queued_input_and_delayed_old_cleanup_cannot_touch_the_new_owner
         .unwrap();
     assert_eq!(heard, "current input");
     assert!(
-        view.recent_sources.is_empty(),
+        !history_texts(&view, "user")
+            .iter()
+            .any(|text| text.contains("obsolete queued input")),
         "no obsolete final input was admitted"
     );
     assert_eq!(transcribed.recv().await, Some(10000));
@@ -177,9 +206,8 @@ async fn retired_queued_input_and_delayed_old_cleanup_cannot_touch_the_new_owner
         .unwrap()
         .unwrap();
     assert_eq!(heard, "current input");
-    assert_eq!(view.recent_sources.len(), 1);
-    assert_eq!(view.recent_sources[0].heard, "current input");
-    assert_eq!(view.recent_sources[0].reply, "Current answer.");
+    assert!(history_texts(&view, "user").contains(&"current input".to_owned()));
+    assert!(history_texts(&view, "assistant").contains(&"Current answer.".to_owned()));
     assert_eq!(transcribed.recv().await, Some(10000));
     assert!(
         transcribed.try_recv().is_err(),

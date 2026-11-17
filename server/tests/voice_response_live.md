@@ -30,4 +30,4 @@ python3 tools/voice-eval.py /absolute/path/to/project/.env --count 20
 
 测试客户端在收到片段/最终标记时立即确认，因此没有测量硬件扬声器开始发声或真实播完。首次语音可能是开场进展句；应同时核对完整回答耗时和 spoken 内容，不能用更早说一句等待语掩盖等待。报告 p50/p95 时注明各组和各类样本数量、顺序、缓存命中、失败率及分位数算法；不要将少量单次烟测作为稳定延迟结论。
 
-对应实现：[在线夹具](../src/cloud/tests/voice_response_live.rs)、[合成工具](../src/cloud/tests/voice_response_live/fixtures.rs)、[运行脚本](../../tools/voice-eval.py)。实施目标见 [V0–V4 计划](../../tasks/voice-response-plan.md)。
+对应实现：[在线夹具](../src/cloud/tests/voice_response_live.rs)、[合成工具](../src/cloud/tests/voice_response_live/fixtures.rs)、[运行脚本](../../tools/voice-eval.py)。实施目标见 V0–V4 计划。

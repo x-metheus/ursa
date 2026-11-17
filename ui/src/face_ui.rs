@@ -1,4 +1,7 @@
-//! Shared by the desktop preview, firmware, and public-window rendering tests.
+//! 熊脸动画驱动，固件和主机渲染测试共用。
+//!
+//! [`FaceDriver`] 由调用方按帧推进：固件主循环和主机测试都直接驱动它。
+//! 连续定时器和帧性能上报属于板端运行期，只在 `espidf` 目标编译。
 
 use crate::{AppWindow, FaceBody, FaceEye, FaceFrame, UiBusinessState};
 use protocol::BusinessState;
@@ -68,6 +71,7 @@ pub fn set_visible(visible: bool) {
 }
 
 /// Called after the final display transfer completes, including its idle wait.
+#[cfg(target_os = "espidf")]
 pub fn drawn(started: Instant, rendered: Instant, finished: Instant) {
     let mut perf = PERF.lock().expect("face performance");
     perf.drawn(
@@ -78,6 +82,7 @@ pub fn drawn(started: Instant, rendered: Instant, finished: Instant) {
 }
 
 /// Polled by the display loop even when no frame completed in the window.
+#[cfg(target_os = "espidf")]
 pub fn report_performance() {
     let mut perf = PERF.lock().expect("face performance");
     let reported_at = timestamp(Instant::now());
@@ -192,6 +197,7 @@ impl FaceDriver {
 }
 
 /// The UI contains no expression timers. Hidden faces skip sampling and drawing.
+#[cfg(target_os = "espidf")]
 pub fn start(ui: &AppWindow) -> std::rc::Rc<slint::Timer> {
     let mut driver = FaceDriver::new(ui.get_talk_state().into());
     driver.render(ui, 0.0);

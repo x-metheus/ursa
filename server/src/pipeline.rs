@@ -140,6 +140,17 @@ pub async fn bind_with_options(
     .await
 }
 
+/// Bind with explicit options and a supplied Unix-millisecond clock.
+pub async fn bind_with_options_and_clock(
+    doubles: SessionDoubles,
+    memory_dir: impl AsRef<Path>,
+    bind_addr: &str,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    options: SessionOptions,
+) -> std::io::Result<BoundSession> {
+    bind_configured(doubles, memory_dir.as_ref(), bind_addr, clock, options).await
+}
+
 async fn bind_configured(
     doubles: SessionDoubles,
     memory_dir: &Path,
@@ -168,6 +179,13 @@ async fn bind_configured(
     // 遗忘 invalidates every old 独立任务 in this store before it deletes the
     // source text. The handle is installed before any 连接 can call memory.
     memory.attach_jobs(Arc::clone(&jobs));
+    // A `scheduled_tasks` read records the prompt source and the real latest
+    // execution source. Forgetting a source only removes that read copy; it
+    // never cancels or edits the saved task.
+    memory.attach_tasks(Arc::clone(&tasks));
+    if let Err(error) = memory.recover_attached_forget().await {
+        tracing::warn!(%error, "paired forget recovery remains incomplete");
+    }
     if let Some(pause) = options.before_job_start.clone() {
         jobs.arm_before_start(pause);
     }

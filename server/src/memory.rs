@@ -11,41 +11,57 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::context::{estimate_tokens, validate_tokenizer};
-use crate::{BoxFuture, FinishedTurn, PromptView, Summarize, TextTarget};
+use crate::{BoxFuture, PromptView, Summarize, TextTarget};
 
 #[cfg(test)]
 mod baseline;
-mod batch;
 mod budget;
 mod chunk;
 mod forget;
+mod history;
+pub mod log;
 mod reflect;
 mod store;
+mod working_memory;
 pub use budget::MemoryBudget;
 use chunk::Coverage;
 use forget::PendingForget;
+pub(crate) use history::ExecutionOrigin;
+pub use history::{
+    HistoryBoundary, HistoryFragment, HistoryOutcome, HistoryRangeCursor, HistoryRangePage,
+    HistorySelection, HistoryWindow, MessageHistory, ToolRefs, WorkingMemoryRef,
+};
 use store::Store;
+pub(crate) use working_memory::ProfileToken;
 
-const SCHEMA: u32 = 6;
+pub(crate) fn working_memory_template() -> &'static str {
+    working_memory::DEFAULT_WORKING_MEMORY
+}
+
 const MAX_RECALLED: usize = 5;
-/// Bound on one 提炼 reply: a resource limit on the model's answer, not a
-/// reason to start a 反思.
-const MAX_EXTRACTED_OBSERVATIONS: usize = 80;
-/// The 观察 kinds a maintenance reply may name.
-const OBSERVATION_KINDS: [&str; 5] = ["fact", "story", "preference", "correction", "question"];
 const QUIESCE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+/// A foreground turn must not wait indefinitely on maintenance or its lock.
+const FOREGROUND_MAINTENANCE_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Lifecycle of one 听写 source as the host reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceState {
+    /// The user is still speaking.
     InProgress,
+    /// The 应答 played out completely.
     Completed,
+    /// The user interrupted playback.
     Interrupted,
+    /// The turn ended in an error.
     Failed,
+    /// The client disconnected before the turn finished.
     Disconnected,
+    /// The server restarted with the turn unfinished.
     Restarted,
 }
 
+/// One confirmed playback fragment of a source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemorySegment {
@@ -53,7 +69,9 @@ pub struct MemorySegment {
     /// sentences may have identical text; retries must identify the fact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback_id: Option<u64>,
+    /// The spoken text of this fragment.
     pub text: String,
+    /// When the client reported the fragment, in milliseconds.
     pub at_ms: u64,
     /// A confirmed fragment belongs to the named Jobs. Missing on old schema-3
     /// fragments, which use the source-level `job`/`jobs` attribution.
@@ -65,16 +83,23 @@ pub struct MemorySegment {
     pub result_prefixes: Vec<String>,
 }
 
+/// One 听写 and its 应答, as stored in memory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemorySource {
+    /// Stable source identity within this memory store.
     pub id: String,
+    /// When the source started, in milliseconds.
     pub at_ms: u64,
     /// The user's own 听写, empty for a no-input 应答 (Job or returned direct facts).
     pub heard: String,
+    /// The 应答 text the user heard, or the empty string while none exists.
     pub reply: String,
+    /// Monotonic revision of this source, bumped by every acknowledged change.
     pub revision: u64,
+    /// How the turn ended.
     pub state: SourceState,
+    /// Confirmed fragments in playback order.
     pub segments: Vec<MemorySegment>,
     /// The 独立任务 this 应答 reports, so the answer is attributed to the work
     /// rather than to words the user never said. One field cannot name every
@@ -109,13 +134,6 @@ impl MemorySource {
         true
     }
 
-    fn turn(&self) -> FinishedTurn {
-        FinishedTurn {
-            heard: self.heard.clone(),
-            reply: self.reply.clone(),
-        }
-    }
-
     /// Keep the first `heard` and `reply` characters of this view copy. The
     /// stored source is untouched; segment text follows the shortened reply so
     /// the copy never claims text it does not show.
@@ -138,34 +156,8 @@ impl MemorySource {
         }
         self.segments.retain(|segment| !segment.text.is_empty());
     }
-    /// Tokens of the 听写 and confirmed 应答 alone. The 原话 thresholds count
-    /// this, so a 观察 budget never includes request framing.
-    fn raw_tokens(&self) -> usize {
-        estimate_tokens(&self.heard).saturating_add(estimate_tokens(&self.reply))
-    }
-    /// Tokens this view copy spends on its identity alone: the fields a request
-    /// repeats for every source. A pending index carrying no text costs only
-    /// this, so a long backlog cannot spend the budget on empty envelopes.
-    fn index_tokens(&self) -> usize {
-        estimate_tokens(
-            &json!({"id":self.id,"at_ms":self.at_ms,"state":self.state,"revision":self.revision})
-                .to_string(),
-        )
-    }
-    fn tokens(&self) -> usize {
-        self.raw_tokens().saturating_add(self.index_tokens())
-    }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Observation {
-    id: String,
-    text: String,
-    kind: String,
-    source_ids: Vec<String>,
-    at_ms: u64,
-}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TextCommit {
@@ -173,10 +165,12 @@ struct TextCommit {
     body: String,
 }
 
+/// The current 记忆 document: raw sources, their current-format bookkeeping and
+/// the durable deletion/档案-commit intents. Observations live in the SQLite
+/// text log, not here.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
-    schema_version: u32,
     next_id: u64,
     generation: u64,
     sources: Vec<MemorySource>,
@@ -185,28 +179,10 @@ struct Document {
     /// observation requests. Absent once the source is fully observed.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     coverage: HashMap<String, Coverage>,
-    observations: Vec<Observation>,
-    /// 观察 a 反思 replaced. Recall and forgetting still reach them, but no
-    /// model request carries them and they never count toward a threshold.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    archived: Vec<Observation>,
-    reflection: String,
-    profile_sources: HashSet<String>,
     profile_commit: Option<TextCommit>,
     /// Set only after every old 独立任务 was invalidated. Open finishes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_forget: Option<PendingForget>,
-    /// A 观察 result whose request finished but which is not yet the active
-    /// log. Activation appends it or discards it; being here advances nothing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    prepared: Option<batch::PreparedBatch>,
-    /// A 反思 result generated from one active-log snapshot and not yet
-    /// activated. It replaces only that snapshot and keeps appended 观察.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    prepared_reflection: Option<reflect::PreparedReflection>,
-    /// How many 反思 attempts the current snapshot already spent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reflection_attempt: Option<reflect::Attempt>,
     /// Links a completed in-memory deletion to the explicit forget that authorized it.
     #[serde(default, skip_serializing_if = "is_false")]
     forget_recovery_marker: bool,
@@ -217,34 +193,31 @@ fn is_false(value: &bool) -> bool {
 impl Default for Document {
     fn default() -> Self {
         Self {
-            schema_version: SCHEMA,
             next_id: 1,
             generation: 0,
             sources: Vec::new(),
             observed: HashSet::new(),
             coverage: HashMap::new(),
-            observations: Vec::new(),
-            archived: Vec::new(),
-            reflection: String::new(),
-            profile_sources: HashSet::new(),
             profile_commit: None,
             pending_forget: None,
-            prepared: None,
-            prepared_reflection: None,
-            reflection_attempt: None,
             forget_recovery_marker: false,
         }
     }
 }
 
+type MemoryHandler = dyn Fn(Value) -> BoxFuture<Result<Value, String>> + Send + Sync;
+type WorkingMemoryUpdate = dyn Fn(String, String) -> BoxFuture<Result<Value, String>> + Send + Sync;
+
 /// Source recall and immediate explicit forgetting, available to completion tools.
 #[derive(Clone)]
-pub struct MemoryTools(Arc<dyn Fn(Value) -> BoxFuture<Result<Value, String>> + Send + Sync>);
+pub struct MemoryTools {
+    handler: Arc<MemoryHandler>,
+    history: MessageHistory,
+    update: Option<Arc<WorkingMemoryUpdate>>,
+}
 impl Default for MemoryTools {
     fn default() -> Self {
-        Self(Arc::new(|_| {
-            Box::pin(async { Err("memory tools are unavailable".into()) })
-        }))
+        Self::from_handler(|_| Box::pin(async { Err("memory tools are unavailable".into()) }))
     }
 }
 impl std::fmt::Debug for MemoryTools {
@@ -252,21 +225,55 @@ impl std::fmt::Debug for MemoryTools {
         f.write_str("MemoryTools")
     }
 }
-impl PartialEq for MemoryTools {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-impl Eq for MemoryTools {}
 impl MemoryTools {
+    /// Builds tools backed by `handler`, with no formal history or Working
+    /// Memory writer until the host adds them.
     pub fn from_handler(
         handler: impl Fn(Value) -> BoxFuture<Result<Value, String>> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(handler))
+        Self {
+            handler: Arc::new(handler),
+            history: MessageHistory::default(),
+            update: None,
+        }
     }
 
+    pub(crate) fn with_history(mut self, history: MessageHistory) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Immediate replacement scoped to the host's current source and run.
+    pub(crate) fn with_update(
+        mut self,
+        update: impl Fn(String, String) -> BoxFuture<Result<Value, String>> + Send + Sync + 'static,
+    ) -> Self {
+        self.update = Some(Arc::new(update));
+        self
+    }
+
+    /// Host-only formal-message access; model recall/forget arguments cannot
+    /// change its bound source or forget epoch.
+    pub fn history(&self) -> MessageHistory {
+        self.history.clone()
+    }
+
+    /// Dispatches one memory tool call.
     pub async fn call(&self, args: Value) -> Result<Value, String> {
-        (self.0)(args).await
+        (self.handler)(args).await
+    }
+
+    /// Immediate replacement scoped to the host's current source and run.
+    pub async fn update_working_memory(&self, markdown: String) -> Result<Value, String> {
+        let source = self
+            .history
+            .source_id()
+            .ok_or("working memory source unavailable")?;
+        let update = self
+            .update
+            .as_ref()
+            .ok_or("working memory update unavailable")?;
+        update(markdown, source.to_owned()).await
     }
 }
 
@@ -286,6 +293,18 @@ pub(crate) struct ConfirmedFragment {
     pub(crate) failure_notice: bool,
 }
 
+/// The host facts a same-run request rebuild needs after a forget: the current
+/// 档案, the Working Memory body, the active observation state and the formal
+/// history window at the epoch the forget established. Nothing here comes from
+/// a model argument or a stored tool payload.
+pub struct RebuildSnapshot {
+    pub profile: String,
+    pub working_memory: Option<String>,
+    pub summary: Option<String>,
+    pub observation_continuation: Option<String>,
+    pub history: HistoryWindow,
+}
+
 pub(crate) struct MemoryStore {
     store: Store,
     doc: Mutex<Document>,
@@ -295,11 +314,15 @@ pub(crate) struct MemoryStore {
     epoch: AtomicU64,
     pub(crate) direct: Arc<crate::direct_calls::DirectCalls>,
     maintenance: Mutex<()>,
+    reflection_owner: Mutex<()>,
     folding: StdMutex<MaintenanceJob>,
     text_commit: StdMutex<()>,
     recording_retries: StdMutex<Vec<JoinHandle<()>>>,
     /// The 独立任务 store this session forgets through. Empty until bind.
     jobs: StdMutex<Option<Arc<crate::jobs::JobStore>>>,
+    /// The 定时任务 store this session reads execution lineage through. Empty
+    /// until bind; a missing handle contributes no scheduled execution edge.
+    tasks: StdMutex<Option<Arc<crate::tasks::TaskStore>>>,
     /// Test hook: pause after job invalidation and before the memory intent.
     #[cfg(test)]
     pause_after_job_invalidation:
@@ -310,6 +333,14 @@ pub(crate) struct MemoryStore {
     pause_after_forget_intent: AtomicU64,
 }
 impl MemoryStore {
+    #[cfg(test)]
+    pub(crate) fn set_profile_for_test(&self, text: &str) {
+        let snapshot = self.store.profile_snapshot().unwrap();
+        self.store
+            .replace_legacy_profile(snapshot.expected, text, &[], || true)
+            .unwrap();
+    }
+
     /// Test-only convenience: a store with the default 记忆 thresholds.
     /// Startup paths pass what they resolved to [`MemoryStore::open_with_budget`].
     #[cfg(test)]
@@ -321,6 +352,9 @@ impl MemoryStore {
         Self::open_with_budget(dir, summarize, clock, MemoryBudget::default())
     }
 
+    /// Open the one current 记忆 format: SQLite MessageHistory, the nine-field
+    /// Markdown Working Memory and the thread-scoped text observation log.
+    /// Unsupported older stores are refused without being modified.
     pub(crate) fn open_with_budget(
         dir: &Path,
         summarize: Summarize,
@@ -329,8 +363,19 @@ impl MemoryStore {
     ) -> std::io::Result<Self> {
         validate_tokenizer().map_err(invalid)?;
         fs::create_dir_all(dir)?;
+        Store::preflight_text_mode(dir, true)?;
         let store = Store::open(dir)?;
-        let stored = store.load()?.unwrap_or_default();
+        let mut stored = store.load()?.unwrap_or_default();
+        forget::recover_document(&store, &mut stored)?;
+        if !stored.forget_recovery_marker {
+            let state = store.text_observation_state(stored.generation)?;
+            store.initialize_text_observation(stored.generation)?;
+            store.text_generation_boundary(stored.generation, state.boundary)?;
+        }
+        if !stored.forget_recovery_marker {
+            bootstrap_working_memory(&store, &stored)?;
+            store.read_working_memory().map_err(invalid)?;
+        }
         let mut marked = stored.clone();
         // Only the 观察 activation commit that carried the text advances
         // 覆盖: a stored prefix is where the next request starts, and an
@@ -349,11 +394,7 @@ impl MemoryStore {
         store
             .write(&stored, &marked)
             .map_err(crate::durable::WriteFailure::into_io)?;
-        let mut doc = marked;
-        // A crash after the job invalidation left the deletion unfinished.
-        // Finish it before anything can recall or prompt with the old text.
-        // A failed write keeps the intent, so the next open tries again.
-        forget::recover_document(&store, &mut doc)?;
+        let doc = marked;
         Ok(Self {
             store,
             epoch: AtomicU64::new(doc.generation),
@@ -363,10 +404,12 @@ impl MemoryStore {
             budget,
             clock,
             maintenance: Mutex::new(()),
+            reflection_owner: Mutex::new(()),
             folding: StdMutex::new(MaintenanceJob::default()),
             text_commit: StdMutex::new(()),
             recording_retries: StdMutex::new(Vec::new()),
             jobs: StdMutex::new(None),
+            tasks: StdMutex::new(None),
             #[cfg(test)]
             pause_after_job_invalidation: StdMutex::new(None),
             #[cfg(test)]
@@ -394,24 +437,63 @@ impl MemoryStore {
         self.pause_after_forget_intent.store(1, Ordering::SeqCst);
     }
 
-    /// Test-only: one preparation and no activation, which is the durable state
-    /// a crash between the two commits of a batch leaves behind.
-    #[cfg(test)]
-    pub(crate) async fn prepare_only(&self, force: bool) -> Result<bool, String> {
-        let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
-        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
-        self.prepare_observations(force, None, &persona, &profile)
-            .await
-    }
-
     /// Forget uses this store to invalidate every old 独立任务 before deleting
     /// text. The two files cannot commit together, so the job write is first
     /// and a failure there leaves the 记忆 text untouched.
     pub(crate) fn attach_jobs(&self, jobs: Arc<crate::jobs::JobStore>) {
         forget::attach_jobs(self, jobs);
     }
+    /// The 定时任务 store whose execution sources a `scheduled_tasks` read must
+    /// record. Read-only: forgetting never cancels or edits a saved task.
+    pub(crate) fn attach_tasks(&self, tasks: Arc<crate::tasks::TaskStore>) {
+        *self.tasks.lock().expect("tasks") = Some(tasks);
+    }
+    pub(crate) async fn recover_attached_forget(&self) -> std::io::Result<()> {
+        forget::recover_attached(self).await
+    }
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Read the current host facts for a same-run request rebuild. The caller
+    /// has already established `epoch` as the forget's continuation epoch; a
+    /// store that moved again is an error, not a reason to replay old data.
+    /// This is the only source of the rebuilt profile, Working Memory and
+    /// observation state: never the model's arguments or a stored payload.
+    pub(crate) fn rebuild_snapshot(
+        &self,
+        epoch: u64,
+        current_source_id: Option<&str>,
+    ) -> Result<RebuildSnapshot, String> {
+        let profile = match self.store.checked_profile() {
+            Ok(snapshot) => snapshot.text,
+            Err(working_memory::WorkingMemoryError::Unmapped) => String::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        let working_memory = match self.store.read_working_memory() {
+            Ok(snapshot) if snapshot.epoch == epoch => Some(snapshot.row.markdown),
+            Ok(_) => return Err("working memory epoch changed; retry the current input".into()),
+            Err(error) => return Err(error.to_string()),
+        };
+        let (state, history) = self
+            .store
+            .text_prompt_snapshot(epoch, current_source_id)
+            .map_err(|error| error.to_string())?;
+        Ok(RebuildSnapshot {
+            profile,
+            working_memory,
+            summary: (!state.text.is_empty()).then_some(state.text),
+            observation_continuation: (state.current_task.is_some()
+                || state.suggested_response.is_some())
+            .then(|| {
+                json!({
+                    "current_task": state.current_task,
+                    "suggested_response": state.suggested_response
+                })
+                .to_string()
+            }),
+            history,
+        })
     }
 
     fn job_invalid(&self, id: &str) -> bool {
@@ -421,14 +503,73 @@ impl MemoryStore {
             .as_ref()
             .is_some_and(|jobs| jobs.is_invalid(id))
     }
-    fn recent_budget(&self) -> usize {
-        self.budget.retained_raw_tokens
+    /// The sources that own the content a `jobs` read returns. The attached job
+    /// store names the accepting sources and the jobs whose shown body came from
+    /// a real run; the host origin graph resolves that run's execution source.
+    /// The returned body never supplies these ids.
+    pub(crate) fn job_sources(&self, action: &crate::JobAction) -> Vec<String> {
+        let jobs = self.jobs.lock().expect("jobs").clone();
+        let Some(jobs) = jobs else {
+            return Vec::new();
+        };
+        let scope = jobs.read_scope(action);
+        let mut sources = scope.parents;
+        match self.store.execution_sources("job", &scope.executed) {
+            Ok(executions) => sources.extend(executions),
+            Err(error) => {
+                tracing::warn!(%error, "job execution source lookup failed; the read edge keeps only the accepting source")
+            }
+        }
+        sources.sort_unstable();
+        sources.dedup();
+        sources
+    }
+
+    /// The sources that own the content a `scheduled_tasks` read returns. The
+    /// attached task store names the prompt sources and the tasks whose shown
+    /// latest body came from a real run; the host origin graph resolves that
+    /// run's execution source. Forgetting a source never cancels a saved task.
+    pub(crate) fn scheduled_sources(&self, action: &str, id: Option<&str>) -> Vec<String> {
+        let tasks = self.tasks.lock().expect("tasks").clone();
+        let Some(tasks) = tasks else {
+            return Vec::new();
+        };
+        let scope = tasks.read_scope(action, id);
+        let mut sources = scope.definitions;
+        match self.store.execution_sources("scheduled", &scope.executed) {
+            Ok(executions) => sources.extend(executions),
+            Err(error) => {
+                tracing::warn!(%error, "scheduled execution source lookup failed; the read edge keeps only the definition source")
+            }
+        }
+        sources.sort_unstable();
+        sources.dedup();
+        sources
     }
     fn text_path(&self, target: TextTarget) -> PathBuf {
         self.store.path().with_file_name(target.name())
     }
-    pub(crate) fn contents(&self, target: TextTarget) -> String {
-        match read_text(&self.text_path(target)) {
+    fn checked_profile(&self) -> std::io::Result<working_memory::CheckedProfileSnapshot> {
+        self.store.checked_profile().map_err(invalid)
+    }
+    pub(crate) fn checked_contents(&self, target: TextTarget) -> std::io::Result<String> {
+        if target == TextTarget::Profile {
+            return Ok(self.checked_profile()?.text);
+        }
+        read_text(&self.text_path(target))
+    }
+
+    pub(crate) fn profile_token_for(&self, text: &str) -> Result<Option<ProfileToken>, String> {
+        let snapshot = self.checked_profile().map_err(|e| e.to_string())?;
+        if snapshot.text == text {
+            Ok(Some(snapshot.token))
+        } else {
+            Err("profile snapshot changed".into())
+        }
+    }
+
+    pub(crate) fn persona_contents(&self) -> String {
+        match read_text(&self.text_path(TextTarget::Persona)) {
             Ok(value) => value,
             Err(error) => {
                 tracing::error!(%error,"cannot read memory text");
@@ -447,61 +588,92 @@ impl MemoryStore {
         current_source_id: Option<&str>,
     ) -> PromptView {
         let mut error = self.store.retry().err().map(|error| error.to_string());
+        // A formal history that alone exceeds the application input budget
+        // cannot be sent. Do not spend foreground maintenance work on it; the
+        // adapter's budget check rejects the turn before any provider request.
+        let history_over_budget = if error.is_none() {
+            let doc = self.doc.lock().await;
+            // Count the stored 原话 directly. This is the text the foreground
+            // request carries; a source already over the window cannot be sent
+            // and must not spend maintenance work first.
+            let tokens: usize = doc
+                .sources
+                .iter()
+                .map(|source| {
+                    estimate_tokens(&source.heard).saturating_add(estimate_tokens(&source.reply))
+                })
+                .sum();
+            tokens > self.budget.app_input_tokens.saturating_sub(4_096)
+        } else {
+            false
+        };
+        if !history_over_budget && error.is_none() {
+            error = self.ensure_text_reflection(current_source_id).await.err();
+        }
+        if !history_over_budget && error.is_none() {
+            let pending = {
+                let doc = self.doc.lock().await;
+                self.text_observation_reaches(&doc, self.budget.observation_block_after_tokens)
+            };
+            match pending {
+                Ok(true) => {
+                    // Prepared chunks can commit while a background model call is
+                    // still running; do not wait for that call to release maintenance.
+                    if let Err(reason) = self.activate_text_observations().await {
+                        error = Some(reason);
+                    }
+                    let args = json!({"current_source_id": current_source_id});
+                    if error.is_none()
+                        && let Err(reason) = self
+                            .compact_with_wait(&args, FOREGROUND_MAINTENANCE_BOUND)
+                            .await
+                    {
+                        error = Some(reason);
+                    }
+                }
+                Ok(false) => {}
+                Err(reason) => error = Some(reason),
+            }
+        }
+        if !history_over_budget && error.is_none() {
+            error = self.ensure_text_reflection(current_source_id).await.err();
+        }
         let mut doc = self.doc.lock().await;
         {
             let _guard = self.text_commit.lock().expect("memory text");
             // A deletion whose job invalidation landed is not readable, even in
             // this process, while its final write is still unfinished. The
             // document stays as stored: clearing it here would drop the intent.
-            if let Err(message) = forget::recover(self, &mut doc) {
+            if let Err(message) = forget::recover(self, &mut doc)
+                .and_then(|()| bootstrap_working_memory(&self.store, &doc))
+            {
                 error = Some(message.to_string());
             }
         }
         // While the intent is still unfinished, answer as if the old text were
         // already gone. The stored document keeps the intent for the next try.
-        let readable = if doc.pending_forget.is_some() {
+        let readable = if doc.pending_forget.is_some() || doc.forget_recovery_marker {
             let mut hidden = doc.clone();
             hidden.sources.clear();
-            hidden.observations.clear();
-            hidden.archived.clear();
-            hidden.reflection.clear();
             hidden.observed.clear();
             hidden.coverage.clear();
-            hidden.prepared = None;
-            hidden.prepared_reflection = None;
-            hidden.reflection_attempt = None;
             hidden
         } else {
             doc.clone()
         };
-        let chunk::RecentView {
-            sources,
-            truncated_source_ids,
-        } = chunk::select_recent(&readable, self.recent_budget());
-        let recent_sources = sources
-            .into_iter()
-            .filter(|source| Some(source.id.as_str()) != current_source_id)
-            .collect::<Vec<_>>();
-        let unobserved_source_ids = recent_sources
-            .iter()
-            .filter(|s| !readable.observed.contains(&s.id))
-            .map(|s| s.id.clone())
-            .collect();
-        let mut excluded: HashSet<_> = recent_sources.iter().map(|s| s.id.as_str()).collect();
+        // The current combination reads its turns from the selected formal
+        // history snapshot, not from a document preview.
+        let recent_sources: Vec<MemorySource> = Vec::new();
+        let unobserved_source_ids = Vec::new();
+        let truncated_source_ids: Vec<String> = Vec::new();
+        let mut excluded: HashSet<_> = HashSet::new();
         excluded.extend(current_source_id);
         let retrieved = search_sources(&readable, heard, &excluded, MAX_RECALLED)
             .into_iter()
             .map(|s| source_value(s, 0, 1000))
             .map(|v| v.to_string())
             .collect();
-        let summary = if readable.observations.is_empty() && readable.reflection.is_empty() {
-            None
-        } else {
-            Some(
-                json!({"reflection":readable.reflection,"observations":readable.observations})
-                    .to_string(),
-            )
-        };
+        let mut summary = None;
         let mut text = |target| match read_text(&self.text_path(target)) {
             Ok(value) => value,
             Err(message) => {
@@ -517,24 +689,80 @@ impl MemoryStore {
         let profile = if doc.profile_commit.is_some() || doc.pending_forget.is_some() {
             String::new()
         } else {
-            text(TextTarget::Profile)
+            match self.store.checked_profile() {
+                Ok(snapshot) => snapshot.text,
+                Err(working_memory::WorkingMemoryError::Unmapped) => {
+                    if let Err(message) = self.store.read_working_memory() {
+                        error = Some(message.to_string());
+                    }
+                    String::new()
+                }
+                Err(message) => {
+                    error = Some(message.to_string());
+                    String::new()
+                }
+            }
         };
+        let mut working_memory_scope = None;
+        let working_memory =
+            if error.is_none() && doc.pending_forget.is_none() && !doc.forget_recovery_marker {
+                match self.store.read_working_memory() {
+                    Ok(snapshot) if snapshot.epoch == readable.generation => {
+                        working_memory_scope = Some(ProfileToken {
+                            resource: snapshot.resource,
+                            expected: working_memory::WorkingMemoryExpectation {
+                                version: snapshot.row.version,
+                                epoch: snapshot.epoch,
+                            },
+                        });
+                        Some(snapshot.row.markdown)
+                    }
+                    Ok(_) => {
+                        error =
+                            Some("working memory epoch changed; retry the current input".into());
+                        None
+                    }
+                    Err(message) => {
+                        error = Some(message.to_string());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
         let epoch = readable.generation;
+        let mut observation_continuation = None;
+        let mut history = self.history_for(current_source_id.map(str::to_owned), epoch);
+        if error.is_none() {
+            let selected = self.store.text_prompt_snapshot(epoch, current_source_id);
+            match selected {
+                Ok((state, window)) => {
+                    summary = (!state.text.is_empty()).then_some(state.text);
+                    if state.current_task.is_some() || state.suggested_response.is_some() {
+                        observation_continuation = Some(json!({"current_task":state.current_task,"suggested_response":state.suggested_response}).to_string());
+                    }
+                    history = history.with_selected_snapshot(window);
+                }
+                Err(reason) => error = Some(reason.to_string()),
+            }
+        }
         drop(doc);
-        let tools = self.tools(None);
-        self.spawn_maintenance();
+        let tools = self.tools(None).with_history(history);
+        if error.is_none() && !history_over_budget {
+            self.spawn_maintenance();
+        }
         PromptView {
-            recent: recent_sources.iter().map(MemorySource::turn).collect(),
+            recent: Vec::new(),
             recent_sources,
             unobserved_source_ids,
-            truncated_source_ids: truncated_source_ids
-                .into_iter()
-                .filter(|id| Some(id.as_str()) != current_source_id)
-                .collect(),
+            truncated_source_ids,
             summary,
+            observation_continuation,
             retrieved,
             persona,
             profile,
+            working_memory,
+            working_memory_scope,
             error,
             memory_epoch: epoch,
             memory: tools,
@@ -559,12 +787,13 @@ impl MemoryStore {
                     tracing::warn!(%error,"memory maintenance deferred; sources and observations retained");
                 }
                 let progressed = matches!(result, Ok(true));
-                let doc = memory.doc.lock().await;
+                let epoch = memory.doc.lock().await.generation;
                 let mut job = memory.folding.lock().expect("memory maintenance");
                 // A pass that changed nothing retires here even when a queued
                 // request asked for it: short turns leave no worker behind.
                 let keep = progressed || job.requested;
-                if keep && memory.work_pending(&doc) {
+                let pending = memory.work_pending(epoch);
+                if keep && pending {
                     job.requested = false;
                     continue;
                 }
@@ -575,88 +804,165 @@ impl MemoryStore {
             }
         }));
     }
-    fn needs_reflection(&self, doc: &Document) -> bool {
-        self.budget
-            .observation_precompute_reached(observation_tokens(doc))
-    }
-    /// Whether a prepared 反思 may become the active log. Its own activation
-    /// budget decides that; the foreground cannot spend the candidate early.
-    fn reflection_activation_due(&self, doc: &Document) -> bool {
-        doc.prepared_reflection.is_some()
-            && self
-                .budget
-                .observation_activation_reached(observation_tokens(doc))
-    }
-    /// Whether one 反思 request may start now: the log reached its precompute
-    /// budget, no candidate is waiting, and this snapshot has attempts left.
-    fn reflection_precompute_due(&self, doc: &Document) -> bool {
-        self.needs_reflection(doc)
-            && doc.prepared_reflection.is_none()
-            && reflect::attempts_left(doc)
-    }
-    /// Whether 观察 that is already prepared may become the active log. Below
-    /// the activation budget the prepared result stays durable and the 原话 it
-    /// covers stays visible as 原话.
-    fn activation_due(&self, doc: &Document, pressure: bool) -> bool {
-        doc.prepared.is_some()
-            && (pressure || pending_raw_tokens(doc) >= self.budget.raw_activation_tokens)
-    }
     /// Whether one more 观察 request may start now. A turn that ends below the
     /// interval spends no model call; the foreground may skip the interval
     /// because it is already out of room.
-    fn observation_due(&self, doc: &Document, pressure: bool) -> bool {
-        pressure
-            || (doc.prepared.is_none()
-                && pending_raw_tokens(doc) >= self.budget.observation_interval_tokens)
+    fn observation_due(&self, epoch: u64, pressure: bool) -> bool {
+        if pressure {
+            return true;
+        }
+        // On an invalid or temporarily unreadable boundary, let maintenance
+        // report the error rather than silently suppressing future work.
+        self.text_generation_reaches(epoch, self.budget.observation_interval_tokens)
+            .unwrap_or(true)
+    }
+    async fn ensure_text_reflection(&self, current: Option<&str>) -> Result<(), String> {
+        self.ensure_text_reflection_with_wait(current, FOREGROUND_MAINTENANCE_BOUND)
+            .await
+    }
+
+    async fn ensure_text_reflection_with_wait(
+        &self,
+        _current: Option<&str>,
+        wait: std::time::Duration,
+    ) -> Result<(), String> {
+        let epoch = self.doc.lock().await.generation;
+        if self.text_reflection_available(epoch).is_ok() {
+            return Ok(());
+        }
+        // A completed candidate does not require the maintenance owner, which
+        // may be blocked in an unrelated model request.
+        if self.activate_text_reflection(epoch).await? {
+            self.text_reflection_available(epoch)?;
+            return Ok(());
+        }
+        let _owner = tokio::time::timeout(wait, self.maintenance.lock())
+            .await
+            .ok();
+        // The owner may have produced a candidate while we waited.
+        if self.activate_text_reflection(epoch).await? {
+            return self.text_reflection_available(epoch);
+        }
+        if self.text_reflection_available(epoch).is_ok() {
+            return Ok(());
+        }
+        self.recover_pending().await?;
+        reflect::prepare_text(self, epoch).await?;
+        self.activate_text_reflection(epoch).await?;
+        self.text_reflection_available(epoch)
+    }
+
+    fn text_reflection_available(&self, epoch: u64) -> Result<(), String> {
+        let state = self
+            .store
+            .text_observation_state(epoch)
+            .map_err(|e| e.to_string())?;
+        if estimate_tokens(&state.text) >= self.budget.reflection_block_after_tokens {
+            return Err("text memory reflection remains over the blocking budget; retry after memory changes".into());
+        }
+        Ok(())
+    }
+
+    fn text_observation_reaches(&self, doc: &Document, threshold: usize) -> Result<bool, String> {
+        let state = self
+            .store
+            .text_observation_state(doc.generation)
+            .map_err(|e| e.to_string())?;
+        self.text_reaches_from(doc.generation, threshold, state.boundary)
+    }
+
+    fn text_generation_reaches(&self, epoch: u64, threshold: usize) -> Result<bool, String> {
+        let state = self
+            .store
+            .text_observation_state(epoch)
+            .map_err(|e| e.to_string())?;
+        let (boundary, _) = self
+            .store
+            .text_generation_boundary(epoch, state.boundary)
+            .map_err(|e| e.to_string())?;
+        self.text_reaches_from(epoch, threshold, boundary)
+    }
+
+    fn text_reaches_from(
+        &self,
+        epoch: u64,
+        threshold: usize,
+        mut boundary: Option<HistoryBoundary>,
+    ) -> Result<bool, String> {
+        let mut pending = 0usize;
+        loop {
+            let page = self
+                .store
+                .history_ranges(epoch, boundary, self.budget.observation_batch_tokens)
+                .map_err(|e| e.to_string())?;
+            for fragment in page.fragments() {
+                pending = pending.saturating_add(estimate_tokens(&fragment.payload));
+                if pending >= threshold {
+                    return Ok(true);
+                }
+            }
+            if page.is_end() {
+                return Ok(false);
+            }
+            if page.fragments().is_empty() {
+                return Err("history page made no progress".into());
+            }
+            boundary = Some(
+                page.candidate_boundary()
+                    .ok_or("history page made no progress")?
+                    .clone(),
+            );
+        }
     }
     /// Whether one maintenance pass would do anything now. This is what keeps a
     /// short turn from leaving a worker spinning on a threshold it cannot reach.
-    fn work_pending(&self, doc: &Document) -> bool {
-        self.activation_due(doc, false)
-            || self.observation_due(doc, false)
-            || self.reflection_activation_due(doc)
-            || self.reflection_precompute_due(doc)
-    }
-    /// Whether the foreground has anything 记忆 can do for this request.
-    fn pressure_pending(&self, doc: &Document) -> bool {
-        self.reflection_precompute_due(doc)
-            || doc.prepared.is_some()
-            || doc
-                .sources
-                .iter()
-                .any(|source| !doc.observed.contains(&source.id))
+    fn work_pending(&self, epoch: u64) -> bool {
+        let activation = (|| {
+            let state = self
+                .store
+                .text_observation_state(epoch)
+                .map_err(|e| e.to_string())?;
+            let boundaries = self
+                .store
+                .text_queue_boundaries(epoch, state.boundary.clone())
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(if let Some((_, boundary)) = boundaries.first() {
+                self.text_reaches_from(epoch, self.budget.raw_activation_tokens, state.boundary)?
+                    && self.text_reaches_from(
+                        epoch,
+                        self.budget.retained_raw_tokens.saturating_add(1),
+                        Some(boundary.clone()),
+                    )?
+            } else {
+                false
+            })
+        })()
+        .unwrap_or(true);
+        let reflection = (|| {
+            let snapshot = self
+                .store
+                .reflection_snapshot(epoch)
+                .map_err(|e| e.to_string())?;
+            let tokens = estimate_tokens(&snapshot.text);
+            let prepared = self
+                .store
+                .text_reflection_prepared()
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(
+                (prepared && tokens >= self.budget.reflection_activation_tokens)
+                    || (!prepared
+                        && tokens >= self.budget.reflection_precompute_tokens
+                        && self
+                            .store
+                            .text_reflection_needed(&snapshot)
+                            .map_err(|e| e.to_string())?),
+            )
+        })()
+        .unwrap_or(true);
+        activation || reflection || self.observation_due(epoch, false)
     }
     /// Activate the prepared batch when the 原话 waiting for it reached the
     /// activation budget.
-    async fn activate_prepared(&self, pressure: bool) -> Result<batch::Activation, String> {
-        let due = {
-            let doc = self.doc.lock().await;
-            self.activation_due(&doc, pressure)
-        };
-        batch::activate(self, due).await
-    }
-    /// The maintenance document the adapter receives. The same text sizes its
-    /// admission test, so nothing is measured twice with different formulas.
-    fn envelope(&self, doc: &Document, sources: Vec<Value>, reflecting: bool) -> String {
-        json!({
-            "phase": if reflecting { "reflection" } else { "observation" },
-            "reflection": doc.reflection,
-            "observations": doc.observations,
-            "sources": sources,
-            "observation_limit": MAX_EXTRACTED_OBSERVATIONS,
-            "observation_token_budget": self.budget.reflection_target_tokens,
-            "reflection_token_budget": self.budget.reflection_body_tokens,
-        })
-        .to_string()
-    }
-    /// What the source fragments alone may spend: the smaller of the request
-    /// the adapter would admit and the 观察 batch budget.
-    fn fragment_budget(&self, doc: &Document) -> usize {
-        self.budget
-            .app_input_tokens
-            .saturating_sub(estimate_tokens(&self.envelope(doc, Vec::new(), false)))
-            .min(self.budget.observation_batch_tokens)
-    }
     /// One background or foreground maintenance pass.
     ///
     /// Returns whether it committed anything. A pass starts at most one 观察
@@ -666,98 +972,78 @@ impl MemoryStore {
     /// the interval.
     async fn maintain(&self, pressure: bool, current: Option<&str>) -> Result<bool, String> {
         let _single = self.maintenance.lock().await;
-        let persona = read_text(&self.text_path(TextTarget::Persona)).map_err(|e| e.to_string())?;
+        self.maintain_unlocked(pressure, current, None).await
+    }
+
+    async fn maintain_unlocked(
+        &self,
+        pressure: bool,
+        _current: Option<&str>,
+        observation_limit: Option<&HistoryBoundary>,
+    ) -> Result<bool, String> {
         self.recover_pending().await?;
-        // A batch an earlier run prepared is finished before any new request:
-        // it already names the 原话 ranges it covers and needs no model call.
-        if matches!(
-            self.activate_prepared(pressure).await?,
-            batch::Activation::Activated
-        ) {
+        let epoch = self.doc.lock().await.generation;
+        let snapshot = self
+            .store
+            .reflection_snapshot(epoch)
+            .map_err(|e| e.to_string())?;
+        let reflection_tokens = estimate_tokens(&snapshot.text);
+        if (reflection_tokens >= self.budget.reflection_activation_tokens
+            || (pressure && reflection_tokens >= self.budget.reflection_block_after_tokens))
+            && self.activate_text_reflection(epoch).await?
+        {
             return Ok(true);
         }
-        // A prepared 反思 also costs no model call: activate it before asking
-        // for more work. It replaces only the snapshot it was generated from.
-        let reflection_due = {
-            let doc = self.doc.lock().await;
-            self.reflection_activation_due(&doc)
-        };
-        if matches!(
-            reflect::activate(self, reflection_due).await?,
-            reflect::Activation::Activated
-        ) {
-            return Ok(true);
+        if pressure
+            && reflection_tokens >= self.budget.reflection_block_after_tokens
+            && !self
+                .store
+                .text_reflection_prepared()
+                .map_err(|e| e.to_string())?
+            && !self
+                .store
+                .text_reflection_needed(&snapshot)
+                .map_err(|e| e.to_string())?
+        {
+            return Err("text memory reflection remains over the blocking budget; retry after memory changes".into());
         }
-        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
-        let observing = {
-            let doc = self.doc.lock().await;
-            self.observation_due(&doc, pressure)
-        };
-        if observing {
-            // One batch can go stale while the model runs: an append, a finish or a
-            // 遗忘 changes its sources. Prepare again at most once, so the
-            // foreground never drains a backlog, and every attempt is one request.
-            // Nothing left to observe falls through to the 反思 stage: the
-            // pressure that forced this pass may be about the 观察 log instead.
-            let mut discarded = 0u32;
-            loop {
-                if !self
-                    .prepare_observations(pressure, current, &persona, &profile)
-                    .await?
-                {
-                    if discarded == 0 {
-                        break;
-                    }
-                    return Ok(false);
-                }
-                match self.activate_prepared(pressure).await? {
-                    batch::Activation::Activated => return Ok(true),
-                    // The candidate is the result of this pass; it becomes the active
-                    // log once the 原话 waiting for 观察 reaches the activation budget.
-                    batch::Activation::Waiting => return Ok(true),
-                    // The 原话 changed while the model ran, so read it again once.
-                    batch::Activation::Discarded => {
-                        discarded = discarded.saturating_add(1);
-                        if discarded >= 2 {
-                            return Err("a prepared 观察 batch no longer matched the 原话 it covers; nothing was activated and those sources stay pending".into());
-                        }
-                    }
-                }
+        if (reflection_tokens >= self.budget.reflection_precompute_tokens
+            || (pressure
+                && estimate_tokens(&snapshot.text) >= self.budget.reflection_block_after_tokens))
+            && !self
+                .store
+                .text_reflection_prepared()
+                .map_err(|e| e.to_string())?
+            && self
+                .store
+                .text_reflection_needed(&snapshot)
+                .map_err(|e| e.to_string())?
+            && reflect::prepare_text(self, epoch).await?
+        {
+            if reflection_tokens >= self.budget.reflection_activation_tokens
+                || (pressure && reflection_tokens >= self.budget.reflection_block_after_tokens)
+            {
+                self.activate_text_reflection(epoch).await?;
             }
+            return Ok(true);
         }
-        let (reflecting, activation_reached) = {
-            let doc = self.doc.lock().await;
-            (
-                self.reflection_precompute_due(&doc),
-                self.budget
-                    .observation_activation_reached(observation_tokens(&doc)),
-            )
+        if self.activate_text_observations().await? {
+            return Ok(true);
+        }
+        let due = {
+            let epoch = self.doc.lock().await.generation;
+            self.observation_due(epoch, pressure)
         };
-        if !reflecting {
+        if !due {
             return Ok(false);
         }
-        // Precomputing is optional background work, so a failed attempt keeps
-        // the old log and the turn continues. A log already at its activation
-        // budget has to be compressed for the foreground to keep fitting, so
-        // there the failure is reported like any other maintenance failure.
-        // A 反思 candidate is prepared below its activation budget and becomes
-        // the active log only when that budget is reached. Reaching it with no
-        // candidate (a failed precompute) is bounded by [`reflect::attempts_left`].
-        match self.prepare_reflection(persona, profile).await {
-            Ok(true) => {
-                let due = {
-                    let doc = self.doc.lock().await;
-                    self.reflection_activation_due(&doc)
-                };
-                let activation = reflect::activate(self, due).await?;
-                Ok(!matches!(activation, reflect::Activation::Discarded))
+
+        match observation_limit {
+            Some(limit) => {
+                self.prepare_text_observations_bounded(pressure, Some(limit))
+                    .await
             }
-            Ok(false) => Ok(false),
-            Err(reason) if activation_reached => Err(reason),
-            Err(reason) => {
-                tracing::warn!(%reason, "反思 deferred; the previous observation log and all 原话 are retained");
-                Ok(false)
-            }
+            None => self.prepare_text_observations(pressure).await,
         }
     }
 
@@ -765,67 +1051,195 @@ impl MemoryStore {
     async fn recover_pending(&self) -> Result<(), String> {
         let mut doc = self.doc.lock().await;
         let _guard = self.text_commit.lock().expect("memory text");
-        forget::recover(self, &mut doc).map_err(|error| {
-            format!(
-                "memory recovery could not be finished: {error}; maintenance did not read the old text"
-            )
-        })
+        forget::recover(self, &mut doc)
+            .and_then(|()| bootstrap_working_memory(&self.store, &doc))
+            .map_err(|error| {
+                format!(
+                    "memory recovery could not be finished: {error}; maintenance did not read the old text"
+                )
+            })
     }
 
-    /// Ask the maintenance model for one 观察 batch and persist it as prepared.
-    ///
-    /// Returns `false` when there is nothing to observe, or when the 遗忘代次
-    /// the result was generated under no longer holds.
-    async fn prepare_observations(
-        &self,
-        pressure: bool,
-        current: Option<&str>,
-        persona: &str,
-        profile: &str,
-    ) -> Result<bool, String> {
-        let (batch, previous, epoch) = {
-            let doc = self.doc.lock().await;
-            let budget = self.fragment_budget(&doc);
-            let batch = chunk::select_batch(&doc, pressure, current, budget, &|sources| {
-                self.summarize
-                    .fits(&self.envelope(&doc, sources.to_vec(), false), profile)
-            })?;
-            if batch.is_empty() {
-                return Ok(false);
-            }
-            let sources: Vec<Value> = batch.iter().map(|chunk| chunk.value.clone()).collect();
-            (batch, self.envelope(&doc, sources, false), doc.generation)
+    async fn activate_text_reflection(&self, epoch: u64) -> Result<bool, String> {
+        let jobs = self.jobs.lock().expect("jobs").clone();
+        let _gate = match jobs.as_ref() {
+            Some(jobs) => Some(jobs.lock_memory_commit().await),
+            None => None,
         };
-        let result = self
-            .summarize
-            .extract(
-                Some(previous),
-                batch.iter().map(chunk::Chunk::turn).collect(),
-                persona.to_owned(),
-                profile.to_owned(),
-            )
-            .await?;
-        let extraction = parse_extraction(&result, self.budget.reflection_body_tokens)?;
-        batch::prepare(self, epoch, &batch, extraction, profile).await
-    }
-
-    /// Ask the maintenance model for one 反思 candidate and persist it as
-    /// prepared. Nothing is replaced until [`reflect::activate`] runs at the
-    /// activation budget; a failed attempt is counted and the old log stays.
-    async fn prepare_reflection(&self, persona: String, profile: String) -> Result<bool, String> {
-        let (previous, epoch) = {
-            let doc = self.doc.lock().await;
-            (self.envelope(&doc, Vec::new(), true), doc.generation)
-        };
-        let extraction = match self
-            .summarize
-            .extract(Some(previous), Vec::new(), persona, profile)
-            .await
+        if jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.has_incomplete_forget())
         {
-            Ok(result) => parse_extraction(&result, self.budget.reflection_body_tokens),
-            Err(reason) => Err(reason),
+            return Err("text reflection unavailable during incomplete forget".into());
+        }
+        let doc = self.doc.lock().await;
+        if doc.generation != epoch || doc.pending_forget.is_some() || doc.forget_recovery_marker {
+            return Err(
+                "text reflection unavailable during incomplete forget or stale epoch".into(),
+            );
+        }
+        self.store
+            .activate_text_reflection(epoch)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn activate_text_observations(&self) -> Result<bool, String> {
+        let jobs = self.jobs.lock().expect("jobs").clone();
+        let _gate = match jobs.as_ref() {
+            Some(jobs) => Some(jobs.lock_memory_commit().await),
+            None => None,
         };
-        reflect::prepare(self, epoch, extraction).await
+        if jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.has_incomplete_forget())
+        {
+            return Err("text observation unavailable during incomplete forget".into());
+        }
+        let epoch = {
+            let doc = self.doc.lock().await;
+            if doc.pending_forget.is_some() || doc.forget_recovery_marker {
+                return Err("text observation unavailable during incomplete forget".into());
+            }
+            doc.generation
+        };
+        let state = self
+            .store
+            .text_observation_state(epoch)
+            .map_err(|e| e.to_string())?;
+        // Read the queue before measuring how much text is waiting. An empty
+        // queue has nothing to activate, and proving `force` walks a page per
+        // observation batch over the uncovered text; doing that first spent most
+        // of a maintenance pass on a scan whose result could not be used.
+        let boundaries = self
+            .store
+            .text_queue_boundaries(epoch, state.boundary.clone())
+            .map_err(|e| e.to_string())?;
+        if boundaries.is_empty() {
+            return Ok(false);
+        }
+        let force = self.text_reaches_from(
+            epoch,
+            self.budget.observation_block_after_tokens,
+            state.boundary.clone(),
+        )?;
+        if !force
+            && !self.text_reaches_from(
+                epoch,
+                self.budget.raw_activation_tokens,
+                state.boundary.clone(),
+            )?
+        {
+            return Ok(false);
+        }
+        let mut selected = None;
+        for (id, boundary) in boundaries {
+            if !force
+                && !self.text_reaches_from(
+                    epoch,
+                    self.budget.retained_raw_tokens.saturating_add(1),
+                    Some(boundary),
+                )?
+            {
+                break;
+            }
+            selected = Some(id);
+        }
+        let Some(last_id) = selected else {
+            return Ok(false);
+        };
+        self.store
+            .activate_text_queue(epoch, state.snapshot, last_id)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Generate and atomically persist one text observation against one exact
+    /// history snapshot. A concurrent write leaves that range uncommitted.
+    async fn prepare_text_observations(&self, continuation_hints: bool) -> Result<bool, String> {
+        self.prepare_text_observations_bounded(continuation_hints, None)
+            .await
+    }
+
+    async fn prepare_text_observations_bounded(
+        &self,
+        continuation_hints: bool,
+        limit: Option<&HistoryBoundary>,
+    ) -> Result<bool, String> {
+        let jobs = self.jobs.lock().expect("jobs").clone();
+        if jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.has_incomplete_forget())
+        {
+            return Err("text observation unavailable during incomplete forget".into());
+        }
+        let epoch = self.doc.lock().await.generation;
+        let state = self
+            .store
+            .text_observation_state(epoch)
+            .map_err(|e| e.to_string())?;
+        let (boundary, queued) = self
+            .store
+            .text_generation_boundary(epoch, state.boundary.clone())
+            .map_err(|e| e.to_string())?;
+        if continuation_hints && queued {
+            return Err(
+                "prepared text observations require activation before synchronous observation"
+                    .into(),
+            );
+        }
+        // Foreground pressure retains the bounded M17 fallback until M22;
+        // background generation never activates a newly generated page.
+        let activate_directly = continuation_hints;
+        let page = if activate_directly {
+            self.store.history_observer_range(
+                epoch,
+                boundary.clone(),
+                self.budget.observation_batch_tokens,
+            )
+        } else {
+            self.store.history_observation_ranges(
+                epoch,
+                boundary.clone(),
+                self.budget.observation_batch_tokens,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        if page.fragments().is_empty() {
+            return Ok(false);
+        }
+        if let Some(limit) = limit
+            && !page
+                .candidate_boundary()
+                .is_some_and(|candidate| limit.covers(candidate))
+        {
+            return Err("history changed beyond the captured foreground observation range; retry the current input".into());
+        }
+        let output =
+            log::observe_with_hints(&self.summarize, &page, &state.text, continuation_hints)
+                .await?;
+        let _gate = match jobs.as_ref() {
+            Some(jobs) => Some(jobs.lock_memory_commit().await),
+            None => None,
+        };
+        if jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.has_incomplete_forget())
+        {
+            return Err("text observation unavailable during incomplete forget".into());
+        }
+        let doc = self.doc.lock().await;
+        if doc.generation != epoch || doc.pending_forget.is_some() || doc.forget_recovery_marker {
+            return Err("text observation became stale during forget".into());
+        }
+        if activate_directly {
+            self.store
+                .append_text_observation(epoch, state.snapshot, &page, &output)
+        } else {
+            self.store
+                .queue_text_observation(epoch, state.snapshot, &boundary, &page, &output)
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// Name a current source before model output. `heard` is empty only for an
@@ -1148,6 +1562,21 @@ impl MemoryStore {
                 let mut accepted = [None, None];
                 for target in [TextTarget::Persona, TextTarget::Profile] {
                     if let Some(staged) = texts.slots[target.index()].as_ref() {
+                        if target == TextTarget::Profile {
+                            match (texts.profile_token.as_ref(), self.store.checked_profile()) {
+                                (Some(token), Ok(snapshot))
+                                    if *token == snapshot.token
+                                        && snapshot.text == staged.origin =>
+                                {
+                                    accepted[target.index()] = Some(staged.clone());
+                                }
+                                _ => conflicts.push(format!(
+                                    "{} changed since completion began; retained current version",
+                                    target.name()
+                                )),
+                            }
+                            continue;
+                        }
                         let current = read_text(&self.text_path(target))?;
                         if current == staged.origin || current == staged.body {
                             accepted[target.index()] = Some(staged.clone());
@@ -1185,7 +1614,32 @@ impl MemoryStore {
                         body: profile.body,
                     });
                 }
-                commit(&self.store, &mut doc, next)?;
+                if accepted_profile {
+                    let token = texts.profile_token.as_ref().expect("checked profile token");
+                    let refs = source_id.map(str::to_owned).into_iter().collect::<Vec<_>>();
+                    match self.store.commit_profile_token_scoped(
+                        &mut doc,
+                        next.clone(),
+                        token,
+                        &refs,
+                        || true,
+                    ) {
+                        Ok(()) => {}
+                        Err(working_memory::ProfileIntentError::Stale) => {
+                            next.profile_commit = None;
+                            commit(&self.store, &mut doc, next)?;
+                            conflicts.push(
+                                "档案 changed since completion began; retained current version"
+                                    .into(),
+                            );
+                        }
+                        Err(working_memory::ProfileIntentError::Write(error)) => {
+                            return Err(error.into_io());
+                        }
+                    }
+                } else {
+                    commit(&self.store, &mut doc, next)?;
+                }
                 recover_profile(&self.store, &mut doc)?;
                 if accepted_profile {
                     texts.take(TextTarget::Profile);
@@ -1220,6 +1674,7 @@ impl MemoryStore {
         &self,
         epoch: u64,
         mut texts: crate::StagedTexts,
+        source_id: Option<&str>,
     ) -> std::io::Result<()> {
         let _guard = self.text_commit.lock().expect("memory text");
         if self.epoch() != epoch {
@@ -1227,6 +1682,23 @@ impl MemoryStore {
         }
         for target in [TextTarget::Persona, TextTarget::Profile] {
             if let Some(staged) = texts.take(target) {
+                if target == TextTarget::Profile {
+                    let token = texts
+                        .profile_token
+                        .as_ref()
+                        .ok_or_else(|| invalid("profile snapshot is unavailable"))?;
+                    let refs = source_id.map(str::to_owned).into_iter().collect::<Vec<_>>();
+                    self.store
+                        .replace_legacy_profile_token(token, &staged.body, &refs, || true)
+                        .map_err(|error| match error {
+                            working_memory::WorkingMemoryError::Stale => invalid(format!(
+                                "{} changed since completion began; retained current version",
+                                target.name()
+                            )),
+                            other => invalid(other),
+                        })?;
+                    continue;
+                }
                 let path = self.text_path(target);
                 if read_text(&path)? != staged.origin {
                     return Err(std::io::Error::other(format!(
@@ -1239,46 +1711,410 @@ impl MemoryStore {
         }
         Ok(())
     }
+    pub(crate) fn history_for(
+        self: &Arc<Self>,
+        source_id: Option<String>,
+        epoch: u64,
+    ) -> MessageHistory {
+        let (legacy, probe_error) = match self.store.supports_history() {
+            Ok(supported) => (!supported, None),
+            Err(error) => (false, Some(error.to_string())),
+        };
+        let owner = Arc::downgrade(self);
+        MessageHistory::from_handler(source_id.clone(), legacy, move |run, command| {
+            let owner = owner.clone();
+            let source_id = source_id.clone();
+            let probe_error = probe_error.clone();
+            Box::pin(async move {
+                let memory = owner
+                    .upgrade()
+                    .ok_or_else(|| "message history scope is unavailable".to_string())?;
+                if let Some(error) = probe_error {
+                    return Err(format!("message history is unavailable: {error}"));
+                }
+                let (event, refs) = match command {
+                    history::HistoryCommand::Read { after, limit } => {
+                        return memory
+                            .history_page(&json!({"after":after, "limit":limit}), Some(epoch))
+                            .await;
+                    }
+                    history::HistoryCommand::Window(selection, exclude) => {
+                        let doc = memory.doc.lock().await;
+                        if doc.generation != epoch
+                            || doc.pending_forget.is_some()
+                            || doc.forget_recovery_marker
+                            || doc.profile_commit.is_some()
+                            || memory
+                                .jobs
+                                .lock()
+                                .expect("jobs")
+                                .as_ref()
+                                .is_some_and(|jobs| jobs.has_incomplete_forget())
+                        {
+                            return Err(
+                                "message history is unavailable or stale during recovery".into()
+                            );
+                        }
+                        memory.store.retry().map_err(|e| e.to_string())?;
+                        let result = memory
+                            .store
+                            .history_window(
+                                selection,
+                                epoch,
+                                if exclude { source_id.as_deref() } else { None },
+                            )
+                            .map_err(|e| e.to_string())?;
+                        return serde_json::to_value(result).map_err(|e| e.to_string());
+                    }
+                    history::HistoryCommand::ReadRanges(after, budget) => {
+                        let doc = memory.doc.lock().await;
+                        if doc.generation != epoch
+                            || doc.pending_forget.is_some()
+                            || doc.forget_recovery_marker
+                            || doc.profile_commit.is_some()
+                            || memory
+                                .jobs
+                                .lock()
+                                .expect("jobs")
+                                .as_ref()
+                                .is_some_and(|jobs| jobs.has_incomplete_forget())
+                        {
+                            return Err(
+                                "message history is unavailable or stale during recovery".into()
+                            );
+                        }
+                        memory.store.retry().map_err(|e| e.to_string())?;
+                        let page = memory
+                            .store
+                            .history_ranges(epoch, after, budget)
+                            .map_err(|e| e.to_string())?;
+                        return serde_json::to_value(page).map_err(|e| e.to_string());
+                    }
+                    history::HistoryCommand::ReadMessage(id, after, budget) => {
+                        let doc = memory.doc.lock().await;
+                        if doc.generation != epoch
+                            || doc.pending_forget.is_some()
+                            || doc.forget_recovery_marker
+                            || doc.profile_commit.is_some()
+                            || memory
+                                .jobs
+                                .lock()
+                                .expect("jobs")
+                                .as_ref()
+                                .is_some_and(|jobs| jobs.has_incomplete_forget())
+                        {
+                            return Err(
+                                "message history is unavailable or stale during recovery".into()
+                            );
+                        }
+                        memory.store.retry().map_err(|e| e.to_string())?;
+                        let page = memory
+                            .store
+                            .history_message(epoch, &id, after, budget)
+                            .map_err(|e| e.to_string())?;
+                        return serde_json::to_value(page).map_err(|e| e.to_string());
+                    }
+                    history::HistoryCommand::Write(event, refs) => (event, refs),
+                };
+                let scope = history::ToolScope {
+                    source_id: source_id
+                        .ok_or_else(|| "message history source scope is unavailable".to_string())?,
+                    run,
+                    epoch,
+                };
+                memory.record_tool_with_refs(&scope, event, refs).await
+            })
+        })
+    }
+
     pub(crate) fn tools(
         self: &Arc<Self>,
         authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
     ) -> MemoryTools {
+        self.tools_with_snapshot(authority, None)
+    }
+
+    pub(crate) fn tools_with_snapshot(
+        self: &Arc<Self>,
+        authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
+        snapshot: Option<ProfileToken>,
+    ) -> MemoryTools {
         let memory = Arc::clone(self);
-        MemoryTools::from_handler(move |args| {
+        let profile_scope = self.checked_profile().map_err(|error| error.to_string());
+        let markdown_scope = snapshot.map(Ok).unwrap_or_else(|| {
+            self.store
+                .read_working_memory()
+                .map(|snapshot| ProfileToken {
+                    resource: snapshot.resource,
+                    expected: working_memory::WorkingMemoryExpectation {
+                        version: snapshot.row.version,
+                        epoch: snapshot.epoch,
+                    },
+                })
+                .map_err(|error| error.to_string())
+        });
+        let update_memory = Arc::clone(self);
+        let update_authority = authority.clone();
+        let update_scope = Arc::new(Mutex::new(markdown_scope));
+        let call_scope = Arc::clone(&update_scope);
+        let tools = MemoryTools::from_handler(move |args| {
             let memory = Arc::clone(&memory);
             let authority = authority.clone();
-            Box::pin(async move { memory.call(args, authority).await })
+            let profile_scope = profile_scope.clone();
+            let call_scope = Arc::clone(&call_scope);
+            Box::pin(async move {
+                let markdown_scope = call_scope.lock().await.clone();
+                memory
+                    .call_scoped(args, authority, Some(profile_scope), Some(markdown_scope))
+                    .await
+            })
+        });
+        tools.with_update(move |markdown, source| {
+            let memory = Arc::clone(&update_memory);
+            let authority = update_authority.clone();
+            let scope = Arc::clone(&update_scope);
+            Box::pin(async move {
+                let (gate, generation) =
+                    authority.ok_or("working memory update is not authorized")?;
+                let mut scope = scope
+                    .try_lock()
+                    .map_err(|_| "another working memory update is in progress")?;
+                let token = scope.as_ref().map_err(Clone::clone)?;
+                let saved = memory
+                    .replace_working_memory_scoped(
+                        token.expected,
+                        Some(&token.resource),
+                        markdown,
+                        &[source],
+                        Some((&gate, generation)),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                *scope = Ok(ProfileToken {
+                    resource: saved.resource,
+                    expected: working_memory::WorkingMemoryExpectation {
+                        version: saved.row.version,
+                        epoch: saved.epoch,
+                    },
+                });
+                Ok(json!({"ok": true}))
+            })
         })
     }
 
+    /// Test-only unscoped dispatch; production passes checked scopes through
+    /// [`Self::call_scoped`].
+    #[cfg(test)]
     async fn call(
         &self,
         args: Value,
         authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
     ) -> Result<Value, String> {
+        self.call_scoped(args, authority, None, None).await
+    }
+
+    async fn call_scoped(
+        &self,
+        args: Value,
+        authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
+        profile_scope: Option<Result<working_memory::CheckedProfileSnapshot, String>>,
+        markdown_scope: Option<Result<ProfileToken, String>>,
+    ) -> Result<Value, String> {
         self.store.retry().map_err(|error| error.to_string())?;
         match args.get("action").and_then(Value::as_str) {
             Some("recall") => self.recall(&args).await,
-            Some("forget") => self.forget(&args, authority).await,
+            Some("history") => self.history_page(&args, None).await,
+            Some("working_memory") => {
+                let snapshot = self
+                    .read_working_memory()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(
+                    json!({"markdown": snapshot.row.markdown, "working_memory_version": snapshot.row.version, "memory_epoch": snapshot.epoch, "working_memory_resource": snapshot.resource}),
+                )
+            }
+            Some("forget") => {
+                self.forget_scoped(&args, authority, profile_scope, markdown_scope)
+                    .await
+            }
             Some("compact") => self.compact(&args).await,
-            _ => Err("unknown memory action; use recall or forget".into()),
+            _ => Err("unknown memory action; use recall, working_memory or forget".into()),
         }
     }
-    async fn compact(&self, args: &Value) -> Result<Value, String> {
-        // The foreground never shows more 原话 than the 观察 保留 budget; the rest
-        // stays reachable through recall.
-        let budget = number(
-            args,
-            "budget",
-            self.recent_budget(),
-            0,
-            self.budget.app_input_tokens,
-        )?
-        .min(self.budget.retained_raw_tokens);
+    /// Internal history reader; the model's public memory tool still exposes
+    /// only recall/forget. M07 selects the model-visible window separately.
+    async fn history_page(
+        &self,
+        args: &Value,
+        expected_epoch: Option<u64>,
+    ) -> Result<Value, String> {
+        let limit = number(args, "limit", 5, 1, 256)?;
+        let after: Option<history::Cursor> = args
+            .get("after")
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|error| format!("invalid message history cursor: {error}"))?;
+        if after.is_some_and(|position| !position.valid()) {
+            return Err("invalid message history cursor".into());
+        }
+        let mut doc = self.doc.lock().await;
+        {
+            let _guard = self.text_commit.lock().expect("memory text");
+            forget::recover(self, &mut doc)
+                .map_err(|error| format!("memory recovery could not be finished: {error}"))?;
+        }
+        if doc.forget_recovery_marker
+            && !self
+                .store
+                .profile_uses_working_memory_for_recovery()
+                .map_err(|error| error.to_string())?
+        {
+            return Err("memory is unavailable while forget recovery is incomplete".into());
+        }
+        if expected_epoch.is_some_and(|epoch| epoch != doc.generation) {
+            return Err("message history scope is stale".into());
+        }
+        // A scoped run cannot use a read to bypass paired forget admission.
+        // Check Job state after releasing text_commit to retain its lock order.
+        if expected_epoch.is_some()
+            && self
+                .jobs
+                .lock()
+                .expect("jobs")
+                .as_ref()
+                .is_some_and(|jobs| jobs.has_incomplete_forget())
+        {
+            return Err(
+                "message history is unavailable while forget recovery is incomplete".into(),
+            );
+        }
+        self.store.retry().map_err(|error| error.to_string())?;
+        let (mut messages, snapshot) = self
+            .store
+            .history_page(after, limit + 1, expected_epoch)
+            .map_err(|error| error.to_string())?;
+        let has_more = messages.len() > limit;
+        messages.truncate(limit);
+        let next_after = if has_more {
+            messages.last().map(|message| history::Cursor {
+                position: message.position(),
+                snapshot,
+            })
+        } else {
+            None
+        };
+        // Legacy generated prefixes attribute old playback; they are not
+        // additional heard words or model metadata. The range reader already
+        // drops them, and the page must not become the other copy. Coverage
+        // fingerprints still read the stored part, so they keep the field.
+        let messages = messages
+            .iter()
+            .map(history::page_value)
+            .collect::<Result<Vec<_>, String>>()?;
+        let result = json!({
+            "messages":messages,
+            "next_after":next_after,
+            "memory_epoch":doc.generation,
+        });
+        if estimate_tokens(&result.to_string()) > self.budget.app_input_tokens / 6 {
+            return Err("message history page exceeds read budget; request fewer messages".into());
+        }
+        Ok(result)
+    }
+
+    async fn capture_text_observation_limit(&self) -> Result<Option<HistoryBoundary>, String> {
+        let doc = self.doc.lock().await;
+        if !self.text_observation_reaches(&doc, self.budget.observation_block_after_tokens)? {
+            return Ok(None);
+        }
+        let state = self
+            .store
+            .text_observation_state(doc.generation)
+            .map_err(|e| e.to_string())?;
+        let mut boundary = state.boundary;
+        loop {
+            let page = self
+                .store
+                .history_observer_range(
+                    doc.generation,
+                    boundary.clone(),
+                    self.budget.observation_batch_tokens,
+                )
+                .map_err(|e| e.to_string())?;
+            if page.fragments().is_empty() {
+                if page.is_end() {
+                    return Ok(boundary);
+                }
+                return Err("history page made no progress".into());
+            }
+            let next = page
+                .candidate_boundary()
+                .ok_or("history page made no progress")?
+                .clone();
+            if boundary
+                .as_ref()
+                .is_some_and(|old| old.covers(&next) && next.covers(old))
+            {
+                return Err("history page made no progress".into());
+            }
+            boundary = Some(next);
+            if page.is_end() {
+                return Ok(boundary);
+            }
+        }
+    }
+
+    async fn compact(&self, _args: &Value) -> Result<Value, String> {
+        // Every foreground read goes through the bounded path instead; the
+        // unbounded tool wait belonged to the retired document maintenance.
+        Err("compact is unavailable; use the bounded foreground path".into())
+    }
+
+    async fn compact_with_wait(
+        &self,
+        args: &Value,
+        wait: std::time::Duration,
+    ) -> Result<Value, String> {
+        // A stalled background request may finish later; storage validates its
+        // exact snapshot and boundary before accepting either result. If the
+        // available queue already relieved pressure, do not wait for its owner.
+        let limit = self.capture_text_observation_limit().await?;
+        if limit.is_none() {
+            return self.compact_inner(args, true, false, limit.as_ref()).await;
+        }
+        let _owner = tokio::time::timeout(wait, self.maintenance.lock())
+            .await
+            .ok();
+        self.activate_text_observations().await?;
+        self.compact_inner(args, true, _owner.is_none(), limit.as_ref())
+            .await
+    }
+
+    async fn compact_inner(
+        &self,
+        args: &Value,
+        owner_or_timed_out: bool,
+        observation_only: bool,
+        observation_limit: Option<&HistoryBoundary>,
+    ) -> Result<Value, String> {
         let current_source_id = args.get("current_source_id").and_then(Value::as_str);
-        // The foreground may fund the view, not drain the whole backlog; the
-        // background worker owns the rest. Each pass is one bounded batch.
-        for _ in 0..2 {
+        // Observation processes only as many bounded pages as needed to get
+        // below blockAfter.
+        while let Some(limit) = observation_limit {
+            let active = {
+                let doc = self.doc.lock().await;
+                self.store
+                    .text_observation_state(doc.generation)
+                    .map_err(|e| e.to_string())?
+                    .boundary
+            };
+            if active
+                .as_ref()
+                .is_some_and(|boundary| boundary.covers(limit))
+            {
+                break;
+            }
             let pending = {
                 let mut doc = self.doc.lock().await;
                 {
@@ -1287,42 +2123,44 @@ impl MemoryStore {
                         format!("memory recovery could not be finished: {error}; the old text is not available")
                     })?;
                 }
-                self.pressure_pending(&doc)
+                self.text_observation_reaches(&doc, self.budget.observation_block_after_tokens)?
             };
             if !pending {
                 break;
             }
-            self.maintain(true, current_source_id).await?;
+            let progressed = if observation_only {
+                // A timed-out owner may itself be reflecting. Never start a
+                // second reflection ladder for the same snapshot.
+                self.prepare_text_observations_bounded(true, observation_limit)
+                    .await?
+            } else if owner_or_timed_out {
+                self.maintain_unlocked(true, current_source_id, observation_limit)
+                    .await?
+            } else {
+                let _single = self.maintenance.lock().await;
+                self.maintain_unlocked(true, current_source_id, observation_limit)
+                    .await?
+            };
+            if !progressed {
+                break;
+            }
         }
         let doc = self.doc.lock().await;
+        if self.text_observation_reaches(&doc, self.budget.observation_block_after_tokens)? {
+            return Err("memory observation remains above its synchronous threshold after bounded maintenance; retry the turn".into());
+        }
         if doc.pending_forget.is_some() {
             return Err("a deletion is still pending; the old text is not available".into());
         }
-        let chunk::RecentView {
-            sources,
-            truncated_source_ids,
-        } = chunk::select_recent(&doc, budget);
-        let recent_sources = sources
-            .into_iter()
-            .filter(|source| Some(source.id.as_str()) != current_source_id)
-            .collect::<Vec<_>>();
-        let unobserved_source_ids = recent_sources
-            .iter()
-            .filter(|source| !doc.observed.contains(&source.id))
-            .map(|source| source.id.clone())
-            .collect::<Vec<_>>();
-        let truncated_source_ids = truncated_source_ids
-            .into_iter()
-            .filter(|id| Some(id.as_str()) != current_source_id)
-            .collect::<Vec<_>>();
-        let summary = if doc.observations.is_empty() && doc.reflection.is_empty() {
-            None
-        } else {
-            Some(json!({"reflection":doc.reflection,"observations":doc.observations}).to_string())
-        };
-        let profile = read_text(&self.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
+        let state = self
+            .store
+            .text_observation_state(doc.generation)
+            .map_err(|e| e.to_string())?;
+        let profile = self
+            .checked_contents(TextTarget::Profile)
+            .map_err(|e| e.to_string())?;
         Ok(
-            json!({"summary":summary,"recent_sources":recent_sources,"unobserved_source_ids":unobserved_source_ids,"truncated_source_ids":truncated_source_ids,"memory_epoch":doc.generation,"profile":profile}),
+            json!({"summary":(!state.text.is_empty()).then_some(state.text),"recent_sources":[],"unobserved_source_ids":[],"truncated_source_ids":[],"memory_epoch":doc.generation,"profile":profile}),
         )
     }
     async fn recall(&self, args: &Value) -> Result<Value, String> {
@@ -1346,6 +2184,14 @@ impl MemoryStore {
                     "memory recovery could not be finished: {error}; the old text is not available"
                 )
             })?;
+        }
+        if doc.forget_recovery_marker
+            && !self
+                .store
+                .profile_uses_working_memory_for_recovery()
+                .map_err(|error| error.to_string())?
+        {
+            return Err("memory is unavailable while forget recovery is incomplete".into());
         }
         let sources = if ids.is_empty() {
             search_sources(&doc, query, &HashSet::new(), usize::MAX)
@@ -1389,31 +2235,52 @@ impl MemoryStore {
         }
         let next = page_offset.saturating_add(values.len());
         let next_page_offset = (next < total_matches).then_some(next);
-        let selected: HashSet<_> = values.iter().filter_map(|v| v["id"].as_str()).collect();
-        let mut observations = Vec::new();
-        for observation in doc
-            .observations
+        let selected: HashSet<_> = values
             .iter()
-            .chain(doc.archived.iter())
-            .filter(|o| o.source_ids.iter().any(|id| selected.contains(id.as_str())))
-            .take(10)
-        {
-            let mut candidate = observations.clone();
-            candidate.push(observation);
-            if estimate_tokens(&json!({"sources":values,"observations":candidate,"total_matches":total_matches,"next_page_offset":next_page_offset}).to_string())>token_budget {break;}
-            observations.push(observation);
+            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .collect();
+        // The current combination keeps observations as a thread text log, not
+        // as per-source document entries. Return the active blocks that cover
+        // the selected raw sources so recall still reaches them, within the
+        // same read budget.
+        let mut observations = Vec::new();
+        if !selected.is_empty() {
+            let ids: Vec<String> = selected.iter().cloned().collect();
+            let blocks = self
+                .store
+                .text_observations_for_sources(&ids)
+                .map_err(|e| e.to_string())?;
+            for block in blocks {
+                let mut candidate = observations.clone();
+                candidate.push(block.clone());
+                if estimate_tokens(&json!({"sources":values,"observations":candidate,"total_matches":total_matches,"next_page_offset":next_page_offset}).to_string())>token_budget {break;}
+                observations.push(block);
+            }
         }
         Ok(
             json!({"sources":values,"observations":observations,"total_matches":total_matches,"next_page_offset":next_page_offset}),
         )
     }
+    /// Test-only convenience wrapper; production forget goes through
+    /// [`Self::call_scoped`] with the checked scopes.
+    #[cfg(test)]
     async fn forget(
         &self,
         args: &Value,
         authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
     ) -> Result<Value, String> {
+        self.forget_scoped(args, authority, None, None).await
+    }
+
+    async fn forget_scoped(
+        &self,
+        args: &Value,
+        authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
+        profile_scope: Option<Result<working_memory::CheckedProfileSnapshot, String>>,
+        markdown_scope: Option<Result<ProfileToken, String>>,
+    ) -> Result<Value, String> {
         forget::Transaction::new(self)
-            .execute(args, authority)
+            .execute(args, authority, profile_scope, markdown_scope)
             .await
     }
     pub(crate) fn abort_maintenance(&self) {
@@ -1448,179 +2315,6 @@ impl MemoryStore {
     }
 }
 
-/// Size of the active 观察 log: the one measure that starts a 反思.
-fn observation_tokens(doc: &Document) -> usize {
-    estimate_tokens(&json!(doc.observations).to_string())
-}
-
-/// 原话 of sources that still wait for 观察: the only measure the 观察
-/// thresholds count. It is the stored 听写 and confirmed 应答, never raw
-/// tool/MCP data, which does not become a source at all. An open turn counts
-/// because a foreground batch may already cover it; the background only
-/// observes a source once it ends.
-fn pending_raw_tokens(doc: &Document) -> usize {
-    doc.sources
-        .iter()
-        .filter(|source| !doc.observed.contains(&source.id))
-        .map(|source| uncovered_raw_tokens(doc, source))
-        .sum()
-}
-
-/// 听写 and confirmed 应答 this source still waits to have observed. Text an
-/// activated 观察 already carried is not counted again: charging the whole
-/// source would move both the 观察 interval and the activation budget away from
-/// the text they measure.
-fn uncovered_raw_tokens(doc: &Document, source: &MemorySource) -> usize {
-    let covered = Coverage::of(doc, &source.id);
-    let heard: String = source.heard.chars().skip(covered.heard).collect();
-    let reply: String = source.reply.chars().skip(covered.reply).collect();
-    estimate_tokens(&heard).saturating_add(estimate_tokens(&reply))
-}
-
-/// Reject entries that name something the request did not carry: a source it
-/// never showed, an unknown kind, or a superseded 观察 that no longer exists.
-///
-/// `doc` is the document the reply is applied to. A prepared batch is checked
-/// again against the document it activates on, because both a 遗忘 and an
-/// activation can change what exists in between.
-fn check_entries(
-    doc: &Document,
-    supplied_ids: &HashSet<String>,
-    entries: &[ExtractedObservation],
-) -> Result<(), String> {
-    let all_ids: HashSet<_> = doc
-        .sources
-        .iter()
-        .map(|source| source.id.as_str())
-        .collect();
-    let observation_ids: HashSet<_> = doc
-        .observations
-        .iter()
-        .map(|observation| observation.id.as_str())
-        .collect();
-    for entry in entries {
-        if entry.source_ids.is_empty()
-            || entry
-                .source_ids
-                .iter()
-                .any(|id| !all_ids.contains(id.as_str()) || !supplied_ids.contains(id))
-        {
-            return Err("observation has missing or unsupplied source IDs".into());
-        }
-        if !OBSERVATION_KINDS.contains(&entry.kind.as_str()) {
-            return Err("unknown observation kind".into());
-        }
-        if entry
-            .supersedes
-            .iter()
-            .any(|id| !observation_ids.contains(id.as_str()))
-        {
-            return Err("correction supersedes unknown observation IDs".into());
-        }
-    }
-    Ok(())
-}
-
-/// Append the 观察 one maintenance reply returned. `doc` is what the request
-/// carried, and `reuse_ids` keeps a 反思's surviving 观察 identities.
-fn apply_entries(
-    doc: &Document,
-    next: &mut Document,
-    entries: Vec<ExtractedObservation>,
-    supplied_ids: &HashSet<String>,
-    reuse_ids: bool,
-) -> Result<(), String> {
-    check_entries(doc, supplied_ids, &entries)?;
-    for entry in entries {
-        if !entry.supersedes.is_empty() {
-            next.reflection.clear();
-        }
-        next.observations
-            .retain(|old| !entry.supersedes.contains(&old.id));
-        let at_ms = entry
-            .source_ids
-            .iter()
-            .filter_map(|id| {
-                next.sources
-                    .iter()
-                    .find(|source| &source.id == id)
-                    .map(|source| source.at_ms)
-            })
-            .max()
-            .unwrap_or(0);
-        if entry
-            .at_ms
-            .is_some_and(|claimed| claimed != 0 && claimed != at_ms)
-        {
-            return Err("observation timestamp must match its latest acknowledged source".into());
-        }
-        let entry_sources: HashSet<_> = entry.source_ids.iter().collect();
-        if next.observations.iter().any(|old| {
-            old.text == entry.text
-                && old.kind == entry.kind
-                && old.source_ids.iter().collect::<HashSet<_>>() == entry_sources
-        }) {
-            continue;
-        }
-        let id = if reuse_ids {
-            doc.observations
-                .iter()
-                .find(|old| {
-                    old.text == entry.text
-                        && old.kind == entry.kind
-                        && old.at_ms == at_ms
-                        && old.source_ids.iter().collect::<HashSet<_>>() == entry_sources
-                })
-                .map(|old| old.id.clone())
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            let id = format!("observation-{}", next.next_id);
-            next.next_id += 1;
-            id
-        });
-        next.observations.push(Observation {
-            id,
-            text: entry.text,
-            kind: entry.kind,
-            source_ids: entry.source_ids,
-            at_ms,
-        });
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct Extraction {
-    observations: Vec<ExtractedObservation>,
-    profile: Option<String>,
-    reflection: String,
-}
-#[derive(Clone, Deserialize, Serialize)]
-struct ExtractedObservation {
-    text: String,
-    kind: String,
-    source_ids: Vec<String>,
-    #[serde(default)]
-    supersedes: Vec<String>,
-    #[serde(default)]
-    at_ms: Option<u64>,
-}
-fn parse_extraction(text: &str, reflection_body_tokens: usize) -> Result<Extraction, String> {
-    let value: Extraction =
-        serde_json::from_str(text).map_err(|e| format!("invalid observation extraction: {e}"))?;
-    if value.observations.len() > MAX_EXTRACTED_OBSERVATIONS {
-        return Err("too many extracted observations".into());
-    }
-    if value.observations.iter().any(|o| o.text.len() > 4000) {
-        return Err("observation exceeds 4000 bytes".into());
-    }
-    if estimate_tokens(&value.reflection) > reflection_body_tokens {
-        return Err("reflection exceeds its token budget; raw sources retained".into());
-    }
-    Ok(value)
-}
 fn ids_arg(args: &Value, required: bool) -> Result<Vec<String>, String> {
     let Some(value) = args.get("source_ids") else {
         return if required {
@@ -1740,78 +2434,19 @@ fn unobserve(doc: &mut Document, id: &str) {
         doc.coverage.insert(id.to_owned(), covered);
     }
 }
-/// Decode and validate without applying restart recovery or writing either store.
-pub(crate) fn compatibility_sources(dir: &Path) -> std::io::Result<Vec<MemorySource>> {
-    match fs::read(dir.join("memory.json")) {
-        Ok(bytes) => Ok(decode_document(&bytes)?.sources),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
-}
-
-fn decode_document(bytes: &[u8]) -> std::io::Result<Document> {
-    let mut value: Value = serde_json::from_slice(bytes).map_err(invalid)?;
-    match value.get("schema_version").and_then(Value::as_u64) {
-        Some(2) => {
-            let sources = value["sources"]
-                .as_array_mut()
-                .ok_or_else(|| invalid("missing memory sources"))?;
-            for source in sources {
-                let source = source
-                    .as_object_mut()
-                    .ok_or_else(|| invalid("invalid memory source"))?;
-                if source.contains_key("state") || source.contains_key("revision") {
-                    return Err(invalid("schema 2 source contains schema 3 fields"));
-                }
-                source.insert("state".into(), json!("completed"));
-                source.insert("revision".into(), json!(1));
-                let text = source.get("reply").and_then(Value::as_str).unwrap_or("");
-                let segments = if text.is_empty() {
-                    json!([])
-                } else {
-                    json!([{"text":text,"at_ms":source["at_ms"]}])
-                };
-                source.insert("segments".into(), segments);
-            }
-            value["schema_version"] = json!(SCHEMA);
-        }
-        // Schema 3 has no per-source coverage: every observed source is
-        // already fully covered, and a pending one starts from its beginning.
-        // Schema 4 has no prepared 观察 batch; one appears only after the next
-        // preparation commit. Schema 5 has no archived 观察 or prepared 反思.
-        Some(3) | Some(4) | Some(5) => value["schema_version"] = json!(SCHEMA),
-        Some(version) if version == u64::from(SCHEMA) => {}
-        _ => {
-            return Err(invalid(
-                "unsupported memory schema; restore a compatible memory.json without deleting existing data",
-            ));
-        }
-    }
-    let loaded: Document = serde_json::from_value(value).map_err(invalid)?;
-    validate_document(&loaded).map_err(|reason| {
-        invalid(format!(
-            "{reason}; restore a valid memory.json without deleting existing data"
-        ))
-    })?;
-    Ok(loaded)
-}
-
-fn validate_document(doc: &Document) -> Result<(), String> {
-    let ids: HashSet<_> = doc.sources.iter().map(|s| s.id.as_str()).collect();
-    let valid_counter = |id: &str, prefix: &str| {
-        id.strip_prefix(prefix)
+/// Source identity invariants shared by the current store and the read-only
+/// old-file probe. It never decides which 记忆 authority is used.
+fn validate_sources(sources: &[MemorySource], next_id: u64) -> Result<(), String> {
+    let ids: HashSet<_> = sources.iter().map(|s| s.id.as_str()).collect();
+    let valid_counter = |id: &str| {
+        id.strip_prefix("source-")
             .and_then(|suffix| suffix.parse::<u64>().ok())
-            .is_some_and(|number| number > 0 && number < doc.next_id)
+            .is_some_and(|number| number > 0 && number < next_id)
     };
-    let observation_ids: HashSet<_> = doc.observations.iter().map(|o| o.id.as_str()).collect();
-    let archived_ids: HashSet<_> = doc.archived.iter().map(|o| o.id.as_str()).collect();
-    if ids.len() != doc.sources.len()
-        || observation_ids.len() != doc.observations.len()
-        || archived_ids.len() != doc.archived.len()
-        || !archived_ids.is_disjoint(&observation_ids)
-        || doc.next_id == 0
-        || doc.sources.iter().any(|source| source.revision == 0)
-        || doc.sources.iter().any(|source| {
+    if ids.len() != sources.len()
+        || next_id == 0
+        || sources.iter().any(|source| source.revision == 0)
+        || sources.iter().any(|source| {
             source
                 .segments
                 .iter()
@@ -1824,7 +2459,7 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                     .flat_map(|segment| segment.text.bytes())
                     .eq(source.reply.bytes())
         })
-        || doc.sources.iter().any(|source| {
+        || sources.iter().any(|source| {
             source.segments.iter().any(|segment| {
                 segment
                     .jobs
@@ -1836,54 +2471,52 @@ fn validate_document(doc: &Document) -> Result<(), String> {
                     })
             })
         })
-        || doc.sources.iter().any(|s| !valid_counter(&s.id, "source-"))
-        || doc
-            .observations
-            .iter()
-            .any(|o| !valid_counter(&o.id, "observation-"))
-        || doc
-            .archived
-            .iter()
-            .any(|o| !valid_counter(&o.id, "observation-"))
-        || doc.observed.iter().any(|id| !ids.contains(id.as_str()))
-        || !chunk::validate(doc)
-        || !batch::validate(doc)
-        || !reflect::validate(doc)
-        || doc
-            .profile_sources
-            .iter()
-            .any(|id| !ids.contains(id.as_str()))
-        || doc.observations.iter().any(|o| {
-            o.source_ids.is_empty() || o.source_ids.iter().any(|id| !ids.contains(id.as_str()))
-        })
-        || doc.archived.iter().any(|o| {
-            o.source_ids.is_empty() || o.source_ids.iter().any(|id| !ids.contains(id.as_str()))
-        })
+        || sources.iter().any(|s| !valid_counter(&s.id))
     {
         return Err("invalid memory source references/counter".to_owned());
     }
     Ok(())
 }
+
+fn validate_document(doc: &Document) -> Result<(), String> {
+    validate_sources(&doc.sources, doc.next_id)?;
+    let ids: HashSet<_> = doc.sources.iter().map(|s| s.id.as_str()).collect();
+    if doc.observed.iter().any(|id| !ids.contains(id.as_str())) || !chunk::validate(doc) {
+        return Err("invalid memory source references/counter".to_owned());
+    }
+    Ok(())
+}
+fn bootstrap_working_memory(store: &Store, doc: &Document) -> std::io::Result<()> {
+    if doc.forget_recovery_marker {
+        return Err(invalid("working memory unavailable during forget recovery"));
+    }
+    match store.profile_uses_working_memory_for_recovery() {
+        Ok(true) => Ok(()),
+        Ok(false) => store
+            .initialize_working_memory()
+            .map(|_| ())
+            .map_err(invalid),
+        Err(error) => Err(invalid(error)),
+    }
+}
+
 fn recover_profile(store: &Store, doc: &mut Document) -> std::io::Result<()> {
     store.retry()?;
-    let Some(update) = doc.profile_commit.clone() else {
+    if doc.profile_commit.is_none() {
         return Ok(());
-    };
-    let profile = store.path().with_file_name(TextTarget::Profile.name());
-    let current = read_text(&profile)?;
-    if current != update.body {
-        if current != update.origin {
-            return Err(std::io::Error::other(
-                "pending memory profile update conflicts with a file edit; reconcile 档案 with the stored profile_commit before restarting",
-            ));
-        }
-        atomic_write(&profile, update.body.as_bytes())?;
-    } else {
-        fs::File::open(profile.parent().expect("profile directory"))?.sync_all()?;
     }
-    let mut next = doc.clone();
-    next.profile_commit = None;
-    commit(store, doc, next)
+    if store
+        .profile_uses_working_memory_for_recovery()
+        .map_err(invalid)?
+    {
+        store
+            .apply_profile_commit(doc)
+            .map_err(crate::durable::WriteFailure::into_io)?;
+        return Ok(());
+    }
+    Err(invalid(
+        "legacy profile recovery is unsupported; existing files were preserved",
+    ))
 }
 fn read_text(path: &Path) -> std::io::Result<String> {
     match fs::read_to_string(path) {
@@ -1928,8 +2561,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map_err(crate::durable::WriteFailure::into_io)
 }
 
-/// Test-only: create the JSON backend's empty document, which keeps a
-/// directory on the legacy backend.
+/// Test-only: write the retired JSON document so a directory looks like the
+/// legacy authority that [`Store::open`] must refuse.
 #[cfg(test)]
 pub(crate) fn seed_json_store(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
@@ -1947,5 +2580,7 @@ pub(crate) fn stored_document(dir: &Path) -> std::io::Result<Value> {
     serde_json::to_value(store.load()?.unwrap_or_default()).map_err(invalid)
 }
 
+#[cfg(test)]
+mod buffer;
 #[cfg(test)]
 mod tests;

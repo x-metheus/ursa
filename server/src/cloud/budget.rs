@@ -1,8 +1,9 @@
 //! The token budget enforced before a model request is sent: how a request is
 //! sized, what is logged when it does not fit, and the hook that stops the run.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rig::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
@@ -10,8 +11,9 @@ use rig::agent::{
 };
 use rig::completion::{CompletionRequest, FinishReason, Message, ToolDefinition};
 use rig::effect::EffectKind;
+use rig::message::ToolResultContent;
 use rig::providers::openai::wire::OpenAIConfig;
-use rig::tool::ToolExecutionError;
+use rig::tool::{ToolExecutionError, ToolOutput};
 use rig::wire::{Body, Mode, Wire};
 use serde_json::Value;
 
@@ -137,6 +139,55 @@ pub(super) struct DispatchEstimate {
 
 pub(super) type LatestEstimate = Arc<std::sync::Mutex<Option<DispatchEstimate>>>;
 
+/// One tool call this run dispatched, with the host refs it carried. Matching
+/// uses the real call identity, so a removed pair is never recreated by
+/// rewriting its arguments.
+#[derive(Clone)]
+pub(super) struct RunCall {
+    pub(super) call_id: String,
+    pub(super) tool: String,
+    pub(super) arguments: Value,
+    pub(super) refs: server::ToolRefs,
+}
+
+/// A dispatched tool call whose formal-history record is written on outcome.
+pub(super) struct PendingHistoryCall {
+    history: server::MessageHistory,
+    call_id: String,
+    is_forget: bool,
+    run: u64,
+    tool: String,
+    arguments: Value,
+}
+
+/// A call whose durable pair a successful forget removed. The next outbound
+/// request drops it instead of replaying its pre-forget body.
+#[derive(Clone)]
+pub(super) struct RemovedCall {
+    pub(super) call: RunCall,
+}
+
+/// The host's real completion of one forget in this run. The native pair is
+/// gone because its preconditions carried the removed body, so the rebuilt
+/// request states the result as data instead. Only the host's own result
+/// fields travel; no Working Memory or 档案 body does.
+#[derive(Clone)]
+pub(super) struct ForgetFact {
+    pub(super) epoch: u64,
+    pub(super) result: Value,
+}
+
+impl RemovedCall {
+    /// Whether this is exactly the call the provider sent, by id, tool name and
+    /// original arguments. A later call reusing the id with other arguments is
+    /// a different call and stays.
+    pub(super) fn matches(&self, call: &rig::completion::message::ToolCall) -> bool {
+        self.call.call_id == call.id.wire().as_ref()
+            && self.call.tool == call.function.name.as_str()
+            && self.call.arguments == Value::Object(call.function.arguments.clone())
+    }
+}
+
 pub(super) struct BudgetHook {
     pub(super) budget: ContextBudget,
     pub(super) token_counter: RequestTokenCounter,
@@ -153,6 +204,7 @@ pub(super) struct BudgetHook {
     /// same goal. It is already the accepted job, so it may not dispatch or read
     /// other jobs.
     pub(super) job: bool,
+    pub(super) background: bool,
     /// Revokes old continuation dispatch, without revoking already-issued tools.
     pub(super) direct: Option<server::DirectRun>,
     /// Groups this run loaded through `discover_tools`. The completion-call
@@ -164,6 +216,165 @@ pub(super) struct BudgetHook {
     /// Retryable tool failures this run has already answered, bounded by
     /// [`RECOVERABLE_TOOL_FAILURES`].
     pub(super) answered_failures: AtomicUsize,
+    pub(super) history: Option<server::MessageHistory>,
+    pub(super) history_calls: std::sync::Mutex<HashMap<rig::effect::EffectId, PendingHistoryCall>>,
+    /// A same-run forget must not replay the turn-start snapshot or the tool
+    /// pairs whose bodies it removed. Present only for a foreground run.
+    pub(super) rebuild: Option<super::text::Rebuild>,
+    /// Tool calls this run dispatched, with the host refs each one carried.
+    pub(super) run_calls: std::sync::Mutex<Vec<RunCall>>,
+    /// Calls whose pair a successful forget removed in this run.
+    pub(super) removed_calls: std::sync::Mutex<Vec<RemovedCall>>,
+    /// The host's real completion of each forget in this run.
+    pub(super) forget_facts: std::sync::Mutex<Vec<ForgetFact>>,
+    /// The epoch a successful forget in this run established; zero before any.
+    pub(super) forget_epoch: AtomicU64,
+}
+
+/// The JSON body of a tool output, using the host's own content shapes. Only the
+/// host's tools are interpreted; external payloads are never scanned.
+fn output_json(output: &Value) -> Option<Value> {
+    for item in output.as_array()? {
+        match item["type"].as_str() {
+            Some("json") => return Some(item["value"].clone()),
+            Some("text") => {
+                if let Some(text) = item["text"].as_str()
+                    && let Ok(value) = serde_json::from_str::<Value>(text)
+                {
+                    return Some(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What the host itself read for this call. A forget names its sources and the
+/// Working Memory snapshot it was authorized against; a Working Memory write or
+/// read carries that snapshot; a recall or history page names the sources it
+/// returned. Nothing here is inferred from a stored payload.
+fn host_refs(
+    tool: &str,
+    arguments: &Value,
+    output: Option<&Value>,
+    direct: Option<&server::DirectRun>,
+) -> server::ToolRefs {
+    let mut refs = server::ToolRefs::default();
+    let action = arguments["action"].as_str();
+    match (tool, action) {
+        ("memory", Some("forget")) => {
+            for id in arguments["source_ids"].as_array().into_iter().flatten() {
+                if let Some(id) = id.as_str() {
+                    refs.sources.push(id.to_owned());
+                }
+            }
+            // Both supported shapes carry a Working Memory body: the full
+            // Markdown preconditions or the stable Facts/profile pair.
+            let carries_body = [
+                "expected_markdown",
+                "replacement_markdown",
+                "expected_profile",
+                "profile",
+            ]
+            .iter()
+            .any(|field| arguments.get(*field).is_some());
+            if carries_body {
+                refs.working_memory = Some(server::WorkingMemoryRef {
+                    resource: arguments["working_memory_resource"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    version: arguments["working_memory_version"].as_u64().unwrap_or(0),
+                });
+            }
+        }
+        // The write path carries the whole Markdown; its presence is the
+        // dependency, so a forget removes it whatever version it wrote.
+        ("updateWorkingMemory", _) => {
+            refs.working_memory = Some(server::WorkingMemoryRef {
+                resource: String::new(),
+                version: 0,
+            });
+        }
+        ("memory", Some("working_memory")) => {
+            if let Some(value) = output.and_then(output_json)
+                && let (Some(resource), Some(version)) = (
+                    value["working_memory_resource"].as_str(),
+                    value["working_memory_version"].as_u64(),
+                )
+            {
+                refs.working_memory = Some(server::WorkingMemoryRef {
+                    resource: resource.to_owned(),
+                    version,
+                });
+            }
+        }
+        ("memory", Some("recall")) | ("memory", Some("history")) => {
+            if let Some(value) = output.and_then(output_json) {
+                for source in value["sources"].as_array().into_iter().flatten() {
+                    if let Some(id) = source["id"].as_str() {
+                        refs.sources.push(id.to_owned());
+                    }
+                }
+                for id in value["matching_source_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(id) = id.as_str() {
+                        refs.sources.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        // A direct-call read republishes a result this owner already holds. The
+        // owning source comes from the host registry, never from the result body.
+        ("direct_calls", Some("list")) => {
+            if let Some(direct) = direct {
+                refs.sources.extend(direct.owned_sources(None));
+            }
+        }
+        ("direct_calls", Some("get")) => {
+            if let Some(direct) = direct {
+                refs.sources
+                    .extend(direct.owned_sources(arguments["id"].as_str()));
+            }
+        }
+        // A job read republishes the goal and result the job store holds for the
+        // source that accepted it. The owner comes from the store; the returned
+        // body never supplies it.
+        ("jobs", Some("list")) => {
+            if let Some(direct) = direct {
+                refs.sources
+                    .extend(direct.job_sources(&server::JobAction::List {}));
+            }
+        }
+        ("jobs", Some("get")) => {
+            if let (Some(direct), Some(id)) = (direct, arguments["id"].as_str()) {
+                refs.sources
+                    .extend(direct.job_sources(&server::JobAction::Get { id: id.to_owned() }));
+            }
+        }
+        // A scheduled-task read republishes the prompt and the latest execution
+        // body the task store holds. The prompt source comes from the task
+        // record; the execution source comes from the host origin graph, never
+        // from the returned body. A missed or still-running execution adds no
+        // execution edge, and forgetting never cancels the saved task.
+        ("scheduled_tasks", Some("list")) => {
+            if let Some(direct) = direct {
+                refs.sources.extend(direct.scheduled_sources("list", None));
+            }
+        }
+        ("scheduled_tasks", Some("get")) => {
+            if let (Some(direct), Some(id)) = (direct, arguments["id"].as_str()) {
+                refs.sources
+                    .extend(direct.scheduled_sources("get", Some(id)));
+            }
+        }
+        _ => {}
+    }
+    refs
 }
 
 /// The output reserve that caps one run: a spoken 应答 or a 观察/反思 generation.
@@ -202,6 +413,7 @@ fn is_local_tool(name: &str) -> bool {
         "memory"
             | "scheduled_tasks"
             | "write_text"
+            | "updateWorkingMemory"
             | "direct_calls"
             | JOBS_TOOL
             | ASK_USER_TOOL
@@ -223,6 +435,91 @@ impl BudgetHook {
         if let Some(tx) = &self.errors {
             let _ = tx.send(Err(error.to_string()));
         }
+    }
+
+    /// Record what a successful forget removed, so the next request in this run
+    /// drops those pairs instead of replaying their pre-forget bodies. The host
+    /// refs name what the model asked for; the host's own result names the
+    /// expanded set, including an execution source derived from a parent. A
+    /// forget that replaces the Working Memory body removes its carriers even
+    /// when it selects no source, mirroring the store's transaction rule.
+    fn record_forget_removal(
+        &self,
+        arguments: &Value,
+        refs: &server::ToolRefs,
+        result: &rig::tool::ToolResult,
+    ) {
+        let Some(direct) = &self.direct else {
+            return;
+        };
+        let epoch = direct.continuation_epoch();
+        let mut removed_sources = refs.sources.clone();
+        if let Some(value) = output_json(&serde_json::json!(result.output()))
+            && let Some(forgotten) = value["forgotten"].as_array()
+        {
+            for id in forgotten.iter().filter_map(Value::as_str) {
+                if !removed_sources.iter().any(|existing| existing == id) {
+                    removed_sources.push(id.to_owned());
+                }
+            }
+        }
+        // The same body fields the store treats as a Working Memory dependency.
+        let replaces_working_memory = [
+            "expected_markdown",
+            "replacement_markdown",
+            "expected_profile",
+            "profile",
+        ]
+        .iter()
+        .any(|field| arguments.get(*field).is_some());
+        if replaces_working_memory || !removed_sources.is_empty() {
+            let calls = self.run_calls.lock().expect("run calls");
+            let mut removed = self.removed_calls.lock().expect("removed calls");
+            for call in calls.iter() {
+                // Mirrors the store: a replaced Working Memory body marks every
+                // carrier, and a removed source marks every pair whose host edge
+                // names it.
+                let carries_working_memory = call.refs.working_memory.is_some();
+                let reads_source = call
+                    .refs
+                    .sources
+                    .iter()
+                    .any(|id| removed_sources.iter().any(|gone| gone == id));
+                if !(replaces_working_memory && carries_working_memory) && !reads_source {
+                    continue;
+                }
+                let already = removed.iter().any(|entry| {
+                    entry.call.call_id == call.call_id
+                        && entry.call.tool == call.tool
+                        && entry.call.arguments == call.arguments
+                });
+                if !already {
+                    removed.push(RemovedCall { call: call.clone() });
+                }
+            }
+            // Only the host's own result fields travel: the request's
+            // preconditions stay out, and the model still learns which jobs the
+            // forget cleared. The forget's own pair is removed here, so the
+            // rebuilt request states its real completion as data.
+            if let Some(value) = output_json(&serde_json::json!(result.output())) {
+                let mut fact = serde_json::Map::new();
+                for field in ["forgotten", "memory_epoch", "jobs"] {
+                    if let Some(value) = value.get(field) {
+                        fact.insert(field.to_owned(), value.clone());
+                    }
+                }
+                self.forget_facts
+                    .lock()
+                    .expect("forget facts")
+                    .push(ForgetFact {
+                        epoch,
+                        result: Value::Object(fact),
+                    });
+            }
+        }
+        // Zero means no forget has completed; the epoch itself may be zero.
+        self.forget_epoch
+            .store(epoch.saturating_add(1), Ordering::Release);
     }
 
     /// Answer a failed tool call in a 独立任务 run that may keep working on the
@@ -311,13 +608,97 @@ impl AgentHook for BudgetHook {
                     "这是正在执行的独立任务本身，不能派发或查询其他独立任务，也没有派发。直接用工具完成当前目标，并按真实结果回答。",
                 );
             }
+            if let (Some(history), EffectKind::ToolCall { name, args }) =
+                (&self.history, event.kind)
+                && (self.background || is_local_tool(name))
+            {
+                let call_id = event
+                    .call_id
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| event.id.to_string());
+                // The run identifies the host effect; the provider's call ID stays intact.
+                let scope = event.id.as_u64().checked_add(1);
+                let arguments = serde_json::from_str::<Value>(args);
+                let is_forget = name == "memory"
+                    && arguments.as_ref().ok().and_then(|v| v["action"].as_str()) == Some("forget");
+                let saved = match (scope, arguments) {
+                    (Some(scope), Ok(arguments)) => {
+                        let handle = if self.background {
+                            history.clone()
+                        } else {
+                            self.direct
+                                .as_ref()
+                                .and_then(|direct| direct.continuation_history())
+                                .unwrap_or_else(|| history.clone())
+                        }
+                        .for_run(scope);
+                        let request_refs = host_refs(name, &arguments, None, self.direct.as_ref());
+                        match handle
+                            .request_with_refs(
+                                &call_id,
+                                name,
+                                arguments.clone(),
+                                request_refs.clone(),
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                self.run_calls.lock().expect("run calls").push(RunCall {
+                                    call_id: call_id.clone(),
+                                    tool: name.to_owned(),
+                                    arguments: arguments.clone(),
+                                    refs: request_refs,
+                                });
+                                self.history_calls.lock().expect("history calls").insert(
+                                    event.id,
+                                    PendingHistoryCall {
+                                        history: handle,
+                                        call_id: call_id.clone(),
+                                        is_forget,
+                                        run: scope,
+                                        tool: name.to_owned(),
+                                        arguments,
+                                    },
+                                );
+                                Ok(())
+                            }
+                            Ok(false) => Err("duplicate"),
+                            Err(_) => Err("write_failed"),
+                        }
+                    }
+                    (None, _) => Err("scope_overflow"),
+                    (_, Err(_)) => Err("invalid_json"),
+                };
+                if let Err(error_class) = saved {
+                    tracing::warn!(source = history.source_id(), run = ?scope, call = %call_id, phase = "request", error_class, "tool history write failed");
+                    let error = "this tool attempt was not issued because its request could not be reliably saved";
+                    self.fail(error);
+                    return DispatchAction::stop(error);
+                }
+            }
             if let (Some(tx), Some(id)) = (&self.errors, event.call_id) {
-                // Rig suppresses the model-finished hook after tool-name repair.
                 let _ = tx.send(Ok(CompletionEvent::Boundary));
                 let _ = tx.send(Ok(CompletionEvent::ToolStarted { id: id.to_string() }));
             }
             return DispatchAction::Proceed;
         };
+        let mut request = request.clone();
+        if self.forget_epoch.load(Ordering::Acquire) != 0 {
+            // A forget in this run changed the epoch. The turn-start snapshot
+            // and the pairs whose bodies it removed must not be sent again.
+            let Some(rebuild) = &self.rebuild else {
+                let error = "a forget completed but this run cannot rebuild its next request";
+                self.fail(error);
+                return DispatchAction::stop(error);
+            };
+            let removed = self.removed_calls.lock().expect("removed calls").clone();
+            let facts = self.forget_facts.lock().expect("forget facts").clone();
+            if let Err(error) = rebuild.apply(&mut request, &removed, &facts).await {
+                self.fail(&error);
+                return DispatchAction::stop(error);
+            }
+        }
+        super::tools::scope_write_text_schema(&mut request.tools, self.background);
         let result = request_json(request.clone()).and_then(|json| {
             let (estimate, framing) = self.token_counter.estimate(&json)?;
             self.budget.check(estimate, framing).inspect_err(|_| {
@@ -363,7 +744,13 @@ impl AgentHook for BudgetHook {
                     pending.retain(|_, tx| tx.strong_count() > 0);
                     pending.insert(event.id, tx.downgrade());
                 }
-                DispatchAction::Proceed
+                let EffectKind::Completion { stream, .. } = event.kind else {
+                    unreachable!("completion request came from a completion effect");
+                };
+                DispatchAction::patch(EffectKind::Completion {
+                    request,
+                    stream: *stream,
+                })
             }
             Err(error) => {
                 self.fail(&error);
@@ -390,6 +777,77 @@ impl AgentHook for BudgetHook {
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        let binding = self
+            .history_calls
+            .lock()
+            .expect("history calls")
+            .remove(&event.id);
+        let mut unconfirmed = false;
+        if let (
+            Some(PendingHistoryCall {
+                history,
+                call_id,
+                is_forget,
+                run,
+                tool,
+                arguments,
+            }),
+            Some(result),
+        ) = (binding, event.tool_result())
+        {
+            let refs = host_refs(
+                &tool,
+                &arguments,
+                Some(&serde_json::json!(result.output())),
+                self.direct.as_ref(),
+            );
+            // A Working Memory read names its snapshot only in its output, so
+            // the run's record becomes exact once the tool actually ran.
+            if let Some(call) = self
+                .run_calls
+                .lock()
+                .expect("run calls")
+                .iter_mut()
+                .rev()
+                .find(|call| {
+                    call.call_id == call_id && call.tool == tool && call.arguments == arguments
+                })
+            {
+                call.refs = refs.clone();
+            }
+            let outcome = if result.is_success() {
+                Some(server::HistoryOutcome::Succeeded {
+                    result: serde_json::json!(result.output()),
+                })
+            } else {
+                result.error().or_else(|| result.refusal()).map(|error| server::HistoryOutcome::Failed {
+                    error: serde_json::json!({
+                        "kind": error.kind(), "output": result.output(), "retryable": error.retryable(), "refused": result.is_refused()
+                    }),
+                })
+            };
+            if let Some(outcome) = outcome {
+                if is_forget && result.is_success() && !self.background {
+                    self.record_forget_removal(&arguments, &refs, result);
+                }
+                let saved = if is_forget && result.is_success() && !self.background {
+                    match &self.direct {
+                        Some(direct) => {
+                            direct
+                                .finish_forget_history(run, &call_id, outcome, refs)
+                                .await
+                        }
+                        None => Err("forget continuation unavailable".into()),
+                    }
+                } else {
+                    history.finish_with_refs(&call_id, outcome, refs).await
+                };
+                if saved.is_err() {
+                    tracing::warn!(source = history.source_id(), run = event.id.as_u64().checked_add(1), call = %call_id, phase = "finish", error_class = "unconfirmed", "tool history write failed");
+                    unconfirmed = true;
+                }
+            }
+        }
         if let (Some(tx), Some(id)) = (&self.errors, event.call_id) {
             let _ = tx.send(Ok(CompletionEvent::ToolFinished { id: id.to_string() }));
         }
@@ -397,7 +855,7 @@ impl AgentHook for BudgetHook {
             && event.tool_name() == Some(ASK_USER_TOOL)
             && event
                 .tool_result()
-                .is_some_and(|result| result.error().is_none())
+                .is_some_and(|result| result.is_success())
         {
             // The job asked the user for what only they can supply. It ended as
             // 需要补充 when the question was recorded, so nothing else may run
@@ -431,6 +889,18 @@ impl AgentHook for BudgetHook {
                 return OutcomeAction::stop(format!(
                     "tool execution failed; external effects may already have occurred: {error}"
                 ));
+            }
+        }
+        if unconfirmed
+            && let Some(result) = event.tool_result()
+            && result.is_success()
+        {
+            let mut content = result.output().as_content().to_vec();
+            content.push(ToolResultContent::json(
+                serde_json::json!({"history_status":"unconfirmed", "notice":"工具结果未可靠保存"}),
+            ));
+            if let Ok(output) = ToolOutput::content(content) {
+                return OutcomeAction::rewrite_tool_output(&event, output);
             }
         }
         OutcomeAction::Proceed

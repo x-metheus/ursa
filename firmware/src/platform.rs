@@ -196,7 +196,7 @@ impl slint::platform::Platform for Panel {
                     crate::face_debug::drawn(debug_started, debug_rendered);
                 }
             });
-            crate::face_ui::report_performance();
+            ursa_ui::face_ui::report_performance();
             if drain_error != ESP_OK {
                 return Err(slint::PlatformError::Other(
                     format!("等待刷屏完成失败 {drain_error}").into(),

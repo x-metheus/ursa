@@ -13,16 +13,35 @@ pub(super) struct PendingForget {
     source_ids: Vec<String>,
     profile: Option<String>,
     expected_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) markdown: Option<MarkdownForget>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MarkdownForget {
+    pub(super) expected: String,
+    pub(super) replacement: String,
+    pub(super) resource: String,
+    pub(super) version: u64,
+    pub(super) epoch: u64,
 }
 
 impl PendingForget {
+    /// Whether this forget replaces the Working Memory body. The store removes
+    /// every recorded snapshot carrier on this transition, not only when the
+    /// forget also selects a source.
+    pub(super) fn replaces_working_memory(&self) -> bool {
+        self.profile.is_some() || self.markdown.is_some()
+    }
+
     /// Selection (explicit recalled IDs) is distinct from authorizing their
     /// removal and the exact profile replacement against the current text.
     fn authorize(
-        memory: &MemoryStore,
         doc: &Document,
         args: &Value,
         ids: Vec<String>,
+        current: String,
     ) -> Result<Self, String> {
         for id in &ids {
             if !doc.sources.iter().any(|source| &source.id == id) {
@@ -31,14 +50,11 @@ impl PendingForget {
                 ));
             }
         }
-        let current =
-            read_text(&memory.text_path(TextTarget::Profile)).map_err(|e| e.to_string())?;
-        let replacement = match (
-            args.get("expected_profile").and_then(Value::as_str),
-            args.get("profile").and_then(Value::as_str),
-        ) {
-            (Some(expected), Some(body)) if expected == current => Some(body.to_owned()),
-            (None, None) if current.is_empty() => None,
+        let replacement = match (args.get("expected_profile"), args.get("profile")) {
+            (Some(Value::String(expected)), Some(Value::String(body))) if expected == &current => {
+                Some(body.to_owned())
+            }
+            (None, None) => return Err("forget requires a bounded profile or complete Markdown replacement".into()),
             _ => return Err("forget requires profile and expected_profile matching the current 档案; preserve unrelated facts in replacement".into()),
         };
         if replacement
@@ -56,10 +72,11 @@ impl PendingForget {
             source_ids: ids,
             profile: replacement,
             expected_profile: current,
+            markdown: None,
         })
     }
 
-    fn fingerprint(&self) -> Vec<u8> {
+    pub(super) fn fingerprint(&self) -> Vec<u8> {
         let mut ids = self.source_ids.clone();
         ids.sort();
         let mut hasher = blake3::Hasher::new();
@@ -85,6 +102,14 @@ impl PendingForget {
                 hasher.update(&[0]);
             }
         }
+        if let Some(markdown) = &self.markdown {
+            hasher.update(&[2]);
+            hash_part(&mut hasher, markdown.expected.as_bytes());
+            hash_part(&mut hasher, markdown.replacement.as_bytes());
+            hash_part(&mut hasher, markdown.resource.as_bytes());
+            hasher.update(&markdown.version.to_le_bytes());
+            hasher.update(&markdown.epoch.to_le_bytes());
+        }
         hasher.finalize().as_bytes().to_vec()
     }
 
@@ -93,34 +118,8 @@ impl PendingForget {
         let ids: HashSet<_> = self.source_ids.into_iter().collect();
         let mut next = doc.clone();
         next.sources.retain(|source| !ids.contains(&source.id));
-        next.observations.retain(|observation| {
-            let removed = observation.source_ids.iter().any(|id| ids.contains(id));
-            if removed {
-                // Mixed observations are removed, but surviving sources become
-                // available for extraction again rather than losing coverage.
-                // Their progress is reset too: a survivor must be extracted from
-                // its beginning, not from the tail after the covered prefix.
-                for id in &observation.source_ids {
-                    next.observed.remove(id);
-                    next.coverage.remove(id);
-                }
-            }
-            !removed
-        });
         next.observed.retain(|id| !ids.contains(id));
         next.coverage.retain(|id, _| !ids.contains(id));
-        // Archived 观察 are the 反思 predecessors of the active log. They stay
-        // recallable for the sources that survive and disappear with the ones
-        // this 遗忘 removed.
-        next.archived
-            .retain(|observation| !observation.source_ids.iter().any(|id| ids.contains(id)));
-        next.profile_sources.retain(|id| !ids.contains(id));
-        // A prepared batch or 反思 may cite a deleted source; it was generated
-        // from text that no longer exists and activation would refuse it.
-        next.prepared = None;
-        next.prepared_reflection = None;
-        next.reflection_attempt = None;
-        next.reflection.clear();
         next.generation = next
             .generation
             .checked_add(1)
@@ -211,6 +210,26 @@ pub(super) fn attach_jobs(memory: &MemoryStore, jobs: Arc<crate::jobs::JobStore>
     *memory.jobs.lock().expect("jobs") = Some(jobs);
 }
 
+pub(super) async fn recover_attached(memory: &MemoryStore) -> std::io::Result<()> {
+    let jobs = memory
+        .jobs
+        .lock()
+        .expect("jobs")
+        .clone()
+        .ok_or_else(|| invalid("jobs are not attached"))?;
+    let _gate = jobs.lock_memory_commit().await;
+    let mut doc = memory.doc.lock().await;
+    let _text = memory.text_commit.lock().expect("memory text");
+    recover(memory, &mut doc)?;
+    if doc.forget_recovery_marker {
+        Transaction::new(memory)
+            .complete(&mut doc, None)
+            .map_err(invalid)?;
+        bootstrap_working_memory(&memory.store, &doc)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Transaction<'a> {
     memory: &'a MemoryStore,
     jobs: Option<Arc<crate::jobs::JobStore>>,
@@ -227,6 +246,8 @@ impl<'a> Transaction<'a> {
         self,
         args: &Value,
         authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
+        profile_scope: Option<Result<working_memory::CheckedProfileSnapshot, String>>,
+        markdown_scope: Option<Result<ProfileToken, String>>,
     ) -> Result<Value, String> {
         let ids = ids_arg(args, true)?;
         // Finish takes this gate before jobs.state and an authorized local text
@@ -239,8 +260,159 @@ impl<'a> Transaction<'a> {
         let apply = || {
             let _text = self.memory.text_commit.lock().expect("memory text");
             self.recover_previous(&mut doc)?;
-            let deletion = PendingForget::authorize(self.memory, &doc, args, ids)?;
-            self.apply(&mut doc, deletion)
+            let full_requested = [
+                "expected_markdown",
+                "replacement_markdown",
+                "working_memory_version",
+                "memory_epoch",
+                "working_memory_resource",
+            ]
+            .iter()
+            .any(|key| args.get(*key).is_some());
+            let (mut deletion, token, refs) = if full_requested {
+                if args.get("profile").is_some() || args.get("expected_profile").is_some() {
+                    return Err("forget cannot combine profile and Markdown replacements".into());
+                }
+                let expected = args
+                    .get("expected_markdown")
+                    .and_then(Value::as_str)
+                    .ok_or("forget requires expected_markdown")?;
+                let replacement = args
+                    .get("replacement_markdown")
+                    .and_then(Value::as_str)
+                    .ok_or("forget requires replacement_markdown")?;
+                let version = args
+                    .get("working_memory_version")
+                    .and_then(Value::as_u64)
+                    .ok_or("forget requires working_memory_version")?;
+                let epoch = args
+                    .get("memory_epoch")
+                    .and_then(Value::as_u64)
+                    .ok_or("forget requires memory_epoch")?;
+                let resource = args
+                    .get("working_memory_resource")
+                    .and_then(Value::as_str)
+                    .ok_or("forget requires working_memory_resource")?;
+                if crate::context::estimate_tokens(replacement)
+                    > self.memory.budget.app_input_tokens
+                {
+                    return Err("replacement working memory exceeds input budget".into());
+                }
+                let wm = self
+                    .memory
+                    .store
+                    .read_working_memory()
+                    .map_err(|e| e.to_string())?;
+                if wm.row.markdown != expected
+                    || wm.row.version != version
+                    || wm.epoch != epoch
+                    || wm.resource != resource
+                {
+                    return Err(
+                        "stale working memory snapshot; recall current memory before forgetting"
+                            .into(),
+                    );
+                }
+                if ids.is_empty() && expected == replacement {
+                    return Err("forget requires source IDs or a Markdown deletion".into());
+                }
+                for id in &ids {
+                    if !doc.sources.iter().any(|source| &source.id == id) {
+                        return Err(format!(
+                            "unknown source ID {id}; recall exact sources before forgetting"
+                        ));
+                    }
+                }
+                let deletion = PendingForget {
+                    source_ids: ids,
+                    profile: None,
+                    expected_profile: String::new(),
+                    markdown: Some(MarkdownForget {
+                        expected: expected.into(),
+                        replacement: replacement.into(),
+                        resource: resource.into(),
+                        version,
+                        epoch,
+                    }),
+                };
+                let token = ProfileToken {
+                    resource: wm.resource,
+                    expected: working_memory::WorkingMemoryExpectation { version, epoch },
+                };
+                if let Some(captured) = markdown_scope
+                    && captured? != token
+                {
+                    return Err(
+                        "working memory scope changed; recall current memory before forgetting"
+                            .into(),
+                    );
+                }
+                (deletion, Some(token), wm.row.source_ids)
+            } else {
+                let current = self
+                    .memory
+                    .store
+                    .checked_profile()
+                    .map_err(|e| e.to_string())?;
+                if let Some(captured) = profile_scope
+                    && captured?.token != current.token
+                {
+                    return Err(
+                        "profile scope changed; recall current memory before forgetting".into(),
+                    );
+                }
+                for id in &ids {
+                    if !doc.sources.iter().any(|source| &source.id == id) {
+                        return Err(format!(
+                            "unknown source ID {id}; recall exact sources before forgetting"
+                        ));
+                    }
+                }
+                if args.get("profile").is_none() && !current.pristine {
+                    return Err("forget requires an explicit complete Markdown replacement for nonempty working memory".into());
+                }
+                if args.get("profile").is_some() && !current.facts_only {
+                    return Err("working memory has content outside mapped Facts; provide a complete Markdown replacement".into());
+                }
+                let (text, token, refs) = (current.text, Some(current.token), current.source_ids);
+                let deletion = PendingForget::authorize(&doc, args, ids, text)?;
+                (deletion, token, refs)
+            };
+            let fingerprint = deletion.fingerprint();
+            let (source_ids, snapshot) = self
+                .memory
+                .store
+                .derived_source_ids_with_snapshot(&deletion.source_ids)
+                .map_err(|error| format!("could not read derived source metadata: {error}"))?;
+            if source_ids
+                .iter()
+                .any(|id| !doc.sources.iter().any(|source| &source.id == id))
+            {
+                return Err("derived source is missing from memory snapshot; reopen memory before forgetting".into());
+            }
+            deletion.source_ids = source_ids;
+            if token.is_some()
+                && deletion.profile.is_none()
+                && deletion.markdown.is_none()
+                && refs.iter().any(|id| deletion.source_ids.contains(id))
+            {
+                return Err(
+                    "forgetting a source linked to profile requires profile and expected_profile"
+                        .into(),
+                );
+            }
+            let remaining_refs = refs
+                .into_iter()
+                .filter(|id| !deletion.source_ids.contains(id))
+                .collect();
+            self.apply(
+                &mut doc,
+                deletion,
+                fingerprint,
+                snapshot,
+                token,
+                remaining_refs,
+            )
         };
         // Authority is checked after async locks. Never hold it across await,
         // and never let a retired connection recover or mutate either store.
@@ -260,14 +432,22 @@ impl<'a> Transaction<'a> {
         if doc.forget_recovery_marker {
             self.complete(doc, None)?;
         }
+        bootstrap_working_memory(&self.memory.store, doc).map_err(|error| error.to_string())?;
         if pending {
             return Err("the previous memory forget was recovered; this request was not applied, recall the current sources before retrying".into());
         }
         Ok(())
     }
 
-    fn apply(&self, doc: &mut Document, deletion: PendingForget) -> Result<Value, String> {
-        let fingerprint = deletion.fingerprint();
+    fn apply(
+        &self,
+        doc: &mut Document,
+        deletion: PendingForget,
+        fingerprint: Vec<u8>,
+        snapshot: Option<u64>,
+        token: Option<ProfileToken>,
+        refs: Vec<String>,
+    ) -> Result<Value, String> {
         if let Some(jobs) = &self.jobs {
             jobs.check_forget_retry(&fingerprint)?;
         }
@@ -275,9 +455,23 @@ impl<'a> Transaction<'a> {
         let mut release = ReleaseHold::new(self.jobs.clone())?;
         // Invalidate retained bodies/results/handling claims before any source
         // can disappear. Revision fences reject even already-prepared prompts.
-        self.memory.direct.forget();
+        let closed = self.memory.direct.forget();
         let cleared = match &self.jobs {
-            Some(jobs) => Some(jobs.invalidate_for_forget(fingerprint)?),
+            Some(jobs) => match jobs.invalidate_for_forget(fingerprint) {
+                Ok(cleared) => Some(cleared),
+                Err(error) => {
+                    // Reopen only when the invalidation did not land. A visible
+                    // but unsynced invalidation already invalidated the jobs, so
+                    // its hold must keep old results and new dispatch closed.
+                    // When nothing landed, no job changed and no intent was
+                    // saved: keeping the registry closed would strand every
+                    // later tool turn behind a forget that never started.
+                    if closed && !jobs.forget_invalidation_landed() {
+                        self.memory.direct.forget_completed();
+                    }
+                    return Err(error);
+                }
+            },
             None => None,
         };
         #[cfg(test)]
@@ -297,9 +491,24 @@ impl<'a> Transaction<'a> {
         // any text; a failure here cannot be presented as successful forgetting.
         let mut intent = doc.clone();
         intent.pending_forget = Some(deletion);
-        commit(&self.memory.store, doc, intent).map_err(|error| format!(
+        let saved = match token {
+            Some(token) => {
+                let graph = snapshot.ok_or_else(|| "missing source graph snapshot".to_string())?;
+                self.memory
+                    .store
+                    .commit_forget_token_scoped(doc, intent, graph, &token, &refs, || true)
+                    .map_err(|error| error.to_string())
+            }
+            None => self
+                .memory
+                .store
+                .commit_forget_intent(doc, intent, snapshot)
+                .map_err(|error| error.to_string()),
+        };
+        saved.map_err(|error| format!(
             "memory persistence failed: {error}; the old text was not deleted and the forget did not succeed. Old jobs were already invalidated and that is not undone; already happened external effects stand"
         ))?;
+        after_save_hook(self.memory.store.path());
         #[cfg(test)]
         if self.memory.pause_after_forget_intent.load(Ordering::SeqCst) == 1 {
             return Err("forget paused after the deletion intent was saved; the old text is still on disk and the forget did not succeed".into());

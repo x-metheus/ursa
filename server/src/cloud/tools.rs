@@ -21,6 +21,21 @@ pub(super) const ASK_USER_TOOL: &str = "ask_user";
 
 pub(super) struct WriteText;
 
+/// The shared registry has one write tool; each channel advertises only its
+/// own target. Admission and dispatch apply this to the same definitions.
+pub(super) fn scope_write_text_schema(
+    tools: &mut [rig::completion::ToolDefinition],
+    background: bool,
+) {
+    if let Some(tool) = tools
+        .iter_mut()
+        .find(|tool| tool.name.as_str() == "write_text")
+    {
+        tool.parameters["properties"]["target"]["enum"] =
+            serde_json::json!([if background { "档案" } else { "人格" }]);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct WriteTextError(String);
 
@@ -43,6 +58,49 @@ pub(super) struct CompletionNotifications(
 pub(super) struct RetryLimit(pub(super) usize);
 pub(super) struct Memory;
 
+pub(super) struct UpdateWorkingMemory;
+
+impl Tool for UpdateWorkingMemory {
+    const NAME: &'static str = "updateWorkingMemory";
+    type Args = Value;
+    type Output = Value;
+    type Error = std::io::Error;
+
+    fn description(&self) -> String {
+        "立即保存完整的 Working Memory Markdown，保留未改变的内容。".into()
+    }
+
+    fn parameters(&self) -> Value {
+        serde_json::json!({"type":"object", "properties":{"memory":{"type":"string"}}, "required":["memory"], "additionalProperties":false})
+    }
+
+    async fn call(&self, context: &mut ToolContext, args: Value) -> Result<Value, Self::Error> {
+        if context
+            .scope::<ChannelPolicy>()
+            .is_none_or(|policy| policy.background)
+        {
+            return Err(std::io::Error::other(
+                "working memory updates require a foreground run",
+            ));
+        }
+        let object = args
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .ok_or_else(|| std::io::Error::other("expected only memory"))?;
+        let markdown = object
+            .get("memory")
+            .and_then(Value::as_str)
+            .ok_or_else(|| std::io::Error::other("memory must be a string"))?;
+        let memory = context
+            .scope::<MemoryTools>()
+            .ok_or_else(|| std::io::Error::other("memory unavailable for this run"))?;
+        memory
+            .update_working_memory(markdown.to_owned())
+            .await
+            .map_err(std::io::Error::other)
+    }
+}
+
 impl Tool for Memory {
     const NAME: &'static str = "memory";
     type Args = Value;
@@ -50,12 +108,12 @@ impl Tool for Memory {
     type Error = std::io::Error;
 
     fn description(&self) -> String {
-        "回忆有来源和时间的原文，或按用户本次明确要求立即永久忘记。先 recall 得到真实 source_ids；档案非空时 forget 必须带 expected_profile 原样快照和移除相关事实后的 profile。offset/max_chars 支持分页回看长原文。".into()
+        "回忆有来源和时间的原文，或按用户本次明确要求立即永久忘记。先 recall 得到真实 source_ids，再用 working_memory 读取完整 Markdown 和版本；forget 提供 expected_markdown、replacement_markdown、working_memory_version、memory_epoch、working_memory_resource，删除相关内容并保留无关内容。offset/max_chars 支持分页回看长原文。".into()
     }
 
     fn parameters(&self) -> Value {
         serde_json::json!({"type":"object","properties":{
-            "action":{"type":"string","enum":["recall","forget"]},
+            "action":{"type":"string","enum":["recall","working_memory","forget"]},
             "query":{"type":"string"},
             "source_ids":{"type":"array","items":{"type":"string"},"maxItems":10000},
             "limit":{"type":"integer","minimum":1,"maximum":5},
@@ -63,15 +121,18 @@ impl Tool for Memory {
             "include_all_ids":{"type":"boolean"},
             "offset":{"type":"integer","minimum":0},
             "max_chars":{"type":"integer","minimum":1,"maximum":4000},
-            "expected_profile":{"type":"string"},"profile":{"type":"string"}
+            "expected_profile":{"type":"string"},"profile":{"type":"string"},
+            "expected_markdown":{"type":"string"},"replacement_markdown":{"type":"string"},
+            "working_memory_version":{"type":"integer","minimum":1},"memory_epoch":{"type":"integer","minimum":0},
+            "working_memory_resource":{"type":"string"}
         },"required":["action"],"additionalProperties":false})
     }
 
     async fn call(&self, context: &mut ToolContext, args: Value) -> Result<Value, Self::Error> {
         let action = args.get("action").and_then(Value::as_str);
-        if !matches!(action, Some("recall" | "forget")) {
+        if !matches!(action, Some("recall" | "working_memory" | "forget")) {
             return Err(std::io::Error::other(
-                "memory action must be recall or forget",
+                "memory action must be recall, working_memory or forget",
             ));
         }
         if action == Some("forget")
@@ -89,7 +150,7 @@ impl Tool for Memory {
         let max_retries = context
             .scope::<RetryLimit>()
             .map_or(server::retry::MAX_RETRIES, |limit| limit.0);
-        if action != Some("recall") {
+        if action == Some("forget") {
             let result = memory.call(args).await;
             if let Ok(value) = &result
                 && let Some(epoch) = value["memory_epoch"].as_u64()
@@ -123,14 +184,15 @@ impl Tool for WriteText {
     type Error = WriteTextError;
 
     fn description(&self) -> String {
-        "整份替换人格或档案。超过字数上限则不写入，并返回当前正文。".to_string()
+        "整份替换文本：前台只能修改人格，后台只能修改档案。超过字数上限则不写入，并返回当前正文。"
+            .to_string()
     }
 
     fn parameters(&self) -> Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "target": { "type": "string", "enum": ["人格", "档案"] },
+                "target": { "type": "string", "description": "前台只允许人格；后台只允许档案。" },
                 "text": { "type": "string" }
             },
             "required": ["target", "text"]
@@ -152,6 +214,15 @@ impl Tool for WriteText {
         else {
             return Err(WriteTextError("目标只能是人格或档案".into()));
         };
+        if target == TextTarget::Profile
+            && context
+                .scope::<ChannelPolicy>()
+                .is_none_or(|policy| !policy.background)
+        {
+            return Err(WriteTextError(
+                "前台请使用 updateWorkingMemory 更新工作记忆".into(),
+            ));
+        }
         if target == TextTarget::Persona
             && context
                 .scope::<ChannelPolicy>()
@@ -303,5 +374,74 @@ impl Tool for AskUser {
             rig::tool::ToolExecutionError::other("only a running 独立任务 can ask the user")
         })?;
         ask.call(args).map_err(rig::tool::ToolExecutionError::other)
+    }
+}
+
+#[cfg(test)]
+mod working_memory_tool_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn update_rejects_background_and_non_schema_arguments() {
+        let mut background =
+            ToolContext::new().with_scope(Arc::new(ChannelPolicy { background: true }));
+        assert!(
+            UpdateWorkingMemory
+                .call(&mut background, serde_json::json!({"memory":"x"}))
+                .await
+                .is_err()
+        );
+        let mut foreground =
+            ToolContext::new().with_scope(Arc::new(ChannelPolicy { background: false }));
+        assert!(
+            UpdateWorkingMemory
+                .call(
+                    &mut foreground,
+                    serde_json::json!({"memory":"x", "version":1})
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            UpdateWorkingMemory
+                .call(&mut foreground, serde_json::json!({"memory":12}))
+                .await
+                .is_err()
+        );
+        assert!(
+            UpdateWorkingMemory
+                .call(&mut foreground, serde_json::json!({"memory":"x"}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_text_rejects_foreground_profile_and_background_persona() {
+        let mut foreground = ToolContext::new()
+            .with_scope(Arc::new(ChannelPolicy { background: false }))
+            .with_scope(Arc::new(TextWriter::default()));
+        assert!(
+            WriteText
+                .call(
+                    &mut foreground,
+                    serde_json::json!({"target":"档案", "text":"x"})
+                )
+                .await
+                .is_err()
+        );
+        let mut background = ToolContext::new()
+            .with_scope(Arc::new(ChannelPolicy { background: true }))
+            .with_scope(Arc::new(TextWriter::default()));
+        assert!(
+            WriteText
+                .call(
+                    &mut background,
+                    serde_json::json!({"target":"人格", "text":"x"})
+                )
+                .await
+                .is_err()
+        );
     }
 }

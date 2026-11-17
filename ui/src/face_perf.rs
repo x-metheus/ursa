@@ -1,8 +1,16 @@
-//! Fixed-capacity timing shared by the desktop UI source and firmware.
+//! Fixed-capacity frame timing shared by the firmware and its host tests.
+//!
+//! Both targets use the quality latch ([`Collector::sampled`],
+//! [`Collector::set_visible`], [`Collector::reduced`]). The frame ring and its
+//! reporting exist only where a continuous display loop runs, so they are
+//! compiled for the board target and for host tests.
 
+#[cfg(any(test, target_os = "espidf"))]
 pub const CAPACITY: usize = 120;
+#[cfg(any(test, target_os = "espidf"))]
 const WINDOW_US: u64 = 2_000_000;
 
+#[cfg(any(test, target_os = "espidf"))]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct FrameSample {
     pub seq: u64,
@@ -12,6 +20,7 @@ pub struct FrameSample {
     pub gap_us: u64,
 }
 
+#[cfg(any(test, target_os = "espidf"))]
 impl FrameSample {
     pub fn total_us(self) -> u64 {
         self.sample_us
@@ -20,7 +29,14 @@ impl FrameSample {
     }
 }
 
+/// One performance window. The fields are diagnostic output, read only when the
+/// `face-debug` feature logs them.
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(test, target_os = "espidf"))]
+#[cfg_attr(
+    not(feature = "face-debug"),
+    allow(dead_code, reason = "read only under face-debug")
+)]
 pub struct Summary {
     pub fps: f64,
     pub frames: u64,
@@ -32,10 +48,13 @@ pub struct Summary {
 }
 
 pub struct Collector {
+    /// Frame ring, filled only by the runtime's `drawn`.
+    #[cfg(any(test, target_os = "espidf"))]
     samples: [FrameSample; CAPACITY],
     next: usize,
     len: usize,
     frames: u64,
+    #[cfg(any(test, target_os = "espidf"))]
     seq: u64,
     pending_sample_us: u64,
     max_total_us: u64,
@@ -49,6 +68,7 @@ pub struct Collector {
 impl Collector {
     pub const fn new(reduced: bool) -> Self {
         Self {
+            #[cfg(any(test, target_os = "espidf"))]
             samples: [FrameSample {
                 seq: 0,
                 sample_us: 0,
@@ -59,6 +79,7 @@ impl Collector {
             next: 0,
             len: 0,
             frames: 0,
+            #[cfg(any(test, target_os = "espidf"))]
             seq: 0,
             pending_sample_us: 0,
             max_total_us: 0,
@@ -93,6 +114,7 @@ impl Collector {
         }
     }
 
+    #[cfg(any(test, target_os = "espidf"))]
     pub fn drawn(&mut self, started_us: u64, render_us: u64, flush_us: u64) {
         if !self.visible {
             return;
@@ -115,6 +137,7 @@ impl Collector {
         self.frames += 1;
     }
 
+    #[cfg(any(test, target_os = "espidf"))]
     pub fn report(&mut self, now_us: u64) -> Option<Summary> {
         let elapsed = now_us.saturating_sub(self.window_started?);
         if elapsed < WINDOW_US {
@@ -153,6 +176,8 @@ impl Collector {
         })
     }
 
+    /// Frame samples for the debug log; only the `face-debug` path reads them.
+    #[cfg(any(test, all(target_os = "espidf", feature = "face-debug")))]
     pub fn samples(&self) -> impl Iterator<Item = &FrameSample> {
         let oldest = if self.len == CAPACITY { self.next } else { 0 };
         (0..self.len).map(move |offset| &self.samples[(oldest + offset) % CAPACITY])

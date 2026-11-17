@@ -45,6 +45,8 @@ pub struct Reasoning {
     pub voice: Effort,
     pub background: Effort,
     pub maintenance: Effort,
+    /// Operator declaration for the configured route; unsupported/unknown routes omit temperature.
+    pub maintenance_temperature_supported: bool,
     disabled: bool,
 }
 
@@ -59,9 +61,20 @@ impl Reasoning {
         disabled: bool,
         get: &impl Fn(&str) -> Option<String>,
     ) -> Result<Self, String> {
+        let maintenance_temperature_supported = match get("URSA_MAINTENANCE_TEMPERATURE_SUPPORTED")
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("false" | "0") => false,
+            Some("true" | "1") => true,
+            Some(_) => {
+                return Err("URSA_MAINTENANCE_TEMPERATURE_SUPPORTED must be true or false".into());
+            }
+        };
         if disabled {
             return Ok(Self {
                 disabled,
+                maintenance_temperature_supported,
                 ..Self::default()
             });
         }
@@ -85,6 +98,7 @@ impl Reasoning {
             )?,
             background: resolve("URSA_BACKGROUND_REASONING", Effort::Provider)?,
             maintenance: resolve("URSA_MAINTENANCE_REASONING", Effort::Provider)?,
+            maintenance_temperature_supported,
             disabled,
         })
     }
@@ -104,9 +118,31 @@ impl Reasoning {
 mod tests {
     use super::*;
     #[test]
+    fn maintenance_temperature_support_is_explicit_and_validated() {
+        assert!(
+            !Reasoning::resolve("fixture", false, &|_| None)
+                .unwrap()
+                .maintenance_temperature_supported
+        );
+        for value in ["true", "1"] {
+            let config = Reasoning::resolve("fixture", true, &|name| {
+                (name == "URSA_MAINTENANCE_TEMPERATURE_SUPPORTED").then(|| value.to_owned())
+            })
+            .unwrap();
+            assert!(config.maintenance_temperature_supported);
+        }
+        let error = Reasoning::resolve("fixture", false, &|name| {
+            (name == "URSA_MAINTENANCE_TEMPERATURE_SUPPORTED").then(|| "maybe".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("URSA_MAINTENANCE_TEMPERATURE_SUPPORTED"));
+    }
+
+    #[test]
     fn legacy_disable_ignores_unused_channel_values() {
-        let config = Reasoning::resolve("unrecognized-model", true, &|_| {
-            Some("unused-invalid-value".into())
+        let config = Reasoning::resolve("unrecognized-model", true, &|name| {
+            (name != "URSA_MAINTENANCE_TEMPERATURE_SUPPORTED")
+                .then(|| "unused-invalid-value".into())
         })
         .expect("legacy disable takes precedence over every channel setting");
         for channel in [config.voice, config.background, config.maintenance] {
@@ -122,13 +158,26 @@ mod tests {
         let config = Reasoning::resolve("deepseek-flash", false, &|_| None).unwrap();
         assert_eq!(config.voice, Effort::Low);
         assert_eq!(config.params(config.background), None);
-        let config = Reasoning::resolve("deepseek-flash", true, &|_| Some("high".into())).unwrap();
+        let config = Reasoning::resolve("deepseek-flash", true, &|name| {
+            (name != "URSA_MAINTENANCE_TEMPERATURE_SUPPORTED").then(|| "high".into())
+        })
+        .unwrap();
         assert_eq!(
             config.params(config.voice).unwrap()["reasoning_effort"],
             "none"
         );
-        assert!(Reasoning::resolve("other", false, &|_| Some("low".into())).is_err());
-        assert!(Reasoning::resolve("deepseek-flash", false, &|_| Some("wrong".into())).is_err());
+        assert!(
+            Reasoning::resolve("other", false, &|name| (name
+                != "URSA_MAINTENANCE_TEMPERATURE_SUPPORTED")
+                .then(|| "low".into()))
+            .is_err()
+        );
+        assert!(
+            Reasoning::resolve("deepseek-flash", false, &|name| (name
+                != "URSA_MAINTENANCE_TEMPERATURE_SUPPORTED")
+                .then(|| "wrong".into()))
+            .is_err()
+        );
         assert_eq!(
             Reasoning::resolve("other", false, &|_| None).unwrap().voice,
             Effort::Provider

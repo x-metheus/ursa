@@ -2,7 +2,8 @@
 //! directory selected. A fresh session fixture gets `memory.sqlite3`; a fixture
 //! that writes `memory.json` first keeps the legacy file backend.
 
-#![allow(dead_code)]
+// Each integration test binary includes this module and uses a subset of it.
+#![allow(dead_code, reason = "shared by several integration test binaries")]
 
 use std::path::Path;
 
@@ -125,23 +126,6 @@ pub fn observed_source_ids(dir: &Path) -> Vec<String> {
                 .expect("observed")
                 .map(|id| id.expect("observed source"))
                 .collect()
-        }
-    }
-}
-
-/// Whether a 反思 candidate is durably stored without having replaced the log.
-pub fn prepared_reflection_stored(dir: &Path) -> bool {
-    match reader(dir) {
-        Reader::Json(document) => document["prepared_reflection"].is_object(),
-        Reader::Sqlite(connection) => {
-            let count: i64 = connection
-                .query_row(
-                    "SELECT COUNT(*) FROM texts WHERE name = 'prepared_reflection'",
-                    [],
-                    |row| row.get(0),
-                )
-                .expect("prepared reflection query");
-            count > 0
         }
     }
 }

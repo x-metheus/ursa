@@ -23,8 +23,12 @@ use crate::config::{Config, Endpoint};
 use super::budget::RequestTokenCounter;
 use super::catalog::{DiscoverTools, McpCatalog, OwnedTools};
 use super::prompts;
-use super::text::{RecoverModel, RetryDispatches};
-use super::tools::{AskUser, Jobs, Memory, ScheduledTasks, WriteText};
+use super::text::{MaintenanceDelay, RecoverModel, RetryDispatches, default_maintenance_delay};
+use super::tools::{AskUser, Jobs, Memory, ScheduledTasks, UpdateWorkingMemory, WriteText};
+
+/// Maintenance retries after the first transient failure. The live evaluation
+/// records this value instead of assuming the foreground retry count.
+pub(super) const MAINTENANCE_RETRIES: usize = 8;
 
 pub(super) struct AgentSession {
     /// Foreground and background share one tool registry and model bus.
@@ -47,11 +51,92 @@ pub(super) struct AgentSession {
 }
 
 pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, String> {
+    agent_session_with_maintenance_delay(config, default_maintenance_delay()).await
+}
+
+pub(super) async fn agent_session_with_maintenance_delay(
+    config: &Config,
+    maintenance_delay: MaintenanceDelay,
+) -> Result<AgentSession, String> {
+    agent_session_with_maintenance_policy(
+        config,
+        maintenance_delay,
+        std::time::Duration::from_secs(300),
+    )
+    .await
+}
+
+pub(super) async fn agent_session_with_maintenance_policy(
+    config: &Config,
+    maintenance_delay: MaintenanceDelay,
+    maintenance_idle: std::time::Duration,
+) -> Result<AgentSession, String> {
+    let endpoint = &config.text;
+    // A session owns one HTTP client. The process-wide shared client can hold
+    // idle connections created by another runtime (parallel tests), which must
+    // not stall this session's model calls.
+    let http = rig::http_client::ReqwestClient::from(
+        rig::rig_reqwest::reqwest::Client::builder()
+            .timeout(config.http_timeout)
+            .build()
+            .map_err(|error| format!("http client: {error}"))?,
+    );
+    let chat = |endpoint: &Endpoint| {
+        OpenAIConfig::new(endpoint.api_key.clone())
+            .with_base_url(endpoint.base_url.clone())
+            .connect(http.clone())
+            .chat(endpoint.model.clone())
+    };
+    let model = chat(endpoint).erase();
+    let summary_model = chat(endpoint).erase();
+    assemble(
+        config,
+        model,
+        summary_model,
+        maintenance_delay,
+        maintenance_idle,
+    )
+    .await
+}
+
+/// Assemble the production session around supplied models.
+///
+/// The live memory evaluation wraps each model in a transport that reserves a
+/// provider-attempt budget immediately before every send, so one `complete`
+/// call that continues through several tool rounds and every retry is counted.
+/// Everything else (tool registry, hooks, labels, retry policy) is the
+/// production path.
+#[cfg(test)]
+pub(super) async fn agent_session_with_models(
+    config: &Config,
+    model: rig::DynModel<rig::operation::Completion>,
+    summary_model: rig::DynModel<rig::operation::Completion>,
+    maintenance_delay: MaintenanceDelay,
+    maintenance_idle: std::time::Duration,
+) -> Result<AgentSession, String> {
+    assemble(
+        config,
+        model,
+        summary_model,
+        maintenance_delay,
+        maintenance_idle,
+    )
+    .await
+}
+
+async fn assemble(
+    config: &Config,
+    model: rig::DynModel<rig::operation::Completion>,
+    summary_model: rig::DynModel<rig::operation::Completion>,
+    maintenance_delay: MaintenanceDelay,
+    maintenance_idle: std::time::Duration,
+) -> Result<AgentSession, String> {
     config.context_budget.validate()?;
     prompts::Defaults::load(&config.system_prompt_file)?;
     let catalog = Arc::new(McpCatalog::default());
     let tools = ToolServer::new()
         .tool(WriteText)
+        .tool(UpdateWorkingMemory)
         .tool(ScheduledTasks)
         .tool(Jobs)
         .tool(AskUser)
@@ -61,14 +146,6 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
         .run();
     catalog.attach(tools.clone());
 
-    let endpoint = &config.text;
-    let chat = |endpoint: &Endpoint| {
-        OpenAIConfig::new(endpoint.api_key.clone())
-            .with_base_url(endpoint.base_url.clone())
-            .client()
-            .chat(endpoint.model.clone())
-    };
-    let model = chat(endpoint).erase();
     let retries = RetryDispatches::default();
     let reply = AgentBuilder::new(model.clone())
         .model_route_handler(
@@ -77,11 +154,24 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
                 model,
                 retries: retries.clone(),
                 max_retries: config.max_retries,
+                maintenance_delay: None,
+                maintenance_idle,
             },
         )
         .add_hook(InvalidToolCallHook)
         .tool_server_handle(tools.clone());
-    let mut summary = AgentBuilder::new(chat(endpoint)).default_max_turns(1);
+    let mut summary = AgentBuilder::new(summary_model.clone())
+        .model_route_handler(
+            "maintenance-recoverable",
+            RecoverModel {
+                model: summary_model,
+                retries: RetryDispatches::default(),
+                max_retries: MAINTENANCE_RETRIES,
+                maintenance_delay: Some(maintenance_delay),
+                maintenance_idle,
+            },
+        )
+        .default_max_turns(1);
     let reasoning = config
         .reasoning
         .clone()
@@ -92,10 +182,12 @@ pub(super) async fn agent_session(config: &Config) -> Result<AgentSession, Strin
     }
     let mut reply = reply.build();
     reply.set_model_label("recoverable");
+    let mut summary = summary.build();
+    summary.set_model_label("maintenance-recoverable");
     let mut session = AgentSession {
         reply,
         retries,
-        summary: summary.build(),
+        summary,
         summary_params,
         reasoning,
         _mcp: None,

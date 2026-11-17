@@ -396,27 +396,48 @@ async fn successful_cancel_releases_the_goal_in_the_same_completion() {
     let _ = fs::remove_dir_all(dir);
 }
 
+async fn staged_job_profile(
+    memory: &Arc<MemoryStore>,
+    tasks: &Arc<TaskStore>,
+) -> Arc<crate::TurnSlot> {
+    let history = memory
+        .execution_history(
+            crate::memory::ExecutionOrigin::Job {
+                id: "job-1".into(),
+                parent_source_id: None,
+            },
+            memory.epoch(),
+        )
+        .await
+        .unwrap();
+    let source = history.source_id().expect("execution source").to_owned();
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(1, memory.view("").await, memory.clone(), tasks.clone());
+    turns.set_source(1, source);
+    assert_eq!(
+        view.write(crate::TextTarget::Profile, "靠窗座位"),
+        crate::WriteOutcome::Staged
+    );
+    turns
+}
+
 #[tokio::test]
 async fn terminal_dir_sync_failure_blocks_result_until_reopen() {
     let (dir, store) = open_dir("terminal-unsynced");
     store.start("查航班并记录座位偏好").unwrap();
     store.queued_for_start().unwrap().unwrap();
-    let memory = MemoryStore::open(
-        &dir,
-        crate::Summarize::unmeasured(Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) }))),
-        clock_at(5_000),
-    )
-    .unwrap();
-    let tasks = TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap();
-    let turns = crate::TurnSlot::new();
-    turns.begin(
-        1,
-        String::new(),
-        String::new(),
-        Default::default(),
-        memory.epoch(),
+    let memory = Arc::new(
+        MemoryStore::open(
+            &dir,
+            crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
+                Box::pin(async { Ok(String::new()) })
+            })),
+            clock_at(5_000),
+        )
+        .unwrap(),
     );
-    turns.stage_text(1, crate::TextTarget::Profile, "靠窗座位".into());
+    let tasks = Arc::new(TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap());
+    let turns = staged_job_profile(&memory, &tasks).await;
     let target = dir.join("jobs.json");
     store.set_test_before_dir_sync(Some(Arc::new(move |path| {
         if path == target {
@@ -444,11 +465,13 @@ async fn terminal_dir_sync_failure_blocks_result_until_reopen() {
     );
     assert!(store.claim_delivery().is_none());
     assert!(store.start("再查航班").is_err());
-    let reopened = JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap();
+    let reopened = Arc::new(JobStore::open(&dir, clock_at(6_000), ExecutionSlots::new()).unwrap());
     assert_eq!(reopened.status("job-1").unwrap()["status"], "succeeded");
-    assert_eq!(
-        Arc::new(reopened).claim_delivery().unwrap().text,
-        "查到了航班"
+    let delivery = reopened.claim_delivery().unwrap();
+    assert_eq!(delivery.text, "查到了航班");
+    assert!(
+        reopened.claim_delivery().is_none(),
+        "the reserved result is offered once"
     );
     let _ = fs::remove_dir_all(dir);
 }
@@ -499,22 +522,18 @@ async fn restart_after_local_commit_and_failed_terminal_save_names_the_local_cha
     let (dir, store) = open_dir("local-commit-terminal-failure");
     store.start("查航班并记录座位偏好").unwrap();
     let (_job, _) = store.queued_for_start().unwrap().unwrap();
-    let memory = MemoryStore::open(
-        &dir,
-        crate::Summarize::unmeasured(Arc::new(|_, _, _, _| Box::pin(async { Ok(String::new()) }))),
-        clock_at(5_000),
-    )
-    .unwrap();
-    let tasks = TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap();
-    let turns = crate::TurnSlot::new();
-    turns.begin(
-        1,
-        String::new(),
-        String::new(),
-        Default::default(),
-        memory.epoch(),
+    let memory = Arc::new(
+        MemoryStore::open(
+            &dir,
+            crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
+                Box::pin(async { Ok(String::new()) })
+            })),
+            clock_at(5_000),
+        )
+        .unwrap(),
     );
-    turns.stage_text(1, crate::TextTarget::Profile, "靠窗座位".into());
+    let tasks = Arc::new(TaskStore::open(&dir, clock_at(5_000), ExecutionSlots::new()).unwrap());
+    let turns = staged_job_profile(&memory, &tasks).await;
     let pending = turns.take(1).expect("staged change");
     let target = dir.join("jobs.json");
     store.set_test_after_save(Some(Arc::new(move |path| {
@@ -533,7 +552,11 @@ async fn restart_after_local_commit_and_failed_terminal_save_names_the_local_cha
             &tasks,
         )
         .await;
-    assert_eq!(fs::read_to_string(dir.join("档案")).unwrap(), "靠窗座位");
+    assert_eq!(
+        memory.checked_contents(crate::TextTarget::Profile).unwrap(),
+        "靠窗座位"
+    );
+    assert!(!dir.join("档案").exists());
     for action in [
         json!({"action":"get", "id":"job-1"}),
         json!({"action":"list"}),
@@ -779,15 +802,13 @@ async fn job_dispatch_after_failed_profile_replacement_stays_paused_and_hides_ol
         stored["pending_forget"].is_null() && stored["profile_commit"].is_object(),
         "the deletion save landed and the profile replacement is still pending: {stored}"
     );
-    let on_disk = fs::read_to_string(dir.join("档案")).unwrap();
     assert_eq!(
-        on_disk, OLD_FACT,
-        "the failed replacement leaves the old 档案"
+        stored_profile_facts(&dir),
+        OLD_FACT,
+        "the failed replacement preserves the old WM facts"
     );
-    assert!(
-        dir.join("档案.tmp").is_dir(),
-        "the replacement file is the failed write"
-    );
+    assert!(!dir.join("档案").exists());
+    assert!(memory.checked_contents(crate::TextTarget::Profile).is_err());
 
     let slots = ExecutionSlots::new();
     let jobs = Arc::new(JobStore::open(&dir, clock_at(11_000), Arc::clone(&slots)).unwrap());
@@ -810,7 +831,38 @@ async fn job_dispatch_after_failed_profile_replacement_stays_paused_and_hides_ol
         "the prompt profile must hide the old fact: {}",
         prompt.profile
     );
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute_batch("DROP TRIGGER reject_profile_update;")
+        .unwrap();
+    drop(conn);
+    memory.recover_attached_forget().await.unwrap();
+    assert_eq!(
+        memory.checked_contents(crate::TextTarget::Profile).unwrap(),
+        REPLACEMENT
+    );
+    assert!(!dir.join("档案").exists());
+    assert!(jobs.start("恢复后的查询").is_ok());
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn stored_profile_facts(dir: &std::path::Path) -> String {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: Value = serde_json::from_str(&body).unwrap();
+    let markdown = row["markdown"].as_str().unwrap();
+    let start = row["legacy_facts"]["body_start"].as_u64().unwrap() as usize;
+    let end = row["legacy_facts"]["body_end"].as_u64().unwrap() as usize;
+    markdown[start..end].to_owned()
 }
 
 fn profile_failure_memory(name: &str, fact: &str) -> (PathBuf, Arc<MemoryStore>) {
@@ -824,7 +876,6 @@ fn profile_failure_memory(name: &str, fact: &str) -> (PathBuf, Arc<MemoryStore>)
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("档案"), fact).unwrap();
     let memory = Arc::new(
         MemoryStore::open(
             &dir,
@@ -837,6 +888,7 @@ fn profile_failure_memory(name: &str, fact: &str) -> (PathBuf, Arc<MemoryStore>)
         )
         .unwrap(),
     );
+    memory.set_profile_for_test(fact);
     let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
     memory.attach_jobs(jobs);
     (dir, memory)
@@ -853,7 +905,9 @@ async fn forget_profile(
         .await
         .unwrap()
         .expect("source");
-    fs::create_dir(dir.join("档案.tmp")).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_profile_update BEFORE UPDATE ON texts WHEN OLD.name='working_memory' BEGIN SELECT RAISE(ABORT, 'profile update blocked'); END;").unwrap();
+    drop(conn);
     memory
         .view("")
         .await
@@ -905,4 +959,130 @@ async fn wait_for_terminal(jobs: &JobStore, id: &str) -> String {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     jobs.list_for_test().to_string()
+}
+
+#[tokio::test]
+async fn a_jobs_read_owns_only_the_sources_of_the_jobs_it_returns() {
+    let (dir, store) = open_dir("read-owned-sources");
+    let turns = Arc::new(TurnSlot::new());
+    let mut started = HashMap::new();
+    for (generation, source, goal) in [(1, "source-first", "first"), (2, "source-second", "second")]
+    {
+        turns.begin_delivery(generation, 0);
+        turns.set_source(generation, source.into());
+        let claim = TurnClaim {
+            generation,
+            turns: Arc::clone(&turns),
+        };
+        store
+            .call(
+                &mut started,
+                Some(&claim),
+                json!({"action":"start","goal":goal}),
+            )
+            .await
+            .unwrap();
+    }
+    // `get` names exactly the requested job; `list` follows the visible set.
+    // Neither has run, so only the accepting sources are in scope.
+    let one = store.read_scope(&JobAction::Get { id: "job-1".into() });
+    assert_eq!(one.parents, vec!["source-first".to_owned()]);
+    assert!(one.executed.is_empty());
+    let all = store.read_scope(&JobAction::List {});
+    assert_eq!(
+        all.parents,
+        vec!["source-first".to_owned(), "source-second".to_owned()]
+    );
+    assert!(all.executed.is_empty());
+    let missing = store.read_scope(&JobAction::Get {
+        id: "missing".into(),
+    });
+    assert!(missing.parents.is_empty() && missing.executed.is_empty());
+    // A job already invalidated by 遗忘 shows no old text, so it adds no edge.
+    store.invalidate_for_forget(vec![1]).unwrap();
+    let forgotten = store.read_scope(&JobAction::List {});
+    assert!(forgotten.parents.is_empty() && forgotten.executed.is_empty());
+    let forgotten = store.read_scope(&JobAction::Get { id: "job-1".into() });
+    assert!(forgotten.parents.is_empty() && forgotten.executed.is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn accepted_goals_persist_the_current_turn_source() {
+    let (dir, store) = open_dir("goal-source");
+    let turns = Arc::new(TurnSlot::new());
+    turns.begin_delivery(1, 0);
+    turns.set_source(1, "source-first".into());
+    let mut started = HashMap::new();
+    let claim = TurnClaim {
+        generation: 1,
+        turns: Arc::clone(&turns),
+    };
+    assert!(
+        store
+            .call(
+                &mut started,
+                Some(&claim),
+                json!({"action":"start","goal":"first","source_id":"forged"})
+            )
+            .await
+            .is_err()
+    );
+    store
+        .call(
+            &mut started,
+            Some(&claim),
+            json!({"action":"start","goal":"first"}),
+        )
+        .await
+        .unwrap();
+    turns.begin_delivery(2, 0);
+    turns.set_source(2, "source-second".into());
+    let claim = TurnClaim {
+        generation: 2,
+        turns,
+    };
+    store
+        .call(
+            &mut started,
+            Some(&claim),
+            json!({"action":"replace","id":"job-1","goal":"second"}),
+        )
+        .await
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(dir.join("jobs.json")).unwrap()).unwrap();
+    assert_eq!(saved["jobs"][0]["source_id"], "source-first");
+    assert_eq!(saved["jobs"][1]["source_id"], "source-second");
+    assert!(store.status("job-1").unwrap().get("source_id").is_none());
+    let reopened = JobStore::open(&dir, clock_at(7_000), ExecutionSlots::new()).unwrap();
+    {
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.doc.jobs[0].source_id.as_deref(), Some("source-first"));
+        assert_eq!(
+            state.doc.jobs[1].source_id.as_deref(),
+            Some("source-second")
+        );
+        assert_eq!(
+            state.doc.jobs[1].clone().source_id.as_deref(),
+            Some("source-second")
+        );
+    }
+    drop(reopened);
+    let mut legacy = saved;
+    for job in legacy["jobs"].as_array_mut().unwrap() {
+        job.as_object_mut().unwrap().remove("source_id");
+    }
+    fs::write(dir.join("jobs.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let reopened = JobStore::open(&dir, clock_at(7_000), ExecutionSlots::new()).unwrap();
+    assert!(
+        reopened
+            .state
+            .lock()
+            .unwrap()
+            .doc
+            .jobs
+            .iter()
+            .all(|job| job.source_id.is_none())
+    );
+    let _ = fs::remove_dir_all(dir);
 }

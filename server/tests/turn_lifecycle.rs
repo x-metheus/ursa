@@ -33,6 +33,16 @@ const NEXT_SPEECH: i16 = 9_000;
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// These fixtures assert the legacy document observation path; the public
+/// default bind is the current text combination.
+async fn legacy_bind(
+    doubles: SessionDoubles,
+    dir: impl AsRef<std::path::Path>,
+    addr: &str,
+) -> std::io::Result<server::BoundSession> {
+    server::bind_with_options(doubles, dir, addr, server::SessionOptions::default()).await
+}
+
 fn pcm_frame(sample: i16) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(640);
     for _ in 0..320 {
@@ -401,7 +411,7 @@ fn failing_midway() -> SessionDoubles {
 async fn hung_transcription_is_dropped_by_onset_and_the_next_turn_answers() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
-    let bound = server::bind(
+    let bound = legacy_bind(
         hung_transcription(Arc::clone(&release)),
         &dir,
         "127.0.0.1:0",
@@ -438,7 +448,7 @@ async fn hung_transcription_is_dropped_by_onset_and_the_next_turn_answers() {
 async fn hung_first_chunk_is_dropped_and_the_next_turn_answers() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
-    let bound = server::bind(hung_first_chunk(Arc::clone(&release)), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(hung_first_chunk(Arc::clone(&release)), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -524,7 +534,7 @@ async fn first_chunk_reaches_the_client_while_the_provider_tail_is_still_blocked
         "127.0.0.1:0",
         server::SessionOptions {
             synthesize_streaming: Some(streaming),
-            ..Default::default()
+            ..server::SessionOptions::default()
         },
     )
     .await
@@ -620,7 +630,7 @@ async fn a_failed_later_sentence_keeps_the_acknowledged_one() {
         "127.0.0.1:0",
         server::SessionOptions {
             synthesize_streaming: Some(streaming),
-            ..Default::default()
+            ..server::SessionOptions::default()
         },
     )
     .await
@@ -678,7 +688,7 @@ async fn a_failed_later_sentence_keeps_the_acknowledged_one() {
 async fn hung_later_chunk_is_dropped_after_its_first_sentence_played() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
-    let bound = server::bind(hung_later_chunk(Arc::clone(&release)), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(hung_later_chunk(Arc::clone(&release)), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -718,7 +728,7 @@ async fn hung_later_chunk_is_dropped_after_its_first_sentence_played() {
 async fn hung_synthesis_is_dropped_and_the_next_turn_answers() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
-    let bound = server::bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -749,7 +759,7 @@ async fn hung_synthesis_is_dropped_and_the_next_turn_answers() {
 async fn a_reply_is_not_stored_before_the_client_reports_it_played() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
-    let bound = server::bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -796,7 +806,7 @@ async fn a_reply_is_not_stored_before_the_client_reports_it_played() {
 async fn an_ordered_late_ack_records_the_interrupted_source_without_completing_it() {
     let release = Arc::new(Notify::new());
     let dir = memory_dir();
-    let bound = server::bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(hung_synthesis(Arc::clone(&release)), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -866,7 +876,7 @@ async fn an_ordered_late_ack_records_the_interrupted_source_without_completing_i
 #[tokio::test]
 async fn a_failed_synthesis_is_never_acknowledged_or_stored() {
     let dir = memory_dir();
-    let bound = server::bind(failing_synthesis(), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(failing_synthesis(), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -898,7 +908,7 @@ async fn a_failed_synthesis_is_never_acknowledged_or_stored() {
 #[tokio::test]
 async fn a_failure_midway_through_the_reply_is_never_stored() {
     let dir = memory_dir();
-    let bound = server::bind(failing_midway(), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(failing_midway(), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -1015,7 +1025,7 @@ fn partial_tail() -> SessionDoubles {
 async fn a_cancelled_unfinished_sentence_is_not_spoken_with_the_next_reply() {
     let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
     let dir = memory_dir();
-    let bound = server::bind(trailing_fragment(Arc::clone(&heard)), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(trailing_fragment(Arc::clone(&heard)), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -1053,7 +1063,7 @@ async fn a_cancelled_unfinished_sentence_is_not_spoken_with_the_next_reply() {
 #[tokio::test]
 async fn a_cancelled_partial_frame_is_not_joined_to_the_next_reply() {
     let dir = memory_dir();
-    let bound = server::bind(partial_tail(), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(partial_tail(), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -1091,102 +1101,6 @@ async fn a_cancelled_partial_frame_is_not_joined_to_the_next_reply() {
     bound.shutdown().await;
 }
 
-/// The first 摘要 call fails. The turns it was to fold must stay pending, so the
-/// next turn retries them instead of losing the history behind a failed provider.
-fn failing_summary_once() -> SessionDoubles {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let heard = Arc::new(AtomicUsize::new(0));
-    SessionDoubles {
-        transcribe: sync1(move |pcm: Arc<[i16]>| {
-            Ok(if pcm.iter().all(|sample| *sample == 0) {
-                String::new()
-            } else {
-                let n = heard.fetch_add(1, Ordering::SeqCst);
-                format!("question {n}")
-            })
-        }),
-        complete: Arc::new(|_transcript, view| {
-            // A failed extraction keeps raw history available until retry succeeds.
-            let reply = if view.summary.is_some() {
-                "Folded."
-            } else {
-                "Not folded."
-            };
-            Box::pin(futures::stream::iter(std::iter::once(Ok(reply
-                .to_string()
-                .into())))) as CompletionStream
-        }),
-        synthesize: sync3(|text: String, _: String, _: u64| {
-            Ok(if text == "Folded." {
-                vec![0x3C3C; 320]
-            } else {
-                vec![0x1E61; 320]
-            })
-        }),
-        summarize: Summarize::unmeasured(Arc::new(move |previous, _fallen, _persona, _profile| {
-            let calls = Arc::clone(&calls);
-            Box::pin(async move {
-                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Err("summary refused (503)".to_string())
-                } else {
-                    let envelope: serde_json::Value =
-                        serde_json::from_str(previous.as_deref().unwrap()).unwrap();
-                    let observations: Vec<_> = envelope["sources"].as_array().unwrap().iter().map(|source| {
-                        serde_json::json!({"text":source["heard"],"kind":"question","source_ids":[source["id"]]})
-                    }).collect();
-                    Ok(serde_json::json!({"observations":observations,"profile":null,"reflection":""}).to_string())
-                }
-            }) as BoxFuture<Result<String, String>>
-        })),
-    }
-}
-
-#[tokio::test]
-async fn a_failed_summary_keeps_its_turns_for_the_next_turn() {
-    let dir = memory_dir();
-    // The sample turns are short; the 观察 interval and activation budget are
-    // scaled down so a few acknowledged turns reach a real extraction.
-    let bound = server::bind_with_options(
-        failing_summary_once(),
-        &dir,
-        "127.0.0.1:0",
-        server::SessionOptions {
-            memory_budget: Some(server::MemoryBudget {
-                observation_interval_tokens: 1,
-                raw_activation_tokens: 1,
-                ..server::MemoryBudget::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let mut socket = open(bound.local_addr).await;
-
-    // A failed first extraction must not prevent later acknowledged turns retrying.
-    for _ in 0..11 {
-        say(&mut socket, SPEECH).await;
-        let _pcm = next_binary(&mut socket).await;
-        let id = audio_end(&mut socket).await;
-        ack(&mut socket, id).await;
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // Successful later extraction is visible to the next voice completion.
-    say(&mut socket, NEXT_SPEECH).await;
-    let played = timeout(Duration::from_secs(3), next_binary(&mut socket))
-        .await
-        .expect("timed out waiting for the retried fold")
-        .expect("session closed before the next reply");
-    assert_eq!(
-        played,
-        repeated_pcm(0x3C, 0x3C),
-        "the turns of a failed 摘要 were dropped instead of retried"
-    );
-
-    bound.shutdown().await;
-}
-
 #[tokio::test]
 async fn dropping_server_cancels_a_blocked_provider_wait() {
     struct Dropped(Arc<Notify>);
@@ -1210,7 +1124,7 @@ async fn dropping_server_cancels_a_blocked_provider_wait() {
         })
     });
     let dir = memory_dir();
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket, SPEECH).await;
     timeout(Duration::from_secs(2), started.notified())

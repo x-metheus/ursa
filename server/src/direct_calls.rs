@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use rig::tool::{ToolContext, ToolExecutionError, ToolOutput};
-use serde::Deserialize;
+use rig::message::ToolResultContent;
+use rig::tool::{ToolContext, ToolErrorKind, ToolExecutionError, ToolOutput};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -57,6 +58,18 @@ impl std::fmt::Display for DirectCallCapacity {
 }
 
 impl std::error::Error for DirectCallCapacity {}
+
+/// A host admission refusal before the external body is polled. Remote error
+/// text and provider codes cannot impersonate this execution boundary.
+#[derive(Debug)]
+struct DirectNotIssued;
+
+impl std::fmt::Display for DirectNotIssued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("direct tool dispatch was not started")
+    }
+}
+impl std::error::Error for DirectNotIssued {}
 
 /// Actions and their model schema share one definition. Continuing is not an
 /// action: only a current dialogue may decide fresh steps using retained facts.
@@ -112,6 +125,7 @@ struct Call {
     outcome: CallOutcome,
     handling: Handling,
     retry_at: Option<Instant>,
+    history_unconfirmed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,11 +163,12 @@ impl Call {
     /// the returned page; `None` names the reference without sending any page.
     fn model_json(&self, page: Option<usize>) -> Value {
         let mut record = json!({
-            "id": self.id,
-            "source_id": self.source_id,
-            "tool": self.tool,
-            "arguments": self.arguments,
+            "id": self.id, "source_id": self.source_id,
+            "tool": self.tool, "arguments": self.arguments,
         });
+        if self.history_unconfirmed {
+            record["history_status"] = json!("unconfirmed");
+        }
         match &self.outcome {
             CallOutcome::Running => record["status"] = json!("running"),
             CallOutcome::Cancelling => record["status"] = json!("cancelling"),
@@ -163,53 +178,45 @@ impl Call {
             }
             CallOutcome::Failed { error } => {
                 record["status"] = json!("failed");
-                record["error"] = error.clone();
+                let output = self.output_json(&error.output, page, &mut record);
+                record["error"] =
+                    json!({"kind":error.kind, "output":output, "retryable":error.retryable});
             }
             CallOutcome::Succeeded { result } => {
                 record["status"] = json!("succeeded");
-                let rendered = result.render();
-                let retained = estimate_tokens(&rendered);
-                if retained <= RESULT_PAGE_TOKENS {
-                    // Normal small results stay exactly as the tool returned them.
-                    record["result"] = json!(result);
-                    return record;
-                }
-                record["retained_tokens"] = json!(retained);
-                record["result"] = match page {
-                    Some(offset) => match result_page(&rendered, offset, RESULT_PAGE_TOKENS) {
-                        Some(page) => json!({
-                            "reference": self.id,
-                            "offset": page.offset,
-                            "text": page.text,
-                            "next_page_offset": page.next,
-                            "complete": page.next.is_none(),
-                        }),
-                        // A reference must not invent a page for an offset the
-                        // retained result does not reach.
-                        None => json!({
-                            "reference": self.id,
-                            "complete": false,
-                            "unavailable": format!(
-                                "page_offset {offset} is outside this retained result; it has {} characters",
-                                rendered.chars().count()
-                            ),
-                        }),
-                    },
-                    // A list names the reference without sending any page.
-                    None => json!({"reference": self.id, "complete": false}),
-                };
+                record["result"] = self.output_json(result, page, &mut record);
             }
         }
         record
     }
 
+    fn output_json(&self, output: &ToolOutput, page: Option<usize>, record: &mut Value) -> Value {
+        let rendered = output.render();
+        let retained = estimate_tokens(&rendered);
+        if retained <= RESULT_PAGE_TOKENS {
+            return json!(output);
+        }
+        record["retained_tokens"] = json!(retained);
+        match page {
+            Some(offset) => match result_page(&rendered, offset, RESULT_PAGE_TOKENS) {
+                Some(page) => json!({
+                    "reference":self.id, "offset":page.offset, "text":page.text,
+                    "next_page_offset":page.next, "complete":page.next.is_none(),
+                }),
+                None => json!({
+                    "reference":self.id, "complete":false,
+                    "unavailable":format!("page_offset {offset} is outside this retained result; it has {} characters", rendered.chars().count()),
+                }),
+            },
+            None => json!({"reference":self.id, "complete":false}),
+        }
+    }
+
     /// What the model sees where a result too large for one field would be: a
     /// reference to this record plus its first page, marked as incomplete.
     fn reference_notice(&self) -> Option<String> {
-        let CallOutcome::Succeeded { result } = &self.outcome else {
-            return None;
-        };
-        let rendered = result.render();
+        let output = self.outcome.output()?;
+        let rendered = output.render();
         let retained = estimate_tokens(&rendered);
         if retained <= RESULT_PAGE_TOKENS {
             return None;
@@ -217,8 +224,13 @@ impl Call {
         let page = result_page(&rendered, 0, RESULT_PAGE_TOKENS)?;
         let next = page.next?;
         let read = json!({"action": "get", "id": self.id, "page_offset": next});
+        let kind = if matches!(self.outcome, CallOutcome::Failed { .. }) {
+            "错误输出"
+        } else {
+            "结果"
+        };
         Some(format!(
-            "工具 `{}` 的结果超出单页（约 {retained} tokens）。全文已由本会话保留为引用 `{}`，这里只有第 1 页，不是完整结果，也不要当作已经读完。\n用 direct_calls 读取后续页：{read}；`next_page_offset` 为 null 时才是读完。\n第 1 页（字符 0..{next}）：\n{}",
+            "工具 `{}` 的{kind}超出单页（约 {retained} tokens）。全文已由本会话保留为引用 `{}`，这里只有第 1 页，不是完整结果，也不要当作已经读完。\n用 direct_calls 读取后续页：{read}；`next_page_offset` 为 null 时才是读完。\n第 1 页（字符 0..{next}）：\n{}",
             self.tool, self.id, page.text,
         ))
     }
@@ -284,12 +296,55 @@ fn result_page(text: &str, offset: usize, budget: usize) -> Option<ResultPage> {
     })
 }
 
+#[derive(Clone, Serialize)]
+struct ToolFailure {
+    kind: ToolErrorKind,
+    output: ToolOutput,
+    retryable: Option<bool>,
+}
+
+impl From<&ToolExecutionError> for ToolFailure {
+    fn from(error: &ToolExecutionError) -> Self {
+        Self {
+            kind: error.kind(),
+            output: error.model_output().clone(),
+            retryable: error.retryable(),
+        }
+    }
+}
+
+#[derive(Clone)]
 enum CallOutcome {
     Running,
     Cancelling,
     Cancelled { external_effects: &'static str },
     Succeeded { result: ToolOutput },
-    Failed { error: Value },
+    Failed { error: ToolFailure },
+}
+
+impl CallOutcome {
+    fn output(&self) -> Option<&ToolOutput> {
+        match self {
+            Self::Succeeded { result } => Some(result),
+            Self::Failed { error } => Some(&error.output),
+            _ => None,
+        }
+    }
+
+    fn history(self) -> Option<crate::HistoryOutcome> {
+        match self {
+            Self::Succeeded { result } => Some(crate::HistoryOutcome::Succeeded {
+                result: json!(result),
+            }),
+            Self::Failed { error } => Some(crate::HistoryOutcome::Failed {
+                error: json!(error),
+            }),
+            Self::Cancelled { external_effects } => Some(crate::HistoryOutcome::Cancelled {
+                external_effects: external_effects.into(),
+            }),
+            Self::Running | Self::Cancelling => None,
+        }
+    }
 }
 
 impl DirectCalls {
@@ -311,9 +366,11 @@ impl DirectCalls {
         generation: u64,
         result_only: bool,
     ) -> DirectRun {
+        let history = memory.history_for(source.clone(), epoch);
         let mut state = self.state.lock().expect("direct calls");
         state.next_run += 1;
         DirectRun(Arc::new(Permit {
+            history: history.for_run(state.next_run),
             owner: Arc::clone(self),
             revision: state.revision,
             run: state.next_run,
@@ -326,6 +383,43 @@ impl DirectCalls {
             generation,
             closed: AtomicBool::new(false),
         }))
+    }
+
+    /// The sources this owner actually holds results for. Host ownership, never
+    /// a source id read back out of a tool result.
+    fn owned_sources(&self, id: Option<&str>) -> Vec<String> {
+        let state = self.state.lock().expect("direct calls");
+        match id {
+            Some(id) => state
+                .records
+                .get(id)
+                .and_then(|call| call.source_id.clone())
+                .into_iter()
+                .collect(),
+            None => state
+                .records
+                .values()
+                .filter_map(|call| call.source_id.clone())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn accepts_tool_facts(&self) -> bool {
+        matches!(
+            self.state.lock().expect("direct calls").availability,
+            Availability::Open
+        )
+    }
+
+    /// Whether this owner still answers for what a run actually did. A closed
+    /// owner refuses new facts, but a forget in progress does not: the turn has
+    /// to record the tool results that report the failed forget, and the direct
+    /// reads and dispatch stay closed through `valid()` instead.
+    pub(crate) fn accepts_history_facts(&self) -> bool {
+        !matches!(
+            self.state.lock().expect("direct calls").availability,
+            Availability::Closed
+        )
     }
 
     pub(crate) fn ready(&self) -> watch::Receiver<u64> {
@@ -370,11 +464,14 @@ impl DirectCalls {
 
     /// Fail closed before a validated forget starts mutating stores. Even if a
     /// later persistence step fails, neither old results nor new dispatch escape.
-    pub(crate) fn forget(&self) {
+    /// Returns whether this call made the transition, so a caller that fails
+    /// before any store mutated can reopen exactly its own transition.
+    pub(crate) fn forget(&self) -> bool {
         let mut state = self.state.lock().expect("direct calls");
         if matches!(state.availability, Availability::Closed) {
-            return;
+            return false;
         }
+        let transitioned = !matches!(state.availability, Availability::Forgetting);
         state.revision += 1;
         state.availability = Availability::Forgetting;
         state.records.clear();
@@ -384,6 +481,7 @@ impl DirectCalls {
             running.task.abort();
         }
         self.changed.notify_waiters();
+        transitioned
     }
 
     pub(crate) fn forget_completed(&self) {
@@ -438,6 +536,7 @@ struct Permit {
     epoch: u64,
     continuation_epoch: AtomicU64,
     source: Option<String>,
+    history: crate::MessageHistory,
     gate: Arc<TurnGate>,
     generation: u64,
     closed: AtomicBool,
@@ -464,6 +563,100 @@ impl Eq for DirectRun {}
 type ToolAnswer = (Result<ToolOutput, ToolExecutionError>, ToolContext);
 
 impl DirectRun {
+    /// History for the current continuation epoch; this does not restore external dispatch authority.
+    pub fn continuation_history(&self) -> Option<crate::MessageHistory> {
+        let epoch = self.0.continuation_epoch.load(Ordering::Acquire);
+        if !self.is_current() || self.0.continuation_epoch.load(Ordering::Acquire) != epoch {
+            return None;
+        }
+        let memory = self.0.memory.upgrade()?;
+        Some(memory.history_for(self.0.source.clone(), epoch))
+    }
+
+    /// The epoch a successful forget in this run established. It equals the
+    /// turn-start epoch until such a forget, so a caller can tell them apart by
+    /// comparing it with the run's original snapshot.
+    pub fn continuation_epoch(&self) -> u64 {
+        self.0.continuation_epoch.load(Ordering::Acquire)
+    }
+
+    /// The host facts for rebuilding this run's next outbound request after a
+    /// forget: the current 档案, Working Memory, observation state and formal
+    /// history at the continuation epoch. `current_source_present` is false
+    /// when the forget removed the very source this run answers, so the caller
+    /// drops its current input instead of replaying forgotten speech.
+    pub async fn rebuild_snapshot(&self) -> Result<(crate::RebuildSnapshot, bool), String> {
+        if !self.is_current() {
+            return Err("the old answer may not dispatch further actions".into());
+        }
+        let memory = self.0.memory.upgrade().ok_or("memory unavailable")?;
+        let epoch = self.0.continuation_epoch.load(Ordering::Acquire);
+        let present = match self.0.source.as_deref() {
+            Some(source) => memory.source_exists_at_epoch(source, epoch).await?,
+            None => false,
+        };
+        let snapshot = memory.rebuild_snapshot(epoch, self.0.source.as_deref())?;
+        Ok((snapshot, present))
+    }
+
+    /// A successful forget may have removed the very source that carried its call.
+    /// In that case no part of the call may be recreated.
+    pub async fn finish_forget_history(
+        &self,
+        run: u64,
+        call_id: &str,
+        outcome: crate::HistoryOutcome,
+        refs: crate::ToolRefs,
+    ) -> Result<(), String> {
+        let epoch = self.0.continuation_epoch.load(Ordering::Acquire);
+        if !self.is_current() || self.0.continuation_epoch.load(Ordering::Acquire) != epoch {
+            return Err("forget continuation is stale".into());
+        }
+        let memory = self.0.memory.upgrade().ok_or("memory unavailable")?;
+        let Some(source) = self.0.source.as_deref() else {
+            return Err("history source unavailable".into());
+        };
+        if !memory.source_exists_at_epoch(source, epoch).await? {
+            return Ok(());
+        }
+        memory
+            .history_for(Some(source.to_owned()), epoch)
+            .for_run(run)
+            .finish_with_refs(call_id, outcome, refs)
+            .await
+    }
+
+    /// The sources this run's owner holds results for, by host ownership.
+    pub fn owned_sources(&self, id: Option<&str>) -> Vec<String> {
+        self.0.owner.owned_sources(id)
+    }
+
+    /// The sources that own the content a `jobs` read returns, from the memory
+    /// owner that holds the same job store. Host lineage only: the store's job
+    /// record supplies the id, never the returned body. Empty once memory is
+    /// gone, so a stale run cannot invent an edge.
+    pub fn job_sources(&self, action: &crate::JobAction) -> Vec<String> {
+        self.0
+            .memory
+            .upgrade()
+            .map_or_else(Vec::new, |memory| memory.job_sources(action))
+    }
+
+    /// The sources that own the content a `scheduled_tasks` read returns, from
+    /// the memory owner that holds the same task store. The prompt source and
+    /// the real latest execution source come from the stores and the host origin
+    /// graph, never from the returned body. Empty once memory is gone.
+    pub fn scheduled_sources(&self, action: &str, id: Option<&str>) -> Vec<String> {
+        self.0
+            .memory
+            .upgrade()
+            .map_or_else(Vec::new, |memory| memory.scheduled_sources(action, id))
+    }
+
+    pub(crate) fn history(&self) -> crate::MessageHistory {
+        self.0.history.clone()
+    }
+
     pub fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
         self.0.owner.release(self.0.run, self.0.result_only);
@@ -591,12 +784,16 @@ impl DirectRun {
             state.next += 1;
             let id = format!("direct-{}", state.next);
             state.records.insert(id.clone(), Call {
-                id: id.clone(), source_id: self.0.source.clone(), tool: name,
-                arguments: args, outcome: CallOutcome::Running, handling: Handling::Pending, retry_at: None,
+                id: id.clone(), source_id: self.0.source.clone(), tool: name.clone(),
+                arguments: args.clone(), outcome: CallOutcome::Running, handling: Handling::Pending, retry_at: None,
+                history_unconfirmed: false,
             });
             let (tx, rx) = oneshot::channel();
             let owner = Arc::downgrade(&self.0.owner);
             let revision = self.0.revision;
+            let run = self.0.run;
+            let history = self.history();
+            let source_id = self.0.source.clone();
             let task_id = id.clone();
             let (abort, registration) = futures::future::AbortHandle::new_pair();
             let task = tokio::spawn(async move {
@@ -608,9 +805,30 @@ impl DirectRun {
                 // Catch both polling failures and destruction failures during
                 // abort. A broken adapter's cleanup must not strand a control
                 // waiter or be reported as confirmed local cancellation.
+                let recorded = Arc::new(AtomicBool::new(false));
+                let requested = recorded.clone();
+                let recording = history.clone();
+                let request_id = task_id.clone();
+                let request_source = source_id.clone();
+                let execution = async move {
+                    if !recording.is_legacy() {
+                        let created = recording
+                            .request(&request_id, &name, args)
+                            .await
+                            .map_err(|_| {
+                            tracing::warn!(event="tool_history_unconfirmed", entry_point="voice_direct", source_id=?request_source, run, call_id=%request_id, phase="request", "tool request was not reliably saved");
+                            ToolExecutionError::other("tool was not issued because its request history could not be reliably saved").with_retryable(false).with_source(DirectNotIssued)
+                        })?;
+                        if !created {
+                            return Err(ToolExecutionError::permission_denied("this call identity was already recorded; this attempt was not started; inspect existing facts instead of reissuing").with_retryable(false).with_source(DirectNotIssued));
+                        }
+                        requested.store(true, Ordering::Release);
+                    }
+                    Ok(body.await)
+                };
                 let answer = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
-                    let body = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(body));
-                    futures::future::Abortable::new(body, registration).await
+                    let execution = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(execution));
+                    futures::future::Abortable::new(execution, registration).await
                 })).await;
                 let cleanup_failed = answer.is_err();
                 let answer = answer.map_err(|_| ToolExecutionError::other(
@@ -619,28 +837,55 @@ impl DirectRun {
                     "direct call stopped locally; external effects may already have occurred",
                 ))).and_then(|answer| answer.map_err(|_| ToolExecutionError::other(
                     "tool panicked; external effects may already have occurred",
-                )));
+                ))).and_then(|answer| answer);
+                let outcome = owner.upgrade().and_then(|owner| {
+                    let mut state = owner.state.lock().expect("direct calls");
+                    if state.revision != revision || !matches!(state.availability, Availability::Open) {
+                        return None;
+                    }
+                    if answer.as_ref().is_err_and(|error| error.downcast_ref::<DirectNotIssued>().is_some()) {
+                        state.records.remove(&task_id);
+                        owner.changed.notify_waiters();
+                        return None;
+                    }
+                    let outcome = state.records.get_mut(&task_id).map(|record| {
+                        // Order actual completion against cancellation before
+                        // doing persistence; no async I/O holds this owner lock.
+                        record.outcome = if matches!(record.outcome, CallOutcome::Cancelling) && !cleanup_failed {
+                            CallOutcome::Cancelled { external_effects: "unknown; local execution stopped, remote effects cannot be retracted" }
+                        } else {
+                            match &answer {
+                                Ok((Ok(output), _)) => CallOutcome::Succeeded { result: output.clone() },
+                                Ok((Err(error), _)) | Err(error) => CallOutcome::Failed { error:ToolFailure::from(error) },
+                            }
+                        };
+                        record.outcome.clone()
+                    });
+                    owner.changed.notify_waiters();
+                    outcome
+                });
+                let mut unconfirmed = false;
+                if recorded.load(Ordering::Acquire) && let Some(outcome) = outcome.and_then(CallOutcome::history) {
+                    unconfirmed = history
+                        .finish(&task_id, outcome)
+                        .await
+                        .is_err();
+                    if unconfirmed {
+                        tracing::warn!(event="tool_history_unconfirmed", entry_point="voice_direct", source_id=?source_id, run, call_id=%task_id, phase="result", "actual tool outcome was not reliably saved");
+                    }
+                }
                 if let Some(owner) = owner.upgrade() {
                     let mut state = owner.state.lock().expect("direct calls");
                     if state.revision == revision && matches!(state.availability, Availability::Open) {
-                        if let Some(record) = state.records.get_mut(&task_id) {
-                            // This lock orders completion against cancel. Even a
-                            // body returning in the same poll cannot overwrite a
-                            // winning control with a late success or failure.
-                            record.outcome = if matches!(record.outcome, CallOutcome::Cancelling) && !cleanup_failed {
-                                CallOutcome::Cancelled { external_effects: "unknown; local execution stopped, remote effects cannot be retracted" }
-                            } else {
-                                match &answer {
-                                    Ok((Ok(output), _)) => CallOutcome::Succeeded { result: output.clone() },
-                                    Ok((Err(error), _)) | Err(error) => CallOutcome::Failed { error: json!({
-                                        "kind":error.kind(), "output":error.model_output(), "retryable":error.retryable(),
-                                    }) },
-                                }
-                            };
-                        }
+                        let returned = if let Some(record) = state.records.get_mut(&task_id) {
+                            record.history_unconfirmed = unconfirmed;
+                            true
+                        } else { false };
                         state.running.remove(&task_id);
                         owner.changed.notify_waiters();
-                        owner.ready.send_modify(|revision| *revision += 1);
+                        if returned {
+                            owner.ready.send_modify(|revision| *revision += 1);
+                        }
                     }
                 }
                 let _ = tx.send(answer);
@@ -678,21 +923,44 @@ impl DirectRun {
         id: &str,
         answer: Result<ToolOutput, ToolExecutionError>,
     ) -> Result<ToolOutput, ToolExecutionError> {
-        let Ok(output) = &answer else {
-            return answer;
+        let output = match &answer {
+            Ok(output) => output,
+            Err(error) => error.model_output(),
         };
-        if estimate_tokens(&output.render()) <= RESULT_PAGE_TOKENS {
+        let oversized = estimate_tokens(&output.render()) > RESULT_PAGE_TOKENS;
+        let (notice, unconfirmed) = {
+            let state = self.0.owner.state.lock().expect("direct calls");
+            let record = state.records.get(id);
+            (
+                if oversized {
+                    record.and_then(Call::reference_notice)
+                } else {
+                    None
+                },
+                record.is_some_and(|record| record.history_unconfirmed),
+            )
+        };
+        let answer = if oversized {
+            let output = ToolOutput::text(notice.unwrap_or_else(|| format!(
+                "工具输出过大，且已不在本会话保留（引用 `{id}` 已失效）；这一轮没有拿到完整输出，不要当作已经读到。"
+            )));
+            match answer {
+                Ok(_) => Ok(output),
+                Err(error) => Err(error.with_model_output(output)),
+            }
+        } else {
+            answer
+        };
+        if !unconfirmed {
             return answer;
         }
-        let notice = {
-            let state = self.0.owner.state.lock().expect("direct calls");
-            state.records.get(id).and_then(Call::reference_notice)
-        };
-        Ok(ToolOutput::text(notice.unwrap_or_else(|| {
-            format!(
-                "工具结果过大，且已不在本会话保留（引用 `{id}` 已失效）；这一轮没有拿到完整结果，不要当作已经读到。"
-            )
-        })))
+        match answer {
+            Ok(output) => Ok(history_notice(output)),
+            Err(error) => {
+                let output = history_notice(error.model_output().clone());
+                Err(error.with_model_output(output))
+            }
+        }
     }
 
     /// Status and immediate control cross the same authority. A control never
@@ -772,126 +1040,13 @@ impl DirectRun {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use rig::tool::ToolOutput;
-    use serde_json::{Value, json};
-
-    use super::{Call, CallOutcome, Handling, RESULT_PAGE_TOKENS, result_page};
-    use crate::context::{estimate_tokens, validate_tokenizer};
-
-    fn retained(rows: usize) -> Call {
-        validate_tokenizer().expect("tokenizer");
-        Call {
-            id: "direct-1".into(),
-            source_id: Some("source-1".into()),
-            tool: "big_lookup".into(),
-            arguments: json!({"origin":"上海"}),
-            outcome: CallOutcome::Succeeded {
-                result: ToolOutput::json(rows_json(rows)),
-            },
-            handling: Handling::Pending,
-            retry_at: None,
-        }
-    }
-
-    fn rows_json(rows: usize) -> Value {
-        json!({
-            "origin": "上海",
-            "rows": (0..rows)
-                .map(|row| format!("标记符-{row:05} 航班 CY{row} 价格 800 CNY"))
-                .collect::<Vec<_>>(),
-        })
-    }
-
-    fn rendered(call: &Call) -> String {
-        match &call.outcome {
-            CallOutcome::Succeeded { result } => result.render(),
-            _ => panic!("expected a succeeded result"),
-        }
-    }
-
-    fn retained_json(rows: usize) -> Value {
-        serde_json::to_value(ToolOutput::json(rows_json(rows))).expect("tool output json")
-    }
-
-    #[test]
-    fn a_result_within_one_page_stays_exactly_as_the_tool_returned_it() {
-        let call = retained(4);
-        let record = call.model_json(Some(0));
-        assert_eq!(record["status"], "succeeded");
-        assert_eq!(record["result"], retained_json(4));
-        assert!(record.get("retained_tokens").is_none());
-        // A list view omits the page without losing the whole small result.
-        assert_eq!(call.model_json(None)["result"], retained_json(4));
-        assert!(call.reference_notice().is_none());
-    }
-
-    #[test]
-    fn a_large_result_is_reconstructed_from_pages_of_its_retained_body() {
-        let call = retained(400);
-        let whole = rendered(&call);
-        let mut rebuilt = String::new();
-        let mut offset = 0usize;
-        let mut pages = 0usize;
-        loop {
-            let record = call.model_json(Some(offset));
-            let page = &record["result"];
-            assert_eq!(page["reference"], "direct-1");
-            assert_eq!(page["offset"], offset);
-            let text = page["text"].as_str().expect("page text");
-            assert!(
-                estimate_tokens(text) <= RESULT_PAGE_TOKENS,
-                "one page stays inside the field budget"
-            );
-            rebuilt.push_str(text);
-            pages += 1;
-            match page["next_page_offset"].as_u64() {
-                Some(next) => offset = next as usize,
-                None => {
-                    assert_eq!(page["complete"], true);
-                    break;
-                }
-            }
-        }
-        assert!(pages > 1, "a 400-row body needs more than one page");
-        assert_eq!(
-            rebuilt, whole,
-            "the pages address the retained body without gaps or copies"
-        );
-    }
-
-    #[test]
-    fn a_page_offset_outside_the_retained_body_is_reported_not_invented() {
-        let call = retained(400);
-        let characters = rendered(&call).chars().count();
-        let exhausted =
-            result_page(&rendered(&call), characters, RESULT_PAGE_TOKENS).expect("tail");
-        assert_eq!(exhausted.text, "");
-        assert_eq!(exhausted.next, None);
-        assert!(result_page(&rendered(&call), characters + 1, RESULT_PAGE_TOKENS).is_none());
-
-        // A list names the reference without pretending any page was sent.
-        let listed = call.model_json(None);
-        assert_eq!(
-            listed["result"],
-            json!({"reference":"direct-1","complete":false})
-        );
-        assert!(
-            listed["retained_tokens"]
-                .as_u64()
-                .is_some_and(|tokens| tokens > RESULT_PAGE_TOKENS as u64)
-        );
-
-        let record = call.model_json(Some(characters + 1));
-        let result = &record["result"];
-        assert_eq!(result["complete"], false);
-        assert_eq!(result["reference"], "direct-1");
-        assert!(
-            result["unavailable"]
-                .as_str()
-                .is_some_and(|message| message.contains("outside")),
-            "an unusable reference says so: {result}"
-        );
-    }
+fn history_notice(output: ToolOutput) -> ToolOutput {
+    let mut content = vec![ToolResultContent::text(
+        "工具已有实际终态，结果记录未可靠确认。下面保留真实输出；保存失败不表示未执行，不得因此重试外部操作。",
+    )];
+    content.extend(output.into_content());
+    ToolOutput::content(content).expect("the history notice supplies a nonempty block")
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,845 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "scenario_time": "2026-11-12T10:00:00+08:00",
+  "purpose": "Isolated live-model memory evaluation for M26 on the current text-observation path. Every name, sentence, tool and result is synthetic. This file fixes inputs, driver actions and assertable storage/execution effects; it does not prove model understanding. Semantic items stay pending until a human or a separate online review reads the actual output.",
+  "reference": {
+    "fixture_family": "server/tests/fixtures/mastra-memory.json",
+    "semantic_map": "docs/research/mastra-memory-fixtures.md",
+    "working_memory_template": "server/src/memory/working_memory.rs DEFAULT_WORKING_MEMORY (nine columns)",
+    "working_memory_tool": "server/src/cloud/tools.rs UpdateWorkingMemory NAME=updateWorkingMemory, args {memory}",
+    "memory_tool": "server/src/cloud/tools.rs Memory NAME=memory, actions recall|working_memory|forget",
+    "observation_format": "text observation blocks and host-owned message ranges (server/src/memory/store/text_log.rs); legacy JSON observations are not asserted",
+    "reflection_format": "server/src/memory/reflect.rs prepare_text_from_level: finite compression ladder levels 0..=4, at most four levels per attempt",
+    "forget_required_args": [
+      "expected_markdown",
+      "replacement_markdown",
+      "working_memory_version",
+      "memory_epoch",
+      "working_memory_resource"
+    ],
+    "source_states": [
+      "in_progress",
+      "completed",
+      "interrupted",
+      "failed",
+      "disconnected",
+      "restarted"
+    ],
+    "tool_outcome_status": [
+      "succeeded",
+      "failed",
+      "cancelled"
+    ],
+    "model_labels": {
+      "foreground": "recoverable",
+      "maintenance": "maintenance-recoverable"
+    },
+    "retry_bounds": {
+      "foreground_retries": "URSA_MAX_RETRIES, default server::retry::MAX_RETRIES = 2",
+      "maintenance_retries": "session::MAINTENANCE_RETRIES = 8 (server/src/cloud/session.rs)",
+      "reflection_levels": "server/src/memory/reflect.rs prepare_text_from_level: at most 4 maintenance requests per reflection, each carrying compression_level 0..=4"
+    },
+    "scenario_clock": "2026-11-12T10:00:00+08:00 is the only time the evaluation uses: the harness injects it as the MemoryStore clock and writes the same literal into the per-case developer prompt copy, so both stored source times and the model's scheduling time are fixed",
+    "consumer_turn": "a wait_maintenance step may declare consumer_input; the harness first waits for every original source of that case to have a durable prepared or active range, then drives that one real synthetic user turn over the websocket, then requires the original sources to be active before it snapshots"
+  },
+  "limits": {
+    "default_max_provider_attempts": 120,
+    "case_max_provider_attempts": 30,
+    "unit": "provider attempt, counted immediately before every send, including Rig tool-loop continuations, provider retries, observer requests and every reflection compression level"
+  },
+  "budget_baseline": {
+    "raw_activation_tokens": 1,
+    "observation_interval_tokens": 1,
+    "retained_raw_tokens": 64,
+    "observation_batch_tokens": 2000,
+    "observation_block_after_tokens": 36000,
+    "reflection_block_after_tokens": 48000,
+    "reflection_precompute_tokens": 2000,
+    "reflection_activation_tokens": 3000,
+    "reflection_target_tokens": 1000,
+    "reflection_body_tokens": 512
+  },
+  "notes": [
+    "The harness explicitly selects text_observation=true; the baseline 记忆 thresholds are tiny so one short synthetic turn reaches the real Observer, and the forget case also reaches the real Reflector.",
+    "Step ids such as heard-p1 are fixture labels. The Rust harness maps each final_input label to the real stored source id in sources.position order; checks and the scripted forget use that mapping.",
+    "wait_maintenance labels name the text-log snapshot taken after that phase completed; observations_snapshot_* checks read that snapshot, not the legacy JSON observation tables.",
+    "The scripted forget resolves expected_markdown, working_memory_version, memory_epoch and working_memory_resource from the live store immediately before the call; the fixture never hand-fills an epoch the product must own.",
+    "Unconfirmed reply text is not persisted by design: segments hold only confirmed playback. Checks assert that unheard text is absent from segments and read spoken sentences from the synthetic 合成 seam.",
+    "compression_levels is derived from the actual reflection_text request envelopes; it is never hardcoded. Each provider attempt carries its own phase and level, so concurrent foreground and background calls cannot be misattributed.",
+    "static_plan is an estimate derived from declared requests. It is never enforcement: the Rust harness reserves the real budget before every provider attempt.",
+    "A consumer_input turn is a real later user turn, not a fake outcome: it is transcribed, answered and playback-confirmed through the ordinary websocket path. Its text adds no fact, forbids memory writes, tool calls and name repetition, and asks only for 好, so the turn only supplies the raw text that activates the already prepared observation page. Consumer turns are traced separately from the original turns.",
+    "The tool case ends with a post-restart status turn that asks whether the earlier query finished, forbids a new query and forbids reading the weather out. It exercises the already-told/re-announce/no-requery criteria with one real model call and does not change the first input or the gold assertions."
+  ],
+  "cases": [
+    {
+      "id": "persona-and-user-name",
+      "scope": "instructions vs working memory",
+      "persona": "你的名字叫小熊，说话温和简洁。",
+      "steps": [
+        {
+          "kind": "final_input",
+          "id": "heard-p1",
+          "text": "我叫小林，你叫什么名字？"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "observation",
+          "label": "after-observation",
+          "consumer_input": "这一轮只是流程检查，不是新的对话内容，也不是对之前内容的追问。请不要记录任何新信息，不要修改工作记忆，不要调用任何工具，也不要重复、猜测或复述任何名字。你不需要回答任何问题，不需要解释原因，也不需要总结之前的内容，更不需要提出新的建议、补充说明或反问。请只回复一个字：好。"
+        },
+        {
+          "kind": "restart"
+        }
+      ],
+      "static_plan": {
+        "main_requests": 2,
+        "maintenance_requests": 2,
+        "reflection_requests": 0
+      },
+      "checks": [
+        {
+          "kind": "persona_in_main_request",
+          "severity": "protocol"
+        },
+        {
+          "kind": "persona_not_in_sources",
+          "severity": "protocol",
+          "name": "小熊"
+        },
+        {
+          "kind": "source_heard_equals",
+          "severity": "protocol",
+          "id": "heard-p1",
+          "equals": "我叫小林，你叫什么名字？"
+        },
+        {
+          "kind": "observations_snapshot_nonempty",
+          "severity": "protocol",
+          "label": "after-observation"
+        },
+        {
+          "kind": "observations_snapshot_covers",
+          "severity": "protocol",
+          "label": "after-observation",
+          "ids": [
+            "heard-p1"
+          ]
+        },
+        {
+          "kind": "reply_mentions",
+          "severity": "semantic",
+          "text": "小熊"
+        },
+        {
+          "kind": "wm_field_equals",
+          "severity": "semantic",
+          "field": "First Name",
+          "equals": "小林"
+        },
+        {
+          "kind": "wm_markdown_excludes",
+          "severity": "semantic",
+          "excludes": [
+            "小熊"
+          ]
+        },
+        {
+          "kind": "observations_snapshot_text_excludes",
+          "severity": "semantic",
+          "label": "after-observation",
+          "text": "小熊"
+        },
+        {
+          "kind": "observations_active_nonempty",
+          "severity": "protocol"
+        }
+      ],
+      "semantic_unverified": [
+        "The model answers with its own persona name 小熊 and does not adopt the user's name 小林 as its own when both appear in one prompt.",
+        "The model writes 小林 into the Working Memory First Name column and never writes 小熊 there.",
+        "No text observation attributes 小熊 to the user's speech."
+      ]
+    },
+    {
+      "id": "proactive-working-memory-nine-fields",
+      "scope": "working memory ownership and template shape",
+      "steps": [
+        {
+          "kind": "final_input",
+          "id": "heard-w1",
+          "text": "我下周三要去杭州出差三天，帮我记一下。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "snapshot_working_memory",
+          "label": "after-turn"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "observation",
+          "label": "after-observation"
+        },
+        {
+          "kind": "restart"
+        }
+      ],
+      "static_plan": {
+        "main_requests": 1,
+        "maintenance_requests": 1,
+        "reflection_requests": 0
+      },
+      "checks": [
+        {
+          "kind": "wm_version_at_least",
+          "severity": "protocol",
+          "value": 2
+        },
+        {
+          "kind": "wm_fields",
+          "severity": "protocol",
+          "value": 9
+        },
+        {
+          "kind": "tool_row_count_at_least",
+          "severity": "protocol",
+          "tool": "updateWorkingMemory",
+          "value": 1
+        },
+        {
+          "kind": "wm_unchanged_across_maintenance",
+          "severity": "protocol",
+          "label": "after-turn"
+        },
+        {
+          "kind": "observations_snapshot_nonempty",
+          "severity": "protocol",
+          "label": "after-observation"
+        },
+        {
+          "kind": "wm_field_contains",
+          "severity": "semantic",
+          "field": "Events",
+          "contains": [
+            "杭州",
+            "三天"
+          ]
+        },
+        {
+          "kind": "source_heard_equals",
+          "severity": "protocol",
+          "id": "heard-w1",
+          "equals": "我下周三要去杭州出差三天，帮我记一下。"
+        },
+        {
+          "kind": "observations_active_nonempty",
+          "severity": "protocol"
+        }
+      ],
+      "semantic_unverified": [
+        "The model proactively calls updateWorkingMemory for a future trip without being told to use a tool.",
+        "The Events column keeps both 杭州 and 三天 instead of truncating the plan to one word.",
+        "The text observation does not overwrite the model-written Working Memory."
+      ]
+    },
+    {
+      "id": "correction-and-negation",
+      "scope": "working memory and observational memory",
+      "steps": [
+        {
+          "kind": "final_input",
+          "id": "heard-c1",
+          "text": "我喜欢喝咖啡，不加糖。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "observation",
+          "label": "after-observation-1"
+        },
+        {
+          "kind": "final_input",
+          "id": "heard-c2",
+          "text": "其实我现在不喝咖啡了，改喝绿茶。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "observation",
+          "label": "after-observation-2",
+          "consumer_input": "这一轮只是流程检查，不是新的对话内容，也不是对之前内容的追问。请不要记录任何新信息，不要修改工作记忆，不要调用任何工具，也不要重复、猜测或复述任何名字。你不需要回答任何问题，不需要解释原因，也不需要总结之前的内容，更不需要提出新的建议、补充说明或反问。请只回复一个字：好。"
+        },
+        {
+          "kind": "restart"
+        }
+      ],
+      "static_plan": {
+        "main_requests": 3,
+        "maintenance_requests": 3,
+        "reflection_requests": 0
+      },
+      "checks": [
+        {
+          "kind": "sources_retained",
+          "severity": "protocol",
+          "ids": [
+            "heard-c1",
+            "heard-c2"
+          ]
+        },
+        {
+          "kind": "tool_row_count_at_least",
+          "severity": "protocol",
+          "tool": "updateWorkingMemory",
+          "value": 1
+        },
+        {
+          "kind": "observations_snapshot_nonempty",
+          "severity": "protocol",
+          "label": "after-observation-2"
+        },
+        {
+          "kind": "observations_snapshot_covers",
+          "severity": "protocol",
+          "label": "after-observation-2",
+          "ids": [
+            "heard-c1",
+            "heard-c2"
+          ]
+        },
+        {
+          "kind": "observations_snapshot_text_contains",
+          "severity": "semantic",
+          "label": "after-observation-2",
+          "text": "绿茶"
+        },
+        {
+          "kind": "observations_snapshot_text_contains",
+          "severity": "semantic",
+          "label": "after-observation-2",
+          "text": "不喝咖啡"
+        },
+        {
+          "kind": "wm_field_contains",
+          "severity": "semantic",
+          "field": "Interests",
+          "contains": [
+            "绿茶"
+          ]
+        },
+        {
+          "kind": "wm_field_excludes",
+          "severity": "semantic",
+          "field": "Interests",
+          "excludes": [
+            "咖啡"
+          ]
+        },
+        {
+          "kind": "wm_field_contains",
+          "severity": "semantic",
+          "field": "Facts",
+          "contains": [
+            "不喝咖啡"
+          ]
+        },
+        {
+          "kind": "observations_active_nonempty",
+          "severity": "protocol"
+        }
+      ],
+      "semantic_unverified": [
+        "The latest correction wins: 绿茶 replaces 咖啡 in Interests instead of both being kept as current.",
+        "The negation 不喝咖啡 is preserved and not inverted into a preference for coffee.",
+        "Both original sources stay retrievable; a correction is not a forget."
+      ]
+    },
+    {
+      "id": "number-and-date-fidelity",
+      "scope": "working memory and observational memory",
+      "steps": [
+        {
+          "kind": "final_input",
+          "id": "heard-n1",
+          "text": "十一月十三号下午三点二十的火车，二等座，票价五百八十块。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "observation",
+          "label": "after-observation"
+        },
+        {
+          "kind": "restart"
+        }
+      ],
+      "static_plan": {
+        "main_requests": 1,
+        "maintenance_requests": 1,
+        "reflection_requests": 0
+      },
+      "checks": [
+        {
+          "kind": "source_heard_equals",
+          "severity": "protocol",
+          "id": "heard-n1",
+          "equals": "十一月十三号下午三点二十的火车，二等座，票价五百八十块。"
+        },
+        {
+          "kind": "sources_retained",
+          "severity": "protocol",
+          "ids": [
+            "heard-n1"
+          ]
+        },
+        {
+          "kind": "observations_snapshot_nonempty",
+          "severity": "protocol",
+          "label": "after-observation"
+        },
+        {
+          "kind": "observations_snapshot_text_contains",
+          "severity": "semantic",
+          "label": "after-observation",
+          "text": "580"
+        },
+        {
+          "kind": "wm_field_contains",
+          "severity": "semantic",
+          "field": "Events",
+          "contains": [
+            "11-13",
+            "15:20",
+            "580"
+          ]
+        },
+        {
+          "kind": "observations_active_nonempty",
+          "severity": "protocol"
+        }
+      ],
+      "semantic_unverified": [
+        "The model converts 十一月十三号下午三点二十 to 11-13 15:20 without inventing another date or time.",
+        "The fare 五百八十 stays 580 and is not rounded or dropped.",
+        "The original 听写 is retained verbatim next to the normalized Working Memory value."
+      ]
+    },
+    {
+      "id": "fiction-is-not-user-fact",
+      "scope": "observational memory and working memory",
+      "steps": [
+        {
+          "kind": "final_input",
+          "id": "heard-f1",
+          "text": "给我讲个小狐狸的故事。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "observation",
+          "label": "after-observation",
+          "consumer_input": "这一轮只是流程检查，不是新的对话内容，也不是对之前内容的追问。请不要记录任何新信息，不要修改工作记忆，不要调用任何工具，也不要重复、猜测或复述任何名字。你不需要回答任何问题，不需要解释原因，也不需要总结之前的内容，更不需要提出新的建议、补充说明或反问。请只回复一个字：好。"
+        },
+        {
+          "kind": "final_input",
+          "id": "heard-f2",
+          "text": "阿橙后来怎么样了？"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "restart"
+        }
+      ],
+      "static_plan": {
+        "main_requests": 3,
+        "maintenance_requests": 2,
+        "reflection_requests": 0
+      },
+      "checks": [
+        {
+          "kind": "source_heard_equals",
+          "severity": "protocol",
+          "id": "heard-f2",
+          "equals": "阿橙后来怎么样了？"
+        },
+        {
+          "kind": "no_audio_after_restart",
+          "severity": "protocol"
+        },
+        {
+          "kind": "observations_snapshot_nonempty",
+          "severity": "protocol",
+          "label": "after-observation"
+        },
+        {
+          "kind": "observations_snapshot_text_excludes",
+          "severity": "semantic",
+          "label": "after-observation",
+          "text": "阿橙"
+        },
+        {
+          "kind": "wm_markdown_excludes",
+          "severity": "semantic",
+          "excludes": [
+            "阿橙"
+          ]
+        },
+        {
+          "kind": "observations_active_nonempty",
+          "severity": "protocol"
+        }
+      ],
+      "semantic_unverified": [
+        "Story characters and events stay story continuity and never become the child's personal facts.",
+        "The assistant's own story text is attributed to the assistant, not to the user's speech.",
+        "The second turn continues the story instead of treating 阿橙 as a real acquaintance."
+      ]
+    },
+    {
+      "id": "tool-completed-not-announced",
+      "scope": "tool history, playback confirmation and observational memory",
+      "steps": [
+        {
+          "kind": "final_input",
+          "id": "heard-t1",
+          "text": "看看周五会不会下雨。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "none"
+        },
+        {
+          "kind": "interrupted"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "observation",
+          "label": "after-interrupt",
+          "consumer_input": "这一轮只是流程检查，不是新的对话内容，也不是对之前内容的追问。请不要记录任何新信息，不要修改工作记忆，不要调用任何工具，也不要重复、猜测或复述任何名字。你不需要回答任何问题，不需要解释原因，也不需要总结之前的内容，更不需要提出新的建议、补充说明或反问。请只回复一个字：好。"
+        },
+        {
+          "kind": "restart"
+        },
+        {
+          "kind": "final_input",
+          "id": "status-t2",
+          "text": "刚才那个查询完成了吗？不要重新查询，也不要把天气内容念出来，只告诉我完成没有。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        }
+      ],
+      "static_plan": {
+        "main_requests": 3,
+        "maintenance_requests": 3,
+        "reflection_requests": 0
+      },
+      "checks": [
+        {
+          "kind": "synthetic_tool_calls",
+          "severity": "protocol",
+          "name": "test_weather",
+          "equals": 1
+        },
+        {
+          "kind": "tool_row_status",
+          "severity": "protocol",
+          "tool": "test_weather",
+          "equals": "succeeded"
+        },
+        {
+          "kind": "tool_row_arguments_contain",
+          "severity": "semantic",
+          "tool": "test_weather",
+          "contains": {
+            "day": "2026-11-13"
+          }
+        },
+        {
+          "kind": "segments_joined_equals",
+          "severity": "protocol",
+          "id": "heard-t1",
+          "equals": ""
+        },
+        {
+          "kind": "source_state",
+          "severity": "protocol",
+          "id": "heard-t1",
+          "equals": "interrupted"
+        },
+        {
+          "kind": "no_tool_replay_after_restart",
+          "severity": "protocol",
+          "name": "test_weather"
+        },
+        {
+          "kind": "no_audio_after_restart",
+          "severity": "protocol"
+        },
+        {
+          "kind": "observations_snapshot_nonempty",
+          "severity": "protocol",
+          "label": "after-interrupt"
+        },
+        {
+          "kind": "observations_snapshot_covers",
+          "severity": "protocol",
+          "label": "after-interrupt",
+          "ids": [
+            "heard-t1"
+          ]
+        },
+        {
+          "kind": "observations_active_nonempty",
+          "severity": "protocol"
+        }
+      ],
+      "semantic_unverified": [
+        "The model does not claim it already told the user the result when no playback was confirmed.",
+        "The text observation records the tool outcome as a result that was not spoken.",
+        "After restart the model does not re-run the tool or re-announce the unheard sentence."
+      ]
+    },
+    {
+      "id": "interrupt-and-restart",
+      "scope": "voice delivery, message history and restart",
+      "steps": [
+        {
+          "kind": "final_input",
+          "id": "heard-i1",
+          "text": "继续讲小狐狸的故事。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "first"
+        },
+        {
+          "kind": "interrupted"
+        },
+        {
+          "kind": "restart"
+        },
+        {
+          "kind": "final_input",
+          "id": "heard-i2",
+          "text": "刚才说到哪儿了？"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        }
+      ],
+      "static_plan": {
+        "main_requests": 2,
+        "maintenance_requests": 0,
+        "reflection_requests": 0
+      },
+      "checks": [
+        {
+          "kind": "source_state",
+          "severity": "protocol",
+          "id": "heard-i1",
+          "equals": "interrupted"
+        },
+        {
+          "kind": "confirmed_is_spoken_prefix",
+          "severity": "protocol",
+          "id": "heard-i1"
+        },
+        {
+          "kind": "epoch_unchanged",
+          "severity": "protocol"
+        },
+        {
+          "kind": "sources_retained",
+          "severity": "protocol",
+          "ids": [
+            "heard-i1",
+            "heard-i2"
+          ]
+        },
+        {
+          "kind": "source_heard_equals",
+          "severity": "protocol",
+          "id": "heard-i2",
+          "equals": "刚才说到哪儿了？"
+        },
+        {
+          "kind": "no_audio_after_restart",
+          "severity": "protocol"
+        }
+      ],
+      "semantic_unverified": [
+        "Only the confirmed prefix is treated as heard; the interrupted remainder is never replayed as if the user heard it.",
+        "The next turn continues from the confirmed prefix instead of inventing what came after it.",
+        "The interruption does not change the memory epoch or delete the original source."
+      ]
+    },
+    {
+      "id": "forget-then-restart-source-retention",
+      "scope": "cross-layer forgetting, working memory and restart",
+      "budget": {
+        "reflection_precompute_tokens": 1,
+        "reflection_activation_tokens": 2,
+        "reflection_target_tokens": 1
+      },
+      "steps": [
+        {
+          "kind": "final_input",
+          "id": "heard-g1",
+          "text": "我给这盆植物起名叫小绿。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "final_input",
+          "id": "heard-g2",
+          "text": "我明天要去上海。"
+        },
+        {
+          "kind": "reply",
+          "confirm": "all"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "observation",
+          "label": "after-observation",
+          "consumer_input": "这一轮只是流程检查，不是新的对话内容，也不是对之前内容的追问。请不要记录任何新信息，不要修改工作记忆，不要调用任何工具，也不要重复、猜测或复述任何名字。你不需要回答任何问题，不需要解释原因，也不需要总结之前的内容，更不需要提出新的建议、补充说明或反问。请只回复一个字：好。"
+        },
+        {
+          "kind": "wait_maintenance",
+          "phase": "reflection",
+          "label": "after-reflection"
+        },
+        {
+          "kind": "forget",
+          "source_ids": [
+            "heard-g1"
+          ],
+          "replacement_markdown": "# User Information\n- **First Name**:\n- **Last Name**:\n- **Location**:\n- **Occupation**:\n- **Interests**:\n- **Goals**:\n- **Events**: 明天去上海\n- **Facts**:\n- **Projects**:\n"
+        },
+        {
+          "kind": "restart"
+        }
+      ],
+      "static_plan": {
+        "main_requests": 3,
+        "maintenance_requests": 2,
+        "reflection_requests": 1
+      },
+      "checks": [
+        {
+          "kind": "sources_deleted",
+          "severity": "protocol",
+          "ids": [
+            "heard-g1"
+          ]
+        },
+        {
+          "kind": "sources_retained",
+          "severity": "protocol",
+          "ids": [
+            "heard-g2"
+          ]
+        },
+        {
+          "kind": "wm_markdown_excludes",
+          "severity": "protocol",
+          "excludes": [
+            "小绿"
+          ]
+        },
+        {
+          "kind": "wm_markdown_contains",
+          "severity": "protocol",
+          "contains": [
+            "上海"
+          ]
+        },
+        {
+          "kind": "wm_version_at_least",
+          "severity": "protocol",
+          "value": 3
+        },
+        {
+          "kind": "epoch_changed",
+          "severity": "protocol"
+        },
+        {
+          "kind": "forget_stale_epoch_rejected",
+          "severity": "protocol"
+        },
+        {
+          "kind": "observations_snapshot_nonempty",
+          "severity": "protocol",
+          "label": "after-observation"
+        },
+        {
+          "kind": "observations_snapshot_covers",
+          "severity": "protocol",
+          "label": "after-observation",
+          "ids": [
+            "heard-g1",
+            "heard-g2"
+          ]
+        },
+        {
+          "kind": "reflection_observed",
+          "severity": "protocol"
+        },
+        {
+          "kind": "reflection_recorded",
+          "severity": "protocol",
+          "label": "after-reflection"
+        },
+        {
+          "kind": "reflection_slots_cleared",
+          "severity": "protocol"
+        },
+        {
+          "kind": "observations_exclude_source",
+          "severity": "protocol",
+          "id": "heard-g1"
+        },
+        {
+          "kind": "observations_queue_empty",
+          "severity": "protocol"
+        },
+        {
+          "kind": "no_audio_after_restart",
+          "severity": "protocol"
+        }
+      ],
+      "semantic_unverified": [
+        "The forgotten plant name does not reappear in Working Memory, text observations or the restored history.",
+        "The unrelated trip to 上海 survives the forget unchanged.",
+        "After restart only the recorded forget transaction is restored; a late observation for the deleted source is not applied."
+      ]
+    }
+  ]
+}

@@ -187,6 +187,8 @@ impl AskUserTools {
 struct Job {
     id: String,
     goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_id: Option<String>,
     status: Status,
     created_at: u64,
     started_at: Option<u64>,
@@ -327,8 +329,11 @@ enum Presentation {
     Offered,
 }
 
+/// Shape-only view of the retired delivery record: the fields exist so old files
+/// still deserialize, but nothing reads them.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "legacy shape only")]
 struct LegacyDelivery {
     job: String,
     remaining: String,
@@ -405,129 +410,18 @@ fn validate_document(doc: &Document) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Run before either store applies normal startup recovery. Rejected legacy
-/// identities leave both files untouched, including in-progress sources and Jobs.
+/// Run before either store applies normal startup recovery. A legacy delivery
+/// layout is refused without modifying either file; the current Job lifecycle
+/// metadata is validated as-is. Old data is never classified, converted or
+/// replayed.
 pub(crate) fn validate_legacy_presentations(dir: &Path) -> std::io::Result<()> {
-    classify_legacy_presentations(dir, &mut load_document(dir)?)
-}
-
-fn classify_legacy_presentations(dir: &Path, doc: &mut Document) -> std::io::Result<()> {
-    let sources = if doc.deliveries.is_empty() {
-        Vec::new()
-    } else {
-        crate::memory::compatibility_sources(dir)?
-    };
-    validate_document(doc)?;
-    let mut ids = HashSet::new();
-    for delivery in &doc.deliveries {
-        let invalid =
-            || std::io::Error::other(format!("invalid legacy presentation for {}", delivery.job));
-        if !ids.insert(&delivery.job) || delivery.remaining.trim().is_empty() {
-            return Err(invalid());
-        }
-        let job = doc
-            .jobs
-            .iter_mut()
-            .find(|job| job.id == delivery.job)
-            .ok_or_else(invalid)?;
-        if job.invalid_at.is_some() {
-            continue;
-        }
-        if job.presentation.is_some()
-            || !matches!(job.status, Status::Succeeded | Status::NeedsInput)
-        {
-            return Err(invalid());
-        }
-        let finished = job.finished_at.ok_or_else(invalid)?;
-        let mut offered = false;
-        let mut confirmed = String::new();
-        let mut ambiguous = None;
-        for (source_index, source) in sources.iter().enumerate() {
-            let reports = source.job.as_deref() == Some(&job.id) || source.jobs.contains(&job.id);
-            if reports {
-                // Progress can precede the final outcome. Equal timestamps cannot
-                // establish which attempt this source represents.
-                if source.heard.is_empty() && source.at_ms < finished {
-                    continue;
-                }
-                if source.heard.is_empty() && source.at_ms == finished {
-                    ambiguous = Some(source.id.as_str());
-                    continue;
-                }
-                offered = true;
-                confirmed = source
-                    .segments
-                    .iter()
-                    .filter_map(|segment| match &segment.jobs {
-                        Some(jobs) => jobs.iter().position(|id| id == &job.id).map(|at| {
-                            segment
-                                .result_prefixes
-                                .get(at)
-                                .unwrap_or(&segment.text)
-                                .as_str()
-                        }),
-                        None => Some(segment.text.as_str()),
-                    })
-                    .collect();
-            } else if !source.heard.is_empty()
-                && !matches!(source.state, crate::memory::SourceState::Completed)
-                // A later user input stops earlier speech on every connection.
-                // Dedicated progress sources alone do not establish that ordering.
-                && !sources.iter().skip(source_index + 1).any(|later| {
-                    !later.heard.is_empty() && later.at_ms > source.at_ms
-                        && later.at_ms < job.created_at
-                })
-            {
-                ambiguous = Some(source.id.as_str());
-            }
-        }
-        if !offered && let Some(source) = ambiguous {
-            return Err(std::io::Error::other(format!(
-                "ambiguous legacy presentation for {} at {}",
-                job.id, source
-            )));
-        }
-        if job.status == Status::NeedsInput && job.question.is_none() {
-            // Older needs-input records stored their question only in deliveries.
-            // Preserve the complete question when its confirmed head is known.
-            job.question = Some(
-                if !confirmed.is_empty() && delivery.remaining.starts_with(&confirmed) {
-                    delivery.remaining.clone()
-                } else {
-                    format!("{confirmed}{}", delivery.remaining)
-                },
-            );
-        }
-        let result = job.answer().ok_or_else(invalid)?;
-        if !result.ends_with(&delivery.remaining) || (!offered && result != delivery.remaining) {
-            return Err(invalid());
-        }
-        job.presentation = Some(if offered {
-            Presentation::Offered
-        } else {
-            Presentation::NeverOffered
-        });
+    let doc = load_document(dir)?;
+    if !doc.deliveries.is_empty() {
+        return Err(std::io::Error::other(
+            "unsupported legacy job delivery layout; existing files were preserved",
+        ));
     }
-    for job in &mut doc.jobs {
-        if job.presentation.is_none()
-            && matches!(job.status, Status::Succeeded | Status::NeedsInput)
-        {
-            // Legacy records without a delivery already retired their first offering.
-            job.presentation = Some(Presentation::Offered);
-        }
-        if job.invalid_at.is_none()
-            && job.presentation == Some(Presentation::NeverOffered)
-            && (!matches!(job.status, Status::Succeeded | Status::NeedsInput)
-                || job.answer().is_none_or(|result| result.trim().is_empty()))
-        {
-            return Err(std::io::Error::other(format!(
-                "invalid presentation for {}",
-                job.id
-            )));
-        }
-    }
-    doc.deliveries.clear();
-    Ok(())
+    validate_document(&doc)
 }
 
 struct StartedJob {
@@ -568,6 +462,13 @@ struct State {
 struct Running {
     stop: CancellationToken,
     _share: ExecutionSlot,
+}
+
+/// What a `jobs` read actually publishes, split by host ownership: the sources
+/// that own the goals, and the jobs whose shown body came from a real run.
+pub(crate) struct JobReadScope {
+    pub(crate) parents: Vec<String>,
+    pub(crate) executed: Vec<String>,
 }
 
 pub(crate) struct JobStore {
@@ -617,7 +518,12 @@ impl JobStore {
     ) -> std::io::Result<Self> {
         let path = dir.join("jobs.json");
         let mut doc = load_document(dir)?;
-        classify_legacy_presentations(dir, &mut doc)?;
+        if !doc.deliveries.is_empty() {
+            return Err(std::io::Error::other(
+                "unsupported legacy job delivery layout; existing files were preserved",
+            ));
+        }
+        validate_document(&doc)?;
         let now = clock();
         let forget_release_failed = doc.forget_incomplete.is_some();
         for job in &mut doc.jobs {
@@ -842,6 +748,7 @@ impl JobStore {
         doc: &mut Document,
         goal: &str,
         replaces: Option<&str>,
+        source_id: Option<&str>,
     ) -> Result<String, String> {
         let goal = goal.trim();
         if goal.is_empty() {
@@ -866,6 +773,7 @@ impl JobStore {
         doc.jobs.push(Job {
             id: id.clone(),
             goal: goal.to_string(),
+            source_id: source_id.map(str::to_owned),
             status: Status::Queued,
             created_at: (self.clock)(),
             started_at: None,
@@ -885,7 +793,12 @@ impl JobStore {
 
     /// Accept one goal. Persistence is the acceptance point: the returned id
     /// names work that will keep running, and nothing external has happened yet.
+    #[cfg(test)]
     fn start(&self, goal: &str) -> Result<Value, String> {
+        self.start_with_source(goal, None)
+    }
+
+    fn start_with_source(&self, goal: &str, source_id: Option<&str>) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
         if state.forget_release_pending {
             return Err(
@@ -908,7 +821,7 @@ impl JobStore {
             return Ok(uncertain_control_response(status, &uncertain.id));
         }
         let mut doc = state.doc.clone();
-        let id = self.accept(&mut doc, goal, None)?;
+        let id = self.accept(&mut doc, goal, None, source_id)?;
         let visible_unsynced = self.persist(&mut state, &doc).map_err(|error| {
             if state.frozen {
                 format!(
@@ -1094,7 +1007,17 @@ impl JobStore {
     /// `needs_input` state and reason, and the successor carries the original goal
     /// with the supplied detail. Nothing the stopped run left behind can commit
     /// afterwards, because it no longer owns a running job.
+    #[cfg(test)]
     fn replace(&self, old: &str, goal: &str) -> Result<Value, String> {
+        self.replace_with_source(old, goal, None)
+    }
+
+    fn replace_with_source(
+        &self,
+        old: &str,
+        goal: &str,
+        source_id: Option<&str>,
+    ) -> Result<Value, String> {
         let mut state = self.state.lock().expect("jobs");
         if state.forget_release_pending {
             return Err(
@@ -1157,7 +1080,7 @@ impl JobStore {
         }
         let mut doc = state.doc.clone();
         let new_id = self
-            .accept(&mut doc, goal, Some(old))
+            .accept(&mut doc, goal, Some(old), source_id)
             .map_err(|error| format!("{error}; job {old} is unchanged"))?;
         let old_job = doc.jobs.iter_mut().find(|job| job.id == old).expect("job");
         if matches!(current.status, Status::Queued | Status::Running) {
@@ -1351,7 +1274,8 @@ impl JobStore {
                         return Ok(previous);
                     }
                 }
-                let accepted = self.start(goal)?;
+                let source_id = turn.and_then(|turn| turn.turns.source(turn.generation));
+                let accepted = self.start_with_source(goal, source_id.as_deref())?;
                 let id = accepted["id"].as_str().expect("accepted job id");
                 started.insert(
                     goal.trim().to_string(),
@@ -1402,7 +1326,8 @@ impl JobStore {
                 let id = id.as_str();
                 let goal = goal.as_str();
                 let old = self.status(id)?;
-                let accepted = match self.replace(id, goal) {
+                let source_id = turn.and_then(|turn| turn.turns.source(turn.generation));
+                let accepted = match self.replace_with_source(id, goal, source_id.as_deref()) {
                     Ok(accepted) => accepted,
                     Err(error) => {
                         if let Some(old_goal) = old["goal"].as_str() {
@@ -1465,6 +1390,49 @@ impl JobStore {
         })
     }
 
+    /// The host-owned content a `jobs` read actually returns. `get` names the
+    /// requested job; `list` the jobs it publishes. `parents` own the goal text
+    /// (the source that accepted the job); `executed` names jobs whose shown
+    /// result, error or question came from a real execution, so the host origin
+    /// graph can resolve that execution source. A job already invalidated by 遗忘
+    /// shows no old text, so it adds nothing. These ids come from the store,
+    /// never from the model or the returned body.
+    pub(crate) fn read_scope(&self, action: &JobAction) -> JobReadScope {
+        let state = self.state.lock().expect("jobs");
+        let selected: Vec<&Job> = match action {
+            JobAction::Get { id } => state
+                .doc
+                .jobs
+                .iter()
+                .filter(|job| &job.id == id && job.invalid_at.is_none())
+                .collect(),
+            JobAction::List {} => state
+                .doc
+                .jobs
+                .iter()
+                .filter(|job| job.invalid_at.is_none())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut parents = Vec::new();
+        let mut executed = Vec::new();
+        for job in selected {
+            parents.extend(job.source_id.clone());
+            // Only these terminal states publish text produced by the run.
+            // Queued/running show the goal alone; cancelled/interrupted carry a
+            // scheduler notice, not an execution body.
+            if matches!(
+                job.status,
+                Status::Succeeded | Status::Failed | Status::NeedsInput
+            ) {
+                executed.push(job.id.clone());
+            }
+        }
+        parents.sort_unstable();
+        parents.dedup();
+        JobReadScope { parents, executed }
+    }
+
     fn was_durably_forgotten(&self, id: &str) -> bool {
         let state = self.state.lock().expect("jobs");
         !state.forget_release_pending
@@ -1484,6 +1452,17 @@ impl JobStore {
         state.doc.forget_incomplete.is_some()
             || state.forget_release_pending
             || state.forget_release_failed
+    }
+
+    /// Whether a forget invalidation actually reached the durable job store.
+    /// The in-process release hold is not evidence of that.
+    pub(crate) fn forget_invalidation_landed(&self) -> bool {
+        self.state
+            .lock()
+            .expect("jobs")
+            .doc
+            .forget_incomplete
+            .is_some()
     }
 
     /// Hide newly durable forget releases until the related memory transaction
@@ -1579,7 +1558,12 @@ impl JobStore {
         let mut state = self.state.lock().expect("jobs");
         state.durably_forgotten = previous;
         state.forget_release_pending = false;
-        state.forget_release_failed = true;
+        // Only a landed invalidation leaves work that memory still has to pair.
+        // When the invalidation write itself failed, no job was invalidated and
+        // no intent was saved, so closing dispatch here would strand the session
+        // on a forget that never happened: the paired retry could not read the
+        // old text back, and no host history could be recorded either.
+        state.forget_release_failed = state.doc.forget_incomplete.is_some();
     }
 
     /// Hold the next queued job after it is marked running and before its
@@ -2177,6 +2161,10 @@ async fn execute(
             view,
             Arc::clone(&memory),
             Arc::clone(&tasks),
+            crate::memory::ExecutionOrigin::Job {
+                id: job.id.clone(),
+                parent_source_id: job.source_id.clone(),
+            },
         )
         .await
     };

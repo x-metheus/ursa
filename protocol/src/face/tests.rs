@@ -643,7 +643,7 @@ fn quiet_listening_keeps_its_settle_and_stretch_clock_across_an_interruption() {
             .map(|(at, _, _)| *at)
             .collect();
         assert!(
-            stretches.len() >= stretches_before + 1,
+            stretches.len() > stretches_before,
             "the stretch clock must keep running after the interruption: {stretches:?}"
         );
         for pair in stretches.windows(2) {

@@ -3,7 +3,7 @@
 //! row or transaction rather than a viewer of the session.
 
 use super::*;
-use crate::memory::{Document, MemorySegment, MemorySource, Observation, SourceState, TextCommit};
+use crate::memory::{Document, MemorySegment, MemorySource, SourceState, TextCommit};
 use serde_json::json;
 
 fn directory(name: &str) -> PathBuf {
@@ -53,18 +53,11 @@ fn confirm(source: &mut MemorySource, segment: MemorySegment) {
 fn open_sqlite(name: &str) -> (PathBuf, Store) {
     let dir = directory(name);
     let store = Store::open(&dir).expect("sqlite store opens");
-    assert!(
-        matches!(store, Store::Sqlite(_)),
-        "a fresh directory uses SQLite"
-    );
     (dir, store)
 }
 
 fn sqlite(store: &Store) -> &Sqlite {
-    match store {
-        Store::Sqlite(sqlite) => sqlite,
-        Store::Json(_) => panic!("expected the SQLite backend"),
-    }
+    &store.0
 }
 
 fn changes(store: &Store) -> i64 {
@@ -91,37 +84,179 @@ fn document_value(doc: &Document) -> serde_json::Value {
     serde_json::to_value(doc).expect("document")
 }
 
-/// The refusal a store gives for a document it will not read back.
-fn load_error(store: &Store) -> io::Error {
-    match store.load() {
-        Ok(_) => panic!("the store loaded a document it must refuse"),
-        Err(error) => error,
+/// Compare documents without depending on `HashSet` iteration order.
+fn normalized(doc: &Document) -> serde_json::Value {
+    let mut value = document_value(doc);
+    if let Some(items) = value
+        .get_mut("observed")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        items.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
     }
+    value
 }
 
 #[test]
-fn a_fresh_directory_uses_sqlite_and_keeps_existing_json_on_json() {
-    let dir = directory("selection");
-    let sqlite_store = Store::open(&dir).expect("fresh directory opens");
-    assert_eq!(sqlite_store.path(), dir.join(SQLITE_FILE));
-    assert!(sqlite_store.load().expect("empty load").is_none());
+fn fresh_sqlite_creates_observation_text_and_range_tables() {
+    let (dir, store) = open_sqlite("text-observation-schema");
+    let conn = sqlite(&store).conn.lock().unwrap();
+    let names: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('observation_text_blocks','observation_text_ranges') ORDER BY name")
+        .unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(
+        names,
+        vec!["observation_text_blocks", "observation_text_ranges"]
+    );
+    drop(conn);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
 
-    let json_dir = directory("selection-json");
-    let mut doc = Document::default();
-    doc.sources.push(source("source-1", "旧的原话"));
-    doc.next_id = 2;
-    fs::write(
-        json_dir.join(JSON_FILE),
-        serde_json::to_vec(&doc).expect("legacy document"),
+#[test]
+fn pending_legacy_migration_state_is_refused_without_changing_sqlite() {
+    let (dir, store) = open_sqlite("pending-state");
+    drop(store);
+    let path = dir.join(SQLITE_FILE);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO texts(name,body) VALUES ('working_memory_migration', ?1)",
+        [r#"{"phase":"prepared"}"#],
     )
     .unwrap();
-    let json_store = Store::open(&json_dir).expect("json directory opens");
-    assert!(matches!(json_store, Store::Json(_)));
-    assert_eq!(json_store.path(), json_dir.join(JSON_FILE));
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
 
-    for dir in [dir, json_dir] {
-        fs::remove_dir_all(dir).unwrap();
-    }
+#[test]
+fn pending_legacy_migration_directory_is_refused_without_shadow_store() {
+    let dir = directory("pending-legacy");
+    let pending = dir.join(".wm-migration-deadbeef");
+    fs::create_dir(&pending).unwrap();
+    fs::write(pending.join("profile"), b"preserved").unwrap();
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(pending.join("profile")).unwrap(), b"preserved");
+    assert!(!dir.join(SQLITE_FILE).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_legacy_json_symlink_is_refused_without_shadow_store() {
+    use std::os::unix::fs::symlink;
+    let dir = directory("dangling-json");
+    let path = dir.join(JSON_FILE);
+    symlink("missing-legacy-file", &path).unwrap();
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(
+        fs::read_link(&path).unwrap(),
+        PathBuf::from("missing-legacy-file")
+    );
+    assert!(!dir.join(SQLITE_FILE).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_json_is_refused_without_creating_sqlite() {
+    let dir = directory("json-preserved");
+    let path = dir.join(JSON_FILE);
+    let bytes = b"{\"legacy\":true}\n";
+    fs::write(&path, bytes).unwrap();
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(!dir.join(SQLITE_FILE).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_profile_is_refused_without_creating_or_changing_authority() {
+    let dir = directory("profile-preserved");
+    let profile = dir.join(crate::TextTarget::Profile.name());
+    let bytes = b"legacy profile bytes\n";
+    fs::write(&profile, bytes).unwrap();
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(&profile).unwrap(), bytes);
+    assert!(!dir.join(SQLITE_FILE).exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_current_index_is_refused_without_rebuilding_it() {
+    let (dir, store) = open_sqlite("missing-index");
+    drop(store);
+    let path = dir.join(SQLITE_FILE);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("DROP INDEX sources_by_position", []).unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn incomplete_current_schema_is_refused_without_creating_missing_tables() {
+    let (dir, store) = open_sqlite("missing-table");
+    drop(store);
+    let path = dir.join(SQLITE_FILE);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("DROP TABLE observations", []).unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_current_working_memory_is_refused_without_reinitializing() {
+    let (dir, store) = open_sqlite("missing-working-memory");
+    store.initialize_working_memory().unwrap();
+    drop(store);
+    let path = dir.join(SQLITE_FILE);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM texts WHERE name='working_memory'", [])
+        .unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    assert!(Store::open(&dir).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unsupported_sqlite_is_refused_without_changing_its_bytes() {
+    let (dir, store) = open_sqlite("unsupported-preserved");
+    drop(store);
+    let path = dir.join(SQLITE_FILE);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("DELETE FROM meta WHERE key='history_upgrade'; DELETE FROM texts WHERE name IN ('history_thread', 'history_resource');").unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    assert!(
+        Store::open(&dir).is_err(),
+        "unsupported SQLite must be refused"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fresh_directory_initializes_current_store() {
+    let dir = directory("selection");
+    let store = Store::open(&dir).expect("fresh directory opens");
+    assert_eq!(store.path(), dir.join(SQLITE_FILE));
+    assert_eq!(
+        document_value(&store.load().unwrap().unwrap()),
+        document_value(&Document::default())
+    );
+    assert_eq!(
+        store.read_working_memory().unwrap().row.markdown,
+        crate::memory::working_memory::DEFAULT_WORKING_MEMORY
+    );
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -323,124 +458,6 @@ fn a_refused_commit_point_writes_nothing() {
 }
 
 #[test]
-fn a_restart_reads_back_fragments_provenance_and_prepared_generations() {
-    let (dir, store) = open_sqlite("restart");
-    let mut doc = Document::default();
-    let mut first = source("source-1", "他问我明天的航班。");
-    confirm(&mut first, segment(7, "我查到了。"));
-    first.state = SourceState::Interrupted;
-    first.revision += 1;
-    first.jobs = vec!["job-1".into()];
-    first.job = Some("job-1".into());
-    let mut second = source("source-2", "其实改到后天。");
-    confirm(&mut second, segment(8, "改到后天了。"));
-    doc.sources.push(first);
-    doc.sources.push(second);
-    doc.next_id = 4;
-    doc.generation = 2;
-    doc.observed.insert("source-1".into());
-    doc.coverage
-        .insert("source-2".into(), Coverage { heard: 2, reply: 1 });
-    doc.observations.push(Observation {
-        id: "observation-3".into(),
-        text: "用户先问明天航班，后改到后天。".into(),
-        kind: "correction".into(),
-        source_ids: vec!["source-1".into(), "source-2".into()],
-        at_ms: 2_500,
-    });
-    doc.archived.push(Observation {
-        id: "observation-2".into(),
-        text: "旧观察。".into(),
-        kind: "fact".into(),
-        source_ids: vec!["source-1".into()],
-        at_ms: 1_500,
-    });
-    doc.reflection = "航班改期。".into();
-    doc.profile_sources.insert("source-1".into());
-    doc.profile_commit = Some(TextCommit {
-        origin: "旧档案".into(),
-        body: "新档案".into(),
-    });
-    doc.prepared = Some(
-        serde_json::from_value(json!({
-            "epoch": 2,
-            "ranges": [{
-                "source_id": "source-2",
-                "revision": 2,
-                "before": {"heard": 2, "reply": 1},
-                "after": {"heard": 7, "reply": 5},
-            }],
-            "observations": [{
-                "text": "改到后天。",
-                "kind": "fact",
-                "source_ids": ["source-2"],
-            }],
-            "profile": null,
-        }))
-        .expect("prepared batch"),
-    );
-    doc.prepared_reflection = Some(
-        serde_json::from_value(json!({
-            "epoch": 2,
-            "covered": ["observation-3"],
-            "observations": [{
-                "text": "航班改到后天。",
-                "kind": "fact",
-                "source_ids": ["source-1", "source-2"],
-            }],
-            "reflection": "航班改到后天。",
-        }))
-        .expect("prepared reflection"),
-    );
-    doc.reflection_attempt = Some(
-        serde_json::from_value(json!({
-            "covered": ["observation-3"],
-            "attempts": 1,
-        }))
-        .expect("reflection attempt"),
-    );
-    doc.pending_forget = Some(
-        serde_json::from_value(json!({
-            "source_ids": ["source-2"],
-            "profile": null,
-            "expected_profile": "旧档案",
-        }))
-        .expect("pending forget"),
-    );
-
-    let mut stored = Document::default();
-    store
-        .commit(&mut stored, doc.clone())
-        .expect("first commit");
-    drop(store);
-
-    let reopened = Store::open(&dir).expect("reopen");
-    let loaded = reopened.load().expect("load").expect("stored document");
-    assert_eq!(document_value(&loaded), document_value(&doc));
-    assert_eq!(loaded.sources[0].segments[0].playback_id, Some(7));
-    assert_eq!(
-        loaded.sources[0].segments[0].jobs,
-        Some(vec!["job-1".into()])
-    );
-    assert_eq!(
-        loaded.observed.iter().cloned().collect::<Vec<_>>(),
-        ["source-1"]
-    );
-    // Nothing a stored candidate names became active on reopen.
-    assert_eq!(loaded.observations.len(), 1);
-    assert_eq!(
-        loaded
-            .coverage
-            .get("source-2")
-            .copied()
-            .unwrap_or_default()
-            .heard,
-        2
-    );
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn forgetting_removes_sources_segments_and_provenance() {
     let (dir, store) = open_sqlite("forget");
     let mut doc = Document::default();
@@ -452,14 +469,6 @@ fn forgetting_removes_sources_segments_and_provenance() {
     doc.sources.push(second);
     doc.observed.insert("source-1".into());
     doc.observed.insert("source-2".into());
-    doc.observations.push(Observation {
-        id: "observation-3".into(),
-        text: "两条一起。".into(),
-        kind: "fact".into(),
-        source_ids: vec!["source-1".into(), "source-2".into()],
-        at_ms: 2_000,
-    });
-    doc.profile_sources.insert("source-1".into());
     doc.next_id = 4;
     let mut stored = Document::default();
     store
@@ -468,9 +477,7 @@ fn forgetting_removes_sources_segments_and_provenance() {
 
     let mut next = doc.clone();
     next.sources.retain(|source| source.id != "source-1");
-    next.observations.clear();
     next.observed.remove("source-1");
-    next.profile_sources.remove("source-1");
     next.generation += 1;
     next.forget_recovery_marker = true;
     store
@@ -637,8 +644,10 @@ fn a_store_without_a_format_marker_keeps_its_rows() {
     drop(store);
     let bytes = fs::read(dir.join(SQLITE_FILE)).unwrap();
 
-    let reopened = Store::open(&dir).expect("the file opens");
-    let error = load_error(&reopened);
+    let error = match Store::open(&dir) {
+        Ok(_) => panic!("corrupt store opened"),
+        Err(error) => error,
+    };
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert!(
         error.to_string().contains("has no format marker"),
@@ -653,7 +662,6 @@ fn a_store_without_a_format_marker_keeps_its_rows() {
         bytes,
         "the refused store is left for recovery"
     );
-    drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -679,8 +687,10 @@ fn a_store_written_in_another_format_is_refused_without_replacing_it() {
     drop(store);
     let bytes = fs::read(dir.join(SQLITE_FILE)).unwrap();
 
-    let reopened = Store::open(&dir).expect("the file opens");
-    let error = load_error(&reopened);
+    let error = match Store::open(&dir) {
+        Ok(_) => panic!("corrupt store opened"),
+        Err(error) => error,
+    };
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert!(
         error.to_string().contains(&format!(
@@ -694,7 +704,6 @@ fn a_store_written_in_another_format_is_refused_without_replacing_it() {
         bytes,
         "the refused store is left for recovery"
     );
-    drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -716,8 +725,10 @@ fn a_stored_document_that_contradicts_itself_is_refused_on_load() {
     store.commit(&mut stored, doc).expect("write the rows");
     drop(store);
 
-    let reopened = Store::open(&dir).expect("the file opens");
-    let error = load_error(&reopened);
+    let error = match Store::open(&dir) {
+        Ok(_) => panic!("corrupt store opened"),
+        Err(error) => error,
+    };
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert!(
         error
@@ -726,170 +737,188 @@ fn a_stored_document_that_contradicts_itself_is_refused_on_load() {
         "the operator is told to restore it: {error}"
     );
     assert_eq!(
-        rows(&reopened, "SELECT COUNT(*) FROM sources"),
+        Connection::open(dir.join(SQLITE_FILE))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sources", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
         1,
         "the refused rows are kept for recovery"
     );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_initializes_history_identity_before_exposing_store() {
+    let (dir, store) = open_sqlite("startup-identity");
+    assert_eq!(
+        store.history_identity().unwrap(),
+        ("ursa-thread".into(), "ursa-resource".into())
+    );
+    assert_eq!(
+        document_value(&store.load().unwrap().unwrap()),
+        document_value(&Document::default())
+    );
+    drop(store);
+    let reopened = Store::open(&dir).unwrap();
+    assert_eq!(
+        reopened.history_identity().unwrap(),
+        ("ursa-thread".into(), "ursa-resource".into())
+    );
+    assert_eq!(changes(&reopened), 0);
     drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// A directory that already holds `memory.json` keeps it, and both authorities
-/// must hold the same document after the same 记忆 mutations.
-#[test]
-fn both_backends_keep_the_same_document_through_a_session() {
-    let json_dir = directory("parity-json");
-    fs::write(
-        json_dir.join(JSON_FILE),
-        serde_json::to_vec(&Document::default()).expect("empty document"),
-    )
-    .unwrap();
-    let json = Store::open(&json_dir).expect("json store opens");
-    assert!(matches!(json, Store::Json(_)));
-    let (sqlite_dir, sqlite) = open_sqlite("parity-sqlite");
-
-    let mut json_doc = Document::default();
-    let mut sqlite_doc = Document::default();
-    // The same mutations the memory layer commits: a source, its confirmed
-    // 应答, its end, a second source, an activated 观察 batch, a 反思, and a
-    // 遗忘 that removes the source it named.
-    let steps: [&dyn Fn(&mut Document); 9] = [
-        &|doc| {
-            doc.next_id = 2;
-            doc.sources.push(source("source-1", "他问我明天几点出发。"));
-        },
-        &|doc| confirm(&mut doc.sources[0], segment(1, "定在八点。")),
-        &|doc| {
-            doc.sources[0].state = SourceState::Completed;
-            doc.sources[0].revision += 1;
-        },
-        &|doc| {
-            doc.next_id = 3;
-            doc.sources.push(source("source-2", "算了，改成九点。"));
-        },
-        &|doc| {
-            doc.next_id = 4;
-            doc.observed.insert("source-1".into());
-            doc.observations.push(Observation {
-                id: "observation-3".into(),
-                text: "出发时间从八点改到九点。".into(),
-                kind: "correction".into(),
-                source_ids: vec!["source-1".into(), "source-2".into()],
-                at_ms: 2_500,
-            });
-        },
-        &|doc| {
-            doc.archived.append(&mut doc.observations);
-            doc.next_id = 5;
-            doc.observations.push(Observation {
-                id: "observation-4".into(),
-                text: "约好九点出发。".into(),
-                kind: "fact".into(),
-                source_ids: vec!["source-1".into(), "source-2".into()],
-                at_ms: 3_000,
-            });
-            doc.reflection = "约好九点出发。".into();
-        },
-        &|doc| {
-            doc.prepared = Some(
-                serde_json::from_value(json!({
-                    "epoch": 0,
-                    "ranges": [{
-                        "source_id": "source-2",
-                        "revision": 1,
-                        "before": {"heard": 0, "reply": 0},
-                        "after": {"heard": 8, "reply": 0},
-                    }],
-                    "observations": [{
-                        "text": "改成九点。",
-                        "kind": "fact",
-                        "source_ids": ["source-2"],
-                    }],
-                    "profile": null,
-                }))
-                .expect("prepared batch"),
-            );
-            doc.profile_commit = Some(TextCommit {
-                origin: "旧档案".into(),
-                body: "新档案".into(),
-            });
-            doc.profile_sources.insert("source-1".into());
-        },
-        &|doc| {
-            doc.prepared = None;
-            doc.profile_commit = None;
-        },
-        &|doc| {
-            doc.generation += 1;
-            doc.forget_recovery_marker = true;
-            doc.sources.retain(|source| source.id != "source-2");
-            doc.observations.clear();
-            doc.archived.clear();
-            doc.profile_sources.retain(|id| id != "source-2");
-        },
-    ];
-
-    for (index, step) in steps.iter().enumerate() {
-        for (store, doc) in [(&json, &mut json_doc), (&sqlite, &mut sqlite_doc)] {
-            let mut next = doc.clone();
-            step(&mut next);
+#[tokio::test]
+async fn current_format_preserves_rich_document_and_recovers_pending_phases() {
+    use crate::memory::MemoryStore;
+    use std::sync::Arc;
+    for phase in ["pending", "profile"] {
+        let (dir, store) = open_sqlite("rich-recovery");
+        let mut first = source("source-1", "保留来源");
+        confirm(&mut first, segment(7, "确认的原文"));
+        first.state = SourceState::Interrupted;
+        first.job = Some("job-1".into());
+        first.jobs.push("job-1".into());
+        let mut second = source("source-2", "删除来源");
+        second.state = SourceState::Interrupted;
+        let doc = Document {
+            sources: vec![first, second],
+            next_id: 4,
+            generation: 2,
+            observed: ["source-1".into()].into(),
+            coverage: [("source-2".into(), Coverage { heard: 1, reply: 0 })].into(),
+            ..Document::default()
+        };
+        let mut current = Document::default();
+        store.commit(&mut current, doc.clone()).unwrap();
+        let initial = store.profile_snapshot().unwrap();
+        store
+            .replace_legacy_profile(initial.expected, "原档案", &[], || true)
+            .unwrap();
+        let profile = store.profile_snapshot().unwrap();
+        let mut next = current.clone();
+        if phase == "pending" {
+            next.pending_forget = Some(serde_json::from_value(json!({"source_ids":["source-2"],"profile":"保留档案","expected_profile":"原档案"})).unwrap());
+            let (_, graph) = store
+                .derived_source_ids_with_snapshot(&["source-2".into()])
+                .unwrap();
             store
-                .commit(doc, next)
-                .unwrap_or_else(|error| panic!("step {index} commit: {error}"));
+                .commit_forget_intent_scoped(
+                    &mut current,
+                    next,
+                    graph.unwrap(),
+                    profile.expected,
+                    &[],
+                    || true,
+                )
+                .unwrap();
+        } else {
+            next.profile_commit = Some(TextCommit {
+                origin: "原档案".into(),
+                body: "保留档案".into(),
+            });
+            store
+                .commit_profile_intent_scoped(&mut current, next, profile.expected, &[], || true)
+                .unwrap();
         }
-        let json_loaded = json.load().expect("json load").expect("json document");
-        let sqlite_loaded = sqlite
-            .load()
-            .expect("sqlite load")
-            .expect("sqlite document");
         assert_eq!(
-            normalized(&json_loaded),
-            normalized(&sqlite_loaded),
-            "step {index}: the two authorities disagree"
+            normalized(&store.load().unwrap().unwrap()),
+            normalized(&current)
+        );
+        drop(store);
+        let summarize = crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
+            Box::pin(async {
+                Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+            })
+        }));
+        let memory = MemoryStore::open(&dir, summarize, Arc::new(|| 9000)).unwrap();
+        let recovered = memory.store.load().unwrap().unwrap();
+        let conn = Connection::open(dir.join(SQLITE_FILE)).unwrap();
+        let row: crate::memory::working_memory::WorkingMemoryRow =
+            serde_json::from_str(&text_body(&conn, "working_memory").unwrap().unwrap()).unwrap();
+        assert_eq!(row.legacy_profile().unwrap(), "保留档案");
+        assert!(!dir.join(crate::TextTarget::Profile.name()).exists());
+        drop(conn);
+        assert!(recovered.profile_commit.is_none());
+        assert!(recovered.pending_forget.is_none());
+        assert_eq!(recovered.forget_recovery_marker, phase == "pending");
+        assert!(
+            recovered
+                .sources
+                .iter()
+                .any(|source| source.id == "source-1" && source.heard == "保留来源")
         );
         assert_eq!(
-            normalized(&json_loaded),
-            normalized(&json_doc),
-            "step {index}: the JSON store lost part of the document"
+            recovered
+                .sources
+                .iter()
+                .any(|source| source.id == "source-2"),
+            phase == "profile"
         );
-        assert_eq!(
-            normalized(&sqlite_loaded),
-            normalized(&sqlite_doc),
-            "step {index}: the SQLite rows lost part of the document"
-        );
+        memory.quiesce().await;
+        drop(memory);
+        fs::remove_dir_all(dir).unwrap();
     }
-
-    drop(json);
-    drop(sqlite);
-    let reloaded_json = Store::open(&json_dir)
-        .expect("json reopen")
-        .load()
-        .expect("json load")
-        .expect("json document");
-    let reloaded_sqlite = Store::open(&sqlite_dir)
-        .expect("sqlite reopen")
-        .load()
-        .expect("sqlite load")
-        .expect("sqlite document");
-    assert_eq!(
-        normalized(&reloaded_json),
-        normalized(&reloaded_sqlite),
-        "a reopened directory holds one document, whichever backend it uses"
-    );
-    assert_eq!(reloaded_sqlite.sources.len(), 1);
-    assert_eq!(reloaded_sqlite.generation, 1);
-    fs::remove_dir_all(json_dir).unwrap();
-    fs::remove_dir_all(sqlite_dir).unwrap();
 }
 
-/// What a stored document says, with the two identity sets in a stable order so
-/// two backends can be compared without depending on hash iteration.
-fn normalized(doc: &Document) -> serde_json::Value {
-    let mut value = document_value(doc);
-    for key in ["observed", "profile_sources"] {
-        if let Some(items) = value.get_mut(key).and_then(serde_json::Value::as_array_mut) {
-            items.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
-        }
-    }
-    value
+#[tokio::test]
+async fn startup_recovers_pending_forget_without_releasing_job_gate() {
+    use crate::execution::ExecutionSlots;
+    use crate::jobs::JobStore;
+    use crate::memory::MemoryStore;
+    use std::sync::Arc;
+    let dir = directory("upgrade-job-gate");
+    let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 9000);
+    let summarize = || {
+        crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
+            Box::pin(async {
+                Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
+            })
+        }))
+    };
+    let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock.clone()).unwrap());
+    let jobs = Arc::new(JobStore::open(&dir, clock.clone(), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(jobs.clone());
+    let deleted = memory
+        .record_input("删除", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let survivor = memory
+        .record_input("保留", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let conn = Connection::open(dir.join(SQLITE_FILE)).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_deletion BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'deletion blocked'); END;").unwrap();
+    assert!(
+        memory
+            .call(json!({"action":"forget","source_ids":[deleted],"expected_profile":"","profile":""}), None)
+            .await
+            .unwrap_err()
+            .contains("pending")
+    );
+    assert!(jobs.has_incomplete_forget());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    conn.execute_batch("DROP TRIGGER reject_deletion;").unwrap();
+    drop(conn);
+    let recovered = Arc::new(MemoryStore::open(&dir, summarize(), clock.clone()).unwrap());
+    let jobs = Arc::new(JobStore::open(&dir, clock, ExecutionSlots::new()).unwrap());
+    recovered.attach_jobs(jobs.clone());
+    let history = recovered
+        .call(json!({"action":"history"}), None)
+        .await
+        .unwrap();
+    assert_eq!(history["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(history["messages"][0]["source_id"], survivor);
+    assert!(!history.to_string().contains("删除"));
+    assert!(jobs.has_incomplete_forget());
+    recovered.quiesce().await;
+    drop(recovered);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
 }

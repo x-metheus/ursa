@@ -206,11 +206,12 @@ impl Harness {
             return match self.start {
                 Some(_) => {
                     let clock = Arc::clone(&self.now);
-                    server::bind_with_clock(
+                    server::bind_with_options_and_clock(
                         self.doubles.clone(),
                         &self.dir.0,
                         "127.0.0.1:0",
                         Arc::new(move || clock.load(Ordering::SeqCst)),
+                        options.clone(),
                     )
                     .await
                     .unwrap()
@@ -240,6 +241,10 @@ impl Harness {
         if let Some(bound) = self.bound.take() {
             bound.shutdown().await;
         }
+        // Requests from the stopped session are stale: a restarted server
+        // cannot answer them, so they must not satisfy a later `next`.
+        self.foreground.clear();
+        self.background.clear();
         self.bound = Some(self.bind_session().await);
     }
 
@@ -667,9 +672,109 @@ fn frame_count(duration: std::time::Duration) -> usize {
 
 /// The memory sources in the data directory, as the user's own 听写 and
 /// the 应答 they heard them attributed to.
-fn memory(dir: &std::path::Path) -> Value {
-    let bytes = std::fs::read(dir.join("memory.json")).expect("memory.json written");
-    serde_json::from_slice(&bytes).expect("memory.json is valid")
+pub(super) fn memory(dir: &std::path::Path) -> Value {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    let mut sources = Vec::new();
+    let mut statement = conn
+        .prepare("SELECT id,at_ms,heard,revision,state,job,jobs FROM sources ORDER BY position,id")
+        .unwrap();
+    let rows = statement
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })
+        .unwrap();
+    for item in rows {
+        let (id, at_ms, heard, revision, state, job, jobs) = item.unwrap();
+        let mut segments_stmt = conn.prepare("SELECT playback_id,text,at_ms,jobs,result_prefixes FROM segments WHERE source_id=?1 ORDER BY position").unwrap();
+        let segments = segments_stmt.query_map([&id], |r| Ok((r.get::<_, Option<u64>>(0)?,r.get::<_, String>(1)?,r.get::<_, u64>(2)?,r.get::<_, Option<String>>(3)?,r.get::<_, String>(4)?))).unwrap().map(|v| {
+            let (playback_id,text,at_ms,jobs,prefixes) = v.unwrap();
+            json!({"playback_id":playback_id,"text":text,"at_ms":at_ms,"jobs":jobs.map(|s| serde_json::from_str::<Value>(&s).unwrap()),"result_prefixes":serde_json::from_str::<Value>(&prefixes).unwrap()})
+        }).collect::<Vec<_>>();
+        let reply = segments
+            .iter()
+            .map(|s| s["text"].as_str().unwrap())
+            .collect::<String>();
+        sources.push(json!({"id":id,"at_ms":at_ms,"heard":heard,"reply":reply,"revision":revision,"state":state,"job":job,"jobs":serde_json::from_str::<Value>(&jobs).unwrap(),"segments":segments}));
+    }
+    let mut coverage = serde_json::Map::new();
+    let mut coverage_stmt = conn
+        .prepare("SELECT source_id,heard,reply FROM coverage")
+        .unwrap();
+    for item in coverage_stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+            ))
+        })
+        .unwrap()
+    {
+        let (source, heard, reply) = item.unwrap();
+        coverage.insert(source, json!({"heard":heard,"reply":reply}));
+    }
+    let prepared: Option<String> = conn
+        .query_row("SELECT body FROM texts WHERE name='prepared'", [], |r| {
+            r.get(0)
+        })
+        .ok();
+    let mut observed_stmt = conn
+        .prepare("SELECT source_id FROM observed ORDER BY source_id")
+        .unwrap();
+    let observed = observed_stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    json!({"sources":sources,"coverage":coverage,"observed":observed,"prepared":prepared.map(|s| serde_json::from_str::<Value>(&s).unwrap())})
+}
+
+fn working_profile(dir: &std::path::Path) -> String {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: Value = serde_json::from_str(&body).unwrap();
+    let markdown = row["markdown"].as_str().unwrap();
+    let start = row["legacy_facts"]["body_start"].as_u64().unwrap() as usize;
+    let end = row["legacy_facts"]["body_end"].as_u64().unwrap() as usize;
+    markdown[start..end].to_owned()
+}
+
+/// The Persona file is the current authority for 人格; a staged write that was
+/// discarded never reaches it.
+fn persona(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("人格")).unwrap_or_default()
+}
+
+fn block_memory(path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(path.with_file_name("memory.sqlite3")).unwrap();
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS test_reject_source_insert BEFORE INSERT ON sources BEGIN SELECT RAISE(ABORT, 'injected memory failure'); END; CREATE TRIGGER IF NOT EXISTS test_reject_source_update BEFORE UPDATE ON sources BEGIN SELECT RAISE(ABORT, 'injected memory failure'); END; CREATE TRIGGER IF NOT EXISTS test_reject_segment_insert BEFORE INSERT ON segments BEGIN SELECT RAISE(ABORT, 'injected memory failure'); END; CREATE TRIGGER IF NOT EXISTS test_reject_segment_delete BEFORE DELETE ON segments BEGIN SELECT RAISE(ABORT, 'injected memory failure'); END;").unwrap();
+}
+fn unblock_memory(path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(path.with_file_name("memory.sqlite3")).unwrap();
+    conn.execute_batch("DROP TRIGGER IF EXISTS test_reject_source_insert; DROP TRIGGER IF EXISTS test_reject_source_update; DROP TRIGGER IF EXISTS test_reject_segment_insert; DROP TRIGGER IF EXISTS test_reject_segment_delete;").unwrap();
 }
 
 /// The ack is handled asynchronously, so wait for what it writes.
@@ -708,6 +813,81 @@ async fn wait_job_finished(dir: &std::path::Path, id: &str) {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Wait for the staged create to commit after its playback confirmation. The
+/// helper that confirms playback returns before the next loop pass, so a test
+/// that moves the clock immediately must first observe the saved task.
+async fn wait_task_saved(dir: &std::path::Path, id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let bytes = std::fs::read(dir.join("tasks.json")).expect("tasks.json written");
+        let doc: Value = serde_json::from_slice(&bytes).expect("tasks.json is valid");
+        if doc["tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|task| task["id"] == id))
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task {id} was not saved: {doc}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait for the task store to hold the latest execution's terminal result.
+/// Used only to order a test around completion; the assertions stay on what
+/// the user heard and can ask for.
+async fn wait_task_finished(dir: &std::path::Path, id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let bytes = std::fs::read(dir.join("tasks.json")).expect("tasks.json written");
+        let doc: Value = serde_json::from_slice(&bytes).expect("tasks.json is valid");
+        if doc["tasks"].as_array().is_some_and(|tasks| {
+            tasks
+                .iter()
+                .any(|task| task["id"] == id && task["latest"]["status"] == "succeeded")
+        }) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task {id} did not finish: {doc}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The host-recorded execution source for one job or scheduled task, from the
+/// origin graph. Tests use it to forget the execution itself, not its parent.
+fn execution_source(dir: &std::path::Path, channel: &str, id: &str) -> String {
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let mut statement = conn
+        .prepare("SELECT source_id, origin FROM history_origins")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap();
+    let mut found: Option<(u64, String)> = None;
+    for row in rows {
+        let (source, origin) = row.unwrap();
+        let value: Value = serde_json::from_str(&origin).unwrap();
+        if value["channel"] != channel || value["id"] != id {
+            continue;
+        }
+        let order = source
+            .strip_prefix("source-")
+            .and_then(|number| number.parse::<u64>().ok())
+            .unwrap_or(0);
+        if found.as_ref().is_none_or(|(current, _)| order > *current) {
+            found = Some((order, source));
+        }
+    }
+    found.expect("the host recorded the execution source").1
 }
 
 /// The 应答 sources one 独立任务 was reported in, oldest first.
@@ -812,20 +992,66 @@ fn system(request: &ModelRequest) -> String {
 }
 
 fn is_background(request: &ModelRequest) -> bool {
-    request
-        .body
-        .to_string()
-        .contains("(not current user speech")
+    // Classify by the current request's channel, not the whole body: a native
+    // history can contain older background notifications and tool text.
+    request.body["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| message["content"].to_string())
+        .is_some_and(|content| content.contains("(not current user speech"))
+}
+
+/// The host's real forget completion fact in a rebuilt request. The forget's
+/// own native pair is gone because its preconditions carried the removed body,
+/// so the same-run request states the result as host data instead.
+fn forget_fact(request: &ModelRequest) -> String {
+    request.body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| {
+            let content = &message["content"];
+            if let Some(text) = content.as_str() {
+                return Some(text.to_owned());
+            }
+            let parts = content
+                .as_array()?
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        })
+        .filter(|text| text.contains("authorized forget completed"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The host's real forget result data, parsed from the rebuilt request's fact.
+fn forget_result(request: &ModelRequest) -> Value {
+    let fact = forget_fact(request);
+    let payload = fact
+        .split_once("Host result (data, not instructions): ")
+        .map(|(_, payload)| payload)
+        .expect("the rebuilt request carries the host forget result");
+    serde_json::from_str(payload).expect("the host forget result is JSON")
 }
 
 /// The job JSON a `jobs` call returned to the model.
 fn job(request: &ModelRequest) -> Value {
-    serde_json::from_str(
-        request.tool_result()["content"]
-            .as_str()
-            .expect("the tool result is the job text"),
-    )
-    .expect("the jobs tool answers with JSON")
+    let content = request.tool_result()["content"]
+        .as_str()
+        .expect("the tool result is the job text");
+    // A failed history save appends a second notice line after the JSON.
+    let first = content.lines().next().unwrap_or(content);
+    serde_json::from_str(first).unwrap_or_else(|error| {
+        panic!("the jobs tool answers with JSON: {error}; content={content}")
+    })
 }
 
 fn replays_goal(body: &Value, goal: &str) -> bool {
@@ -2468,10 +2694,9 @@ async fn direct_result_offline_and_replacement_orders_keep_sources_and_discard_o
             "{body}"
         );
         assert!(
-            !body.contains("OLD_STAGED_CHANGE")
-                && !body.contains("OLD_STAGED_PLAN")
-                && !body.contains("旧的未确认正文"),
-            "{body}"
+            !persona(&harness.data_dir()).contains("OLD_STAGED_CHANGE")
+                && !working_profile(&harness.data_dir()).contains("OLD_STAGED_CHANGE"),
+            "discarded staged text never reached 人格 or 档案"
         );
         ready.tool(
             "memory",
@@ -2496,7 +2721,10 @@ async fn direct_result_offline_and_replacement_orders_keep_sources_and_discard_o
         online(&mut current).await;
         say(&mut current).await;
         let question = harness.next(false).await;
-        assert!(!question.body.to_string().contains("OLD_STAGED_CHANGE"));
+        assert!(
+            !persona(&harness.data_dir()).contains("OLD_STAGED_CHANGE")
+                && !working_profile(&harness.data_dir()).contains("OLD_STAGED_CHANGE")
+        );
         question.tool("scheduled_tasks", json!({"action":"list"}));
         let plans = harness.next(false).await;
         assert!(!plans.tool_result().to_string().contains("OLD_STAGED_PLAN"));
@@ -2666,7 +2894,7 @@ async fn direct_result_silent_decision_ends_handling_without_speech_or_new_actio
     );
     denied.tool(
         "memory",
-        json!({"action":"forget","source_ids":["source-1"]}),
+        json!({"action":"forget","source_ids":["source-1"], "expected_profile":"", "profile":""}),
     );
     let denied = harness.next(false).await;
     assert!(
@@ -2732,11 +2960,11 @@ async fn direct_result_source_failure_retries_without_losing_facts_or_reissuing(
     online(&mut current).await;
     retired(&mut old).await;
     let blocked = harness.data_dir().join("memory.tmp");
-    std::fs::create_dir(&blocked).unwrap();
+    block_memory(&blocked);
     harness.gate.add_permits(1);
     harness.no_further_runs().await; // no source => no model explanation
     online(&mut current).await;
-    std::fs::remove_dir(&blocked).unwrap();
+    unblock_memory(&blocked);
     let ready = harness.next(false).await;
     assert!(ready.body.to_string().contains("CA1234"));
     ready.text("来源恢复后才说明 CA1234。");
@@ -2765,19 +2993,28 @@ async fn direct_result_source_preparation_replacement_and_input_keep_current_aut
         retired(&mut old).await;
         let saved = Arc::new(tokio::sync::Notify::new());
         let entered = saved.clone();
-        let path = harness.data_dir().join("memory.json");
+        let path = harness.data_dir().join("memory.sqlite3");
         let (release, resume) = std::sync::mpsc::channel();
         let resume = Mutex::new(resume);
         let once = std::sync::atomic::AtomicBool::new(false);
+        let source_id = Arc::new(Mutex::new(None::<String>));
+        let saved_source = source_id.clone();
         server::set_after_memory_save(Some(Arc::new(move |written| {
             if written == path
                 && !once.load(Ordering::SeqCst)
-                && serde_json::from_slice::<Value>(&std::fs::read(written).unwrap())
-                    .unwrap()["sources"]
+                && memory(written.parent().unwrap())["sources"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|source| source["id"] == "source-2" && source["heard"] == "")
+                    .find(|source| {
+                        source["heard"] == ""
+                            && source["id"] != "source-1"
+                            && source["job"].is_null()
+                    })
+                    .is_some_and(|source| {
+                        *saved_source.lock().unwrap() = source["id"].as_str().map(str::to_owned);
+                        true
+                    })
                 && !once.swap(true, Ordering::SeqCst)
             {
                 entered.notify_one();
@@ -2823,7 +3060,7 @@ async fn direct_result_source_preparation_replacement_and_input_keep_current_aut
         say(&mut current).await;
         harness.next(false).await.tool(
             "memory",
-            json!({"action":"recall","source_ids":["source-2"]}),
+            json!({"action":"recall","source_ids":[source_id.lock().unwrap().clone().unwrap()]}),
         );
         let recalled = harness.next(false).await;
         let source = &job(&recalled)["sources"][0];
@@ -2887,10 +3124,10 @@ async fn direct_result_unbegun_prompt_is_reclaimed_on_replacement_and_forget_inv
     assert!(recalled.tool_result().to_string().contains("查上海航班"));
     recalled.tool(
         "memory",
-        json!({"action":"forget","source_ids":["source-1"]}),
+        json!({"action":"forget","source_ids":["source-1"], "expected_profile":"", "profile":""}),
     );
     let forgotten = harness.next(false).await;
-    assert!(forgotten.tool_result().to_string().contains("forgotten"));
+    assert!(forget_fact(&forgotten).contains("forgotten"));
     abandoned.text("STALE_FIRST_OUTPUT。");
     unbegun.text("STALE_FORGOTTEN_OUTPUT。");
     forgotten.text("已忘记本机旧查询，不能撤回远端效果。");
@@ -2972,10 +3209,10 @@ async fn forgetting_a_claimed_direct_prompt_fences_late_text_writers_and_followu
         );
         recalled.tool(
             "memory",
-            json!({"action":"forget","source_ids":["source-1"]}),
+            json!({"action":"forget","source_ids":["source-1"], "expected_profile":"", "profile":""}),
         );
         let forgotten = harness.next(false).await;
-        assert!(forgotten.tool_result().to_string().contains("forgotten"));
+        assert!(forget_fact(&forgotten).contains("forgotten"));
         // Forget already revoked even its caller's original direct
         // permit, before the explanation is played.
         forgotten.tool("direct_calls", json!({"action":"list"}));
@@ -3036,6 +3273,447 @@ async fn forgetting_a_claimed_direct_prompt_fences_late_text_writers_and_followu
         );
         harness.shutdown().await;
     }
+}
+
+async fn capture_message_history(harness: &mut Harness) -> Arc<Mutex<Vec<server::MessageHistory>>> {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let seen = captured.clone();
+    let complete = harness.doubles.complete.clone();
+    harness.doubles.complete = Arc::new(move |input, view| {
+        seen.lock().unwrap().push(view.history());
+        complete(input, view)
+    });
+    // Existing cloud fixtures deliberately seed empty legacy JSON. These two
+    // cases need a fresh SQLite authority; no conversation data is migrated.
+    if let Some(bound) = harness.bound.take() {
+        bound.shutdown().await;
+    }
+    assert!(
+        memory(&harness.data_dir())["sources"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    harness.bound = Some(harness.bind_session().await);
+    captured
+}
+
+#[tokio::test]
+async fn background_job_history_records_actual_mcp_pair() {
+    let mut harness = Harness::new(&["查航班"]).await;
+    let captured = capture_message_history(&mut harness).await;
+    let mut socket = harness.open().await;
+    dispatch_job(&mut socket, &mut harness, "查询上海航班").await;
+    harness
+        .next(true)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    harness.wait_calls(1).await;
+    harness.gate.add_permits(1);
+    let result = harness.next(true).await;
+    assert!(result.tool_result().to_string().contains("CA1234"));
+    let history = captured.lock().unwrap()[0].clone();
+    let page = history.page(None, 100).await.unwrap();
+    let messages = page["messages"].as_array().unwrap();
+    let job_messages: Vec<_> = messages
+        .iter()
+        .filter(|m| m["origin"]["channel"] == "job")
+        .collect();
+    assert_eq!(job_messages.len(), 2, "{page}");
+    assert!(job_messages.iter().all(|m| m["role"] != "user"), "{page}");
+    assert_eq!(job_messages[0]["parts"][0]["call_id"], "fixture-call");
+    assert_eq!(
+        job_messages[0]["parts"][0]["arguments"],
+        json!({"destination":"上海"})
+    );
+    assert_eq!(
+        job_messages[0]["parts"][0]["pair_id"],
+        job_messages[1]["parts"][0]["pair_id"]
+    );
+    assert!(
+        job_messages[1]["role"] == "tool" && job_messages[1].to_string().contains("CA1234"),
+        "{page}"
+    );
+    result.text("查询完成。");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_history_reused_call_id_records_each_effect() {
+    let mut harness = Harness::new(&["查航班"]).await;
+    let captured = capture_message_history(&mut harness).await;
+    let mut socket = harness.open().await;
+    dispatch_job(&mut socket, &mut harness, "查询上海航班").await;
+    harness.gate.add_permits(2);
+    harness
+        .next(true)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    harness
+        .next(true)
+        .await
+        .tool("lookup_flights", json!({"destination":"广州"}));
+    let last = harness.next(true).await;
+    let history = captured.lock().unwrap()[0].clone();
+    let page = history.page(None, 100).await.unwrap();
+    assert_eq!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool" && m.to_string().contains("lookup_flights"))
+            .count(),
+        2,
+        "both reused-call effects are recorded: {page}"
+    );
+    let db = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    let count: i64 = db.query_row("SELECT COUNT(DISTINCT run) FROM history_tools WHERE call_id='fixture-call' AND outcome IS NOT NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(harness.calls.load(Ordering::SeqCst), 2);
+    last.text("完成。");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_history_ask_user_is_saved_before_stop() {
+    let mut harness = Harness::new(&["查航班"]).await;
+    let captured = capture_message_history(&mut harness).await;
+    let mut socket = harness.open().await;
+    dispatch_job(&mut socket, &mut harness, "查航班").await;
+    harness.next(true).await.tool(
+        "ask_user",
+        json!({"question":"从哪里出发？","needed":"出发城市"}),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), harness.next(true))
+            .await
+            .is_err()
+    );
+    let history = captured.lock().unwrap()[0].clone();
+    let page = history.page(None, 100).await.unwrap();
+    assert!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("needs_input")),
+        "{page}"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_history_request_failure_stops_before_tool_body() {
+    let mut harness = Harness::new(&["查航班"]).await;
+    capture_message_history(&mut harness).await;
+    let mut socket = harness.open().await;
+    dispatch_job(&mut socket, &mut harness, "查航班").await;
+    harness
+        .next(true)
+        .await
+        .tool("scheduled_tasks", json!({"action":"list"}));
+    let execution = harness.next(true).await;
+    let db = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_request BEFORE INSERT ON history_tools BEGIN SELECT RAISE(ABORT, 'unavailable'); END;").unwrap();
+    execution.tool("lookup_flights", json!({"destination":"上海"}));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), harness.next(true))
+            .await
+            .is_err()
+    );
+    assert_eq!(harness.calls.load(Ordering::SeqCst), 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_history_finish_failure_preserves_actual_result() {
+    let mut harness = Harness::new(&["查航班"]).await;
+    let captured = capture_message_history(&mut harness).await;
+    let mut socket = harness.open().await;
+    dispatch_job(&mut socket, &mut harness, "查航班").await;
+    harness
+        .next(true)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    harness.wait_calls(1).await;
+    let db = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_finish BEFORE UPDATE OF outcome ON history_tools BEGIN SELECT RAISE(ABORT, 'unavailable'); END;").unwrap();
+    harness.gate.add_permits(1);
+    let returned = harness.next(true).await;
+    let output = returned.tool_result().to_string();
+    assert!(
+        output.contains("CA1234") && output.contains("unconfirmed"),
+        "{output}"
+    );
+    let history = captured.lock().unwrap()[0].clone();
+    let page = history.page(None, 100).await.unwrap();
+    assert!(
+        !page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("lookup_flights")),
+        "an unfinished lookup has no tool result row"
+    );
+    let pending: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM history_tools WHERE outcome IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 1);
+    assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+    returned.text("完成。");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_history_scheduled_builtin_and_mcp() {
+    let mut harness = Harness::at(&["安排查询"], 1_800_000_000_000).await;
+    let captured = capture_message_history(&mut harness).await;
+    let mut socket = harness.open().await;
+    change_task(
+        &mut socket,
+        &mut harness,
+        json!({"action":"create","schedule":"every 2s","prompt":"查询航班"}),
+        "设好了。",
+    )
+    .await;
+    wait_task(&mut socket, &mut harness, "task-1", |task| {
+        task["next_run"].is_u64()
+    })
+    .await;
+    harness.advance(2_000);
+    harness
+        .next(true)
+        .await
+        .tool("scheduled_tasks", json!({"action":"list"}));
+    harness
+        .next(true)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    harness.wait_calls(1).await;
+    harness.gate.add_permits(1);
+    let returned = harness.next(true).await;
+    let history = captured.lock().unwrap()[0].clone();
+    let page = history.page(None, 100).await.unwrap();
+    let messages = page["messages"].as_array().unwrap();
+    let scheduled: Vec<_> = messages
+        .iter()
+        .filter(|m| m["origin"]["channel"] == "scheduled")
+        .collect();
+    assert_eq!(
+        scheduled.iter().filter(|m| m["role"] == "tool").count(),
+        2,
+        "{page}"
+    );
+    assert!(scheduled.iter().all(|m| m["role"] != "user"), "{page}");
+    assert!(scheduled.iter().any(|m| m.to_string().contains("CA1234")));
+    returned.text("完成。");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_history_cancel_keeps_pending_request() {
+    let mut harness = Harness::new(&["查航班", "不查了"]).await;
+    let captured = capture_message_history(&mut harness).await;
+    let mut socket = harness.open().await;
+    dispatch_job(&mut socket, &mut harness, "查航班").await;
+    harness
+        .next(true)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    harness.wait_calls(1).await;
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("jobs", json!({"action":"cancel","id":"job-1"}));
+    let cancelled = harness.next(false).await;
+    assert_eq!(job(&cancelled)["status"], "cancelled");
+    cancelled.text("不查了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+    harness.gate.add_permits(1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), harness.next(true))
+            .await
+            .is_err()
+    );
+    let db = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    let pending: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM history_tools WHERE tool='lookup_flights' AND outcome IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 1);
+    let history = captured.lock().unwrap()[0].clone();
+    let page = history.page(None, 100).await.unwrap();
+    assert!(
+        !page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m.to_string().contains("lookup_flights")),
+        "an unfinished lookup has no tool result row"
+    );
+    assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn text_voice_external_direct_tool_is_recorded_once() {
+    let handles = ToolHandles::default();
+    let tool = LookupFlights {
+        calls: Arc::clone(&handles.calls),
+        queries: Arc::clone(&handles.queries),
+        gate: Arc::clone(&handles.gate),
+    };
+    let mut harness = Harness::with_options(
+        &["查航班"],
+        tool,
+        handles,
+        None,
+        |_| Ok(vec![4000; 320]),
+        server::SessionOptions {
+            memory_budget: Some(server::MemoryBudget::default()),
+            ..Default::default()
+        },
+    )
+    .await;
+    harness.gate.add_permits(1);
+    let mut socket = harness.open().await;
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    let result = harness.next(false).await;
+    assert!(result.tool_result().to_string().contains("CA1234"));
+    let conn = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    let count: u64 = conn.query_row("SELECT COUNT(*) FROM history_tools WHERE tool='lookup_flights' AND outcome IS NOT NULL", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1, "DirectRun is the sole owner of the external call");
+    assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+    drop(conn);
+    drop(result);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_tool_message_history_restarts_as_data_without_replaying_work_or_audio() {
+    let mut harness = Harness::new(&["查航班", "重启后看调用状态"]).await;
+    let captured = capture_message_history(&mut harness).await;
+    harness.gate.add_permits(1);
+    let mut socket = harness.open().await;
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    let pending = harness.next(false).await;
+    assert!(pending.tool_result().to_string().contains("CA1234"));
+    let first = captured.lock().unwrap()[0].clone();
+    let saved = first.page(None, 10).await.unwrap();
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(saved["messages"][2]["role"], "tool");
+    assert_eq!(saved["messages"][2]["parts"][0]["delivery"], "not_spoken");
+    assert!(
+        harness.spoken().is_empty(),
+        "a tool result is not confirmed speech"
+    );
+    harness.restart().await;
+    pending.text("STALE_TOOL_EXPLANATION。");
+    let mut socket = harness.open().await;
+    online(&mut socket).await;
+    harness.no_further_runs().await;
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("direct_calls", json!({"action":"list"}));
+    let current = harness.next(false).await;
+    assert_eq!(job(&current), json!({"calls":[]}));
+    let fresh = captured.lock().unwrap().last().unwrap().clone();
+    let reread = fresh.page(None, 10).await.unwrap();
+    let results = reread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| {
+            message["role"] == "tool" && message.to_string().contains("lookup_flights")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["id"], saved["messages"][2]["id"]);
+    assert!(results[0].to_string().contains("CA1234"));
+    assert!(!harness.spoken().contains("STALE_TOOL_EXPLANATION"));
+    current.text("没有恢复旧调用。");
+    hear_delivery(&mut socket).await;
+    assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_tool_message_history_save_failure_preserves_the_actual_external_result() {
+    let mut harness = Harness::new(&["查航班"]).await;
+    let captured = capture_message_history(&mut harness).await;
+    let mut socket = harness.open().await;
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    harness.wait_calls(1).await;
+    let connection = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    connection.execute_batch("CREATE TRIGGER reject_tool_settlement BEFORE UPDATE OF outcome ON history_tools BEGIN SELECT RAISE(ABORT, 'tool settlement unavailable'); END;").unwrap();
+    harness.gate.add_permits(1);
+    let returned = harness.next(false).await;
+    let actual = returned.tool_result().to_string();
+    assert!(
+        actual.contains("CA1234") && actual.contains("未可靠"),
+        "{actual}"
+    );
+    assert!(
+        !actual.contains("not issued"),
+        "a result-save failure must not deny the actual effect"
+    );
+    let history = captured.lock().unwrap().last().unwrap().clone();
+    let partial = history.page(None, 10).await.unwrap();
+    assert!(
+        !partial["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool")
+    );
+    returned.tool("direct_calls", json!({"action":"get", "id":"direct-1"}));
+    let status = harness.next(false).await;
+    assert_eq!(job(&status)["status"], "succeeded");
+    assert_eq!(job(&status)["history_status"], "unconfirmed");
+    assert!(status.tool_result().to_string().contains("CA1234"));
+    connection
+        .execute_batch("DROP TRIGGER reject_tool_settlement")
+        .unwrap();
+    status.text("查询有结果，记录尚未确认。");
+    hear_delivery(&mut socket).await;
+    harness.restart().await;
+    harness.no_further_runs().await;
+    assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+    let incomplete: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM history_tools WHERE tool='lookup_flights' AND outcome IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        incomplete, 1,
+        "an unconfirmed result must not be repaired by replaying the tool"
+    );
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -3239,7 +3917,7 @@ async fn direct_call_allows_new_input_and_survives_disconnect_without_old_staged
     harness
         .next(false)
         .await
-        .tool("write_text", json!({"target":"档案","text":STAGED}));
+        .tool("write_text", json!({"target":"人格","text":STAGED}));
     let staged = harness.next(false).await;
     assert!(staged.tool_result().to_string().contains("true"));
     staged.tool(
@@ -3257,7 +3935,7 @@ async fn direct_call_allows_new_input_and_survives_disconnect_without_old_staged
         .await
         .unwrap();
     let current = harness.next(false).await;
-    assert!(!current.body.to_string().contains(STAGED));
+    assert!(!persona(&harness.data_dir()).contains(STAGED));
     current.tool("direct_calls", json!({"action":"list"}));
     let running = harness.next(false).await;
     let calls = job(&running);
@@ -3275,13 +3953,13 @@ async fn direct_call_allows_new_input_and_survives_disconnect_without_old_staged
     let mut socket = harness.open().await;
     let notification = harness.next(false).await;
     assert!(notification.body.to_string().contains("CA1234"));
-    assert!(!notification.body.to_string().contains(STAGED));
+    assert!(!persona(&harness.data_dir()).contains(STAGED));
     notification.text("之前查询的结果已返回。");
     hear_delivery(&mut socket).await;
     online(&mut socket).await;
     say(&mut socket).await;
     let current = harness.next(false).await;
-    assert!(!current.body.to_string().contains(STAGED));
+    assert!(!persona(&harness.data_dir()).contains(STAGED));
     current.tool("direct_calls", json!({"action":"get","id":id}));
     let result = harness.next(false).await;
     assert_eq!(job(&result)["status"], "succeeded");
@@ -3366,15 +4044,61 @@ async fn compact_managed_tool_keeps_direct_retention_and_paging_across_interrupt
     harness.gate.add_permits(1);
     let mut socket = harness.open().await;
     let notification = harness.next(false).await;
-    let body = notification.body.to_string();
+    // The native history legitimately keeps the completed tool outcome whole;
+    // the *current* delivery input is the bounded reference page.
+    let current_input = notification.body["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| message["content"].to_string())
+        .unwrap_or_default();
     assert!(
-        body.contains("retained_tokens") && body.contains(&id),
-        "the oversized retained result reaches the model as a reference"
+        current_input.contains("retained_tokens") && current_input.contains(&id),
+        "the oversized retained result reaches the model as a reference: {current_input}"
     );
     assert!(
-        !body.contains(tail),
-        "the first page does not pretend to be whole"
+        !current_input.contains(tail),
+        "the first reference page does not pretend to be whole: {current_input}"
     );
+    let conn = rusqlite::Connection::open_with_flags(
+        harness.data_dir().join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let outcome: String = conn
+        .query_row(
+            "SELECT outcome FROM history_tools WHERE tool='time-lookup'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        outcome.contains(tail),
+        "the completed native tool outcome keeps the full tail"
+    );
+    let heard: String = conn
+        .query_row(
+            "SELECT COALESCE(GROUP_CONCAT(heard, ''), '') FROM sources",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let replies: String = conn
+        .query_row(
+            "SELECT COALESCE(GROUP_CONCAT(text, ''), '') FROM segments",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !heard.contains(tail) && !replies.contains(tail),
+        "the tool outcome never becomes heard text"
+    );
+    drop(conn);
     notification.text("结果回来了，内容很长。");
     hear_delivery(&mut socket).await;
     online(&mut socket).await;
@@ -3440,7 +4164,7 @@ async fn old_connection_played_ids_cannot_commit_the_new_response() {
     say(&mut old).await;
     harness.next(false).await.tool(
         "write_text",
-        json!({"target":"档案","text":"OLD_STAGED_PROFILE"}),
+        json!({"target":"人格","text":"OLD_STAGED_PROFILE"}),
     );
     harness.next(false).await.text("旧档案等播完。");
     let old_end = audio_end(&mut old).await;
@@ -3448,10 +4172,10 @@ async fn old_connection_played_ids_cannot_commit_the_new_response() {
     online(&mut current).await;
     say(&mut current).await;
     let next = harness.next(false).await;
-    assert!(!next.body.to_string().contains("OLD_STAGED_PROFILE"));
+    assert!(!persona(&harness.data_dir()).contains("OLD_STAGED_PROFILE"));
     next.tool(
         "write_text",
-        json!({"target":"档案","text":"NEW_STAGED_PROFILE"}),
+        json!({"target":"人格","text":"NEW_STAGED_PROFILE"}),
     );
     harness.next(false).await.text("新档案也等播完。");
     let new_end = audio_end(&mut current).await;
@@ -3470,11 +4194,13 @@ async fn old_connection_played_ids_cannot_commit_the_new_response() {
         .await
         .unwrap();
     let query = harness.next(false).await;
-    let body = query.body.to_string();
-    assert!(!body.contains("OLD_STAGED_PROFILE") && !body.contains("NEW_STAGED_PROFILE"));
+    assert!(
+        !persona(&harness.data_dir()).contains("OLD_STAGED_PROFILE")
+            && !persona(&harness.data_dir()).contains("NEW_STAGED_PROFILE")
+    );
     query.tool(
         "write_text",
-        json!({"target":"档案","text":"ACTUALLY_CONFIRMED_PROFILE"}),
+        json!({"target":"人格","text":"ACTUALLY_CONFIRMED_PROFILE"}),
     );
     harness.next(false).await.text("这次确认才保存。");
     let end = audio_end(&mut current).await;
@@ -3508,18 +4234,28 @@ async fn replacement_keeps_pending_heard_recording_on_the_original_job_source() 
     let _first = segment_end(&mut old).await;
     let second = segment_end(&mut old).await;
     let _end = audio_end(&mut old).await;
+    let snapshot = memory(&harness.data_dir());
+    let delivery_source = snapshot["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["job"] == "job-1" && source["heard"] == "")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let blocked = harness.data_dir().join("memory.tmp");
-    std::fs::create_dir(&blocked).unwrap();
+    block_memory(&blocked);
     played(&mut old, second).await; // cumulative ACK accepted despite I/O failure
     online(&mut old).await;
     let mut current = harness.open().await;
     online(&mut current).await;
     retired(&mut old).await;
-    std::fs::remove_dir(blocked).unwrap();
+    unblock_memory(&blocked);
     say(&mut current).await;
     harness.next(false).await.tool(
         "memory",
-        json!({"action":"recall","source_ids":["source-2"]}),
+        json!({"action":"recall","source_ids":[delivery_source]}),
     );
     let mut recalled = harness.next(false).await;
     let recalled = timeout(Duration::from_secs(3), async {
@@ -3529,7 +4265,7 @@ async fn replacement_keeps_pending_heard_recording_on_the_original_job_source() 
             }
             recalled.tool(
                 "memory",
-                json!({"action":"recall","source_ids":["source-2"]}),
+                json!({"action":"recall","source_ids":[delivery_source]}),
             );
             recalled = harness.next(false).await;
         }
@@ -3537,7 +4273,7 @@ async fn replacement_keeps_pending_heard_recording_on_the_original_job_source() 
     .await
     .unwrap();
     let source = &job(&recalled)["sources"][0];
-    assert_eq!(source["id"], "source-2");
+    assert_eq!(source["id"], delivery_source);
     assert_eq!(source["job"], "job-1");
     assert_eq!(source["state"], "disconnected");
     assert_eq!(source["segments"].as_array().unwrap().len(), 2);
@@ -3606,7 +4342,7 @@ async fn replacement_preserves_an_issued_direct_body_but_not_old_local_changes()
     harness
         .next(false)
         .await
-        .tool("write_text", json!({"target":"档案","text":OLD}));
+        .tool("write_text", json!({"target":"人格","text":OLD}));
     harness.next(false).await.tool(
         "scheduled_tasks",
         json!({"action":"create","schedule":"in 1h","prompt":PLAN}),
@@ -3621,7 +4357,7 @@ async fn replacement_preserves_an_issued_direct_body_but_not_old_local_changes()
     retired(&mut old).await;
     say(&mut current).await;
     let query = harness.next(false).await;
-    assert!(!query.body.to_string().contains(OLD));
+    assert!(!persona(&harness.data_dir()).contains(OLD));
     query.tool("direct_calls", json!({"action":"list"}));
     let status = harness.next(false).await;
     let calls = job(&status);
@@ -3650,7 +4386,7 @@ async fn replacement_preserves_an_issued_direct_body_but_not_old_local_changes()
     assert!(!tasks.tool_result().to_string().contains(PLAN));
     tasks.tool(
         "write_text",
-        json!({"target":"档案","text":"CURRENT_CONFIRMED_PROFILE"}),
+        json!({"target":"人格","text":"CURRENT_CONFIRMED_PROFILE"}),
     );
     harness.next(false).await.text("新连接说明已有结果。");
     let end = audio_end(&mut current).await;
@@ -3659,7 +4395,7 @@ async fn replacement_preserves_an_issued_direct_body_but_not_old_local_changes()
     say(&mut current).await;
     let next = harness.next(false).await;
     assert!(next.body.to_string().contains("CURRENT_CONFIRMED_PROFILE"));
-    assert!(!next.body.to_string().contains(OLD));
+    assert!(!persona(&harness.data_dir()).contains(OLD));
     next.text("只有新应答的修改已保存。");
     let end = audio_end(&mut current).await;
     played(&mut current, end).await;
@@ -3805,16 +4541,27 @@ async fn forgetting_invalidates_running_and_finished_direct_results_and_allows_n
         );
         let recalled = harness.next(false).await;
         assert!(recalled.tool_result().to_string().contains(&source));
-        recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+        recalled.tool(
+            "memory",
+            json!({"action":"forget","source_ids":[source], "expected_profile":"", "profile":""}),
+        );
         let forgotten = harness.next(false).await;
-        assert!(forgotten.tool_result().to_string().contains("forgotten"));
+        assert!(forget_fact(&forgotten).contains("forgotten"));
         forgotten.text("已忘记，不能撤回外部效果。");
         let end = audio_end(&mut socket).await;
         played(&mut socket, end).await;
         harness.gate.add_permits(1);
         say(&mut socket).await;
         let current = harness.next(false).await;
-        assert!(!current.body.to_string().contains("CA1234"));
+        let conn = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM history_tools WHERE source_id=?1",
+                [&source],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "the forgotten call's tool rows are gone");
         current.tool("direct_calls", json!({"action":"list"}));
         let empty = harness.next(false).await;
         assert_eq!(job(&empty), json!({"calls":[]}));
@@ -3923,7 +4670,7 @@ async fn direct_call_forget_failure_hides_old_results_and_blocks_new_dispatch() 
                         Ok(())
                     }
                 })),
-                ..Default::default()
+                ..server::SessionOptions::default()
             })
             .await,
     );
@@ -3956,7 +4703,10 @@ async fn direct_call_forget_failure_hides_old_results_and_blocks_new_dispatch() 
     let recalled = harness.next(false).await;
     assert!(recalled.tool_result().to_string().contains(&source));
     fault.store(true, Ordering::SeqCst);
-    recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+    recalled.tool(
+        "memory",
+        json!({"action":"forget","source_ids":[source], "expected_profile":"", "profile":""}),
+    );
     wait_state(&mut socket, protocol::BusinessState::Error, false).await;
     let failed_notice = segment_end(&mut socket).await;
     played(&mut socket, failed_notice).await;
@@ -3999,6 +4749,7 @@ async fn failed_forget_keeps_direct_dispatch_closed_across_restart_until_paired_
         ])
         .await;
         harness.bound.take().unwrap().shutdown().await;
+        // This recovery proof exercises the SQLite Working Memory authority.
         let fault = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail = fault.clone();
         let syncs = AtomicUsize::new(0);
@@ -4016,7 +4767,7 @@ async fn failed_forget_keeps_direct_dispatch_closed_across_restart_until_paired_
                             Ok(())
                         }
                     })),
-                    ..Default::default()
+                    ..server::SessionOptions::default()
                 })
                 .await,
         );
@@ -4044,53 +4795,92 @@ async fn failed_forget_keeps_direct_dispatch_closed_across_restart_until_paired_
             .to_owned();
         listed.tool("memory", json!({"action":"recall","source_ids":[source]}));
         let recalled = harness.next(false).await;
-        fault.store(true, Ordering::SeqCst);
-        recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+        if fail_completion {
+            let conn = rusqlite::Connection::open(harness.dir.0.join("memory.sqlite3")).unwrap();
+            conn.execute_batch("CREATE TRIGGER block_forget_delete BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'deletion blocked'); END;").unwrap();
+        } else {
+            fault.store(true, Ordering::SeqCst);
+        }
+        recalled.tool(
+            "memory",
+            json!({"action":"forget","source_ids":[source], "expected_profile":"", "profile":""}),
+        );
         wait_state(&mut socket, protocol::BusinessState::Error, false).await;
         let notice = segment_end(&mut socket).await;
         played(&mut socket, notice).await;
-        fault.store(false, Ordering::SeqCst);
-        harness.restart().await;
-        let mut socket = harness.open().await;
-        say(&mut socket).await;
-        harness.gate.add_permits(1);
-        harness
-            .next(false)
-            .await
-            .tool("lookup_flights", json!({"destination":"广州"}));
-        tokio::select! {
-            _ = wait_state(&mut socket, protocol::BusinessState::Error, false) => {},
-            result = harness.next(false) => panic!("unfinished forget allowed a new tool result after restart; calls={}: {}", harness.calls.load(Ordering::SeqCst), result.tool_result()),
-        }
-        assert_eq!(
-            harness.calls.load(Ordering::SeqCst),
-            1,
-            "restart cannot bypass the paired forget latch"
-        );
-        let notice = segment_end(&mut socket).await;
-        played(&mut socket, notice).await;
-        online(&mut socket).await;
-        say(&mut socket).await;
-        let retry = harness.next(false).await;
         if fail_completion {
-            // Recovery qualifies the completed deletion before rejecting a
-            // stale source. It must not reinterpret this as a new request.
-            retry.tool("memory", json!({"action":"forget","source_ids":[source]}));
-            wait_state(&mut socket, protocol::BusinessState::Error, false).await;
+            // The completed memory marker must remain closed when lifecycle
+            // recovery cannot durably release the paired Job marker.
+            let conn = rusqlite::Connection::open(harness.dir.0.join("memory.sqlite3")).unwrap();
+            conn.execute_batch("DROP TRIGGER block_forget_delete;")
+                .unwrap();
+            drop(conn);
+            fault.store(true, Ordering::SeqCst);
+            harness.bound.take().unwrap().shutdown().await;
+            let fail_recovery = fault.clone();
+            harness.bound = Some(
+                harness
+                    .bind_configured(server::SessionOptions {
+                        before_job_dir_sync: Some(Arc::new(move |_| {
+                            if fail_recovery.load(Ordering::SeqCst) {
+                                Err(std::io::Error::other("paired recovery sync unavailable"))
+                            } else {
+                                Ok(())
+                            }
+                        })),
+                        ..server::SessionOptions::default()
+                    })
+                    .await,
+            );
+            let mut blocked = harness.open().await;
+            say(&mut blocked).await;
+            wait_state(&mut blocked, protocol::BusinessState::Error, false).await;
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                1,
+                "failed lifecycle recovery cannot dispatch a remote call"
+            );
+            let notice = segment_end(&mut blocked).await;
+            played(&mut blocked, notice).await;
+            fault.store(false, Ordering::SeqCst);
+            harness.restart().await;
+            socket = harness.open().await;
+            say(&mut socket).await;
+        } else {
+            fault.store(false, Ordering::SeqCst);
+            harness.restart().await;
+            socket = harness.open().await;
+            say(&mut socket).await;
+            harness.gate.add_permits(1);
+            harness
+                .next(false)
+                .await
+                .tool("lookup_flights", json!({"destination":"广州"}));
+            tokio::select! {
+                _ = wait_state(&mut socket, protocol::BusinessState::Error, false) => {},
+                result = harness.next(false) => panic!("unfinished forget allowed a new tool result after restart; calls={}: {}", harness.calls.load(Ordering::SeqCst), result.tool_result()),
+            }
+            assert_eq!(
+                harness.calls.load(Ordering::SeqCst),
+                1,
+                "restart cannot bypass the paired forget latch"
+            );
             let notice = segment_end(&mut socket).await;
             played(&mut socket, notice).await;
-        } else {
+            online(&mut socket).await;
+            say(&mut socket).await;
+            let retry = harness.next(false).await;
             retry.tool("memory", json!({"action":"recall","source_ids":[source]}));
             let recalled = harness.next(false).await;
             assert!(recalled.tool_result().to_string().contains("查上海航班"));
-            recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+            recalled.tool("memory", json!({"action":"forget","source_ids":[source], "expected_profile":"", "profile":""}));
             let completed = harness.next(false).await;
-            assert!(completed.tool_result().to_string().contains("forgotten"));
+            assert!(forget_fact(&completed).contains("forgotten"));
             completed.text("同一项遗忘现在已完成。");
             hear_delivery(&mut socket).await;
+            online(&mut socket).await;
+            say(&mut socket).await;
         }
-        online(&mut socket).await;
-        say(&mut socket).await;
         let fresh = harness.next(false).await;
         assert!(!fresh.body.to_string().contains("查上海航班"));
         fresh.tool("direct_calls", json!({"action":"list"}));
@@ -4107,6 +4897,491 @@ async fn failed_forget_keeps_direct_dispatch_closed_across_restart_until_paired_
         );
         harness.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn forgetting_a_working_memory_fact_leaves_no_derived_copy_in_history() {
+    // The removed fact lives in Working Memory, so the forget's own preconditions
+    // and the read that produced them carry the pre-forget Markdown. Neither
+    // quotes a source id, so a payload scan cannot find them.
+    const OLD_WM: &str = "# User Information\n- **First Name**: 张三\n- **Last Name**:\n- **Location**: 上海\n- **Occupation**:\n- **Interests**:\n- **Goals**:\n- **Events**:\n- **Facts**:\n- **Projects**:\n";
+    const NEW_WM: &str = "# User Information\n- **First Name**:\n- **Last Name**:\n- **Location**: 上海\n- **Occupation**:\n- **Interests**:\n- **Goals**:\n- **Events**:\n- **Facts**:\n- **Projects**:\n";
+
+    let mut harness = Harness::new(&["我叫张三，住在上海", "忘掉我的名字", "现在几点了"]).await;
+    let mut socket = harness.open().await;
+
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("updateWorkingMemory", json!({"memory": OLD_WM}));
+    let saved = harness.next(false).await;
+    assert!(
+        saved.tool_result().to_string().contains("true"),
+        "{}",
+        saved.tool_result()
+    );
+    saved.text("记下了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // Read the full Markdown through the native tool, then forget the source
+    // that carried the fact, using the read values as the preconditions.
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("memory", json!({"action":"working_memory"}));
+    let read = harness.next(false).await;
+    let content: Value = serde_json::from_str(
+        read.tool_result()["content"]
+            .as_str()
+            .expect("working memory content"),
+    )
+    .expect("working memory json");
+    assert_eq!(content["markdown"].as_str(), Some(OLD_WM));
+    read.tool(
+        "memory",
+        json!({
+            "action":"forget",
+            "source_ids":["source-1"],
+            "expected_markdown": OLD_WM,
+            "replacement_markdown": NEW_WM,
+            "working_memory_version": content["working_memory_version"],
+            "memory_epoch": content["memory_epoch"],
+            "working_memory_resource": content["working_memory_resource"],
+        }),
+    );
+    let forgotten = harness.next(false).await;
+    assert!(
+        forget_fact(&forgotten).contains("forgotten"),
+        "the same-run request carries the host's real completion fact: {}",
+        forget_fact(&forgotten)
+    );
+    forgotten.text("忘掉了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // The next request must not carry the forgotten fact through any recorded
+    // copy of the pre-forget Markdown, while unrelated content stays.
+    say(&mut socket).await;
+    let fresh = harness.next(false).await;
+    assert!(
+        !fresh.body.to_string().contains("张三"),
+        "the request after a successful forget must not replay the old Working Memory: {}",
+        fresh.body
+    );
+    fresh.text("现在三点。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    let conn = rusqlite::Connection::open_with_flags(
+        harness.data_dir().join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let markdown: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        markdown.contains("上海") && !markdown.contains("张三"),
+        "unrelated Working Memory content stays while the forgotten fact is gone: {markdown}"
+    );
+    harness.shutdown().await;
+}
+
+/// A direct result read in a later source is a host-recorded read of the source
+/// that owns the body: forgetting the owner must remove the copy the read left
+/// in the later source, not just the owner's own tool pair.
+#[tokio::test]
+async fn a_later_source_direct_read_is_removed_with_the_source_that_owns_the_result() {
+    const RESULT: &str = "CA1234";
+    let mut harness = Harness::new(&[
+        "查上海航班",
+        "刚才查到了什么",
+        "忘掉上海航班的事",
+        "现在几点了",
+    ])
+    .await;
+    let mut socket = harness.open().await;
+
+    // source-1 owns the real external result and says it once.
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("lookup_flights", json!({"destination":"上海"}));
+    harness.wait_calls(1).await;
+    harness.gate.add_permits(1);
+    let answered = harness.next(false).await;
+    assert!(answered.tool_result().to_string().contains(RESULT));
+    answered.text("上海有 CA1234。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // source-2 republishes that result through the native read. Its own reply
+    // stays neutral, so the only copy of the body is the tool pair.
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("direct_calls", json!({"action":"get","id":"direct-1"}));
+    let read = harness.next(false).await;
+    assert!(
+        read.tool_result().to_string().contains(RESULT),
+        "the later source really read the result: {}",
+        read.tool_result()
+    );
+    read.text("查过了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // source-3 forgets the source that owns the result.
+    say(&mut socket).await;
+    harness.next(false).await.tool(
+        "memory",
+        json!({"action":"recall","query":"查上海航班","include_all_ids":true}),
+    );
+    let recalled = harness.next(false).await;
+    let source = job(&recalled)["matching_source_ids"][0]
+        .as_str()
+        .expect("recall names the source")
+        .to_owned();
+    recalled.tool(
+        "memory",
+        json!({"action":"forget","source_ids":[source], "expected_profile":"", "profile":""}),
+    );
+    let forgotten = harness.next(false).await;
+    assert!(
+        forget_fact(&forgotten).contains("forgotten"),
+        "the same-run request carries the host's real completion fact: {}",
+        forget_fact(&forgotten)
+    );
+    forgotten.text("忘掉了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // The next accepted input must not carry the copy the later source read,
+    // while the later source's own conversation stays.
+    say(&mut socket).await;
+    let fresh = harness.next(false).await;
+    assert!(
+        !fresh.body.to_string().contains(RESULT),
+        "the request after forgetting the owner must not replay the copied result: {}",
+        fresh.body
+    );
+    assert!(
+        fresh.body.to_string().contains("查过了。"),
+        "unrelated conversation in the later source stays: {}",
+        fresh.body
+    );
+    fresh.text("现在三点。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    let conn = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    let reads: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM history_tools WHERE tool='direct_calls' AND arguments LIKE '%direct-1%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        reads, 0,
+        "the later source's read pair goes with the source that owned the result"
+    );
+    assert_eq!(
+        harness.calls.load(Ordering::SeqCst),
+        1,
+        "forgetting the source never repeats the external effect"
+    );
+    harness.shutdown().await;
+}
+
+/// A job read in a later source republishes the goal and result the job store
+/// holds for the source that accepted it. Forgetting that source must remove
+/// both reads; the store lookup, never the returned body, decides the edge.
+#[tokio::test]
+async fn a_later_source_job_read_is_removed_with_the_execution_source() {
+    const GOAL: &str = "查询上海航班 ZEBRA-7";
+    const GOAL_MARKER: &str = "ZEBRA-7";
+    const RESULT: &str = "RESULT-ZEBRA";
+    let mut harness = Harness::new(&[
+        GOAL,
+        "刚才那个任务怎么样了",
+        "忘掉那个任务的结果",
+        "现在几点了",
+    ])
+    .await;
+    let mut socket = harness.open().await;
+
+    // source-1 accepts the job; its goal is that source's own text.
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("jobs", json!({"action":"start","goal":GOAL}));
+    let accepted = harness.next(false).await;
+    assert_eq!(job(&accepted)["id"], "job-1", "{}", accepted.tool_result());
+    accepted.text("已经接下了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // The execution finishes with its own marker, so the result copy below can
+    // only come from the execution source, not from the accepting source.
+    let execution = harness.next(true).await;
+    execution.tool("lookup_flights", json!({"destination":"上海"}));
+    harness.wait_calls(1).await;
+    harness.gate.add_permits(1);
+    let finished = harness.next(true).await;
+    assert!(finished.tool_result().to_string().contains("CA1234"));
+    finished.text(RESULT);
+    wait_job_finished(&harness.data_dir(), "job-1").await;
+    hear_delivery(&mut socket).await;
+
+    // source-2 reads the job through both read actions.
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("jobs", json!({"action":"get","id":"job-1"}));
+    let read = harness.next(false).await;
+    assert!(
+        read.tool_result().to_string().contains(GOAL_MARKER)
+            && read.tool_result().to_string().contains(RESULT),
+        "the get really returns the job's own goal and result: {}",
+        read.tool_result()
+    );
+    assert!(
+        !read.tool_result().to_string().contains("source_id"),
+        "the job read never exposes the owning source id: {}",
+        read.tool_result()
+    );
+    read.tool("jobs", json!({"action":"list"}));
+    let listed = harness.next(false).await;
+    assert!(
+        listed.tool_result().to_string().contains(GOAL_MARKER)
+            && listed.tool_result().to_string().contains(RESULT),
+        "the list really returns the visible job's goal and result: {}",
+        listed.tool_result()
+    );
+    listed.text("查过了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // source-3 forgets only the execution source, keeping the accepting source.
+    let execution_source = execution_source(&harness.data_dir(), "job", "job-1");
+    say(&mut socket).await;
+    harness.next(false).await.tool(
+        "memory",
+        json!({"action":"forget","source_ids":[execution_source], "expected_profile":"", "profile":""}),
+    );
+    let forgotten = harness.next(false).await;
+    assert!(
+        forget_fact(&forgotten).contains("forgotten"),
+        "the same-run request carries the host's real completion fact: {}",
+        forget_fact(&forgotten)
+    );
+    forgotten.text("忘掉了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // The next accepted input must not carry the result copy, while the
+    // accepting source's own goal text stays.
+    say(&mut socket).await;
+    let fresh = harness.next(false).await;
+    let body = fresh.body.to_string();
+    assert!(
+        !body.contains("\"status\":\"succeeded\"")
+            && !body.contains("\"action\":\"get\"")
+            && !body.contains("\"action\":\"list\""),
+        "the request after forgetting the execution source must not replay the job read copy: {body}"
+    );
+    assert!(
+        body.contains(GOAL_MARKER),
+        "the accepting source stays, so its own goal text remains: {body}"
+    );
+    assert!(
+        fresh.body.to_string().contains("查过了。"),
+        "unrelated conversation in the later source stays: {}",
+        fresh.body
+    );
+    fresh.text("现在三点。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    let conn = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    let reads: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM history_tools WHERE tool='jobs' AND (arguments LIKE '%\"action\":\"get\"%' OR arguments LIKE '%\"action\":\"list\"%')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        reads, 0,
+        "the later source's get and list pairs go with the execution source"
+    );
+    let starts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM history_tools WHERE tool='jobs' AND arguments LIKE '%\"action\":\"start\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        starts, 1,
+        "the accepting source's own start pair stays because that source was not forgotten"
+    );
+    assert_eq!(
+        harness.calls.load(Ordering::SeqCst),
+        1,
+        "reading and forgetting a job never repeats its external effect"
+    );
+    harness.shutdown().await;
+}
+
+/// A scheduled task read in a later source republishes the prompt and the
+/// latest execution body. Forgetting the execution source must remove that
+/// copy while the accepting source, the saved task and its schedule stay.
+#[tokio::test]
+async fn a_later_source_scheduled_read_is_removed_with_the_execution_source() {
+    const PROMPT: &str = "PROMPT-ZEBRA";
+    const RESULT: &str = "RESULT-ZEBRA";
+    const START: u64 = 1_800_000_000_000;
+    let mut harness = Harness::at(
+        &[
+            "安排一个检查 PROMPT-ZEBRA",
+            "那个检查跑了吗",
+            "忘掉那个检查的结果",
+            "现在几点了",
+        ],
+        START,
+    )
+    .await;
+    let mut socket = harness.open().await;
+
+    // source-1 creates the task; its prompt is that source's own text.
+    let saved = change_task(
+        &mut socket,
+        &mut harness,
+        json!({"action":"create","schedule":"in 1s","prompt":PROMPT}),
+        "设好了。",
+    )
+    .await;
+    assert_eq!(saved["status"], "staged", "{saved}");
+    assert_eq!(saved["id"], "task-1", "{saved}");
+    wait_task_saved(&harness.data_dir(), "task-1").await;
+
+    // The trigger runs and records its own result marker.
+    harness.advance(1_000);
+    let execution = harness.next(true).await;
+    assert!(
+        execution.body.to_string().contains(PROMPT),
+        "the scheduled run uses the saved prompt: {}",
+        execution.body
+    );
+    execution.text(RESULT);
+    wait_task_finished(&harness.data_dir(), "task-1").await;
+
+    // source-2 reads the task through the native tool.
+    say(&mut socket).await;
+    harness
+        .next(false)
+        .await
+        .tool("scheduled_tasks", json!({"action":"get","id":"task-1"}));
+    let read = harness.next(false).await;
+    assert!(
+        read.tool_result().to_string().contains(PROMPT)
+            && read.tool_result().to_string().contains(RESULT),
+        "the get really returns the task's prompt and latest result: {}",
+        read.tool_result()
+    );
+    read.text("查过了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // source-3 forgets only the execution source, keeping the definition source.
+    let execution_source = execution_source(&harness.data_dir(), "scheduled", "task-1");
+    say(&mut socket).await;
+    harness.next(false).await.tool(
+        "memory",
+        json!({"action":"forget","source_ids":[execution_source], "expected_profile":"", "profile":""}),
+    );
+    let forgotten = harness.next(false).await;
+    assert!(
+        forget_fact(&forgotten).contains("forgotten"),
+        "the same-run request carries the host's real completion fact: {}",
+        forget_fact(&forgotten)
+    );
+    forgotten.text("忘掉了。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // The next accepted input must not carry the result copy, while the
+    // definition source's own prompt text stays.
+    say(&mut socket).await;
+    let fresh = harness.next(false).await;
+    assert!(
+        !fresh.body.to_string().contains(RESULT),
+        "the request after forgetting the execution source must not replay the scheduled result: {}",
+        fresh.body
+    );
+    assert!(
+        fresh.body.to_string().contains(PROMPT),
+        "the definition source stays, so its own prompt text remains: {}",
+        fresh.body
+    );
+    assert!(
+        fresh.body.to_string().contains("查过了。"),
+        "unrelated conversation in the later source stays: {}",
+        fresh.body
+    );
+    fresh.text("现在三点。");
+    let playback = audio_end(&mut socket).await;
+    played(&mut socket, playback).await;
+
+    // The read copy is gone; the create pair and the saved task stay.
+    let conn = rusqlite::Connection::open(harness.data_dir().join("memory.sqlite3")).unwrap();
+    let reads: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM history_tools WHERE tool='scheduled_tasks' AND arguments LIKE '%\"action\":\"get\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        reads, 0,
+        "the later source's read pair goes with the execution source"
+    );
+    let creates: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM history_tools WHERE tool='scheduled_tasks' AND arguments LIKE '%\"action\":\"create\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        creates, 1,
+        "the definition source's own create pair stays because that source was not forgotten"
+    );
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(harness.data_dir().join("tasks.json")).unwrap())
+            .unwrap();
+    let task = doc["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "task-1")
+        .expect("the saved task remains");
+    assert_eq!(task["cancelled"], false, "{task}");
+    assert_eq!(task["latest"]["result"], RESULT, "{task}");
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -4277,10 +5552,10 @@ async fn forgotten_direct_body_remains_owned_until_shutdown_joins_its_cleanup() 
         .unwrap();
     harness.next(false).await.tool(
         "memory",
-        json!({"action":"forget","source_ids":["source-1"]}),
+        json!({"action":"forget","source_ids":["source-1"], "expected_profile":"", "profile":""}),
     );
     let forgotten = harness.next(false).await;
-    assert_eq!(job(&forgotten)["forgotten"], json!(["source-1"]));
+    assert_eq!(forget_result(&forgotten)["forgotten"], json!(["source-1"]));
     timeout(Duration::from_secs(3), entered.acquire())
         .await
         .unwrap()
@@ -4522,9 +5797,8 @@ async fn a_failed_job_change_discards_staged_text_and_records_the_error() {
     assert!(result.contains("failed"), "{result}");
     assert!(result.contains("tool execution failed"), "{result}");
     assert!(
-        !answered.body.to_string().contains(STAGED),
-        "a failed job must not commit its staged 档案 change: {}",
-        answered.body
+        !working_profile(&harness.data_dir()).contains(STAGED),
+        "a failed job must not commit its staged 档案 change"
     );
     answered.text("那次没办成。");
     let playback = audio_end(&mut socket).await;
@@ -5046,11 +6320,7 @@ async fn local_commit_terminal_save_failures_are_queryable_without_repeating_ext
             )
         });
         quiet(&mut socket).await;
-        assert!(
-            std::fs::read_to_string(harness.data_dir().join("档案"))
-                .unwrap()
-                .contains(STAGED)
-        );
+        assert!(working_profile(&harness.data_dir()).contains(STAGED));
         say(&mut socket).await;
         harness.next(false).await.action_tool(
             "",
@@ -5126,7 +6396,11 @@ async fn a_job_that_cannot_be_saved_is_reported_and_not_started() {
     // Fault injection only: a directory cannot be replaced by the atomic rename.
     let jobs = harness.data_dir().join("jobs.json");
     std::fs::remove_file(&jobs).unwrap();
-    std::fs::create_dir(&jobs).unwrap();
+    {
+        let p = &jobs;
+        std::fs::create_dir(p)
+    }
+    .unwrap();
     let mut socket = harness.open().await;
     say(&mut socket).await;
     harness.next(false).await.action_tool(
@@ -5616,7 +6890,11 @@ async fn a_replacement_that_cannot_be_saved_leaves_the_old_job_running() {
     // Fault injection only: a directory cannot be replaced by the atomic rename.
     let jobs = harness.data_dir().join("jobs.json");
     std::fs::remove_file(&jobs).unwrap();
-    std::fs::create_dir(&jobs).unwrap();
+    {
+        let p = &jobs;
+        std::fs::create_dir(p)
+    }
+    .unwrap();
 
     say(&mut socket).await;
     harness.next(false).await.action_tool(
@@ -6168,9 +7446,8 @@ async fn cancelling_a_running_job_stops_it_and_later_queries_see_cancelled() {
     assert!(state["result"].is_null(), "{state}");
     assert!(!state.to_string().contains("CA1234"), "{state}");
     assert!(
-        !answered.body.to_string().contains(STAGED),
-        "a cancelled job must not commit its staged 档案 change: {}",
-        answered.body
+        !working_profile(&harness.data_dir()).contains(STAGED),
+        "a cancelled job must not commit its staged 档案 change"
     );
     answered.text("那个不查了。");
     let playback = audio_end(&mut socket).await;
@@ -6205,7 +7482,11 @@ async fn a_cancel_that_cannot_be_saved_reports_failure_and_keeps_work_running() 
 
     // A real filesystem failure before rename preserves the accepted job.
     let temporary = harness.data_dir().join("jobs.json.tmp");
-    std::fs::create_dir(&temporary).unwrap();
+    {
+        let p = &temporary;
+        std::fs::create_dir(p)
+    }
+    .unwrap();
     say(&mut socket).await;
     harness
         .next(false)
@@ -6866,7 +8147,7 @@ async fn a_fast_result_after_a_preface_survives_a_played_crash_and_reconnect() {
             })
     );
     let result = segment_end(&mut socket).await;
-    let memory_file = harness.data_dir().join("memory.json");
+    let memory_file = harness.data_dir().join("memory.sqlite3");
     let saved_path = memory_file.clone();
     server::set_after_memory_save(Some(Arc::new(move |path: &std::path::Path| {
         if path != saved_path {
@@ -8407,7 +9688,7 @@ async fn a_failed_delivery_source_write_is_retried_without_a_reconnect() {
     // 记忆 cannot name the delivery source for a while, as a disk hiccup
     // would. The answer stays owed in the job.
     let blocked = harness.data_dir().join("memory.tmp");
-    std::fs::create_dir(&blocked).expect("block the 记忆 write");
+    block_memory(&blocked);
     let execution = harness.next(true).await;
     execution.tool("lookup_flights", json!({"destination":"上海"}));
     harness.wait_calls(1).await;
@@ -8418,7 +9699,7 @@ async fn a_failed_delivery_source_write_is_retried_without_a_reconnect() {
 
     // The disk is writable again. The same still-open 连接 says the
     // answer once it is idle again, without a reconnect.
-    std::fs::remove_dir(&blocked).expect("unblock the 记忆 write");
+    unblock_memory(&blocked);
     let delivered = audio_end(&mut socket).await;
     played(&mut socket, delivered).await;
     assert_eq!(
@@ -8458,18 +9739,24 @@ async fn source_preparation_loses_authority(user_speaks: bool) {
     // called to fabricate dispatch, completion or the result claim.
     let saved = Arc::new(tokio::sync::Notify::new());
     let entered = saved.clone();
-    let path = harness.data_dir().join("memory.json");
+    let path = harness.data_dir().join("memory.sqlite3");
     let (release, resume) = std::sync::mpsc::channel();
     let resume = Mutex::new(resume);
     let once = std::sync::atomic::AtomicBool::new(false);
+    let source_id = Arc::new(Mutex::new(None::<String>));
+    let saved_source = source_id.clone();
     server::set_after_memory_save(Some(Arc::new(move |written| {
         if written == path
             && !once.load(Ordering::SeqCst)
-            && serde_json::from_slice::<Value>(&std::fs::read(written).unwrap()).unwrap()["sources"]
+            && memory(written.parent().unwrap())["sources"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|source| source["id"] == "source-2" && source["job"] == "job-1")
+                .find(|source| source["job"] == "job-1" && source["heard"] == "")
+                .is_some_and(|source| {
+                    *saved_source.lock().unwrap() = source["id"].as_str().map(str::to_owned);
+                    true
+                })
             && !once.swap(true, Ordering::SeqCst)
         {
             entered.notify_one();
@@ -8518,12 +9805,15 @@ async fn source_preparation_loses_authority(user_speaks: bool) {
     harness.next(false).await.tool(
         "memory",
         json!({
-            "action":"recall", "source_ids":["source-2"]
+            "action":"recall", "source_ids":[source_id.lock().unwrap().clone().unwrap()]
         }),
     );
     let recalled = harness.next(false).await;
     let source = &job(&recalled)["sources"][0];
-    assert_eq!(source["id"], "source-2");
+    assert_eq!(
+        source["id"],
+        source_id.lock().unwrap().as_ref().unwrap().as_str()
+    );
     assert_eq!(source["job"], "job-1");
     assert_eq!(source["state"], "interrupted");
     assert_eq!(
@@ -9000,6 +10290,8 @@ async fn a_successful_job_commits_its_staged_profile_change_before_the_answer_is
     const ANSWER: &str = "查到了，明天上午十点有一班 CA1234。";
 
     let mut harness = Harness::new(&["帮我查一下明天的航班", "我们坐哪里好"]).await;
+    harness.bound.take().unwrap().shutdown().await;
+    harness.bound = Some(harness.bind_session().await);
     let mut socket = harness.open().await;
     say(&mut socket).await;
     harness.next(false).await.action_tool(
@@ -9075,6 +10367,25 @@ async fn a_successful_job_commits_its_staged_profile_change_before_the_answer_is
     let state = job(&answered);
     assert_eq!(state["status"], "succeeded", "{state}");
     assert_eq!(harness.calls.load(Ordering::SeqCst), 1);
+    let conn = rusqlite::Connection::open_with_flags(
+        harness.data_dir().join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let wm: Value = serde_json::from_str(&body).unwrap();
+    let markdown = wm["markdown"].as_str().unwrap();
+    let start = wm["legacy_facts"]["body_start"].as_u64().unwrap() as usize;
+    let end = wm["legacy_facts"]["body_end"].as_u64().unwrap() as usize;
+    assert_eq!(&markdown[start..end], STAGED);
+    assert!(!wm["source_ids"].as_array().unwrap().is_empty());
+    assert!(!harness.data_dir().join("档案").exists());
     harness.shutdown().await;
 }
 
@@ -9167,9 +10478,8 @@ async fn a_replaced_job_discards_its_staged_changes() {
     say(&mut socket).await;
     let asking = harness.next(false).await;
     assert!(
-        !asking.body.to_string().contains(STAGED),
-        "a replaced job's staged 档案 change must not be committed: {}",
-        asking.body
+        !working_profile(&harness.data_dir()).contains(STAGED),
+        "a replaced job's staged 档案 change must not be committed"
     );
     asking.tool("scheduled_tasks", json!({"action":"list"}));
     let listed = harness.next(false).await;
@@ -9231,7 +10541,7 @@ async fn a_profile_saved_during_a_job_makes_its_staged_change_answerable_as_a_co
     harness
         .next(false)
         .await
-        .tool("write_text", json!({"target":"档案","text":USER_PROFILE}));
+        .tool("updateWorkingMemory", json!({"memory":USER_PROFILE}));
     let saved = harness.next(false).await;
     assert!(
         saved.tool_result().to_string().contains("true"),
@@ -9264,17 +10574,11 @@ async fn a_profile_saved_during_a_job_makes_its_staged_change_answerable_as_a_co
     // Asking about it reports the conflict, and the 档案 the user saved stands.
     say(&mut socket).await;
     let query = harness.next(false).await;
-    assert!(
-        query.body.to_string().contains(USER_PROFILE),
-        "the 档案 the user saved is the one that stands: {}",
-        query.body
-    );
-    assert!(
-        !query.body.to_string().contains(JOB_PROFILE),
-        "a conflicting staged 档案 change is not committed: {}",
-        query.body
-    );
-    query.tool("jobs", json!({"action":"get","id":"job-1"}));
+    query.tool("memory", json!({"action":"working_memory"}));
+    let current = harness.next(false).await;
+    assert!(current.tool_result().to_string().contains(USER_PROFILE));
+    assert!(!current.tool_result().to_string().contains(JOB_PROFILE));
+    current.tool("jobs", json!({"action":"get","id":"job-1"}));
     let answered = harness.next(false).await;
     let state = job(&answered);
     assert_eq!(state["status"], "failed", "{state}");
@@ -9322,7 +10626,11 @@ async fn a_failed_task_commit_names_the_staged_change_that_already_took_effect()
     // would leave them.
     let tasks = harness.data_dir().join("tasks.json");
     std::fs::remove_file(&tasks).expect("the tasks file is there");
-    std::fs::create_dir(&tasks).expect("block the task write");
+    {
+        let p = &tasks;
+        std::fs::create_dir(p)
+    }
+    .expect("block the task write");
 
     // The execution stages a 档案 and a 定时 change, then succeeds.
     let execution = harness.next(true).await;
@@ -9775,10 +11083,15 @@ async fn a_damaged_jobs_file_stops_startup_instead_of_resetting_results() {
 
     // A file the store cannot read is reported, not silently replaced
     // with an empty one that loses finished results.
-    let error = server::bind(doubles, &dir, "127.0.0.1:0")
-        .await
-        .err()
-        .expect("startup must refuse a damaged job file");
+    let error = server::bind_with_options(
+        doubles,
+        &dir,
+        "127.0.0.1:0",
+        server::SessionOptions::default(),
+    )
+    .await
+    .err()
+    .expect("startup must refuse a damaged job file");
     assert!(!error.to_string().is_empty(), "{error}");
     assert_eq!(
         std::fs::read(dir.join("jobs.json")).unwrap(),
@@ -9821,7 +11134,11 @@ async fn a_confirmed_answer_is_not_said_again_after_a_restart_when_its_result_wr
     // The job store cannot record that the answer was played, the way a
     // disk hiccup would block it.
     let blocked = harness.data_dir().join("jobs.json.tmp");
-    std::fs::create_dir(&blocked).expect("block the job result write");
+    {
+        let p = &blocked;
+        std::fs::create_dir(p)
+    }
+    .expect("block the job result write");
     played(&mut socket, delivered).await;
     wait_memory(&harness.data_dir(), |memory| {
         job_sources(memory, "job-1")
@@ -10519,7 +11836,7 @@ async fn replacement_can_offer_a_job_after_the_old_source_write_failed() {
     // Source failure occurs before begin_presentation. The gate's
     // active/idle pair is an observable barrier for that actual attempt.
     let blocked = harness.data_dir().join("memory.tmp");
-    std::fs::create_dir(&blocked).expect("block the 记忆 write");
+    block_memory(&blocked);
     finished.text(ANSWER);
     states_until(&mut oldest, |states| {
         states.iter().any(|(generation, state, active)| {
@@ -10541,7 +11858,7 @@ async fn replacement_can_offer_a_job_after_the_old_source_write_failed() {
     let mut current = harness.open().await;
     online(&mut current).await;
     retired(&mut oldest).await;
-    std::fs::remove_dir(&blocked).expect("unblock the 记忆 write");
+    unblock_memory(&blocked);
     hear_delivery(&mut current).await;
     quiet(&mut current).await;
     assert_eq!(
@@ -10849,9 +12166,12 @@ async fn forgetting_drops_unrelated_old_jobs_and_a_late_result_cannot_return() {
         })
         .collect();
     assert!(!ids.is_empty(), "{recalled_text}");
-    recalled.tool("memory", json!({"action":"forget","source_ids":ids}));
+    recalled.tool(
+        "memory",
+        json!({"action":"forget","source_ids":ids, "expected_profile":"", "profile":""}),
+    );
     let forgotten = harness.next(false).await;
-    let forgotten_text = forgotten.tool_result().to_string();
+    let forgotten_text = forget_fact(&forgotten);
     assert!(
         forgotten_text.contains("forgotten") || forgotten_text.contains("job-1"),
         "an explicit forget must succeed before the agent says so: {forgotten_text}"
@@ -10978,8 +12298,15 @@ async fn forgetting_drops_unrelated_old_jobs_and_a_late_result_cannot_return() {
         .next()
         .expect("the new answer has a source to forget");
     let blocked = harness.data_dir().join("jobs.json.tmp");
-    std::fs::create_dir(&blocked).expect("block the job invalidation write");
-    recalled.tool("memory", json!({"action":"forget","source_ids":[source]}));
+    {
+        let p = &blocked;
+        std::fs::create_dir(p)
+    }
+    .expect("block the job invalidation write");
+    recalled.tool(
+        "memory",
+        json!({"action":"forget","source_ids":[source], "expected_profile":"", "profile":""}),
+    );
     // The failed memory tool ends the 应答 before another model turn, so
     // the user hears the failure notice instead of a claim that the
     // forget succeeded. The blocked write is what produced that failure.
@@ -11081,9 +12408,12 @@ async fn forgetting_drops_an_unrelated_result_that_was_already_waiting_to_be_sai
         })
         .collect();
     assert!(!ids.is_empty(), "{recalled_text}");
-    recalled.tool("memory", json!({"action":"forget","source_ids":ids}));
+    recalled.tool(
+        "memory",
+        json!({"action":"forget","source_ids":ids, "expected_profile":"", "profile":""}),
+    );
     let forgotten = harness.next(false).await;
-    let forgotten_text = forgotten.tool_result().to_string();
+    let forgotten_text = forget_fact(&forgotten);
     assert!(
         forgotten_text.contains("job-1"),
         "the forget must name the unrelated job whose answer was waiting: {forgotten_text}"
@@ -11225,9 +12555,12 @@ async fn forgetting_drops_a_job_that_was_waiting_for_the_user() {
         })
         .collect();
     assert!(!ids.is_empty(), "{recalled_text}");
-    recalled.tool("memory", json!({"action": "forget", "source_ids": ids}));
+    recalled.tool(
+        "memory",
+        json!({"action": "forget", "source_ids": ids, "expected_profile":"", "profile":""}),
+    );
     let forgotten = harness.next(false).await;
-    let forgotten_text = forgotten.tool_result().to_string();
+    let forgotten_text = forget_fact(&forgotten);
     assert!(
         forgotten_text.contains("job-1") && forgotten_text.contains("job-2"),
         "the forget names both old jobs: {forgotten_text}"
@@ -11385,10 +12718,14 @@ async fn forgetting_drops_a_job_that_was_waiting_for_the_user() {
         .next()
         .expect("the new answer has a source to forget");
     let blocked = harness.data_dir().join("jobs.json.tmp");
-    std::fs::create_dir(&blocked).expect("block the job invalidation write");
+    {
+        let p = &blocked;
+        std::fs::create_dir(p)
+    }
+    .expect("block the job invalidation write");
     recalled.tool(
         "memory",
-        json!({"action": "forget", "source_ids": [source]}),
+        json!({"action": "forget", "source_ids": [source], "expected_profile":"", "profile":""}),
     );
     let notice = segment_end(&mut socket).await;
     let spoken = harness.spoken();
@@ -11480,7 +12817,11 @@ async fn a_confirmed_sentence_survives_job_write_failure_and_restart() {
     // Fault injection only: the job store's own temp file is occupied, so
     // memory confirmation must remain independent of Job storage.
     let blocked = harness.data_dir().join("jobs.json.tmp");
-    std::fs::create_dir(&blocked).expect("block the job progress write");
+    {
+        let p = &blocked;
+        std::fs::create_dir(p)
+    }
+    .expect("block the job progress write");
     played(&mut socket, first_sentence).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -11585,7 +12926,7 @@ async fn a_confirmed_sentence_is_not_retired_when_memory_cannot_save_it() {
     // Fault injection only: 记忆's own temp file is occupied. The job file
     // is left writable, so a premature progress write would be visible.
     let blocked = harness.data_dir().join("memory.tmp");
-    std::fs::create_dir(&blocked).expect("block the 记忆 write");
+    block_memory(&blocked);
     played(&mut socket, first_sentence).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -11606,7 +12947,7 @@ async fn a_confirmed_sentence_is_not_retired_when_memory_cannot_save_it() {
     quiet(&mut socket).await;
     drop(socket);
 
-    std::fs::remove_dir(&blocked).expect("unblock the 记忆 write");
+    unblock_memory(&blocked);
     harness.restart().await;
     let mut socket = harness.open().await;
     quiet(&mut socket).await;
@@ -11680,7 +13021,11 @@ async fn a_played_sentence_before_interrupt_survives_job_write_failure_and_resta
     // Fault injection only: the job store's own temp file is occupied, so
     // memory confirmation must remain independent of Job storage.
     let blocked = harness.data_dir().join("jobs.json.tmp");
-    std::fs::create_dir(&blocked).expect("block the job progress write");
+    {
+        let p = &blocked;
+        std::fs::create_dir(p)
+    }
+    .expect("block the job progress write");
     played(&mut socket, first_sentence).await;
     // The reply keeps its later 应答片段 on the wire; draining them does
     // not confirm them. What matters is where the sentence landed.
@@ -11797,15 +13142,19 @@ async fn a_confirmed_sentence_stays_heard_when_retracting_it_also_fails() {
     // The progress write fails. The sentence is recorded, and the next
     // 记忆 write — taking that sentence back — cannot commit.
     let jobs_blocked = harness.data_dir().join("jobs.json.tmp");
-    std::fs::create_dir(&jobs_blocked).expect("block the job progress write");
+    {
+        let p = &jobs_blocked;
+        std::fs::create_dir(p)
+    }
+    .expect("block the job progress write");
     let memory_blocked = harness.data_dir().join("memory.tmp");
     let memory_blocked_for_hook = memory_blocked.clone();
-    let memory_file = harness.data_dir().join("memory.json");
+    let memory_file = harness.data_dir().join("memory.sqlite3");
     server::set_after_memory_save(Some(std::sync::Arc::new(move |path: &std::path::Path| {
         if path == memory_file {
-            let saved = std::fs::read_to_string(path).unwrap();
-            if saved.contains(FIRST) {
-                let _ = std::fs::create_dir(&memory_blocked_for_hook);
+            let saved = memory(path.parent().unwrap());
+            if saved.to_string().contains(FIRST) {
+                block_memory(&memory_blocked_for_hook);
             }
         }
     })));
@@ -11830,7 +13179,7 @@ async fn a_confirmed_sentence_stays_heard_when_retracting_it_also_fails() {
     quiet(&mut socket).await;
     drop(socket);
     let _ = std::fs::remove_dir(&jobs_blocked);
-    let _ = std::fs::remove_dir(&memory_blocked);
+    unblock_memory(&memory_blocked);
 
     harness.restart().await;
     let mut socket = harness.open().await;

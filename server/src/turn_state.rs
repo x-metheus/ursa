@@ -28,6 +28,7 @@ struct TurnInner {
     tasks: tasks::StagedTasks,
     /// File contents when this 应答 started, so a later edit is kept.
     origins: [String; 2],
+    profile_scope_valid: bool,
     memory_epoch: u64,
     source: Option<(u64, String)>,
     /// Sole owners of the Job reservations reported by each turn. Confirmations
@@ -45,6 +46,7 @@ enum TurnState {
 #[derive(Default)]
 pub(crate) struct StagedTexts {
     pub(crate) slots: [Option<StagedText>; 2],
+    pub(crate) profile_token: Option<memory::ProfileToken>,
 }
 
 impl StagedTexts {
@@ -109,7 +111,11 @@ impl PendingPlayback {
         }
         let staged_text = !self.texts.is_empty();
         memory
-            .commit_texts_at(self.memory_epoch, std::mem::take(&mut self.texts))
+            .commit_texts_at(
+                self.memory_epoch,
+                std::mem::take(&mut self.texts),
+                self.source_id.as_deref(),
+            )
             .map_err(|error| {
                 if staged_text {
                     format!("text commit failed: {error}; changes may be partially committed")
@@ -139,6 +145,7 @@ impl TurnSlot {
                 texts: StagedTexts::default(),
                 tasks: tasks::StagedTasks::default(),
                 origins: [String::new(), String::new()],
+                profile_scope_valid: true,
                 memory_epoch: 0,
                 source: None,
                 deliveries: Vec::new(),
@@ -174,6 +181,7 @@ impl TurnSlot {
         tasks: Arc<tasks::TaskStore>,
     ) -> PromptView {
         let memory_epoch = view.memory_epoch();
+        let profile_token = memory.profile_token_for(&view.profile);
         self.commit_if_live(generation, || {
             self.begin(
                 generation,
@@ -181,7 +189,10 @@ impl TurnSlot {
                 view.profile.clone(),
                 tasks.snapshot(),
                 memory_epoch,
-            )
+            );
+            let mut inner = self.inner.lock().expect("文本");
+            inner.profile_scope_valid = profile_token.is_ok();
+            inner.texts.profile_token = profile_token.ok().flatten();
         });
         let task_turns = Arc::clone(self);
         let task_memory = Arc::clone(&memory);
@@ -208,15 +219,37 @@ impl TurnSlot {
                     return WriteOutcome::Stale;
                 }
                 if body.chars().count() > TEXT_CHAR_LIMIT {
-                    let current = turns
-                        .staged_body(generation, target)
-                        .unwrap_or_else(|| memory.contents(target));
+                    let actual = if target == TextTarget::Profile {
+                        match memory.checked_contents(target) {
+                            Ok(body) => body,
+                            Err(_) => return WriteOutcome::Stale,
+                        }
+                    } else {
+                        memory.persona_contents()
+                    };
+                    if target == TextTarget::Profile {
+                        let current_scope = match memory.profile_token_for(&actual) {
+                            Ok(scope) => scope,
+                            Err(_) => return WriteOutcome::Stale,
+                        };
+                        let inner = turns.inner.lock().expect("文本");
+                        if inner.owner != Some(generation)
+                            || !inner.profile_scope_valid
+                            || inner.texts.profile_token != current_scope
+                        {
+                            return WriteOutcome::Stale;
+                        }
+                    }
+                    let current = turns.staged_body(generation, target).unwrap_or(actual);
                     return WriteOutcome::OverLimit { current };
                 }
                 turns
                     .commit_if_live(generation, || {
-                        turns.stage_text(generation, target, body.to_string());
-                        WriteOutcome::Staged
+                        if turns.stage_text_checked(generation, target, body.to_string()) {
+                            WriteOutcome::Staged
+                        } else {
+                            WriteOutcome::Stale
+                        }
                     })
                     .unwrap_or(WriteOutcome::Stale)
             }),
@@ -226,7 +259,8 @@ impl TurnSlot {
                 }
                 refresh_turns
                     .commit_if_live(generation, || {
-                        refresh_turns.refresh_profile_origin(generation, previous, current)
+                        let token = refresh_memory.profile_token_for(current)?;
+                        refresh_turns.refresh_profile_origin(generation, previous, current, token)
                     })
                     .unwrap_or_else(|| {
                         Err("completion is no longer active; profile refresh discarded".into())
@@ -359,6 +393,7 @@ impl TurnSlot {
         inner.texts = StagedTexts::default();
         inner.tasks = tasks;
         inner.origins = [persona, profile];
+        inner.profile_scope_valid = true;
         inner.memory_epoch = memory_epoch;
     }
 
@@ -383,6 +418,24 @@ impl TurnSlot {
 
     /// Last successful write for `target` this turn replaces the body.
     /// The origin stays the file from [`begin`](Self::begin).
+    fn stage_text_checked(&self, generation: u64, target: TextTarget, body: String) -> bool {
+        let mut inner = self.inner.lock().expect("文本");
+        if inner.owner != Some(generation)
+            || (target == TextTarget::Profile && !inner.profile_scope_valid)
+        {
+            return false;
+        }
+        let origin = inner.origins[target.index()].clone();
+        match &mut inner.texts.slots[target.index()] {
+            Some(existing) => existing.body = body,
+            empty => *empty = Some(StagedText { body, origin }),
+        }
+        true
+    }
+
+    /// Test-only staging without the 档案 scope check; production uses
+    /// [`Self::stage_text_checked`].
+    #[cfg(test)]
     pub(crate) fn stage_text(&self, generation: u64, target: TextTarget, body: String) {
         let mut inner = self.inner.lock().expect("文本");
         if inner.owner != Some(generation) {
@@ -400,6 +453,7 @@ impl TurnSlot {
         generation: u64,
         previous: &str,
         current: &str,
+        token: Option<memory::ProfileToken>,
     ) -> Result<(), String> {
         let mut inner = self.inner.lock().expect("文本");
         if inner.owner != Some(generation) {
@@ -410,6 +464,8 @@ impl TurnSlot {
             return Err("profile snapshot changed or already has a staged write".into());
         }
         inner.origins[index] = current.to_owned();
+        inner.texts.profile_token = token;
+        inner.profile_scope_valid = true;
         Ok(())
     }
 
@@ -423,7 +479,12 @@ impl TurnSlot {
         if inner.owner != Some(generation) {
             return Err("completion is no longer active; task operation discarded".into());
         }
-        store.call(&mut inner.tasks, args)
+        let source_id = inner
+            .source
+            .as_ref()
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, id)| id.clone());
+        store.call_with_source(&mut inner.tasks, args, source_id.as_deref())
     }
 
     /// Body staged this turn, if a write already succeeded.

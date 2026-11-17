@@ -4704,9 +4704,9 @@ dependencies = [
  "protocol",
  "qrcode",
  "slint",
- "slint-build",
  "ursa-loopback",
  "ursa-provision",
+ "ursa-ui",
 ]
 
 [[package]]
@@ -4721,6 +4721,16 @@ name = "ursa-provision"
 version = "0.1.0"
 dependencies = [
  "protocol",
+]
+
+[[package]]
+name = "ursa-ui"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "protocol",
+ "slint",
+ "slint-build",
 ]
 
 [[package]]

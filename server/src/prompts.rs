@@ -39,12 +39,11 @@ impl Defaults {
                 let name = name.trim();
                 if ![
                     "rules",
+                    "persona",
                     "spoken",
                     "background",
                     "job",
                     "scheduling",
-                    "observation",
-                    "reflection",
                 ]
                 .contains(&name)
                     || sections.contains_key(name)
@@ -62,15 +61,7 @@ impl Defaults {
                 section.push('\n');
             }
         }
-        for name in [
-            "rules",
-            "spoken",
-            "background",
-            "job",
-            "scheduling",
-            "observation",
-            "reflection",
-        ] {
+        for name in ["rules", "spoken", "background", "job", "scheduling"] {
             if sections.get(name).is_none_or(|body| body.trim().is_empty()) {
                 return Err(format!(
                     "developer prompt {}: missing or blank ## {name} section",
@@ -90,7 +81,7 @@ impl Defaults {
         Ok(Self { sections })
     }
 
-    pub fn completion(&self, background: Option<BackgroundRun>) -> String {
+    pub fn completion(&self, background: Option<BackgroundRun>, persona: &str) -> String {
         let local_time = chrono::Local::now()
             .format("%Y-%m-%d %A %H:%M:%S %:z")
             .to_string();
@@ -99,25 +90,47 @@ impl Defaults {
             Some(BackgroundRun::Job) => "job",
             None => "spoken",
         };
+        let persona = if persona.trim().is_empty() {
+            self.sections.get("persona").map_or("", String::as_str)
+        } else {
+            persona
+        };
         format!(
-            "{}\n\n{}\n\n{}",
+            "{}\n\nAgent identity and style (application-selected configuration; fixed developer rules and channel constraints take precedence):\n{}\n\n{}\n\n{}",
             self.sections["rules"],
+            persona,
             self.sections[section],
             self.sections["scheduling"].replace("{{local_time}}", &local_time)
         )
     }
+}
 
-    pub fn maintenance(&self, reflection: bool) -> String {
-        self.sections[if reflection {
-            "reflection"
-        } else {
-            "observation"
-        }]
-        .replace(
-            "{{local_time}}",
-            &chrono::Local::now()
-                .format("%Y-%m-%d %A %H:%M:%S %:z")
-                .to_string(),
-        )
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persona_instructions_do_not_leak_into_the_system_prompt() {
+        let defaults = Defaults::load(&default_path()).unwrap();
+        let persona = "UNIQUE_AGENT_IDENTITY:说话温和";
+        assert!(defaults.completion(None, persona).contains(persona));
+        for background in [None, Some(server::BackgroundRun::Job)] {
+            let prompt = defaults.completion(background, persona);
+            assert!(prompt.contains(persona));
+            assert!(!prompt.contains("默认名字叫皮皮"));
+            assert!(!prompt.contains("## spoken"));
+        }
+    }
+
+    #[test]
+    fn persona_section_is_optional_for_existing_developer_templates() {
+        let mut defaults = Defaults::load(&default_path()).unwrap();
+        defaults.sections.remove("persona");
+        assert!(defaults.completion(None, "").contains("不编造知识"));
+        assert!(
+            defaults
+                .completion(None, "CUSTOM_AGENT_IDENTITY")
+                .contains("CUSTOM_AGENT_IDENTITY")
+        );
     }
 }

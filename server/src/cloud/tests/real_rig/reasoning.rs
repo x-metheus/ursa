@@ -50,8 +50,9 @@ async fn reasoning_overrides_are_isolated_and_legacy_disable_wins() {
             };
             assert_eq!(params.get("reasoning_effort").cloned(), expected);
         }
+        let envelope = serde_json::json!({"phase":"observation_text","previous_observations":"","source_times":[],"continuation_hints":false,"messages":[]}).to_string();
         (doubles.summarize)
-            .extract(None, Vec::new(), String::new(), String::new())
+            .extract(Some(envelope), Vec::new(), String::new(), String::new())
             .await
             .unwrap();
         let observations = fixture.observations.lock().unwrap();

@@ -1,21 +1,9 @@
-#[path = "../client/face_skin_build.rs"]
-mod face_skin_build;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
     embuild::espidf::sysenv::output();
-    slint_build::compile_with_config(
-        "../client/ui/app.slint",
-        slint_build::CompilerConfiguration::new()
-            .with_library_paths(face_skin_build::library_paths())
-            .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer),
-    )
-    .unwrap();
-    println!("cargo:rerun-if-changed=../client/ui/app.slint");
-    println!("cargo:rerun-if-changed=../client/face_skin_build.rs");
     web_assets();
 }
 

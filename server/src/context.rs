@@ -104,6 +104,15 @@ impl ContextBudget {
             )?,
         };
         limits.validate()?;
+        if get("URSA_MAINTENANCE_PROVIDER_MAX_OUTPUT_TOKENS").is_some() {
+            let cap = positive_budget(get, "URSA_MAINTENANCE_PROVIDER_MAX_OUTPUT_TOKENS", 1)?;
+            if limits.maintenance_output_tokens > cap {
+                return Err(format!(
+                    "context budget: URSA_MAINTENANCE_OUTPUT_TOKENS ({}) exceeds URSA_MAINTENANCE_PROVIDER_MAX_OUTPUT_TOKENS ({}); change the reserve or route capability",
+                    limits.maintenance_output_tokens, cap
+                ));
+            }
+        }
         Ok(limits)
     }
 
@@ -167,6 +176,70 @@ impl ContextBudget {
 /// Count text with the configured offline tokenizer, without added special tokens.
 /// Request framing remains a separate allowance; this is not provider-exact usage.
 pub fn estimate_tokens(text: &str) -> usize {
+    /// Long inputs are counted in bounded chunks. A single BPE pass over a
+    /// 100k-character tool result costs seconds; chunking keeps the count
+    /// linear and lets repeated reads of the same stored text reuse cached
+    /// chunk counts. Chunk boundaries are fixed by character position, so the
+    /// same text always produces the same estimate.
+    const WHOLE_LIMIT: usize = 32_768;
+    const CHUNK_CHARS: usize = 1024;
+    let chars: Vec<char> = text.chars().collect();
+    // A range read probes many prefixes of the same stored part to find one
+    // budget boundary, and the same pages are re-read across maintenance
+    // passes. Memoizing the exact count keeps that repeated work cheap without
+    // changing what is counted: the value is still one whole-string encode.
+    // Only the count is retained, never the text.
+    let key = {
+        use std::hash::BuildHasher;
+        std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+            .hash_one(text)
+    };
+    if let Some(tokens) = whole_cache_get(key) {
+        return tokens;
+    }
+    if chars.len() <= WHOLE_LIMIT {
+        let tokens = encode_tokens(text);
+        whole_cache_put(key, tokens);
+        return tokens;
+    }
+    // The same large request is measured several times (admission, fit,
+    // failure notice). Cache the whole-string count as well as its chunks.
+    let mut total = 0;
+    for chunk in chars.chunks(CHUNK_CHARS) {
+        let piece: String = chunk.iter().collect();
+        total += cached_chunk_tokens(&piece);
+    }
+    whole_cache_put(key, total);
+    total
+}
+
+/// Whole-string token counts, keyed by content hash. One map for both the
+/// reader and the writer: two function-local statics would each own a separate
+/// map, so a stored count could never be read back and every repeated
+/// measurement of the same text would re-encode it.
+static WHOLE_TOKEN_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn whole_cache_get(key: u64) -> Option<usize> {
+    WHOLE_TOKEN_CACHE
+        .lock()
+        .expect("token cache")
+        .get(&key)
+        .copied()
+}
+
+fn whole_cache_put(key: u64, tokens: usize) {
+    let mut cache = WHOLE_TOKEN_CACHE.lock().expect("token cache");
+    // Sized so a full maintenance pass over one large source does not evict
+    // the probes it is about to repeat.
+    if cache.len() >= 8_192 {
+        cache.clear();
+    }
+    cache.insert(key, tokens);
+}
+
+fn encode_tokens(text: &str) -> usize {
     TOKENIZER
         .as_ref()
         .expect("tokenizer must be validated during startup")
@@ -174,6 +247,32 @@ pub fn estimate_tokens(text: &str) -> usize {
         .encode(text, false)
         .expect("validated tokenizer failed to encode text")
         .len()
+}
+
+/// Chunk counts are keyed by content: stored history parts are immutable, so a
+/// later range read of the same text only tokenizes the chunks it has not seen.
+fn cached_chunk_tokens(text: &str) -> usize {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<HashMap<u64, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = {
+        use std::hash::BuildHasher;
+        // A fixed hasher: a random state per call would make every cache key
+        // different and defeat the cache.
+        std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+            .hash_one(text)
+    };
+    if let Some(tokens) = CACHE.lock().expect("token cache").get(&key) {
+        return *tokens;
+    }
+    let tokens = encode_tokens(text);
+    let mut cache = CACHE.lock().expect("token cache");
+    if cache.len() >= 8192 {
+        cache.clear();
+    }
+    cache.insert(key, tokens);
+    tokens
 }
 
 #[cfg(test)]
@@ -247,6 +346,40 @@ mod tests {
         let error =
             ContextBudget::resolve(&env(&[("URSA_MAINTENANCE_OUTPUT_TOKENS", "0")])).unwrap_err();
         assert!(error.contains("URSA_MAINTENANCE_OUTPUT_TOKENS"), "{error}");
+    }
+
+    #[test]
+    fn declared_provider_output_cap_rejects_an_oversized_maintenance_reserve() {
+        let error = ContextBudget::resolve(&env(&[
+            ("URSA_MAINTENANCE_OUTPUT_TOKENS", "100000"),
+            ("URSA_MAINTENANCE_PROVIDER_MAX_OUTPUT_TOKENS", "32000"),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("URSA_MAINTENANCE_OUTPUT_TOKENS"), "{error}");
+        assert!(
+            error.contains("URSA_MAINTENANCE_PROVIDER_MAX_OUTPUT_TOKENS"),
+            "{error}"
+        );
+        let kept = ContextBudget::resolve(&env(&[
+            ("URSA_MAINTENANCE_OUTPUT_TOKENS", "100000"),
+            ("URSA_MAINTENANCE_PROVIDER_MAX_OUTPUT_TOKENS", "100000"),
+        ]))
+        .unwrap();
+        assert_eq!(kept.maintenance_output_tokens, 100_000);
+        for invalid in ["0", "unknown"] {
+            let error = ContextBudget::resolve(&env(&[(
+                "URSA_MAINTENANCE_PROVIDER_MAX_OUTPUT_TOKENS",
+                invalid,
+            )]))
+            .unwrap_err();
+            assert!(error.contains("URSA_MAINTENANCE_PROVIDER_MAX_OUTPUT_TOKENS"));
+        }
+        let error = ContextBudget::resolve(&env(&[
+            ("URSA_MAINTENANCE_OUTPUT_TOKENS", "100000"),
+            ("URSA_MODEL_CONTEXT_TOKENS", "200000"),
+        ]))
+        .unwrap_err();
+        assert!(error.contains("URSA_MODEL_CONTEXT_TOKENS"));
     }
 
     #[test]

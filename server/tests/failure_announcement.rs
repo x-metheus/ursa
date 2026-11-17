@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use server::{
-    CompletionEvent, CompletionStream, SessionDoubles, SourceState, Summarize, TextTarget,
-    WriteOutcome, sync1, sync3, sync4,
+    CompletionEvent, CompletionStream, SessionDoubles, Summarize, TextTarget, WriteOutcome, sync1,
+    sync3, sync4,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -15,6 +15,36 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The selected formal-history snapshot. The current combination reads turns
+/// from history; the document `recent_sources` preview is retired.
+fn history_messages(view: &server::PromptView) -> Vec<serde_json::Value> {
+    view.memory()
+        .history()
+        .selected_snapshot()
+        .expect("selected history snapshot")
+        .messages
+        .clone()
+}
+
+fn history_texts(view: &server::PromptView, role: &str) -> Vec<String> {
+    history_messages(view)
+        .iter()
+        .filter(|message| message["role"] == role)
+        .flat_map(|message| message["parts"].as_array().cloned().unwrap_or_default())
+        .filter_map(|part| part["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// These fixtures assert the legacy document view's recent sources; the public
+/// default bind is the current text combination.
+async fn legacy_bind(
+    doubles: SessionDoubles,
+    dir: impl AsRef<std::path::Path>,
+    addr: &str,
+) -> std::io::Result<server::BoundSession> {
+    server::bind_with_options(doubles, dir, addr, server::SessionOptions::default()).await
+}
 const ORIGINAL: &str = "compare battery life";
 const PROBE: &str = "what happened";
 const PRIVATE_ERROR: &str = "provider rejected secret-token-123";
@@ -133,7 +163,7 @@ async fn confirmed_failure_notice_stays_failed_and_discards_staged_persona() {
         ..summarize()
     };
     let dir = memory_dir();
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
         .await
         .unwrap();
@@ -161,17 +191,18 @@ async fn confirmed_failure_notice_stays_failed_and_discards_staged_persona() {
         view.persona.is_empty(),
         "failure acknowledgment must not submit staged persona"
     );
-    assert_eq!(view.recent_sources.len(), 1);
-    let failed = &view.recent_sources[0];
-    assert_eq!(failed.heard, ORIGINAL);
-    assert_eq!(failed.state, SourceState::Failed);
-    assert_eq!(failed.reply, explanation);
+    let messages = history_messages(&view);
+    let failed = messages
+        .iter()
+        .find(|message| message["role"] == "user" && message["parts"][0]["text"] == ORIGINAL)
+        .expect("the failed source is in the selected history");
+    assert_eq!(failed["source_state"], "failed");
+    let replies = history_texts(&view, "assistant");
     assert_eq!(
-        failed.segments.len(),
+        replies.iter().filter(|text| *text == &explanation).count(),
         1,
         "duplicate acknowledgment must not repeat the notice"
     );
-    assert_eq!(failed.segments[0].text, explanation);
     bound.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -214,7 +245,7 @@ async fn interrupt_drops_pending_failure_speech_without_saving_unheard_text() {
         ..summarize()
     };
     let dir = memory_dir();
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
         .await
         .unwrap();
@@ -232,9 +263,16 @@ async fn interrupt_drops_pending_failure_speech_without_saving_unheard_text() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(view.recent_sources.len(), 1);
-    assert_eq!(view.recent_sources[0].state, SourceState::Failed);
-    assert!(view.recent_sources[0].reply.is_empty());
+    let messages = history_messages(&view);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .count(),
+        1
+    );
+    assert_eq!(messages[0]["source_state"], "failed");
+    assert!(history_texts(&view, "assistant").is_empty());
     loop {
         match message(&mut socket).await {
             Message::Binary(bytes) => assert_eq!(
@@ -273,7 +311,7 @@ async fn transcription_failure_speaks_without_inventing_a_user_source() {
         ..summarize()
     };
     let dir = memory_dir();
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
         .await
         .unwrap();
@@ -289,10 +327,11 @@ async fn transcription_failure_speaks_without_inventing_a_user_source() {
         .unwrap()
         .unwrap();
     assert!(
-        view.recent_sources.is_empty(),
+        !history_texts(&view, "user")
+            .iter()
+            .any(|text| text == ORIGINAL),
         "failed transcription and its notice must not invent a source"
     );
-    assert!(view.recent.is_empty());
     bound.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -316,7 +355,7 @@ async fn late_failure_notice_ack_cannot_restore_interrupted_or_forgotten_speech(
             ..summarize()
         };
         let dir = memory_dir();
-        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
         let (mut socket, _) =
             tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
                 .await
@@ -332,7 +371,7 @@ async fn late_failure_notice_ack_cannot_restore_interrupted_or_forgotten_speech(
             assert!(
                 original_view
                     .memory()
-                    .call(serde_json::json!({"action":"forget","source_ids":[source]}))
+                    .call(serde_json::json!({"action":"forget","source_ids":[source], "expected_profile":"", "profile":""}))
                     .await
                     .is_err(),
                 "a failed model's old capability cannot control memory"
@@ -346,7 +385,7 @@ async fn late_failure_notice_ack_cannot_restore_interrupted_or_forgotten_speech(
                 .unwrap();
             current_view
                 .memory()
-                .call(serde_json::json!({"action":"forget","source_ids":[source]}))
+                .call(serde_json::json!({"action":"forget","source_ids":[source], "expected_profile":"", "profile":""}))
                 .await
                 .unwrap();
         } else {
@@ -366,19 +405,25 @@ async fn late_failure_notice_ack_cannot_restore_interrupted_or_forgotten_speech(
             .unwrap();
         if forget {
             assert!(
-                view.recent_sources
+                !history_texts(&view, "user")
                     .iter()
-                    .all(|source| source.heard != ORIGINAL),
+                    .any(|text| text == ORIGINAL),
                 "notice acknowledgment must not resurrect forgotten input"
             );
         } else {
-            assert_eq!(view.recent_sources.len(), 1);
-            assert_eq!(view.recent_sources[0].state, SourceState::Failed);
+            let messages = history_messages(&view);
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .count(),
+                1
+            );
+            assert_eq!(messages[0]["source_state"], "failed");
             assert!(
-                view.recent_sources[0].reply.is_empty(),
+                history_texts(&view, "assistant").is_empty(),
                 "interrupted notice must remain unheard"
             );
-            assert!(view.recent_sources[0].segments.is_empty());
         }
         bound.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();

@@ -5,7 +5,7 @@
 //! is then 听写, completed, split into sentences, and 合成 back down the same socket.
 //!
 //! Every cloud stage is a future the pipeline awaits inside a `select!` on
-//! [`turn::TurnGate`], so 打断 drops the wait instead of waiting for the provider
+//! `turn::TurnGate`, so 打断 drops the wait instead of waiting for the provider
 //! to answer or to send its next chunk. Frames carry the generation they were
 //! produced under, so a result already queued cannot reach the next 应答.
 //!
@@ -43,9 +43,16 @@ mod turn_state;
 mod types;
 pub use job_action::JobAction;
 pub use jobs::{AskUserTools, JobTools};
+pub use memory::log as observation_log;
 pub use memory::set_after_memory_save;
-pub use memory::{MemoryBudget, MemorySegment, MemorySource, MemoryTools, SourceState};
-pub use pipeline::{BoundSession, bind, bind_with_clock, bind_with_options};
+pub use memory::{
+    HistoryBoundary, HistoryFragment, HistoryOutcome, HistoryRangeCursor, HistoryRangePage,
+    HistorySelection, HistoryWindow, MemoryBudget, MemorySegment, MemorySource, MemoryTools,
+    MessageHistory, RebuildSnapshot, SourceState, ToolRefs, WorkingMemoryRef,
+};
+pub use pipeline::{
+    BoundSession, bind, bind_with_clock, bind_with_options, bind_with_options_and_clock,
+};
 use playback::{Confirmations, FailurePlayback, UnackedSegment};
 pub use tasks::TaskTools;
 pub use test_support::{ready, sync1, sync3, sync4};
@@ -475,10 +482,6 @@ mod delivery_stop_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        if blocked_file == "memory.tmp" {
-            // This proof blocks the legacy backend's temporary file.
-            crate::memory::seed_json_store(&dir).unwrap();
-        }
         let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(system_now);
         let slots = super::execution::ExecutionSlots::new();
         let jobs = Arc::new(JobStore::open(&dir, Arc::clone(&clock), Arc::clone(&slots)).unwrap());
@@ -526,7 +529,12 @@ mod delivery_stop_tests {
             new_turn_seen: true,
         };
         let blocked = dir.join(blocked_file);
-        std::fs::create_dir(&blocked).unwrap();
+        if blocked_file == "memory.tmp" {
+            let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+            conn.execute_batch("CREATE TRIGGER reject_segments BEFORE INSERT ON segments BEGIN SELECT RAISE(ABORT, 'injected memory failure'); END;").unwrap();
+        } else {
+            std::fs::create_dir(&blocked).unwrap();
+        }
         let mut pending = Vec::new();
         let through = active.newly_heard(3, None).unwrap();
         let saved = super::playback::record_delivery_heard(
@@ -568,7 +576,12 @@ mod delivery_stop_tests {
                 "retry waits for the failed memory write"
             );
         }
-        std::fs::remove_dir(blocked).unwrap();
+        if blocked_file == "memory.tmp" {
+            let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+            conn.execute_batch("DROP TRIGGER reject_segments;").unwrap();
+        } else {
+            std::fs::remove_dir(blocked).unwrap();
+        }
         if forget {
             let source = active.as_ref().unwrap().source_id.clone();
             memory
@@ -576,7 +589,7 @@ mod delivery_stop_tests {
                 .await
                 .memory()
                 .call(json!({
-                    "action":"forget", "source_ids":[source],
+                    "action":"forget", "source_ids":[source], "expected_profile":"", "profile":"",
                 }))
                 .await
                 .expect("the user-authorized forget completes before retry");
@@ -770,7 +783,12 @@ mod delivery_stop_tests {
             .await
             .expect("the answer did not finish synthesis");
         assert!(final_id > segment_id);
-        assert!(memory.contents(super::TextTarget::Profile).is_empty());
+        assert!(
+            memory
+                .checked_contents(super::TextTarget::Profile)
+                .unwrap()
+                .is_empty()
+        );
 
         let blocked = dir.join("jobs.json.tmp");
         std::fs::create_dir(&blocked).unwrap();
@@ -785,7 +803,10 @@ mod delivery_stop_tests {
         .await
         .unwrap();
         assert!(
-            memory.contents(super::TextTarget::Profile).is_empty(),
+            memory
+                .checked_contents(super::TextTarget::Profile)
+                .unwrap()
+                .is_empty(),
             "segment ACK cannot commit staged writes"
         );
         socket
@@ -806,7 +827,11 @@ mod delivery_stop_tests {
         })
         .await
         .unwrap();
-        assert_eq!(memory.contents(super::TextTarget::Profile), "确认后的人格");
+        assert_eq!(
+            memory.checked_contents(super::TextTarget::Profile).unwrap(),
+            "确认后的人格"
+        );
+        assert!(!dir.join("档案").exists());
         let recalled = memory
             .view("查询记忆")
             .await

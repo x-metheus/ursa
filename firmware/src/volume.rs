@@ -30,7 +30,7 @@ pub fn step(up: bool) -> Option<i32> {
     }
     crate::screen::note_activity();
     let current = VOLUME.load(Ordering::Relaxed);
-    let next = crate::ui_settings::step_volume(current, up);
+    let next = ursa_ui::ui_settings::step_volume(current, up);
     if next != current {
         let wrote = unsafe { ursa_audio_set_volume(next) };
         if wrote != 0 {

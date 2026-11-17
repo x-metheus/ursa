@@ -21,9 +21,6 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use super::asr::{http_error, websocket_closed, websocket_error};
 use super::protocol::{VolcInboundFrame, build_client_full_request, parse_volc_server_frame};
 
-pub const DEFAULT_VOLC_TTS_URL: &str =
-    "wss://openspeech.bytedance.com/api/v3/plan/tts/unidirectional/stream";
-pub const DEFAULT_VOLC_TTS_RESOURCE_ID: &str = "seed-tts-2.0";
 pub const DEFAULT_VOLC_TTS_VOICE: &str = "zh_female_vv_uranus_bigtts";
 
 /// The provider's explicit end-of-sentence code on the streamed HTTP route.

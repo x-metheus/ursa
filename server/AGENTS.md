@@ -10,7 +10,9 @@
 | --- | --- |
 | 运行服务端 | `cargo run -p server` |
 | 测试服务端 | `cargo test -p server` |
-| 运行指定测试 | `cargo test -p server <test_name>` |
+| 测试库内记忆模块 | `cargo test -p server --lib memory::`，可继续加具体测试名 |
+| 测试云适配目标 | `cargo test -p server --bin server cloud::tests::`，可继续收窄模块/测试 |
+| 测试指定协议集成目标 | `cargo test -p server --test session_memory`，按实际目标替换 |
 | 检查服务端 lint | `cargo clippy -p server` |
 
 配置入口是 [src/config.rs](src/config.rs)，模板是根目录 [.env.example](../.env.example)。进程启动时读取工作目录的 `.env`，已有环境变量优先。缺少必填配置时打印变量名并以状态码 1 退出。
@@ -39,14 +41,13 @@
 
 ## 行为边界
 
-- 按 [GLOSSARY.md](../GLOSSARY.md) 区分连接和会话；替换连接不应创建另一份会话。
 - 生成文本、合成结束和客户端确认播完是不同事件。记忆与交付状态应以对应的协议事件为依据。
 - 打断应答不等于取消独立任务。修改控制逻辑时覆盖取消、更正、补充和继续聊天的区别。
 - 人格、档案、记忆和遗忘各有独立语义。改动持久化或恢复路径时覆盖进程重启、写入失败和遗忘后的行为。
 
 ## 验证
 
-- 优先在现有单元测试或 `tests/` 的协议集成测试中复现问题，再运行 `cargo test -p server`。
+- 高风险行为仍需各自证据：授权、播放确认、真实工具结果、持久化失败、遗忘和重启不重放不能以一个普通成功用例替代；新场景优先扩展已有目标，避免重复建库、启动服务和真实时长等待。
 - 普通测试通过不能代替真实模型验证。涉及自然语言任务控制时，阅读 [Job 在线样本](tests/job_control_live.md) 和 [会话执行在线样本](tests/session_execution_live.md)。在线样本需要项目的模型配置，不能使用 agent 会话凭据代替。
 - 在线样本只连接隔离测试数据和测试工具。保留实际输出与失败，逐项核对应答和真实效果；不要将协议烟测写成模型理解能力的验证。
 - 修改会话协议或共享状态定义后，执行根目录的 `cargo test`，同时检查客户端处理路径。

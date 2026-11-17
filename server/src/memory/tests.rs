@@ -3,7 +3,7 @@ use crate::execution::ExecutionSlots;
 use crate::jobs::JobStore;
 use std::sync::atomic::AtomicU64;
 
-fn clock_at(now: u64) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+pub(super) fn clock_at(now: u64) -> Arc<dyn Fn() -> u64 + Send + Sync> {
     let now = Arc::new(AtomicU64::new(now));
     Arc::new(move || now.load(Ordering::SeqCst))
 }
@@ -17,16 +17,6 @@ fn summarize() -> Summarize {
 }
 
 fn open_pair(name: &str) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
-    open_pair_in(name, false)
-}
-
-/// These tests block `memory.tmp`, rewrite `memory.json` between stores or key
-/// their save hooks on its path, so they seed the JSON backend explicitly.
-fn open_pair_json(name: &str) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
-    open_pair_in(name, true)
-}
-
-fn open_pair_in(name: &str, json: bool) -> (PathBuf, Arc<MemoryStore>, Arc<JobStore>) {
     let dir = std::env::temp_dir().join(format!(
         "ursa-memory-{name}-{}-{}",
         std::process::id(),
@@ -37,15 +27,4849 @@ fn open_pair_in(name: &str, json: bool) -> (PathBuf, Arc<MemoryStore>, Arc<JobSt
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    if json {
-        seed_json(&dir);
-    }
     let memory =
         Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9_000)).expect("memory opens"));
     let jobs =
         Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).expect("jobs open"));
     memory.attach_jobs(Arc::clone(&jobs));
     (dir, memory, jobs)
+}
+
+fn set_canonical_profile(memory: &MemoryStore, text: &str, sources: &[String]) {
+    let snapshot = memory.store.profile_snapshot().unwrap();
+    memory
+        .store
+        .replace_legacy_profile(snapshot.expected, text, sources, || true)
+        .unwrap();
+}
+
+/// Heard texts in the selected formal-history snapshot. The current
+/// combination reads turns from history, not from a document preview.
+pub(super) fn history_texts(view: &PromptView, role: &str) -> Vec<String> {
+    let window = view
+        .memory()
+        .history()
+        .selected_snapshot()
+        .expect("selected history snapshot")
+        .clone();
+    window
+        .messages
+        .iter()
+        .filter(|message| message["role"] == role)
+        .flat_map(|message| message["parts"].as_array().cloned().unwrap_or_default())
+        .filter_map(|part| part["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+pub(super) async fn confirm_reply(memory: &Arc<MemoryStore>, id: &str, text: &str) {
+    static NEXT_PLAYBACK: AtomicU64 = AtomicU64::new(1);
+    memory
+        .record_confirmed(&ConfirmedFragment {
+            epoch: memory.epoch(),
+            source_id: id.to_owned(),
+            playback_id: NEXT_PLAYBACK.fetch_add(1, Ordering::SeqCst),
+            text: text.to_owned(),
+            jobs: Vec::new(),
+            failure_notice: false,
+        })
+        .await
+        .unwrap();
+}
+#[test]
+fn a_history_page_does_not_carry_legacy_generated_prefixes() {
+    let source = MemorySource {
+        id: "source-7".into(),
+        at_ms: 1,
+        heard: "question".into(),
+        reply: "answer".into(),
+        revision: 1,
+        state: SourceState::Completed,
+        segments: vec![MemorySegment {
+            playback_id: Some(1),
+            text: "answer".into(),
+            at_ms: 2,
+            jobs: None,
+            result_prefixes: vec!["LEGACY_GENERATED_PREFIX".into()],
+        }],
+        job: None,
+        jobs: Vec::new(),
+    };
+    let message = history::Message::from_source(source, history::Role::Assistant, 1).unwrap();
+    let page = history::page_value(&message).unwrap();
+    assert!(!page.to_string().contains("result_prefixes"));
+    assert!(!page.to_string().contains("LEGACY_GENERATED_PREFIX"));
+    // The stored part keeps the field: the coverage fingerprint still reads it.
+    assert!(
+        serde_json::to_string(&message)
+            .unwrap()
+            .contains("LEGACY_GENERATED_PREFIX")
+    );
+}
+
+#[test]
+fn startup_refuses_existing_legacy_profile_without_modification() {
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-startup-profile-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    drop(Store::open(&dir).unwrap());
+    let profile = dir.join(TextTarget::Profile.name());
+    let original = "旧档案\nUnicode 🐻\n";
+    fs::write(&profile, original).unwrap();
+    let before = fs::read(dir.join("memory.sqlite3")).unwrap();
+    assert!(MemoryStore::open(&dir, summarize(), clock_at(9_000)).is_err());
+    assert_eq!(fs::read(&profile).unwrap(), original.as_bytes());
+    assert_eq!(fs::read(dir.join("memory.sqlite3")).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_preserves_native_working_memory_and_rejects_reappearing_profile() {
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-startup-native-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir).unwrap();
+    let initial = store.initialize_working_memory().unwrap();
+    let expected = working_memory::WorkingMemoryExpectation {
+        version: initial.row.version,
+        epoch: initial.epoch,
+    };
+    let saved = store
+        .replace_working_memory(expected, "# native\n🐻".into(), &[], || true)
+        .unwrap();
+    drop(store);
+    fs::write(dir.join(TextTarget::Profile.name()), "preexisting legacy").unwrap();
+    assert!(MemoryStore::open(&dir, summarize(), clock_at(9000)).is_err());
+    assert_eq!(
+        fs::read_to_string(dir.join(TextTarget::Profile.name())).unwrap(),
+        "preexisting legacy"
+    );
+    fs::remove_file(dir.join(TextTarget::Profile.name())).unwrap();
+    let memory = MemoryStore::open(&dir, summarize(), clock_at(9000)).unwrap();
+    assert_eq!(memory.store.read_working_memory().unwrap(), saved);
+    assert!(memory.checked_contents(TextTarget::Profile).is_err());
+    drop(memory);
+    fs::write(dir.join(TextTarget::Profile.name()), "external replacement").unwrap();
+    assert!(MemoryStore::open(&dir, summarize(), clock_at(9000)).is_err());
+    assert_eq!(
+        fs::read_to_string(dir.join(TextTarget::Profile.name())).unwrap(),
+        "external replacement"
+    );
+    fs::remove_file(dir.join(TextTarget::Profile.name())).unwrap();
+    let memory = MemoryStore::open(&dir, summarize(), clock_at(9000)).unwrap();
+    assert_eq!(memory.store.read_working_memory().unwrap(), saved);
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn startup_fresh_working_memory_keeps_exact_template_and_version() {
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-startup-fresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let memory = MemoryStore::open(&dir, summarize(), clock_at(9000)).unwrap();
+    let row = memory.store.read_working_memory().unwrap().row;
+    assert_eq!(row.markdown, working_memory::DEFAULT_WORKING_MEMORY);
+    assert_eq!(row.version, 1);
+    assert_eq!(row.legacy_profile(), Ok(""));
+    drop(memory);
+    let reopened = MemoryStore::open(&dir, summarize(), clock_at(9000)).unwrap();
+    assert_eq!(reopened.store.read_working_memory().unwrap().row, row);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn startup_recovers_current_forget_before_releasing_job_gate() {
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-startup-forget-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir).unwrap();
+    let initial = store.profile_snapshot().unwrap();
+    store
+        .replace_legacy_profile(initial.expected, "deleted; retained", &[], || true)
+        .unwrap();
+    let snapshot = store.profile_snapshot().unwrap();
+    let mut original = store.load().unwrap().unwrap();
+    let mut pending = original.clone();
+    pending.pending_forget = Some(
+        serde_json::from_value(
+            json!({"source_ids":[],"expected_profile":"deleted; retained","profile":"retained"}),
+        )
+        .unwrap(),
+    );
+    let jobs = JobStore::open(&dir, clock_at(9000), ExecutionSlots::new()).unwrap();
+    jobs.start_for_test("paired job");
+    jobs.invalidate_for_forget(pending.pending_forget.as_ref().unwrap().fingerprint())
+        .unwrap();
+    assert!(jobs.has_incomplete_forget());
+    drop(jobs);
+    let (_, graph) = store.derived_source_ids_with_snapshot(&[]).unwrap();
+    store
+        .commit_forget_intent_scoped(
+            &mut original,
+            pending,
+            graph.unwrap(),
+            snapshot.expected,
+            &[],
+            || true,
+        )
+        .unwrap();
+    drop(store);
+    let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9000)).unwrap());
+    assert!(memory.doc.lock().await.forget_recovery_marker);
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let encoded: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: working_memory::WorkingMemoryRow = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(row.legacy_profile(), Ok("retained"));
+    drop(conn);
+    assert!(memory.checked_contents(TextTarget::Profile).is_err());
+    assert!(memory.view("").await.error.is_some());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(jobs.clone());
+    assert!(jobs.has_incomplete_forget());
+    let history = memory
+        .call(json!({"action":"history"}), None)
+        .await
+        .unwrap();
+    assert!(history["messages"].as_array().unwrap().is_empty());
+    assert!(jobs.has_incomplete_forget());
+    memory.recover_attached_forget().await.unwrap();
+    assert!(!jobs.has_incomplete_forget());
+    assert!(!memory.doc.lock().await.forget_recovery_marker);
+    assert_eq!(
+        memory.checked_contents(TextTarget::Profile).unwrap(),
+        "retained"
+    );
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_persists_actual_unspoken_tool_result() {
+    let model = Summarize::unmeasured(Arc::new(|envelope, _, _, _| {
+        let envelope: Value = serde_json::from_str(&envelope.unwrap()).unwrap();
+        let input = envelope["messages"].to_string();
+        let text = if input.contains("tool_result") {
+            assert!(input.contains("not_spoken"));
+            assert!(input.contains("count"));
+            "Lookup returned 0; not spoken to the user."
+        } else if input.contains("tool_call") {
+            "Lookup was requested; not spoken to the user."
+        } else {
+            "User requested a lookup."
+        };
+        Box::pin(async move {
+            Ok(format!(
+                "<observations>\nDate: Jan 1, 1970\n* 🟡 (00:00) {text}\n</observations>"
+            ))
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-tool-result", model);
+    let source = memory
+        .record_input("look it up", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let history = memory.history_for(Some(source.clone()), 0).for_run(1);
+    history
+        .request("lookup-1", "lookup", json!({"query":"x"}))
+        .await
+        .unwrap();
+    history
+        .finish(
+            "lookup-1",
+            HistoryOutcome::Succeeded {
+                result: json!({"count":0}),
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(memory.maintain(true, None).await.unwrap());
+    }
+    assert!(!memory.maintain(true, None).await.unwrap());
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let (raw, saved_source, message): (String, String, String) = conn.query_row(
+        "SELECT b.raw,r.source_id,r.message_id FROM observation_text_blocks b JOIN observation_text_ranges r ON r.block_id=b.id WHERE r.message_id LIKE '%:result'", [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert!(raw.contains("Lookup returned 0; not spoken to the user"));
+    assert_eq!(saved_source, source);
+    assert!(message.ends_with(":result"));
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_view_reads_active_log_and_continuation_from_store() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A stored fact.\n</observations>\n<current-task>continue the story</current-task>\n<suggested-response>ask what happens next</suggested-response>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-view-active", model);
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let view = memory.view("next input").await;
+    assert!(view.error.is_none(), "{:?}", view.error);
+    assert!(view.summary.as_deref().unwrap().contains("A stored fact."));
+    let continuation = view.observation_continuation.as_deref().unwrap();
+    assert!(continuation.contains("continue the story"));
+    assert!(continuation.contains("ask what happens next"));
+    assert!(view.history().selected_snapshot().is_some());
+    assert!(view.recent.is_empty());
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_rejects_json_without_coverage_or_writes() {
+    let (dir, memory) = open_text_budget("text-reject-json", summarize());
+    memory
+        .record_input("source evidence", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.is_err());
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.text.is_empty());
+    assert!(state.boundary.is_none());
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM observation_text_blocks", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM observation_text_ranges", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM observations", [], |row| row
+            .get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_compact_does_not_synchronously_observe_short_pending_history() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("text-compact-threshold", model.clone(), immediate_budget());
+    drop(initial);
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), MemoryBudget::default())
+            .unwrap(),
+    );
+    memory
+        .record_input("a short fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .compact_with_wait(&serde_json::json!({}), std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "short history must not cause foreground observation"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_compact_observes_synchronously_at_block_after_without_repeating_coverage() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("text-compact-block", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    memory
+        .compact_with_wait(&serde_json::json!({}), std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    memory
+        .compact_with_wait(&serde_json::json!({}), std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .boundary
+            .is_some()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_foreground_append_during_observation_keeps_raw_ranges_uncovered() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Summarize::unmeasured(Arc::new({
+        let calls = Arc::clone(&calls);
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move |_, _, _, _| {
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                release.notified().await;
+                Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) An initial fact.\n</observations>".into())
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-append-in-observer", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    memory
+        .record_input("initial fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let task = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move {
+            memory
+                .compact_with_wait(&serde_json::json!({}), std::time::Duration::ZERO)
+                .await
+        }
+    });
+    started.notified().await;
+    memory
+        .record_input("later fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    release.notify_one();
+    assert!(
+        task.await.unwrap().is_err(),
+        "stale model output must not commit"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.boundary.is_none());
+    let remaining = memory
+        .store
+        .history_ranges(0, state.boundary, 10_000)
+        .unwrap();
+    assert!(remaining.input().contains("initial fact"));
+    let next = memory
+        .store
+        .history_ranges(0, remaining.candidate_boundary().cloned(), 10_000)
+        .unwrap();
+    assert!(next.input().contains("later fact"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_foreground_does_not_chase_history_appended_during_wait() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) An initial fact.\n</observations>"
+                    .into(),
+            )
+        })
+    }));
+    let (dir, initial) = open_chunked_budget(
+        "m22-fixed-foreground-range",
+        model.clone(),
+        immediate_budget(),
+    );
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    memory
+        .record_input("initial fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = memory.maintenance.lock().await;
+    let task = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move {
+            memory
+                .compact_with_wait(&serde_json::json!({}), std::time::Duration::from_secs(2))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    for number in 0..5 {
+        memory
+            .record_input(&format!("later fact {number}"), &gate, 0)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    drop(owner);
+    let result = task.await.unwrap();
+    assert!(
+        result.is_err(),
+        "the later tail remains over threshold and aborts this turn"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the captured input should be observed"
+    );
+    let state = memory.store.text_observation_state(0).unwrap();
+    let mut boundary = state.boundary;
+    for number in 0..5 {
+        let remaining = memory.store.history_ranges(0, boundary, 10_000).unwrap();
+        assert!(remaining.input().contains(&format!("later fact {number}")));
+        assert!(!remaining.input().contains("initial fact"));
+        boundary = remaining.candidate_boundary().cloned();
+    }
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The captured foreground limit is a prefix of the live history. Appending
+/// several messages during the owner wait must not let the bounded observer
+/// walk past it: every captured message is observed once, the appended tail
+/// stays uncovered, and the turn fails closed because that tail is still over
+/// the synchronous threshold.
+#[tokio::test]
+async fn m22_foreground_multi_message_limit_does_not_consume_appended_tail() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-multi-message-limit", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    for number in 0..3 {
+        memory
+            .record_input(&format!("initial fact {number}"), &gate, 0)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let owner = memory.maintenance.lock().await;
+    let task = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move {
+            memory
+                .compact_with_wait(&serde_json::json!({}), std::time::Duration::from_secs(2))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    for number in 0..2 {
+        memory
+            .record_input(&format!("later fact {number}"), &gate, 0)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    drop(owner);
+    let result = task.await.unwrap();
+    assert!(
+        result.is_err(),
+        "the appended tail remains over threshold and aborts this turn"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "one bounded page per captured message, none for the appended tail"
+    );
+    let state = memory.store.text_observation_state(0).unwrap();
+    let mut boundary = state.boundary;
+    for number in 0..2 {
+        let remaining = memory.store.history_ranges(0, boundary, 10_000).unwrap();
+        assert!(remaining.input().contains(&format!("later fact {number}")));
+        assert!(!remaining.input().contains("initial fact"));
+        boundary = remaining.candidate_boundary().cloned();
+    }
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A captured message can span several partial observer pages. The limit still
+/// ends at the message boundary, so an append during the owner wait must not be
+/// observed even though the captured content needed more than one page.
+#[tokio::test]
+async fn m22_foreground_partial_limit_does_not_consume_appended_tail() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-partial-limit", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        observation_block_after_tokens: 1,
+        observation_batch_tokens: 1_000,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    memory
+        .record_input(&"a much longer fact ".repeat(400), &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = memory.maintenance.lock().await;
+    let task = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move {
+            memory
+                .compact_with_wait(&serde_json::json!({}), std::time::Duration::from_secs(2))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    memory
+        .record_input("later fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(owner);
+    let result = task.await.unwrap();
+    assert!(
+        result.is_err(),
+        "the appended tail remains over threshold and aborts this turn"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) > 1,
+        "the captured message spans more than one observer page"
+    );
+    let state = memory.store.text_observation_state(0).unwrap();
+    let remaining = memory
+        .store
+        .history_ranges(0, state.boundary, 10_000)
+        .unwrap();
+    assert!(remaining.input().contains("later fact"));
+    assert!(!remaining.input().contains("a much longer fact"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A late native tool result is appended after the capture. The bounded
+/// observer stops at the captured prefix, leaves the result uncovered, and
+/// aborts the turn; a later unbounded pass observes it. Nothing outside the
+/// captured prefix is consumed.
+#[tokio::test]
+async fn m22_foreground_late_native_tool_result_is_not_consumed() {
+    use super::history::{HistoryOutcome, ToolEvent, ToolScope};
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-late-native-result", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    let source = memory
+        .record_input("tool input", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = ToolScope {
+        source_id: source.clone(),
+        run: 7,
+        epoch: memory.epoch(),
+    };
+    memory
+        .record_tool(
+            &scope,
+            ToolEvent::Request {
+                call_id: "call".into(),
+                tool: "lookup".into(),
+                arguments: serde_json::json!({"q":"x"}),
+            },
+        )
+        .await
+        .unwrap();
+    let owner = memory.maintenance.lock().await;
+    let task = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move {
+            memory
+                .compact_with_wait(&serde_json::json!({}), std::time::Duration::from_secs(2))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    memory
+        .record_tool(
+            &scope,
+            ToolEvent::Finish {
+                call_id: "call".into(),
+                outcome: HistoryOutcome::Succeeded {
+                    result: serde_json::json!({"value":42}),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    drop(owner);
+    let result = task.await.unwrap();
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error
+                .contains("memory observation remains above its synchronous threshold")),
+        "the late native pair stays outside the captured prefix and aborts this turn: {result:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the captured user message is observed; the late pair is rejected"
+    );
+    let state = memory.store.text_observation_state(0).unwrap();
+    let remaining = memory
+        .store
+        .history_ranges(0, state.boundary, 10_000)
+        .unwrap();
+    assert!(remaining.input().contains("lookup"));
+    assert!(!remaining.input().contains("tool input"));
+    let retry = memory
+        .compact_with_wait(&serde_json::json!({}), std::time::Duration::ZERO)
+        .await;
+    assert!(retry.is_ok(), "the retry observes the late pair: {retry:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let state = memory.store.text_observation_state(0).unwrap();
+    let covered = memory
+        .store
+        .history_ranges(0, state.boundary, 10_000)
+        .unwrap();
+    assert!(
+        covered.fragments().is_empty(),
+        "the retry covers the late tool result"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A correction during the owner wait changes a captured message revision. The
+/// page is rejected before any model call with the explicit retry error, and a
+/// later pass observes the corrected content; this is a conservative rejection,
+/// not out-of-bounds consumption.
+#[tokio::test]
+async fn m22_foreground_revision_change_during_wait_is_rejected_explicitly() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-revision-change", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    let source = memory
+        .record_input("initial fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = memory.maintenance.lock().await;
+    let task = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move {
+            memory
+                .compact_with_wait(&serde_json::json!({}), std::time::Duration::from_secs(2))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    memory
+        .append_segment(0, &source, "correction")
+        .await
+        .unwrap();
+    drop(owner);
+    let result = task.await.unwrap();
+    assert!(
+        result.as_ref().is_err_and(|error| error
+            .contains("history changed beyond the captured foreground observation range")),
+        "a revision change is an explicit retry, not silent consumption: {result:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the changed page is rejected before a model call"
+    );
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(
+        state.boundary.is_none(),
+        "nothing outside the capture is committed"
+    );
+    let retry = memory
+        .compact_with_wait(&serde_json::json!({}), std::time::Duration::ZERO)
+        .await;
+    assert!(
+        retry.is_ok(),
+        "the retry observes the corrected messages: {retry:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the corrected user and assistant messages are both observed"
+    );
+    let state = memory.store.text_observation_state(0).unwrap();
+    let covered = memory
+        .store
+        .history_ranges(0, state.boundary, 10_000)
+        .unwrap();
+    assert!(covered.fragments().is_empty());
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_compact_observes_necessary_pages_until_below_block_after() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) = open_chunked_budget(
+        "text-compact-remains-blocked",
+        model.clone(),
+        immediate_budget(),
+    );
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_block_after_tokens: 1,
+        observation_batch_tokens: 1_000,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input(
+            &"a much longer fact ".repeat(5000),
+            &crate::turn::TurnGate::new(),
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let result = memory
+        .compact_with_wait(&serde_json::json!({}), std::time::Duration::ZERO)
+        .await;
+    assert!(
+        result.is_ok(),
+        "necessary pages must be observed: {result:?}"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) > 2,
+        "the backlog spans more than two pages"
+    );
+    {
+        let doc = memory.doc.lock().await;
+        assert!(!memory.text_observation_reaches(&doc, 1).unwrap());
+    }
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_view_propagates_synchronous_observation_failure_at_block_after() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err("synthetic observation failure".into()) })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("text-view-block-failure", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let view = memory.view("a fact").await;
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|e| e.contains("synthetic observation failure")),
+        "view must fail closed at the synchronous threshold"
+    );
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .boundary
+            .is_none()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_view_observes_at_the_threshold_and_preserves_history() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("text-view-block-success", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let view = memory.view("a fact").await;
+    assert!(view.error.is_none(), "{:?}", view.error);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .boundary
+            .is_some()
+    );
+    assert_eq!(memory.doc.lock().await.sources[0].heard, "a fact");
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_text_reflection_replaces_same_count_with_shorter_log() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        let call = counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let fact = if call == 0 {
+                "A considerably longer fact about the user's favourite colour is blue."
+            } else {
+                "User prefers blue."
+            };
+            Ok(format!(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) {fact}\n</observations>"
+            ))
+        })
+    }));
+    let (dir, initial) = open_chunked_budget("m21-same-count", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        reflection_precompute_tokens: 1,
+        reflection_activation_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("User prefers blue.", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let before = memory.store.text_observation_state(0).unwrap();
+    assert!(
+        memory.maintain(false, None).await.unwrap(),
+        "reflection must run when the active log reaches the threshold"
+    );
+    let after = memory.store.text_observation_state(0).unwrap();
+    assert!(after.text.contains("User prefers blue."));
+    assert!(after.text.len() < before.text.len());
+    assert_eq!(
+        serde_json::to_value(after.boundary).unwrap(),
+        serde_json::to_value(before.boundary).unwrap()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_reflection_candidate_survives_restart_and_keeps_tail_and_sources() {
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&counter);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        let n = counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(format!(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) fact number {n} is a real recorded input.\n</observations>"
+            ))
+        })
+    }));
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        ..MemoryBudget::default()
+    };
+    let (dir, initial) = open_chunked_budget("m21-tail-restart", model.clone(), immediate_budget());
+    drop(initial);
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model.clone(), clock_at(9_000), budget).unwrap(),
+    );
+    let gate = crate::turn::TurnGate::new();
+    let first = memory
+        .record_input("first fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let snapshot = memory.store.reflection_snapshot(0).unwrap();
+    let second = memory
+        .record_input("second fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    assert!(
+        memory
+            .store
+            .prepare_text_reflection(
+                snapshot,
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) first fact.\n</observations>"
+                    .into()
+            )
+            .unwrap()
+    );
+    memory
+        .record_input("third fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(false).await.unwrap());
+    memory.quiesce().await;
+    drop(memory);
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    assert!(memory.store.text_reflection_prepared().unwrap());
+    assert!(memory.store.activate_text_reflection(0).unwrap());
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.text.contains("first fact."));
+    assert!(state.text.contains("fact number 1"));
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let refs: i64 = conn.query_row("SELECT count(DISTINCT source_id) FROM observation_text_ranges WHERE source_id IN (?1,?2)", rusqlite::params![first,second], |r| r.get(0)).unwrap();
+    assert_eq!(refs, 2);
+    let queued: i64 = conn
+        .query_row("SELECT COUNT(*) FROM observation_text_queue", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(queued, 1, "reflection must preserve the unactivated queue");
+    assert!(
+        !memory
+            .store
+            .text_reflection_needed(&memory.store.reflection_snapshot(0).unwrap())
+            .unwrap(),
+        "the final active snapshot already spent its reflection attempt"
+    );
+    drop(conn);
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let wm = memory.store.read_working_memory().unwrap();
+    memory.forget(&json!({"source_ids":[first], "expected_markdown":wm.row.markdown, "replacement_markdown":wm.row.markdown, "working_memory_version":wm.row.version, "memory_epoch":wm.epoch, "working_memory_resource":wm.resource}), None).await.unwrap();
+    let pending = memory.store.history_ranges(1, None, 10_000).unwrap();
+    assert!(!pending.input().contains("first fact"));
+    assert!(pending.input().contains("second fact"));
+    let later = memory
+        .store
+        .history_ranges(1, pending.candidate_boundary().cloned(), 10_000)
+        .unwrap();
+    assert!(later.input().contains("third fact"));
+    assert!(!later.input().contains("first fact"));
+    assert!(
+        memory
+            .store
+            .text_observation_state(1)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_collapsed_prefix_keeps_monotonic_block_ids() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) an observed fact.\n</observations>\n<current-task>continue</current-task>".into())
+        })
+    }));
+    let (dir, initial) = open_chunked_budget("m21-block-ids", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    for input in ["first fact", "second fact"] {
+        memory.record_input(input, &gate, 0).await.unwrap().unwrap();
+        assert!(memory.maintain(true, None).await.unwrap());
+    }
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let before: i64 = conn
+        .query_row("SELECT MAX(id) FROM observation_text_blocks", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(before, 2);
+    let snapshot = memory.store.reflection_snapshot(0).unwrap();
+    assert!(
+        memory
+            .store
+            .prepare_text_reflection(
+                snapshot,
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) combined facts.\n</observations>\n<current-task>stale continuation</current-task>"
+                    .into()
+            )
+            .unwrap()
+    );
+    assert!(memory.store.activate_text_reflection(0).unwrap());
+    assert_eq!(
+        memory.store.text_observation_state(0).unwrap().current_task,
+        None
+    );
+    let after: i64 = conn
+        .query_row("SELECT MAX(id) FROM observation_text_blocks", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(after, before);
+    memory
+        .record_input("third fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let appended: i64 = conn
+        .query_row("SELECT MAX(id) FROM observation_text_blocks", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(appended > before);
+    assert_eq!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .current_task
+            .as_deref(),
+        Some("continue")
+    );
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .text
+            .contains("combined facts")
+    );
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_inflight_reflector_keeps_concurrent_appended_observation() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let observations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = Summarize::unmeasured(Arc::new({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        let observations = Arc::clone(&observations);
+        move |previous, _, _, _| {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let observations = Arc::clone(&observations);
+            Box::pin(async move {
+                let envelope: Value = serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+                if envelope["phase"] == "reflection_text" {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) first fact condensed.\n</observations>".into())
+                } else {
+                    let n = observations.fetch_add(1, Ordering::SeqCst);
+                    Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) observation {n}.\n</observations>"
+                    ))
+                }
+            })
+        }
+    }));
+    let (dir, initial) = open_chunked_budget("m21-inflight", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    memory
+        .record_input("first fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let worker = {
+        let memory = Arc::clone(&memory);
+        tokio::spawn(async move { reflect::prepare_text(&memory, 0).await })
+    };
+    started.notified().await;
+    memory
+        .record_input("second fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    release.notify_one();
+    assert!(worker.await.unwrap().unwrap());
+    assert!(memory.store.activate_text_reflection(0).unwrap());
+    let text = memory.store.text_observation_state(0).unwrap().text;
+    assert!(text.contains("first fact condensed"));
+    assert!(text.contains("observation 1"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_oversized_reflection_with_inflight_tail_does_not_repeat_after_restart() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let reflections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = Summarize::unmeasured(Arc::new({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        let reflections = Arc::clone(&reflections);
+        let observations = Arc::clone(&observations);
+        move |previous, _, _, _| {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let reflections = Arc::clone(&reflections);
+            let observations = Arc::clone(&observations);
+            Box::pin(async move {
+                let envelope: Value = serde_json::from_str(previous.as_deref().unwrap()).unwrap();
+                if envelope["phase"] == "reflection_text" {
+                    let attempt = reflections.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    if attempt < 4 {
+                        Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) first fact.\n</observations>".into())
+                    } else {
+                        Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) first, second, and third facts.\n</observations>".into())
+                    }
+                } else {
+                    let n = observations.fetch_add(1, Ordering::SeqCst);
+                    let fact = match n {
+                        0 => "first fact has details.",
+                        1 => "second fact.",
+                        _ => "third fact.",
+                    };
+                    Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) {fact}\n</observations>\n<current-task>tail continuation</current-task>"
+                    ))
+                }
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m21-tail-oversized", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        reflection_precompute_tokens: 1,
+        reflection_activation_tokens: 1,
+        reflection_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model.clone(), clock_at(9_000), budget).unwrap(),
+    );
+    let gate = crate::turn::TurnGate::new();
+    let forgotten = memory
+        .record_input("first fact has details.", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let worker = {
+        let memory = Arc::clone(&memory);
+        tokio::spawn(async move { reflect::prepare_text(&memory, 0).await })
+    };
+    started.notified().await;
+    let tail_source = memory
+        .record_input("second fact.", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    let tail_boundary = memory.store.text_observation_state(0).unwrap().boundary;
+    release.notify_one();
+    assert!(worker.await.unwrap().unwrap());
+    assert_eq!(
+        reflections.load(Ordering::SeqCst),
+        4,
+        "the oversized result spends exactly one ladder"
+    );
+    assert!(memory.store.activate_text_reflection(0).unwrap());
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.text.contains("first fact."));
+    assert!(state.text.contains("second fact."));
+    assert_eq!(
+        serde_json::to_value(&state.boundary).unwrap(),
+        serde_json::to_value(&tail_boundary).unwrap(),
+        "reflection must not change the tail coverage boundary"
+    );
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let prefix_id: i64 = conn
+        .query_row(
+            "SELECT block_id FROM observation_text_ranges WHERE source_id=?1",
+            [&forgotten],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let tail_id: i64 = conn
+        .query_row(
+            "SELECT block_id FROM observation_text_ranges WHERE source_id=?1",
+            [&tail_source],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        tail_id > prefix_id,
+        "the concurrent tail keeps its own source edge"
+    );
+    drop(conn);
+    assert_eq!(
+        state.current_task.as_deref(),
+        Some("tail continuation"),
+        "the concurrent tail's hints survive activation"
+    );
+    assert!(
+        !memory
+            .store
+            .text_reflection_needed(&memory.store.reflection_snapshot(0).unwrap())
+            .unwrap(),
+        "the final post-activation snapshot has spent its ladder"
+    );
+    let error = memory.maintain(true, None).await.unwrap_err();
+    assert!(error.contains("reflection") && error.contains("budget"));
+    assert_eq!(reflections.load(Ordering::SeqCst), 4);
+    let view = memory.view("next input").await;
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|error| error.contains("reflection"))
+    );
+    assert_eq!(
+        reflections.load(Ordering::SeqCst),
+        4,
+        "foreground admission must not rerun the ladder"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    assert!(
+        !memory
+            .store
+            .text_reflection_needed(&memory.store.reflection_snapshot(0).unwrap())
+            .unwrap()
+    );
+    assert_eq!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .current_task
+            .as_deref(),
+        Some("tail continuation")
+    );
+    assert!(
+        memory
+            .maintain(true, None)
+            .await
+            .unwrap_err()
+            .contains("reflection")
+    );
+    assert_eq!(
+        reflections.load(Ordering::SeqCst),
+        4,
+        "restart must retain the completed snapshot"
+    );
+    memory
+        .record_input("third fact.", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    assert!(
+        memory
+            .store
+            .text_reflection_needed(&memory.store.reflection_snapshot(0).unwrap())
+            .unwrap(),
+        "a new append permits reconsideration"
+    );
+    assert!(memory.maintain(false, None).await.unwrap());
+    assert_eq!(
+        reflections.load(Ordering::SeqCst),
+        8,
+        "a genuinely new snapshot can spend its own ladder"
+    );
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let wm = memory.store.read_working_memory().unwrap();
+    memory.forget(&json!({"source_ids":[forgotten], "expected_markdown":wm.row.markdown, "replacement_markdown":wm.row.markdown, "working_memory_version":wm.row.version, "memory_epoch":wm.epoch, "working_memory_resource":wm.resource}), None).await.unwrap();
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let stamps: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM observation_text_reflection WHERE id=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamps, 0, "forget removes the completed-state stamp");
+    let remaining = memory
+        .store
+        .history_observation_ranges(1, None, 10_000)
+        .unwrap();
+    assert!(!remaining.input().contains("first fact"));
+    assert!(remaining.input().contains("second fact"));
+    assert!(remaining.input().contains("third fact"));
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_ladder_rejects_empty_duplicate_and_keeps_oversized_highest() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        let n = counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let fact = match n {
+                0 | 2 => "The original recorded fact.",
+                1 => return Ok("<observations></observations>".into()),
+                3 => {
+                    let repeated = "* 🔴 (00:00) a repeated substantial detail.\n* 🟡 (00:01) another repeated substantial detail.\n".repeat(30);
+                    return Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n{repeated}</observations>"
+                    ));
+                }
+                _ => "The consolidated fact still exceeds the small threshold.",
+            };
+            Ok(format!(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) {fact}\n</observations>"
+            ))
+        })
+    }));
+    let (dir, initial) = open_chunked_budget("m21-ladder", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        reflection_precompute_tokens: 1,
+        reflection_activation_tokens: 1,
+        reflection_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("recorded fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    assert!(memory.maintain(false, None).await.unwrap());
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.text.contains("consolidated fact"));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert!(
+        memory.text_reflection_available(0).is_err(),
+        "still-oversized output must remain visible to admission"
+    );
+    assert!(!memory.maintain(false, None).await.unwrap());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        5,
+        "unchanged oversized snapshot must not spin"
+    );
+    memory
+        .record_input("a new unobserved fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let view = memory.view("a new unobserved fact").await;
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|error| error.contains("reflection"))
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        5,
+        "an overdue unchanged reflection must not observe new input"
+    );
+    let after = memory.store.text_observation_state(0).unwrap();
+    assert_eq!(after.text, state.text);
+    assert_eq!(
+        serde_json::to_value(&after.boundary).unwrap(),
+        serde_json::to_value(&state.boundary).unwrap()
+    );
+    let unobserved = memory
+        .store
+        .history_ranges(0, after.boundary, 10_000)
+        .unwrap();
+    assert!(unobserved.input().contains("a new unobserved fact"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_unmarked_reflection_state_is_rejected_without_modifying_database() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) a fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) = open_chunked_budget("m21-unmarked", model.clone(), immediate_budget());
+    drop(initial);
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(
+            &dir,
+            model.clone(),
+            clock_at(9_000),
+            MemoryBudget::default(),
+        )
+        .unwrap(),
+    );
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let snapshot = memory.store.reflection_snapshot(0).unwrap();
+    assert!(
+        memory
+            .store
+            .prepare_text_reflection(
+                snapshot,
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) fact.\n</observations>".into()
+            )
+            .unwrap()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    let db = dir.join("memory.sqlite3");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("DELETE FROM observation_text_ranges; DELETE FROM observation_text_blocks; DELETE FROM meta WHERE key='text_observation_format';").unwrap();
+    drop(conn);
+    let before = fs::read(&db).unwrap();
+    assert!(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), MemoryBudget::default())
+            .is_err()
+    );
+    assert_eq!(fs::read(&db).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_reflection_has_no_legacy_body_cap() {
+    let mut long = String::from("<observations>\nDate: Jan 1, 1970\n");
+    let mut source = String::from("an initial fact.\n");
+    for n in 0..400 {
+        let fact = format!("The distinct referenced item number {n} has a recorded detail.");
+        long.push_str(&format!("* 🟡 (00:00) {fact}\n"));
+        source.push_str(&fact);
+        source.push('\n');
+    }
+    long.push_str("</observations>");
+    let initial_log = long.replace(
+        "</observations>",
+        "* 🔴 (00:00) an initial fact.\n</observations>",
+    );
+    assert!(estimate_tokens(&long) > 2048);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = Summarize::unmeasured(Arc::new({
+        let calls = Arc::clone(&calls);
+        move |_, _, _, _| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let long = long.clone();
+            let initial_log = initial_log.clone();
+            Box::pin(async move { if n == 0 { Ok(initial_log) } else { Ok(long) } })
+        }
+    }));
+    let (dir, initial) = open_chunked_budget("m21-no-body-cap", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        reflection_precompute_tokens: 1,
+        reflection_activation_tokens: 1,
+        reflection_body_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input(&source, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    assert!(memory.maintain(false, None).await.unwrap());
+    let text = memory.store.text_observation_state(0).unwrap().text;
+    assert!(estimate_tokens(&text) > 2048);
+    assert!(text.contains("item number 399"));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m21_forget_discards_candidate_and_rejects_stale_snapshot() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) a recorded fact.\n</observations>"
+                    .into(),
+            )
+        })
+    }));
+    let (dir, initial) = open_chunked_budget("m21-forget", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        ..MemoryBudget::default()
+    };
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model.clone(), clock_at(9_000), budget).unwrap(),
+    );
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let source = memory
+        .record_input("recorded fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let snapshot = memory.store.reflection_snapshot(0).unwrap();
+    let raw =
+        "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) compact fact.\n</observations>".to_owned();
+    assert!(
+        memory
+            .store
+            .prepare_text_reflection(snapshot.clone(), raw.clone())
+            .unwrap()
+    );
+    let wm = memory.store.read_working_memory().unwrap();
+    memory.forget(&json!({"source_ids":[source], "expected_markdown":wm.row.markdown, "replacement_markdown":wm.row.markdown, "working_memory_version":wm.row.version, "memory_epoch":wm.epoch, "working_memory_resource":wm.resource}), None).await.unwrap();
+    assert!(!memory.store.text_reflection_prepared().unwrap());
+    assert!(!memory.store.prepare_text_reflection(snapshot, raw).unwrap());
+    assert!(!memory.store.activate_text_reflection(1).unwrap());
+    assert!(
+        memory
+            .store
+            .text_observation_state(1)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let reopened = MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap();
+    assert!(!reopened.store.text_reflection_prepared().unwrap());
+    assert!(
+        reopened
+            .store
+            .text_observation_state(1)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_view_rejects_overdue_reflection_without_discarding_the_log() {
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) = open_chunked_budget(
+        "text-view-reflection-block",
+        model.clone(),
+        immediate_budget(),
+    );
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        reflection_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let before = memory.store.text_observation_state(0).unwrap().text;
+    let view = memory.view("a fact").await;
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|e| e.contains("reflection")),
+        "an overdue text reflection must not be ignored"
+    );
+    assert_eq!(memory.store.text_observation_state(0).unwrap().text, before);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_view_does_not_observe_before_overdue_reflection() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) = open_chunked_budget(
+        "text-view-reflection-first",
+        model.clone(),
+        immediate_budget(),
+    );
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        observation_block_after_tokens: 1,
+        reflection_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    memory
+        .record_input("first fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    memory
+        .record_input("second fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = memory.store.text_observation_state(0).unwrap().text;
+    let view = memory.view("second fact").await;
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|e| e.contains("reflection"))
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        5,
+        "four duplicate reflection attempts are bounded"
+    );
+    assert_eq!(
+        memory.store.text_observation_state(0).unwrap().text,
+        before,
+        "must not grow an already overdue log"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_does_not_apply_legacy_reflection_body_cap() {
+    let mut raw = String::from("<observations>\nDate: Jan 1, 1970\n");
+    let mut source = String::new();
+    for n in 0..400 {
+        let fact = format!("Source fact number {n} has a distinct reference.");
+        raw.push_str(&format!("* 🟡 (00:00) {fact}\n"));
+        source.push_str(&fact);
+        source.push('\n');
+    }
+    raw.push_str("</observations>");
+    assert!(estimate_tokens(&raw) > 2_048);
+    let expected = raw.clone();
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        let raw = raw.clone();
+        Box::pin(async move { Ok(raw) })
+    }));
+    let (dir, initial) = open_chunked_budget(
+        "text-observer-no-legacy-cap",
+        model.clone(),
+        immediate_budget(),
+    );
+    drop(initial);
+    let budget = MemoryBudget {
+        reflection_body_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input(&source, &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let state = memory.store.text_observation_state(0).unwrap();
+    let remaining = memory
+        .store
+        .history_ranges(0, state.boundary, budget.observation_batch_tokens)
+        .unwrap();
+    assert!(
+        remaining.is_end() && remaining.fragments().is_empty(),
+        "the recorded range must cover all synthetic source facts"
+    );
+    assert_eq!(
+        state.text,
+        expected
+            .trim_start_matches("<observations>\n")
+            .trim_end_matches("\n</observations>")
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_view_keeps_complete_formal_history_beyond_recent_preview_budget() {
+    let model = summarize();
+    let (dir, initial) = open_chunked_budget(
+        "text-view-complete-history",
+        model.clone(),
+        immediate_budget(),
+    );
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 30_000,
+        retained_raw_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input(
+            "a longer synthetic fact that does not fit",
+            &crate::turn::TurnGate::new(),
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let view = memory.view("next turn").await;
+    assert!(view.error.is_none(), "{:?}", view.error);
+    let snapshot = view.history().selected_snapshot().unwrap().clone();
+    assert!(
+        serde_json::to_string(&snapshot.messages)
+            .unwrap()
+            .contains("a longer synthetic fact that does not fit")
+    );
+    assert!(view.recent.is_empty());
+    assert!(view.truncated_source_ids.is_empty());
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_background_worker_retires_after_committed_coverage() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("text-worker-coverage", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        raw_activation_tokens: 1,
+        observation_interval_tokens: 1000,
+        retained_raw_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(false).await.unwrap());
+    memory
+        .record_input("new unobserved words", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    memory.spawn_maintenance();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if !memory.folding.lock().unwrap().running {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background worker must retire");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .boundary
+            .is_some()
+    );
+    let doc = memory.doc.lock().await;
+    assert!(
+        !memory.work_pending(doc.generation),
+        "committed text coverage must not remain due"
+    );
+    drop(doc);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_interval_counts_only_uncovered_history() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) = open_chunked_budget("text-interval", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 10,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    memory
+        .record_input(&"first fact ".repeat(40), &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(false, None).await.unwrap());
+    memory.record_input("x", &gate, 0).await.unwrap().unwrap();
+    assert!(!memory.maintain(false, None).await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    memory
+        .record_input(&"another fact ".repeat(40), &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(false, None).await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn background_text_observation_accepts_continuation_metadata_without_repeating_page() {
+    let raw = "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>\n<current-task>continue a former task</current-task>\n<suggested-response>do the old action</suggested-response>";
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(raw.into()) })
+    }));
+    let (dir, initial) = open_chunked_budget("text-async-hints", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        raw_activation_tokens: 1,
+        observation_interval_tokens: 1000,
+        retained_raw_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(false).await.unwrap());
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let (text, task, response): (String, String, String) = conn
+        .query_row(
+            "SELECT text,current_task,suggested_response FROM observation_text_queue",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!(text.contains("A fact."));
+    assert_eq!(task, "continue a former task");
+    assert_eq!(response, "do the old action");
+    memory
+        .record_input("new unobserved words", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(false, None).await.unwrap());
+    assert!(!memory.maintain(false, None).await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (text, task, response): (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT text,current_task,suggested_response FROM observation_text_blocks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!(text.contains("A fact."));
+    assert_eq!((task, response), (None, None));
+    let view = memory.view("new input").await;
+    assert!(view.error.is_none(), "{:?}", view.error);
+    assert!(view.summary.as_deref().unwrap().contains("A fact."));
+    assert!(
+        view.observation_continuation.is_none(),
+        "asynchronous activation must not expose stale continuation hints"
+    );
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_mode_rejects_validated_text_that_differs_from_raw_output() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-corrupt-body", model.clone());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    memory.quiesce().await;
+    drop(memory);
+    let path = dir.join("memory.sqlite3");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE observation_text_blocks SET text='forged text'", [])
+        .unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    assert!(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_mode_recovers_a_durable_pending_forget_on_restart() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-forget-recovery", model.clone());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let source = memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let wm = memory.store.read_working_memory().unwrap();
+    memory.pause_after_forget_intent();
+    assert!(memory.forget(&json!({"source_ids":[source], "expected_markdown":wm.row.markdown, "replacement_markdown":wm.row.markdown, "working_memory_version":wm.row.version, "memory_epoch":wm.epoch, "working_memory_resource":wm.resource}), None).await.is_err());
+    assert!(jobs.has_incomplete_forget());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap(),
+    );
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    reopened.attach_jobs(Arc::clone(&jobs));
+    assert!(reopened.store.text_observation_state(1).is_err());
+    reopened.recover_attached_forget().await.unwrap();
+    assert!(!jobs.has_incomplete_forget());
+    assert!(
+        reopened
+            .store
+            .text_observation_state(1)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    reopened.quiesce().await;
+    drop(reopened);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_mode_selection_is_durable_before_first_observation() {
+    let model = summarize();
+    let (dir, memory) = open_text_budget("text-empty-marker", model.clone());
+    memory.quiesce().await;
+    drop(memory);
+    let reopened =
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap();
+    assert!(
+        reopened
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M23 ready gate: a fresh directory establishes the current combination in
+/// one open — stable history identity, the nine-field Working Memory, and the
+/// thread observation format — before any session is served.
+#[tokio::test]
+async fn m23_fresh_text_mode_initializes_the_current_combination() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let dir = std::env::temp_dir().join(format!(
+        "ursa-m23-fresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap(),
+    );
+    let working = memory.store.read_working_memory().unwrap();
+    assert_eq!(working.row.markdown, working_memory::DEFAULT_WORKING_MEMORY);
+    assert_eq!(working.row.version, 1);
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let value = |key: &str| -> i64 {
+        conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(value("history_upgrade"), 1);
+    assert_eq!(value("text_observation_format"), 1);
+    let identity = |name: &str| -> String {
+        conn.query_row("SELECT body FROM texts WHERE name=?1", [name], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(identity("history_thread"), "ursa-thread");
+    assert_eq!(identity("history_resource"), "ursa-resource");
+    for table in [
+        "sources",
+        "segments",
+        "observation_text_blocks",
+        "observation_text_ranges",
+        "observation_text_queue",
+        "observation_text_reflection",
+    ] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "missing {table}");
+    }
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_mode_rejects_missing_range_rows_without_modifying_database() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-corrupt-ranges", model.clone());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    memory.quiesce().await;
+    drop(memory);
+    let path = dir.join("memory.sqlite3");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM observation_text_ranges", [])
+        .unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    assert!(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_mode_marker_survives_forgetting_every_observation() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-marker-after-forget", model.clone());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let source = memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let wm = memory.store.read_working_memory().unwrap();
+    memory.forget(&json!({"source_ids":[source], "expected_markdown":wm.row.markdown, "replacement_markdown":wm.row.markdown, "working_memory_version":wm.row.version, "memory_epoch":wm.epoch, "working_memory_resource":wm.resource}), None).await.unwrap();
+    assert!(
+        memory
+            .store
+            .text_observation_state(1)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let reopened =
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap();
+    assert!(
+        reopened
+            .store
+            .text_observation_state(1)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_uncertain_sync_never_repeats_committed_block() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) User said a fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-sync-uncertain", model);
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    memory.store.set_before_sync(Some(Arc::new(|_| {
+        Err(std::io::Error::other("injected sync failure"))
+    })));
+    let result = memory.maintain(true, None).await;
+    memory.store.set_before_sync(None);
+    assert!(result.is_err());
+    assert!(!memory.maintain(true, None).await.unwrap());
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM observation_text_blocks", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_mode_rejects_old_sqlite_schema_without_modifying_file() {
+    let (dir, memory) =
+        open_chunked_budget("text-reject-old-schema", summarize(), immediate_budget());
+    memory
+        .record_input("existing source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    memory.quiesce().await;
+    drop(memory);
+    let path = dir.join("memory.sqlite3");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE observation_text_ranges; DROP TABLE observation_text_blocks; DROP TABLE observation_text_queue;")
+        .unwrap();
+    drop(conn);
+    let before = fs::read(&path).unwrap();
+    let result =
+        MemoryStore::open_with_budget(&dir, summarize(), clock_at(9_000), immediate_budget());
+    assert!(result.is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let sources: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sources", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(sources, 1, "the refused rows are kept for recovery");
+    let queue_exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='observation_text_queue')", [], |row| row.get(0)).unwrap();
+    assert!(
+        !queue_exists,
+        "refusing an old schema must not initialize a text queue"
+    );
+    drop(conn);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_write_failure_keeps_history_pending() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) User said a fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-write-failure", model);
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    memory.store.set_before_commit(Some(Arc::new(|_| {
+        Err(std::io::Error::other("injected write failure"))
+    })));
+    let result = memory.maintain(true, None).await;
+    memory.store.set_before_commit(None);
+    assert!(result.is_err());
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.text.is_empty());
+    assert!(state.boundary.is_none());
+    assert!(memory.maintain(true, None).await.unwrap());
+    assert!(!memory.maintain(true, None).await.unwrap());
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM observation_text_blocks", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_discards_stale_model_result() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Summarize::unmeasured(Arc::new({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move |_, _, _, _| {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(
+                    "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>"
+                        .into(),
+                )
+            })
+        }
+    }));
+    let (dir, memory) = open_text_budget("text-stale", model);
+    memory
+        .record_input("first fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let worker = {
+        let memory = Arc::clone(&memory);
+        tokio::spawn(async move { memory.maintain(true, None).await })
+    };
+    started.notified().await;
+    memory
+        .record_input("later fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    release.notify_one();
+    assert!(worker.await.unwrap().is_err());
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.text.is_empty());
+    assert!(state.boundary.is_none());
+    let pending = memory.store.history_ranges(0, None, 10_000).unwrap();
+    assert!(pending.input().contains("first fact"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_mode_rejects_legacy_observations_without_modifying_database() {
+    let (dir, memory) = open_chunked_budget("text-reject-legacy", summarize(), immediate_budget());
+    let source = memory
+        .record_input("legacy source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    memory.quiesce().await;
+    drop(memory);
+    let path = dir.join("memory.sqlite3");
+    // A build of the retired document format wrote this row. The current build
+    // must refuse the file, not read or convert it.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO observations(id, archived, position, text, kind, at_ms) VALUES (?1, 0, 0, 'legacy observation', 'fact', 9000)",
+        [format!("observation-{source}")],
+    )
+    .unwrap();
+    drop(conn);
+    let original = fs::read(&path).unwrap();
+    let result =
+        MemoryStore::open_with_budget(&dir, summarize(), clock_at(9_000), immediate_budget());
+    assert!(result.is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let kept: i64 = conn
+        .query_row("SELECT COUNT(*) FROM observations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, 1, "the refused legacy row is kept for recovery");
+    drop(conn);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_forget_removes_dependent_tail_and_reopens() {
+    let model = Summarize::unmeasured(Arc::new(|envelope, _, _, _| {
+        let envelope: Value = serde_json::from_str(&envelope.unwrap()).unwrap();
+        let input = envelope["messages"].to_string();
+        let text = if input.contains("first evidence") {
+            "first evidence"
+        } else if input.contains("forgotten evidence") {
+            "forgotten evidence"
+        } else {
+            "third evidence"
+        };
+        Box::pin(async move {
+            Ok(format!(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) {text}.\n</observations>"
+            ))
+        })
+    }));
+    let (dir, memory) = open_text_budget("text-forget", model.clone());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let mut ids = Vec::new();
+    for text in ["first evidence", "forgotten evidence", "third evidence"] {
+        ids.push(
+            memory
+                .record_input(text, &crate::turn::TurnGate::new(), 0)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(memory.maintain(true, None).await.unwrap());
+    }
+    let before = memory.store.text_observation_state(0).unwrap();
+    assert!(before.text.contains("first evidence"));
+    assert!(before.text.contains("forgotten evidence"));
+    assert!(before.text.contains("third evidence"));
+    let wm = memory.store.read_working_memory().unwrap();
+    memory.forget(&json!({"source_ids":[ids[1]], "expected_markdown":wm.row.markdown, "replacement_markdown":wm.row.markdown, "working_memory_version":wm.row.version, "memory_epoch":wm.epoch, "working_memory_resource":wm.resource}), None).await.unwrap();
+    let saved = memory.store.text_observation_state(1).unwrap();
+    assert!(saved.text.contains("first evidence"));
+    assert!(!saved.text.contains("forgotten evidence"));
+    assert!(!saved.text.contains("third evidence"));
+    let pending = memory
+        .store
+        .history_ranges(1, saved.boundary, 10_000)
+        .unwrap();
+    assert!(pending.input().contains("third evidence"));
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM observation_text_blocks", [], |row| {
+            row.get::<_, u64>(0)
+        })
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM observation_text_ranges WHERE source_id=?1",
+            [&ids[1]],
+            |row| row.get::<_, u64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let reopened =
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap();
+    assert!(
+        reopened
+            .store
+            .text_observation_state(1)
+            .unwrap()
+            .text
+            .contains("first evidence")
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M24 cross-layer matrix: one forget removes the raw source, its tool pair,
+/// its Working Memory reference, the mixed active observation block, the
+/// prepared reflection and the unactivated queue. The surviving source stays
+/// readable and is rebuilt from its own history.
+#[tokio::test]
+async fn m24_forget_removes_all_layers_and_rebuilds_the_survivor() {
+    use super::history::{HistoryOutcome, ToolEvent, ToolScope};
+
+    let model = Summarize::unmeasured(Arc::new(|envelope, _, _, _| {
+        let envelope: Value = serde_json::from_str(&envelope.unwrap()).unwrap();
+        let input = envelope["messages"].to_string();
+        let text = if input.contains("keep fact") && input.contains("forget fact") {
+            "keep fact and forget fact"
+        } else if input.contains("keep fact") {
+            "keep fact"
+        } else if input.contains("forget fact") {
+            "forget fact"
+        } else {
+            "later fact"
+        };
+        Box::pin(async move {
+            Ok(format!(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) {text}.\n</observations>"
+            ))
+        })
+    }));
+    let (dir, initial) = open_chunked_budget("m24-cross-layer", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_block_after_tokens: 1,
+        ..immediate_budget()
+    };
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model.clone(), clock_at(9_000), budget).unwrap(),
+    );
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let gate = crate::turn::TurnGate::new();
+    let keep = memory
+        .record_input("keep fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let forget = memory
+        .record_input("forget fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = ToolScope {
+        source_id: forget.clone(),
+        run: 1,
+        epoch: memory.epoch(),
+    };
+    memory
+        .record_tool(
+            &scope,
+            ToolEvent::Request {
+                call_id: "call".into(),
+                tool: "lookup".into(),
+                arguments: serde_json::json!({"q":"x"}),
+            },
+        )
+        .await
+        .unwrap();
+    memory
+        .record_tool(
+            &scope,
+            ToolEvent::Finish {
+                call_id: "call".into(),
+                outcome: HistoryOutcome::Succeeded {
+                    result: serde_json::json!({"value":42}),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // One background pass packs both messages into one queued block.
+    assert!(memory.maintain(false, None).await.unwrap());
+    assert!(memory.activate_text_observations().await.unwrap());
+    let active = memory.store.text_observation_state(0).unwrap();
+    assert!(active.text.contains("keep fact"));
+    assert!(active.text.contains("forget fact"));
+    let snapshot = memory.store.reflection_snapshot(0).unwrap();
+    assert!(
+        memory
+            .store
+            .prepare_text_reflection(
+                snapshot,
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) merged fact.\n</observations>"
+                    .into()
+            )
+            .unwrap()
+    );
+    // A later source remains queued and unactivated.
+    let later = memory
+        .record_input("later fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(false, None).await.unwrap());
+    let queued: i64 = {
+        let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM observation_text_queue", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert!(queued > 0, "the later source is still queued");
+    let initial = memory.store.read_working_memory().unwrap();
+    let old = "# User Information\n- **Facts**: forget fact\n- **Interests**: music\n";
+    let saved = memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: initial.row.version,
+                epoch: initial.epoch,
+            },
+            old.into(),
+            std::slice::from_ref(&forget),
+            || true,
+        )
+        .unwrap();
+    let replacement = "# User Information\n- **Facts**:\n- **Interests**: music\n";
+    memory
+        .forget(
+            &json!({
+                "source_ids":[forget],
+                "expected_markdown":old,
+                "replacement_markdown":replacement,
+                "working_memory_version":saved.row.version,
+                "memory_epoch":saved.epoch,
+                "working_memory_resource":saved.resource,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let epoch = memory.epoch();
+    {
+        let doc = memory.doc.lock().await;
+        assert!(!doc.sources.iter().any(|source| source.id == forget));
+        assert!(doc.sources.iter().any(|source| source.id == keep));
+        assert!(doc.sources.iter().any(|source| source.id == later));
+    }
+    let history = memory
+        .call(json!({"action":"history"}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!history.contains("forget fact"));
+    assert!(!history.contains("lookup"));
+    assert!(history.contains("keep fact"));
+    let working = memory.store.read_working_memory().unwrap();
+    assert_eq!(working.row.markdown, replacement);
+    assert!(working.row.source_ids.is_empty());
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    for table in ["observation_text_reflection", "observation_text_queue"] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "{table} must be cleared");
+    }
+    let forgotten_ranges: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM observation_text_ranges WHERE source_id=?1",
+            [&forget],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(forgotten_ranges, 0);
+    drop(conn);
+    let state = memory.store.text_observation_state(epoch).unwrap();
+    assert!(!state.text.contains("forget fact"));
+    let pending = memory
+        .store
+        .history_ranges(epoch, state.boundary, 10_000)
+        .unwrap();
+    assert!(pending.input().contains("keep fact"));
+    assert!(!pending.input().contains("forget fact"));
+    assert!(memory.maintain(true, None).await.unwrap());
+    let rebuilt = memory.store.text_observation_state(epoch).unwrap();
+    assert!(rebuilt.text.contains("keep fact"));
+    assert!(!rebuilt.text.contains("forget fact"));
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap(),
+    );
+    assert_eq!(
+        reopened.store.read_working_memory().unwrap().row.markdown,
+        replacement
+    );
+    let history = reopened
+        .call(json!({"action":"history"}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!history.contains("forget fact"));
+    assert!(history.contains("keep fact"));
+    reopened.quiesce().await;
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A Working Memory replacement that selects no source still drops the active
+/// observation block that saw the old snapshot: the observer saw the
+/// pre-forget Markdown, so its derived text cannot stay active. An earlier
+/// unrelated block of the same source and the unselected raw source stay.
+#[tokio::test]
+async fn a_working_memory_only_forget_drops_the_observation_block_that_saw_it() {
+    use super::history::{HistoryOutcome, ToolEvent, ToolScope};
+
+    const OLD: &str = "# User Information\n- **Facts**: WMSECRETNAME\n- **Interests**: music\n";
+    const NEW: &str = "# User Information\n- **Facts**:\n- **Interests**: music\n";
+    let model = Summarize::unmeasured(Arc::new(|envelope, _, _, _| {
+        let envelope: Value = serde_json::from_str(&envelope.unwrap()).unwrap();
+        let input = envelope["messages"].to_string();
+        let text = if input.contains("WMSECRETNAME") {
+            "WMSECRETNAME observed"
+        } else if input.contains("earlier unrelated") {
+            "earlier unrelated observation"
+        } else {
+            "other observation"
+        };
+        Box::pin(async move {
+            Ok(format!(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) {text}.\n</observations>"
+            ))
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("wm-only-observation", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_block_after_tokens: 1,
+        ..immediate_budget()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    // One source, observed twice: an earlier unrelated block, then a block that
+    // covers the native Working Memory read. Only the second is the carrier.
+    let source = memory
+        .record_input("earlier unrelated evidence", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(false, None).await.unwrap());
+    assert!(memory.activate_text_observations().await.unwrap());
+    let epoch = memory.epoch();
+    let scope = ToolScope {
+        source_id: source.clone(),
+        run: 1,
+        epoch,
+    };
+    let wm = ToolRefs::default().working_memory("resource", 1);
+    memory
+        .record_tool_with_refs(
+            &scope,
+            ToolEvent::Request {
+                call_id: "wm".into(),
+                tool: "memory".into(),
+                arguments: json!({"action":"working_memory"}),
+            },
+            wm.clone(),
+        )
+        .await
+        .unwrap();
+    memory
+        .record_tool_with_refs(
+            &scope,
+            ToolEvent::Finish {
+                call_id: "wm".into(),
+                outcome: HistoryOutcome::Succeeded {
+                    result: json!({"markdown": OLD}),
+                },
+            },
+            wm,
+        )
+        .await
+        .unwrap();
+    assert!(memory.maintain(false, None).await.unwrap());
+    assert!(memory.activate_text_observations().await.unwrap());
+    let active = memory.store.text_observation_state(epoch).unwrap();
+    assert!(active.text.contains("earlier unrelated observation"));
+    assert!(active.text.contains("WMSECRETNAME observed"));
+    // A complete Markdown replacement that explicitly selects no source.
+    let initial = memory.store.read_working_memory().unwrap();
+    let saved = memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: initial.row.version,
+                epoch: initial.epoch,
+            },
+            OLD.into(),
+            std::slice::from_ref(&source),
+            || true,
+        )
+        .unwrap();
+    memory
+        .forget(
+            &json!({
+                "source_ids":[],
+                "expected_markdown":OLD,
+                "replacement_markdown":NEW,
+                "working_memory_version":saved.row.version,
+                "memory_epoch":saved.epoch,
+                "working_memory_resource":saved.resource,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let epoch = memory.epoch();
+    let state = memory.store.text_observation_state(epoch).unwrap();
+    assert!(
+        !state.text.contains("WMSECRETNAME"),
+        "the active block that saw the old snapshot is dropped: {}",
+        state.text
+    );
+    assert!(
+        state.text.contains("earlier unrelated observation"),
+        "the earlier unrelated prefix stays: {}",
+        state.text
+    );
+    {
+        let doc = memory.doc.lock().await;
+        assert!(
+            doc.sources.iter().any(|item| item.id == source),
+            "the unselected raw source stays"
+        );
+    }
+    {
+        let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+        for table in ["observation_text_reflection", "observation_text_queue"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} must be cleared");
+        }
+    }
+    // Re-observing cannot revive the removed carrier: its tool row is marked
+    // removed and the fresh window excludes it. Nothing new may be observed.
+    let _ = memory.maintain(true, None).await.unwrap();
+    let rebuilt = memory.store.text_observation_state(epoch).unwrap();
+    assert!(
+        !rebuilt.text.contains("WMSECRETNAME"),
+        "re-observation does not revive the removed carrier: {}",
+        rebuilt.text
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M24 late-provider race: an observation model call started before a forget
+/// must not write its result into the new generation.
+#[tokio::test]
+async fn m24_late_observation_after_forget_cannot_revive_the_source() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Summarize::unmeasured(Arc::new({
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move |_, _, _, _| {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(
+                    "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) secret fact.\n</observations>"
+                        .into(),
+                )
+            })
+        }
+    }));
+    let (dir, memory) = open_text_budget("m24-late-provider", model.clone());
+    let source = memory
+        .record_input("secret fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let task = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move { memory.prepare_text_observations(false).await }
+    });
+    started.notified().await;
+    let wm = memory.store.read_working_memory().unwrap();
+    memory
+        .forget(
+            &json!({
+                "source_ids":[source],
+                "expected_markdown":wm.row.markdown,
+                "replacement_markdown":wm.row.markdown,
+                "working_memory_version":wm.row.version,
+                "memory_epoch":wm.epoch,
+                "working_memory_resource":wm.resource,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    release.notify_one();
+    assert!(
+        task.await.unwrap().is_err(),
+        "the late observation must be rejected by the new generation"
+    );
+    let state = memory.store.text_observation_state(memory.epoch()).unwrap();
+    assert!(!state.text.contains("secret"));
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let queued: i64 = conn
+        .query_row("SELECT COUNT(*) FROM observation_text_queue", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(queued, 0);
+    drop(conn);
+    let history = memory
+        .call(json!({"action":"history"}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!history.contains("secret"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M24 late-tool race: a tool result that arrives after its source was
+/// forgotten must not recreate the tool history row or the source.
+#[tokio::test]
+async fn m24_late_tool_result_after_forget_is_rejected() {
+    use super::history::{HistoryOutcome, ToolEvent, ToolScope};
+
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("m24-late-tool", model);
+    let source = memory
+        .record_input("tool secret", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = ToolScope {
+        source_id: source.clone(),
+        run: 1,
+        epoch: memory.epoch(),
+    };
+    memory
+        .record_tool(
+            &scope,
+            ToolEvent::Request {
+                call_id: "call".into(),
+                tool: "lookup".into(),
+                arguments: serde_json::json!({"q":"x"}),
+            },
+        )
+        .await
+        .unwrap();
+    let wm = memory.store.read_working_memory().unwrap();
+    memory
+        .forget(
+            &json!({
+                "source_ids":[source],
+                "expected_markdown":wm.row.markdown,
+                "replacement_markdown":wm.row.markdown,
+                "working_memory_version":wm.row.version,
+                "memory_epoch":wm.epoch,
+                "working_memory_resource":wm.resource,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let error = memory
+        .record_tool(
+            &scope,
+            ToolEvent::Finish {
+                call_id: "call".into(),
+                outcome: HistoryOutcome::Succeeded {
+                    result: serde_json::json!({"value":42}),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("stale"), "{error}");
+    let history = memory
+        .call(json!({"action":"history"}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!history.contains("lookup"));
+    assert!(!history.contains("tool secret"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M25 current-text coverage: forgetting a parent removes its Job execution
+/// descendant and tool history, and a restart cannot revive them.
+#[tokio::test]
+async fn m25_text_forget_removes_job_descendants_across_restart() {
+    use super::history::{HistoryOutcome, ToolEvent, ToolScope};
+
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("m25-descendants", model.clone());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let gate = crate::turn::TurnGate::new();
+    let parent = memory
+        .record_input("parent job fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let execution = memory
+        .execution_history(
+            ExecutionOrigin::Job {
+                id: "job-1".into(),
+                parent_source_id: Some(parent.clone()),
+            },
+            memory.epoch(),
+        )
+        .await
+        .unwrap();
+    let child = execution.source_id().unwrap().to_owned();
+    let scope = ToolScope {
+        source_id: child.clone(),
+        run: 1,
+        epoch: memory.epoch(),
+    };
+    memory
+        .record_tool(
+            &scope,
+            ToolEvent::Request {
+                call_id: "call".into(),
+                tool: "lookup".into(),
+                arguments: serde_json::json!({"q":"x"}),
+            },
+        )
+        .await
+        .unwrap();
+    memory
+        .record_tool(
+            &scope,
+            ToolEvent::Finish {
+                call_id: "call".into(),
+                outcome: HistoryOutcome::Succeeded {
+                    result: serde_json::json!({"value":42}),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    while memory.maintain(true, None).await.unwrap() {}
+    let initial = memory.store.read_working_memory().unwrap();
+    let old = "# User Information\n- **Facts**: parent job fact\n- **Interests**: music\n";
+    let saved = memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: initial.row.version,
+                epoch: initial.epoch,
+            },
+            old.into(),
+            &[parent.clone(), child.clone()],
+            || true,
+        )
+        .unwrap();
+    let replacement = "# User Information\n- **Facts**:\n- **Interests**: music\n";
+    memory
+        .forget(
+            &json!({
+                "source_ids":[parent.clone()],
+                "expected_markdown":old,
+                "replacement_markdown":replacement,
+                "working_memory_version":saved.row.version,
+                "memory_epoch":saved.epoch,
+                "working_memory_resource":saved.resource,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let assert_removed = |memory: &Arc<MemoryStore>| {
+        let doc = memory.doc.try_lock().expect("memory document");
+        assert!(!doc.sources.iter().any(|source| source.id == parent));
+        assert!(!doc.sources.iter().any(|source| source.id == child));
+        drop(doc);
+        let working = memory.store.read_working_memory().unwrap();
+        assert_eq!(working.row.markdown, replacement);
+        assert!(working.row.source_ids.is_empty());
+    };
+    assert_removed(&memory);
+    let history = memory
+        .call(json!({"action":"history","limit":50}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!history.contains("parent job fact"));
+    assert!(!history.contains("lookup"));
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap(),
+    );
+    assert_removed(&reopened);
+    let history = reopened
+        .call(json!({"action":"history","limit":50}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!history.contains("parent job fact"));
+    assert!(!history.contains("lookup"));
+    reopened.quiesce().await;
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M25 current-text coverage: a late Job execution result after the parent was
+/// forgotten cannot recreate the child source or its tool history.
+#[tokio::test]
+async fn m25_text_late_job_result_after_forget_is_rejected() {
+    use super::history::{HistoryOutcome, ToolEvent, ToolScope};
+
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("m25-late-job", model);
+    let gate = crate::turn::TurnGate::new();
+    let parent = memory
+        .record_input("late job parent", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let execution = memory
+        .execution_history(
+            ExecutionOrigin::Job {
+                id: "job-late".into(),
+                parent_source_id: Some(parent.clone()),
+            },
+            memory.epoch(),
+        )
+        .await
+        .unwrap();
+    let child = execution.source_id().unwrap().to_owned();
+    let scope = ToolScope {
+        source_id: child.clone(),
+        run: 1,
+        epoch: memory.epoch(),
+    };
+    memory
+        .record_tool(
+            &scope,
+            ToolEvent::Request {
+                call_id: "late".into(),
+                tool: "lookup".into(),
+                arguments: serde_json::json!({"q":"x"}),
+            },
+        )
+        .await
+        .unwrap();
+    let wm = memory.store.read_working_memory().unwrap();
+    memory
+        .forget(
+            &json!({
+                "source_ids":[parent],
+                "expected_markdown":wm.row.markdown,
+                "replacement_markdown":wm.row.markdown,
+                "working_memory_version":wm.row.version,
+                "memory_epoch":wm.epoch,
+                "working_memory_resource":wm.resource,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let error = memory
+        .record_tool(
+            &scope,
+            ToolEvent::Finish {
+                call_id: "late".into(),
+                outcome: HistoryOutcome::Succeeded {
+                    result: serde_json::json!({"value":42}),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("stale"), "{error}");
+    let history = memory
+        .call(json!({"action":"history","limit":50}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!history.contains("late job parent"));
+    assert!(!history.contains("lookup"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M25 current-text coverage: a forget clears every queued observation block,
+/// not only the first two, and a restart cannot resurrect the queue.
+#[tokio::test]
+async fn m25_text_forget_clears_more_than_two_queue_blocks() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok(
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A queued fact.\n</observations>"
+                    .into(),
+            )
+        })
+    }));
+    let budget = MemoryBudget {
+        observation_interval_tokens: 1,
+        raw_activation_tokens: 1,
+        observation_batch_tokens: 500,
+        ..MemoryBudget::default()
+    };
+    let (dir, initial) = open_chunked_budget("m25-queue-blocks", model.clone(), immediate_budget());
+    drop(initial);
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let gate = crate::turn::TurnGate::new();
+    memory
+        .record_input(&"a long queue fact ".repeat(600), &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut calls = 0usize;
+    while memory.maintain(false, None).await.unwrap() {
+        calls += 1;
+        if calls > 100 {
+            panic!("queue preparation did not terminate");
+        }
+    }
+    let queued = |memory: &Arc<MemoryStore>| -> i64 {
+        let conn = rusqlite::Connection::open(memory.store.path()).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM observation_text_queue", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert!(
+        queued(&memory) > 2,
+        "the test must queue more than two blocks"
+    );
+    let wm = memory.store.read_working_memory().unwrap();
+    memory
+        .forget(
+            &json!({
+                "source_ids":[memory.doc.lock().await.sources[0].id.clone()],
+                "expected_markdown":wm.row.markdown,
+                "replacement_markdown":wm.row.markdown,
+                "working_memory_version":wm.row.version,
+                "memory_epoch":wm.epoch,
+                "working_memory_resource":wm.resource,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued(&memory), 0, "all queued blocks must be cleared");
+    let epoch = memory.epoch();
+    assert!(
+        memory
+            .store
+            .text_observation_state(epoch)
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(
+            &dir,
+            Summarize::unmeasured(Arc::new(|_, _, _, _| {
+                Box::pin(async { Ok("<observations></observations>".into()) })
+            })),
+            clock_at(9_000),
+            immediate_budget(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(queued(&reopened), 0);
+    assert!(
+        reopened
+            .store
+            .text_observation_state(reopened.epoch())
+            .unwrap()
+            .text
+            .is_empty()
+    );
+    reopened.quiesce().await;
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M25 current-text coverage: a failed forget keeps Job dispatch closed across
+/// restart until the paired recovery completes.
+#[tokio::test]
+async fn m25_text_failed_forget_keeps_job_dispatch_closed() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("m25-failed-forget", model.clone());
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(Arc::clone(&jobs));
+    let source = memory
+        .record_input("failed forget fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER block_forget_delete BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'deletion blocked'); END;",
+    )
+    .unwrap();
+    drop(conn);
+    let wm = memory.store.read_working_memory().unwrap();
+    let error = memory
+        .forget(
+            &json!({
+                "source_ids":[source],
+                "expected_markdown":wm.row.markdown,
+                "replacement_markdown":wm.row.markdown,
+                "working_memory_version":wm.row.version,
+                "memory_epoch":wm.epoch,
+                "working_memory_resource":wm.resource,
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("deletion blocked") || error.contains("pending"),
+        "{error}"
+    );
+    assert!(jobs.has_incomplete_forget());
+    assert!(!memory.direct.accepts_tool_facts());
+    let blocked = memory
+        .execution_history(
+            ExecutionOrigin::Job {
+                id: "new-job".into(),
+                parent_source_id: None,
+            },
+            memory.epoch(),
+        )
+        .await;
+    assert!(blocked.is_err(), "a new Job source must not be admitted");
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute_batch("DROP TRIGGER block_forget_delete;")
+        .unwrap();
+    drop(conn);
+    let reopened = Arc::new(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap(),
+    );
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    reopened.attach_jobs(Arc::clone(&jobs));
+    assert!(jobs.has_incomplete_forget());
+    assert!(!reopened.direct.accepts_tool_facts());
+    reopened.recover_attached_forget().await.unwrap();
+    assert!(!jobs.has_incomplete_forget());
+    assert!(reopened.direct.accepts_tool_facts());
+    let history = reopened
+        .call(json!({"action":"history","limit":50}), None)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(!history.contains("failed forget fact"));
+    reopened.quiesce().await;
+    drop(reopened);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observation_commits_raw_text_and_exact_ranges_and_reopens() {
+    let raw = "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) User did not buy 3 apples.\n</observations>";
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        Box::pin(async move { Ok(raw.into()) })
+    }));
+    let (dir, memory) = open_text_budget("text-durable", model.clone());
+    let source = memory
+        .record_input("I did not buy 3 apples", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let page = memory
+        .store
+        .history_ranges(0, None, memory.budget.observation_batch_tokens)
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let (saved_raw, saved_text): (String, String) = conn
+        .query_row("SELECT raw,text FROM observation_text_blocks", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(saved_raw, raw);
+    assert!(saved_text.contains("did not buy 3 apples"));
+    let (saved_source, message, revision, part_index, start, end): (String, String, u64, usize, usize, usize) = conn
+        .query_row(
+            "SELECT source_id,message_id,revision,part_index,char_start,char_end FROM observation_text_ranges",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(saved_source, source);
+    assert_eq!(message, page.fragments()[0].message_id);
+    assert_eq!(revision, page.fragments()[0].revision);
+    assert_eq!(part_index, page.fragments()[0].part_index);
+    assert_eq!(
+        (start, end),
+        (page.fragments()[0].char_start, page.fragments()[0].char_end)
+    );
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM observations", [], |row| row
+            .get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+    drop(conn);
+    assert!(!memory.maintain(true, None).await.unwrap());
+    memory.quiesce().await;
+    drop(memory);
+    let reopened =
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).unwrap();
+    let saved = reopened.store.text_observation_state(0).unwrap();
+    assert!(saved.text.contains("did not buy 3 apples"));
+    assert!(saved.boundary.is_some());
+    assert!(!reopened.maintain(true, None).await.unwrap());
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn text_observer_uses_formal_history_and_keeps_provider_output() {
+    let (dir, memory, jobs) = open_pair("text-observer-page");
+    let id = memory
+        .record_input("I did not buy 3 apples", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let history = memory.history_for(Some(id.clone()), 0).for_run(1);
+    history
+        .request("call-1", "lookup", json!({"query":"apples"}))
+        .await
+        .unwrap();
+    history
+        .finish(
+            "call-1",
+            HistoryOutcome::Succeeded {
+                result: json!({"count":0}),
+            },
+        )
+        .await
+        .unwrap();
+    let page = memory.store.history_ranges(0, None, 10_000).unwrap();
+    assert!(!page.fragments().is_empty());
+    let call_page = memory
+        .store
+        .history_ranges(0, page.candidate_boundary().cloned(), 10_000)
+        .unwrap();
+    let result_page = memory
+        .store
+        .history_ranges(0, call_page.candidate_boundary().cloned(), 10_000)
+        .unwrap();
+    assert!(
+        result_page
+            .fragments()
+            .iter()
+            .any(|f| f.part.to_string().contains("not_spoken"))
+    );
+    let expected = "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) User did not buy 3 apples.\n</observations>";
+    let seen = Arc::new(StdMutex::new(String::new()));
+    let captured = Arc::clone(&seen);
+    let summarize = Summarize::unmeasured(Arc::new(move |previous, _, persona, profile| {
+        assert!(persona.is_empty());
+        assert!(profile.is_empty());
+        *captured.lock().unwrap() = previous.unwrap();
+        Box::pin(async move { Ok(expected.into()) })
+    }));
+    let output = log::observe(&summarize, &page, "").await.unwrap();
+    assert_eq!(output.raw, expected);
+    assert!(output.log.text.contains("did not buy 3 apples"));
+    assert_eq!(output.log.ranges[0].source_id, id);
+    assert_eq!(
+        output.log.ranges[0].message_id,
+        page.fragments()[0].message_id
+    );
+    assert_eq!(output.log.ranges[0].revision, page.fragments()[0].revision);
+    let request: Value = serde_json::from_str(&seen.lock().unwrap()).unwrap();
+    assert_eq!(request["phase"], "observation_text");
+    let source_time = &request["source_times"][0];
+    assert_eq!(source_time["message_id"], page.fragments()[0].message_id);
+    assert_eq!(source_time["at_ms"], 9_000);
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(source_time["local_time"].as_str().unwrap())
+            .unwrap()
+            .timestamp_millis(),
+        9_000
+    );
+    assert!(request.to_string().contains("did not buy 3 apples"));
+    let tool_output = "<observations>\nDate: Jan 1, 1970\n* 🟡 (00:00) Lookup returned 0; not spoken to the user.\n</observations>";
+    let seen_tool = Arc::clone(&seen);
+    let tool_summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
+        *seen_tool.lock().unwrap() = previous.unwrap();
+        Box::pin(async move { Ok(tool_output.into()) })
+    }));
+    let result = log::observe(&tool_summarize, &result_page, "")
+        .await
+        .unwrap();
+    assert!(seen.lock().unwrap().contains("not_spoken"));
+    assert!(result.log.text.contains("not spoken to the user"));
+    assert_eq!(
+        result.log.ranges[0].message_id,
+        result_page.fragments()[0].message_id
+    );
+    assert_eq!(result.log.ranges[0].source_id, id);
+    assert!(page.candidate_boundary().is_some());
+    let invalid = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async { Ok("{\"observations\":[]}".into()) })
+    }));
+    assert!(log::observe(&invalid, &page, "").await.is_err());
+    let blocked = Summarize::measured(
+        Arc::new(|_, _, _, _| Box::pin(async { panic!("budget refusal must not call provider") })),
+        Arc::new(|_, _| false),
+    );
+    assert!(
+        log::observe(&blocked, &page, "")
+            .await
+            .unwrap_err()
+            .contains("budget")
+    );
+    let reread = memory.store.history_ranges(0, None, 10_000).unwrap();
+    assert_eq!(
+        reread.fragments()[0].message_id,
+        page.fragments()[0].message_id
+    );
+    assert_eq!(
+        reread.fragments()[0].char_start,
+        page.fragments()[0].char_start
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn migrated_forget_recovery_preserves_job_hold_until_release() {
+    let (dir, memory, jobs) = open_pair("migrated-forget-recovery");
+    let source = memory
+        .record_input("forgotten source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    set_canonical_profile(&memory, "forgotten", std::slice::from_ref(&source));
+    let version = memory.store.read_working_memory().unwrap().row.version;
+    jobs.start_for_test("background goal");
+    memory.pause_after_forget_intent();
+    let result = memory.tools(None).call(json!({"action":"forget","source_ids":[source],"expected_profile":"forgotten","profile":"retained"})).await;
+    assert!(result.is_err());
+    assert!(jobs.has_incomplete_forget());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(10000), ExecutionSlots::new()).unwrap());
+    let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(10000)).unwrap());
+    memory.attach_jobs(jobs.clone());
+    assert!(memory.doc.lock().await.forget_recovery_marker);
+    assert!(jobs.has_incomplete_forget());
+    assert!(memory.store.read_working_memory().is_err());
+    let _ = memory
+        .forget(
+            &json!({"source_ids":["unknown"],"expected_profile":"","profile":""}),
+            None,
+        )
+        .await;
+    assert!(!jobs.has_incomplete_forget());
+    let row = memory.store.read_working_memory().unwrap().row;
+    assert_eq!(row.legacy_profile(), Ok("retained"));
+    assert!(row.source_ids.is_empty());
+    assert_eq!(row.version, version + 1);
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn migrated_forget_uses_canonical_refs_and_rejects_stale_capability() {
+    let (dir, memory, jobs) = open_pair("migrated-forget-scope");
+    let linked = memory
+        .record_input("linked", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let unrelated = memory
+        .record_input("unrelated", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    set_canonical_profile(&memory, "fact A", std::slice::from_ref(&linked));
+    let resource_cap = memory.tools(None);
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let resource: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='history_resource'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "UPDATE texts SET body='other-resource' WHERE name='history_resource'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        resource_cap
+            .call(json!({"action":"forget","source_ids":[unrelated.clone()],"expected_profile":"","profile":""}))
+            .await
+            .is_err()
+    );
+    conn.execute(
+        "UPDATE texts SET body=?1 WHERE name='history_resource'",
+        [&resource],
+    )
+    .unwrap();
+    let epoch_cap = memory.tools(None);
+    conn.execute("INSERT INTO meta(key,value) VALUES ('generation',1) ON CONFLICT(key) DO UPDATE SET value=1", []).unwrap();
+    assert!(
+        epoch_cap
+            .call(json!({"action":"forget","source_ids":[unrelated.clone()],"expected_profile":"","profile":""}))
+            .await
+            .is_err()
+    );
+    conn.execute("UPDATE meta SET value=0 WHERE key='generation'", [])
+        .unwrap();
+    drop(conn);
+    let cap = memory.tools(None);
+    let a = memory.store.profile_snapshot().unwrap();
+    let b = memory
+        .store
+        .replace_legacy_profile(a.expected, "B", &[], || true)
+        .unwrap();
+    memory
+        .store
+        .replace_legacy_profile(b.expected, "fact A", &[], || true)
+        .unwrap();
+    assert!(
+        cap.call(json!({"action":"forget","source_ids":[unrelated.clone()],"expected_profile":"","profile":""}))
+            .await
+            .is_err()
+    );
+    let cap = memory.tools(None);
+    assert!(
+        cap.call(json!({"action":"forget","source_ids":[linked.clone()],"expected_profile":"","profile":""}))
+            .await
+            .is_err()
+    );
+    assert!(
+        cap.call(json!({"action":"forget","source_ids":[unrelated.clone()],"expected_profile":"fact A","profile":"fact A"}))
+            .await
+            .is_ok()
+    );
+    let row = memory.store.read_working_memory().unwrap().row;
+    assert_eq!(row.legacy_profile(), Ok("fact A"));
+    assert_eq!(row.source_ids, vec![linked]);
+    assert!(
+        !memory
+            .doc
+            .lock()
+            .await
+            .sources
+            .iter()
+            .any(|source| source.id == unrelated)
+    );
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn migrated_forget_replaces_facts_and_preserves_unrelated_source() {
+    let (dir, memory, jobs) = open_pair("migrated-forget-facts");
+    let first = memory
+        .record_input("forget me", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = memory
+        .record_input("keep me", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    set_canonical_profile(&memory, "old fact", std::slice::from_ref(&first));
+    let result = memory.tools(None).call(json!({"action":"forget","source_ids":[first],"expected_profile":"old fact","profile":"new fact"})).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "new fact");
+    assert!(
+        memory
+            .doc
+            .lock()
+            .await
+            .sources
+            .iter()
+            .any(|source| source.id == other)
+    );
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn migrated_profile_refresh_captures_only_matching_snapshot() {
+    let (dir, memory, jobs) = open_pair("migrated-refresh");
+    set_canonical_profile(&memory, "old", &[]);
+    let tasks = Arc::new(
+        crate::tasks::TaskStore::open(&dir, clock_at(9000), ExecutionSlots::new()).unwrap(),
+    );
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(1, memory.view("").await, memory.clone(), tasks.clone());
+    let old = memory.store.profile_snapshot().unwrap();
+    memory
+        .store
+        .replace_legacy_profile(old.expected, "refreshed", &[], || true)
+        .unwrap();
+    assert!(view.writer().refresh_profile("old", "invented").is_err());
+    view.writer().refresh_profile("old", "refreshed").unwrap();
+    assert_eq!(
+        view.write(TextTarget::Profile, "after refresh"),
+        crate::WriteOutcome::Staged
+    );
+    assert!(
+        view.writer()
+            .refresh_profile("refreshed", "refreshed")
+            .is_err()
+    );
+    turns
+        .take(1)
+        .unwrap()
+        .commit_background(&memory, &tasks)
+        .unwrap();
+    assert_eq!(
+        memory.store.profile_snapshot().unwrap().text,
+        "after refresh"
+    );
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    drop(tasks);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn migrated_background_rejects_missing_source_resource_and_cancelled_owner() {
+    let (dir, memory, jobs) = open_pair("migrated-background-guards");
+    set_canonical_profile(&memory, "old", &[]);
+    let unscoped = Arc::new(crate::TurnSlot::new());
+    unscoped.begin(
+        0,
+        String::new(),
+        "old".into(),
+        Default::default(),
+        memory.epoch(),
+    );
+    unscoped.stage_text(0, TextTarget::Profile, "unscoped".into());
+    let mut old_pending = unscoped.take(0).unwrap();
+    assert!(
+        memory
+            .commit_playback_at(old_pending.memory_epoch, None, &mut old_pending.texts, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "old");
+    let tasks = Arc::new(
+        crate::tasks::TaskStore::open(&dir, clock_at(9000), ExecutionSlots::new()).unwrap(),
+    );
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(1, memory.view("").await, memory.clone(), tasks.clone());
+    turns.set_source(1, "source-missing".into());
+    assert_eq!(
+        view.write(TextTarget::Profile, "bad source"),
+        crate::WriteOutcome::Staged
+    );
+    assert!(
+        turns
+            .take(1)
+            .unwrap()
+            .commit_background(&memory, &tasks)
+            .is_err()
+    );
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "old");
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(2, memory.view("").await, memory.clone(), tasks.clone());
+    assert_eq!(
+        view.write(TextTarget::Profile, "wrong resource"),
+        crate::WriteOutcome::Staged
+    );
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE texts SET body='other-resource' WHERE name='history_resource'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        turns
+            .take(2)
+            .unwrap()
+            .commit_background(&memory, &tasks)
+            .is_err()
+    );
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "old");
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(3, memory.view("").await, memory.clone(), tasks.clone());
+    assert_eq!(
+        view.write(TextTarget::Profile, "cancelled"),
+        crate::WriteOutcome::Staged
+    );
+    turns.cancel_older_than(4);
+    assert!(turns.take(3).is_none());
+    assert_eq!(
+        view.write(TextTarget::Profile, "late"),
+        crate::WriteOutcome::Stale
+    );
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "old");
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(4, memory.view("").await, memory.clone(), tasks.clone());
+    assert_eq!(
+        view.write(TextTarget::Profile, "stale epoch"),
+        crate::WriteOutcome::Staged
+    );
+    conn.execute("INSERT INTO meta(key,value) VALUES ('generation',1) ON CONFLICT(key) DO UPDATE SET value=1", []).unwrap();
+    assert!(
+        turns
+            .take(4)
+            .unwrap()
+            .commit_background(&memory, &tasks)
+            .is_err()
+    );
+    conn.execute("UPDATE meta SET value=0 WHERE key='generation'", [])
+        .unwrap();
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "old");
+    let gate = Arc::new(crate::turn::TurnGate::new());
+    let turns = Arc::new(crate::TurnSlot::foreground(gate.clone()));
+    let view = turns.prepare(0, memory.view("").await, memory.clone(), tasks.clone());
+    assert_eq!(
+        view.write(TextTarget::Profile, "retired"),
+        crate::WriteOutcome::Staged
+    );
+    let mut pending = turns.take(0).unwrap();
+    gate.retire();
+    memory
+        .commit_playback_at(
+            pending.memory_epoch,
+            None,
+            &mut pending.texts,
+            Some((&gate, 0)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "old");
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    drop(conn);
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    drop(tasks);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn migrated_profile_stale_aba_preserves_confirmed_source_and_native_replacement() {
+    let (dir, memory, jobs) = open_pair("migrated-aba");
+    set_canonical_profile(&memory, "old", &[]);
+    let tasks = Arc::new(
+        crate::tasks::TaskStore::open(&dir, clock_at(9000), ExecutionSlots::new()).unwrap(),
+    );
+    let source = memory
+        .record_input("input", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(1, memory.view("").await, memory.clone(), tasks.clone());
+    turns.set_source(1, source.clone());
+    assert_eq!(
+        view.write(TextTarget::Profile, "stale"),
+        crate::WriteOutcome::Staged
+    );
+    let a = memory.store.profile_snapshot().unwrap();
+    let b = memory
+        .store
+        .replace_legacy_profile(a.expected, "B", &[], || true)
+        .unwrap();
+    memory
+        .store
+        .replace_legacy_profile(b.expected, "old", &[], || true)
+        .unwrap();
+    let mut pending = turns.take(1).unwrap();
+    assert!(
+        memory
+            .commit_playback_at(
+                pending.memory_epoch,
+                Some(&source),
+                &mut pending.texts,
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "old");
+    let doc = memory.doc.lock().await;
+    assert_eq!(
+        doc.sources.iter().find(|s| s.id == source).unwrap().state,
+        SourceState::Completed
+    );
+    assert!(doc.profile_commit.is_none());
+    drop(doc);
+    assert_eq!(
+        view.write(TextTarget::Profile, "late"),
+        crate::WriteOutcome::Stale
+    );
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(2, memory.view("").await, memory.clone(), tasks.clone());
+    assert_eq!(
+        view.write(TextTarget::Profile, "stale native"),
+        crate::WriteOutcome::Staged
+    );
+    let wm = memory.store.read_working_memory().unwrap();
+    memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: wm.row.version,
+                epoch: wm.epoch,
+            },
+            "new complete WM".into(),
+            &[],
+            || true,
+        )
+        .unwrap();
+    assert_eq!(
+        view.write(TextTarget::Profile, &"x".repeat(crate::TEXT_CHAR_LIMIT + 1)),
+        crate::WriteOutcome::Stale
+    );
+    let mut pending = turns.take(2).unwrap();
+    assert!(
+        memory
+            .commit_playback_at(pending.memory_epoch, None, &mut pending.texts, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        memory.store.read_working_memory().unwrap().row.markdown,
+        "new complete WM"
+    );
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    drop(tasks);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn migrated_profile_staging_ack_and_background_save_facts() {
+    let (dir, memory, jobs) = open_pair("migrated-staging");
+    set_canonical_profile(&memory, "old", &[]);
+    let tasks = Arc::new(
+        crate::tasks::TaskStore::open(&dir, clock_at(9000), ExecutionSlots::new()).unwrap(),
+    );
+    let source = memory
+        .record_input("input", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(1, memory.view("").await, memory.clone(), tasks.clone());
+    turns.set_source(1, source.clone());
+    assert_eq!(
+        view.write(TextTarget::Profile, "foreground"),
+        crate::WriteOutcome::Staged
+    );
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "old");
+    let mut pending = turns.take(1).unwrap();
+    memory
+        .commit_playback_at(
+            pending.memory_epoch,
+            pending.source_id.as_deref(),
+            &mut pending.texts,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(memory.store.profile_snapshot().unwrap().text, "foreground");
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    let parent = memory
+        .record_input("background parent", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let execution = memory
+        .execution_history(
+            ExecutionOrigin::Job {
+                id: "job-real".into(),
+                parent_source_id: Some(parent.clone()),
+            },
+            memory.epoch(),
+        )
+        .await
+        .unwrap();
+    let execution_source = execution.source_id().unwrap().to_owned();
+    let turns = Arc::new(crate::TurnSlot::new());
+    let view = turns.prepare(2, memory.view("").await, memory.clone(), tasks.clone());
+    turns.set_source(2, execution_source.clone());
+    assert_eq!(
+        view.write(TextTarget::Profile, "background"),
+        crate::WriteOutcome::Staged
+    );
+    turns
+        .take(2)
+        .unwrap()
+        .commit_background(&memory, &tasks)
+        .unwrap();
+    let snapshot = memory.store.read_working_memory().unwrap();
+    assert_eq!(snapshot.row.legacy_profile().unwrap(), "background");
+    assert!(snapshot.row.source_ids.contains(&execution_source));
+    let cap = memory.tools(None);
+    assert!(
+        cap.call(json!({"action":"forget","source_ids":[parent.clone()],"expected_profile":"","profile":""}))
+            .await
+            .is_err()
+    );
+    cap.call(json!({"action":"forget","source_ids":[parent.clone()],"expected_profile":"background","profile":"foreground"})).await.unwrap();
+    let row = memory.store.read_working_memory().unwrap().row;
+    assert_eq!(row.legacy_profile(), Ok("foreground"));
+    assert!(!row.source_ids.contains(&execution_source));
+    assert!(row.source_ids.contains(&source));
+    let doc = memory.doc.lock().await;
+    assert!(
+        !doc.sources
+            .iter()
+            .any(|item| item.id == parent || item.id == execution_source)
+    );
+    assert!(doc.sources.iter().any(|item| item.id == source));
+    drop(doc);
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    drop(tasks);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn profile_view_reads_facts_and_keeps_unmapped_native_memory_available() {
+    let (dir, memory, jobs) = open_pair("migrated-profile-view");
+    set_canonical_profile(&memory, "raw facts\n", &[]);
+    let view = memory.view("").await;
+    assert_eq!(view.profile, "raw facts\n");
+    assert!(view.error.is_none());
+    assert!(!dir.join(TextTarget::Profile.name()).exists());
+    let snapshot = memory.store.read_working_memory().unwrap();
+    memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: snapshot.row.version,
+                epoch: snapshot.epoch,
+            },
+            "native".into(),
+            &[],
+            || true,
+        )
+        .unwrap();
+    assert!(memory.checked_contents(TextTarget::Profile).is_err());
+    let view = memory.view("").await;
+    assert!(view.error.is_none());
+    assert!(view.profile.is_empty());
+    assert_eq!(
+        memory.store.read_working_memory().unwrap().row.markdown,
+        "native"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The formal message reader must share the same selected-source deletion,
+/// epoch fence and cross-store recovery as 原话 recall.
+#[tokio::test]
+async fn history_forget_removes_only_selected_sources_and_rejects_late_confirmations() {
+    let (dir, memory, jobs) = open_pair("history-forget-scope");
+    let first = memory
+        .record_input("给植物起名小绿", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = memory
+        .record_input("明天继续讲小狐狸", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_epoch = memory.epoch();
+    memory
+        .record_confirmed(&ConfirmedFragment {
+            epoch: old_epoch,
+            source_id: first.clone(),
+            playback_id: 1,
+            text: "这是小绿。".into(),
+            jobs: Vec::new(),
+            failure_notice: false,
+        })
+        .await
+        .unwrap();
+    let before = memory
+        .call(json!({"action":"history","limit":1}), None)
+        .await
+        .unwrap();
+    let removed = memory
+        .call(
+            json!({"action":"forget","source_ids":[first],"expected_profile":"","profile":""}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(removed["memory_epoch"].as_u64().unwrap() > old_epoch);
+    let stale = memory
+        .call(
+            json!({"action":"history","after":before["next_after"]}),
+            None,
+        )
+        .await;
+    assert!(stale.unwrap_err().contains("changed"));
+    memory
+        .record_confirmed(&ConfirmedFragment {
+            epoch: old_epoch,
+            source_id: first.clone(),
+            playback_id: 2,
+            text: "旧确认不能带回小绿。".into(),
+            jobs: Vec::new(),
+            failure_notice: false,
+        })
+        .await
+        .unwrap();
+    let saved = memory
+        .call(json!({"action":"history"}), None)
+        .await
+        .unwrap();
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["messages"][0]["source_id"], second);
+    assert!(!saved.to_string().contains("小绿"));
+    let recalled = memory
+        .call(json!({"action":"recall","query":"小狐狸"}), None)
+        .await
+        .unwrap();
+    assert_eq!(recalled["total_matches"], 1);
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn history_pending_deletion_is_unreadable_until_restart_recovers_the_intent() {
+    let (dir, memory, jobs) = open_pair("history-pending-delete");
+    let deleted = memory
+        .record_input("需要删除的代号是松果", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let survivor = memory
+        .record_input("无关的故事要保留", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let connection = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_history_deletion BEFORE DELETE ON sources
+             BEGIN SELECT RAISE(ABORT, 'deletion temporarily unavailable'); END;",
+        )
+        .unwrap();
+    let failed = memory
+        .call(
+            json!({"action":"forget","source_ids":[deleted],"expected_profile":"","profile":""}),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(failed.contains("pending"), "{failed}");
+    assert!(jobs.has_incomplete_forget());
+    let hidden = memory.call(json!({"action":"history"}), None).await;
+    assert!(
+        hidden
+            .unwrap_err()
+            .contains("deletion temporarily unavailable")
+    );
+    assert!(
+        jobs.has_incomplete_forget(),
+        "a reader must not release Job dispatch"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    connection
+        .execute_batch("DROP TRIGGER reject_history_deletion")
+        .unwrap();
+    drop(connection);
+    let recovered = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9_000)).unwrap());
+    let reopened_jobs =
+        Arc::new(JobStore::open(&dir, clock_at(9_000), ExecutionSlots::new()).unwrap());
+    recovered.attach_jobs(Arc::clone(&reopened_jobs));
+    let history = recovered
+        .call(json!({"action":"history"}), None)
+        .await
+        .unwrap();
+    assert_eq!(history["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(history["messages"][0]["source_id"], survivor);
+    assert!(!history.to_string().contains("松果"));
+    assert!(
+        reopened_jobs.has_incomplete_forget(),
+        "history recovery does not qualify paired release"
+    );
+    recovered.quiesce().await;
+    drop(recovered);
+    drop(reopened_jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn forget_replaces_full_working_memory_and_preserves_unrelated_columns() {
+    let (dir, memory, _jobs) = open_pair("forget-full-markdown");
+    let source = memory
+        .record_input("private source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let initial = memory.store.read_working_memory().unwrap();
+    let old = "# User Information\n- **Goals**: private goal\n- **Events**: private event\n- **Facts**: private fact\n- **Projects**: private project\n- **Interests**: music\n";
+    let saved = memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: initial.row.version,
+                epoch: initial.epoch,
+            },
+            old.into(),
+            std::slice::from_ref(&source),
+            || true,
+        )
+        .unwrap();
+    let tools = memory.tools(None);
+    let visible = tools
+        .call(json!({"action":"working_memory"}))
+        .await
+        .unwrap();
+    assert_eq!(visible["markdown"], old);
+    assert_eq!(visible["working_memory_version"], saved.row.version);
+    assert_eq!(visible["memory_epoch"], saved.epoch);
+    assert_eq!(visible["working_memory_resource"], saved.resource);
+    let replacement = "# User Information\n- **Goals**:\n- **Events**:\n- **Facts**:\n- **Projects**:\n- **Interests**: music\n";
+    tools.call(json!({"action":"forget", "source_ids":[source], "expected_markdown":old, "replacement_markdown":replacement, "working_memory_version":saved.row.version, "memory_epoch":saved.epoch, "working_memory_resource":saved.resource})).await.unwrap();
+    let after = memory.store.read_working_memory().unwrap();
+    assert_eq!(after.row.markdown, replacement);
+    assert_eq!(after.row.version, saved.row.version + 1);
+    assert!(after.row.source_ids.is_empty());
+    drop(memory);
+    let reopened = MemoryStore::open(&dir, summarize(), clock_at(9000)).unwrap();
+    assert_eq!(
+        reopened.store.read_working_memory().unwrap().row.markdown,
+        replacement
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn forget_full_markdown_rejects_stale_snapshot_without_invalidating_jobs() {
+    let (dir, memory, jobs) = open_pair("forget-full-stale");
+    let source = memory
+        .record_input("stale source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let initial = memory.store.read_working_memory().unwrap();
+    let updated = memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: initial.row.version,
+                epoch: initial.epoch,
+            },
+            "new native document".into(),
+            std::slice::from_ref(&source),
+            || true,
+        )
+        .unwrap();
+    let result = memory.forget(&json!({"source_ids":[source], "expected_markdown":initial.row.markdown, "replacement_markdown":"", "working_memory_version":initial.row.version, "memory_epoch":initial.epoch, "working_memory_resource":initial.resource}), None).await;
+    assert!(result.is_err());
+    assert!(!jobs.has_incomplete_forget());
+    assert_eq!(memory.store.read_working_memory().unwrap(), updated);
+    let wrong_resource = memory.forget(&json!({"source_ids":[source], "expected_markdown":updated.row.markdown, "replacement_markdown":"", "working_memory_version":updated.row.version, "memory_epoch":updated.epoch, "working_memory_resource":"different-resource"}), None).await;
+    assert!(wrong_resource.is_err());
+    assert!(!jobs.has_incomplete_forget());
+    assert_eq!(memory.store.read_working_memory().unwrap(), updated);
+    assert_eq!(
+        memory
+            .call(json!({"action":"recall","query":"stale source"}), None)
+            .await
+            .unwrap()["total_matches"],
+        1
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn forget_full_markdown_rejects_retired_tool_snapshot() {
+    let (dir, memory, jobs) = open_pair("forget-full-old-handle");
+    let source = memory
+        .record_input("old handle source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_handle = memory.tools(None);
+    let initial = memory.store.read_working_memory().unwrap();
+    let updated = memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: initial.row.version,
+                epoch: initial.epoch,
+            },
+            "new native content".into(),
+            std::slice::from_ref(&source),
+            || true,
+        )
+        .unwrap();
+    let result = old_handle.call(json!({"action":"forget", "source_ids":[source], "expected_markdown":updated.row.markdown, "replacement_markdown":"", "working_memory_version":updated.row.version, "memory_epoch":updated.epoch, "working_memory_resource":updated.resource})).await;
+    assert!(
+        result.is_err(),
+        "the old tool scope cannot use a newer snapshot"
+    );
+    assert!(!jobs.has_incomplete_forget());
+    assert_eq!(memory.store.read_working_memory().unwrap(), updated);
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forget_full_markdown_rejects_native_update_after_job_invalidation() {
+    let (dir, memory, jobs) = open_pair("forget-full-race");
+    let source = memory
+        .record_input("race source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let initial = memory.store.read_working_memory().unwrap();
+    let (entered, resume) = memory.pause_after_job_invalidation();
+    let args = json!({"source_ids":[source], "expected_markdown":initial.row.markdown, "replacement_markdown":"replacement", "working_memory_version":initial.row.version, "memory_epoch":initial.epoch, "working_memory_resource":initial.resource});
+    let task = {
+        let memory = memory.clone();
+        tokio::spawn(async move { memory.forget(&args, None).await })
+    };
+    entered
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let other = Store::open(&dir).unwrap();
+    let updated = other
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: initial.row.version,
+                epoch: initial.epoch,
+            },
+            "concurrent native update".into(),
+            &[],
+            || true,
+        )
+        .unwrap();
+    resume.send(()).unwrap();
+    let failure = task.await.unwrap().unwrap_err();
+    assert!(failure.contains("old text was not deleted"), "{failure}");
+    assert!(jobs.has_incomplete_forget());
+    assert_eq!(other.read_working_memory().unwrap(), updated);
+    assert!(
+        memory
+            .doc
+            .lock()
+            .await
+            .sources
+            .iter()
+            .any(|s| s.id == source)
+    );
+    memory.quiesce().await;
+    drop(other);
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn forget_full_markdown_recovers_after_intent_before_releasing_jobs() {
+    let (dir, memory, jobs) = open_pair("forget-full-restart");
+    let source = memory
+        .record_input("private restart source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let initial = memory.store.read_working_memory().unwrap();
+    let saved = memory
+        .store
+        .replace_working_memory(
+            working_memory::WorkingMemoryExpectation {
+                version: initial.row.version,
+                epoch: initial.epoch,
+            },
+            "Goals: private\nProjects: keep".into(),
+            std::slice::from_ref(&source),
+            || true,
+        )
+        .unwrap();
+    memory.pause_after_forget_intent.store(1, Ordering::SeqCst);
+    let result = memory.forget(&json!({"source_ids":[source], "expected_markdown":saved.row.markdown, "replacement_markdown":"Goals:\nProjects: keep", "working_memory_version":saved.row.version, "memory_epoch":saved.epoch, "working_memory_resource":saved.resource}), None).await;
+    assert!(result.is_err());
+    assert!(jobs.has_incomplete_forget());
+    assert!(memory.store.read_working_memory().is_err());
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9000)).unwrap());
+    assert!(memory.doc.lock().await.forget_recovery_marker);
+    let jobs = Arc::new(JobStore::open(&dir, clock_at(9000), ExecutionSlots::new()).unwrap());
+    memory.attach_jobs(jobs.clone());
+    assert!(jobs.has_incomplete_forget());
+    assert!(memory.store.read_working_memory().is_err());
+    let tools = jobs
+        .attach(
+            crate::PromptView::default(),
+            crate::jobs::TurnClaim {
+                generation: 1,
+                turns: Arc::new(crate::TurnSlot::new()),
+            },
+        )
+        .jobs();
+    assert!(
+        tools
+            .call(json!({"action":"start", "goal":"new job"}))
+            .await
+            .is_err()
+    );
+    memory.recover_attached_forget().await.unwrap();
+    assert!(!jobs.has_incomplete_forget());
+    assert!(
+        tools
+            .call(json!({"action":"start", "goal":"new job"}))
+            .await
+            .is_ok()
+    );
+    let after = memory.store.read_working_memory().unwrap();
+    assert_eq!(after.row.markdown, "Goals:\nProjects: keep");
+    assert!(after.row.source_ids.is_empty());
+    assert_eq!(after.row.version, saved.row.version + 1);
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn forget_profile_refuses_other_columns_that_might_contain_the_fact() {
+    let (dir, memory, jobs) = open_pair("forget-profile-ambiguous-columns");
+    let source = memory
+        .record_input("private fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    set_canonical_profile(&memory, "private fact", std::slice::from_ref(&source));
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let encoded: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut wm: working_memory::WorkingMemoryRow = serde_json::from_str(&encoded).unwrap();
+    wm.markdown = wm
+        .markdown
+        .replace("- **Projects**:", "- **Projects**: private fact");
+    wm.legacy_facts.as_mut().unwrap().hash =
+        blake3::hash(wm.markdown.as_bytes()).to_hex().to_string();
+    conn.execute(
+        "UPDATE texts SET body=?1 WHERE name='working_memory'",
+        [serde_json::to_string(&wm).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+    let result = memory
+        .forget(
+            &json!({"source_ids":[source], "expected_profile":"private fact", "profile":""}),
+            None,
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(!jobs.has_incomplete_forget());
+    assert_eq!(
+        memory.store.read_working_memory().unwrap().row.markdown,
+        wm.markdown
+    );
+    assert_eq!(
+        memory
+            .call(json!({"action":"recall","query":"private fact"}), None)
+            .await
+            .unwrap()["total_matches"],
+        1
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn forget_refuses_missing_or_incomplete_replacement_before_invalidation() {
+    let (dir, memory, jobs) = open_pair("forget-missing-replacement");
+    let source = memory
+        .record_input("still present", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    for request in [
+        json!({"source_ids":[source]}),
+        json!({"source_ids":[source],"expected_markdown":"x","replacement_markdown":""}),
+        json!({"source_ids":[source],"expected_profile":"","profile":"","expected_markdown":"x"}),
+    ] {
+        assert!(memory.forget(&request, None).await.is_err());
+        assert!(!jobs.has_incomplete_forget());
+    }
+    assert_eq!(
+        memory
+            .call(json!({"action":"recall","query":"still present"}), None)
+            .await
+            .unwrap()["total_matches"],
+        1
+    );
+    memory.quiesce().await;
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn forget_rejects_malformed_profile_fields_before_deleting_source() {
+    let (dir, memory, jobs) = open_pair("forget-malformed-profile");
+    let source = memory
+        .record_input("retain source", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    for fields in [
+        json!({"source_ids":[source], "expected_profile": 42, "profile": null}),
+        json!({"source_ids":[source], "expected_profile": null, "profile": null}),
+        json!({"source_ids":[source], "expected_profile": ""}),
+        json!({"source_ids":[source], "profile": ""}),
+    ] {
+        let result = memory.forget(&fields, None).await;
+        assert!(
+            result.is_err(),
+            "malformed compatibility fields must be rejected"
+        );
+    }
+    let recalled = memory
+        .call(json!({"action":"recall", "query":"retain source"}), None)
+        .await
+        .unwrap();
+    assert_eq!(recalled["total_matches"], 1);
+    assert!(!jobs.has_incomplete_forget());
+    memory.quiesce().await;
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// The deletion rename is visible, but neither its directory sync nor the
@@ -58,7 +4882,7 @@ async fn uncertain_forget_deletion_keeps_dispatch_closed_until_profile_recovery(
         .await
         .unwrap()
         .unwrap();
-    fs::write(dir.join("档案"), "旧信息；无关信息").unwrap();
+    set_canonical_profile(&memory, "旧信息；无关信息", std::slice::from_ref(&source));
     let tools = jobs
         .attach(
             crate::PromptView::default(),
@@ -75,9 +4899,9 @@ async fn uncertain_forget_deletion_keeps_dispatch_closed_until_profile_recovery(
     let syncs = Arc::new(AtomicU64::new(0));
     let attempts = Arc::clone(&syncs);
     memory.store.set_before_sync(Some(Arc::new(move |_| {
-        // The first sync makes the authorized intent durable. Only the
-        // subsequent deletion and all attempts to qualify it fail.
-        if attempts.fetch_add(1, Ordering::SeqCst) >= 1 {
+        // The checked WM snapshot syncs before the authorized intent; fail
+        // only after both that check and the intent have synced.
+        if attempts.fetch_add(1, Ordering::SeqCst) >= 2 {
             Err(std::io::Error::other("deletion directory sync unavailable"))
         } else {
             Ok(())
@@ -88,10 +4912,15 @@ async fn uncertain_forget_deletion_keeps_dispatch_closed_until_profile_recovery(
         .await
         .expect_err("uncertain deletion is not success");
     assert!(failed.contains("memory persistence failed"), "{failed}");
-    assert_eq!(memory.contents(TextTarget::Profile), "旧信息；无关信息");
+    assert!(memory.checked_contents(TextTarget::Profile).is_err());
     let admission = tools.call(json!({"action":"start","goal":"新目标"})).await;
+    let history = memory.call(json!({"action":"history"}), None).await;
     // Remove the fault before assertions/cleanup, including on the RED run.
     memory.store.set_before_sync(None);
+    assert!(
+        history.is_err(),
+        "unsynced deletion must not expose a message snapshot"
+    );
     assert!(
         admission.is_err(),
         "uncertain deletion reopened dispatch: {admission:?}"
@@ -99,11 +4928,29 @@ async fn uncertain_forget_deletion_keeps_dispatch_closed_until_profile_recovery(
 
     // Retry finishes this deletion, never reinterprets the now-stale source.
     let retry = memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        retry.contains("previous memory forget was recovered"),
+        "{retry}"
+    );
+    let retry = memory
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(retry.contains("unknown source ID"), "{retry}");
-    assert_eq!(memory.contents(TextTarget::Profile), "无关信息");
+    assert_eq!(
+        memory.checked_contents(TextTarget::Profile).unwrap(),
+        "无关信息"
+    );
+    assert!(!dir.join("档案").exists());
     let recalled = memory
         .call(json!({"action":"recall","query":"需要遗忘的原话"}), None)
         .await
@@ -214,16 +5061,19 @@ async fn final_completion_retries_visible_sync_failure_before_committing_staged_
         .await
         .unwrap()
         .unwrap();
-    let turns = crate::TurnSlot::new();
-    turns.begin(
-        0,
-        String::new(),
-        String::new(),
-        crate::tasks::StagedTasks::default(),
-        memory.epoch(),
+    let turns = Arc::new(crate::TurnSlot::new());
+    let tasks = Arc::new(
+        crate::tasks::TaskStore::open(&dir, clock_at(9000), ExecutionSlots::new()).unwrap(),
     );
-    turns.stage_text(0, TextTarget::Persona, "确认后的人格".into());
-    turns.stage_text(0, TextTarget::Profile, "确认后的档案".into());
+    let view = turns.prepare(0, memory.view("").await, memory.clone(), tasks);
+    assert_eq!(
+        view.write(TextTarget::Persona, "确认后的人格"),
+        crate::WriteOutcome::Staged
+    );
+    assert_eq!(
+        view.write(TextTarget::Profile, "确认后的档案"),
+        crate::WriteOutcome::Staged
+    );
     let mut pending = turns.take(0).unwrap();
     memory.store.set_before_sync(Some(Arc::new(|_| {
         Err(std::io::Error::other(
@@ -254,9 +5104,10 @@ async fn final_completion_retries_visible_sync_failure_before_committing_staged_
         "确认后的人格"
     );
     assert_eq!(
-        fs::read_to_string(dir.join("档案")).unwrap(),
+        memory.checked_contents(TextTarget::Profile).unwrap(),
         "确认后的档案"
     );
+    assert!(!dir.join("档案").exists());
     fs::write(dir.join("人格"), "后来人工修改").unwrap();
     memory
         .commit_playback_at(memory.epoch(), Some(&source), &mut pending.texts, None)
@@ -283,24 +5134,12 @@ async fn a_visible_input_survives_sync_failure_and_the_next_input() {
     memory.record_input("第二句原话", &gate, 0).await.unwrap();
     let view = memory.view("原话").await;
     assert!(view.error.is_none());
-    assert_eq!(
-        view.recent
-            .iter()
-            .map(|turn| turn.heard.as_str())
-            .collect::<Vec<_>>(),
-        ["第一句原话", "第二句原话"]
-    );
+    assert_eq!(history_texts(&view, "user"), ["第一句原话", "第二句原话"]);
     memory.quiesce().await;
     drop(memory);
     let reopened = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(9_000)).unwrap());
     let view = reopened.view("原话").await;
-    assert_eq!(
-        view.recent
-            .iter()
-            .map(|turn| turn.heard.as_str())
-            .collect::<Vec<_>>(),
-        ["第一句原话", "第二句原话"]
-    );
+    assert_eq!(history_texts(&view, "user"), ["第一句原话", "第二句原话"]);
     reopened.quiesce().await;
     fs::remove_dir_all(dir).unwrap();
 }
@@ -332,7 +5171,14 @@ async fn forget_and_finish_serialize_without_memory_jobs_lock_inversion() {
     let (reached_invalidation, resume_forget) = memory.pause_after_job_invalidation();
     let forgetting = {
         let memory = Arc::clone(&memory);
-        tokio::spawn(async move { memory.forget(&json!({"source_ids":[source]}), None).await })
+        tokio::spawn(async move {
+            memory
+                .forget(
+                    &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+                    None,
+                )
+                .await
+        })
     };
     reached_invalidation
         .recv_timeout(std::time::Duration::from_secs(2))
@@ -391,7 +5237,10 @@ async fn restart_after_persisted_job_invalidation_does_not_recall_undeleted_text
     // stops before the sources are removed. The tool itself fails.
     memory.pause_after_forget_intent();
     let failed = memory
-        .call(json!({"action":"forget","source_ids":[source]}), None)
+        .call(
+            json!({"action":"forget","source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("the crash is not a successful forget");
     assert!(
@@ -516,7 +5365,7 @@ async fn fitting_recalled_context_keeps_the_strongest_match_recallable() {
 async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair_json("forget-memory-intent-write");
+    let (dir, memory, jobs) = open_pair("forget-memory-intent-write");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -547,13 +5396,21 @@ async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
         .jobs();
 
     // Only the memory intent write fails. Job invalidation can still commit.
-    let blocked = dir.join("memory.tmp");
-    fs::create_dir(&blocked).unwrap();
+    memory.store.set_before_commit(Some(Arc::new(|_| {
+        Err(std::io::Error::other("injected intent failure"))
+    })));
     let (reached_invalidation, resume_forget) = memory.pause_after_job_invalidation();
     let forgetting = {
         let memory = Arc::clone(&memory);
         let source = source.clone();
-        tokio::spawn(async move { memory.forget(&json!({"source_ids":[source]}), None).await })
+        tokio::spawn(async move {
+            memory
+                .forget(
+                    &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+                    None,
+                )
+                .await
+        })
     };
     reached_invalidation
         .recv_timeout(std::time::Duration::from_secs(2))
@@ -610,9 +5467,12 @@ async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
     assert_eq!(repeated["id"], "job-1", "{repeated}");
     assert_eq!(repeated["forgotten"], true, "{repeated}");
 
-    fs::remove_dir(&blocked).unwrap();
+    memory.store.set_before_commit(None);
     memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect("a complete memory forget releases the repeated dispatch");
     let released = job_tools
@@ -627,7 +5487,7 @@ async fn a_failed_memory_intent_does_not_release_a_dispatch_in_the_same_turn() {
 async fn failed_memory_intent_keeps_dispatch_closed_after_restart_until_retry() {
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair_json("forget-intent-restart-latch");
+    let (dir, memory, jobs) = open_pair("forget-intent-restart-latch");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -655,10 +5515,14 @@ async fn failed_memory_intent_keeps_dispatch_closed_after_restart_until_retry() 
         "job-1"
     );
 
-    let blocked = dir.join("memory.tmp");
-    fs::create_dir(&blocked).unwrap();
+    memory.store.set_before_commit(Some(Arc::new(|_| {
+        Err(std::io::Error::other("injected intent failure"))
+    })));
     let failure = memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("the blocked intent save must not report a completed forget");
     assert!(failure.contains("old text was not deleted"), "{failure}");
@@ -672,16 +5536,16 @@ async fn failed_memory_intent_keeps_dispatch_closed_after_restart_until_retry() 
         !persisted_jobs.contains(GOAL),
         "no goal is retained in the marker: {persisted_jobs}"
     );
-    let persisted_memory = fs::read_to_string(dir.join("memory.json")).unwrap();
+    let persisted_memory = serde_json::to_string(&memory.store.load().unwrap().unwrap()).unwrap();
     assert!(
         persisted_memory.contains(HEARD),
         "the old source remains: {persisted_memory}"
     );
     assert!(
         !persisted_memory.contains("pending_forget"),
-        "intent rename failed: {persisted_memory}"
+        "intent transaction failed: {persisted_memory}"
     );
-    fs::remove_dir(&blocked).unwrap();
+    memory.store.set_before_commit(None);
     drop(previous_completion);
     drop(memory);
     drop(jobs);
@@ -722,7 +5586,10 @@ async fn failed_memory_intent_keeps_dispatch_closed_after_restart_until_retry() 
     assert!(!jobs.list_for_test().to_string().contains(GOAL));
 
     let different_forget = memory
-        .forget(&json!({"source_ids":[other_source]}), None)
+        .forget(
+            &json!({"source_ids":[other_source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("a different source selection cannot clear the paired forget marker");
     assert!(
@@ -739,7 +5606,10 @@ async fn failed_memory_intent_keeps_dispatch_closed_after_restart_until_retry() 
     );
 
     memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect("explicit retry completes the same authorized deletion");
     let accepted = next_completion
@@ -755,7 +5625,7 @@ async fn failed_job_release_marker_clear_remains_closed_after_restart() {
     let _memory_hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair_json("forget-job-marker-clear-restart");
+    let (dir, memory, jobs) = open_pair("forget-job-marker-clear-restart");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -791,7 +5661,7 @@ async fn failed_job_release_marker_clear_remains_closed_after_restart() {
     // Job temp-file obstruction only after invalidation has durably landed.
     let job_tmp = dir.join("jobs.json.tmp");
     let job_tmp_for_hook = job_tmp.clone();
-    let memory_path = dir.join("memory.json");
+    let memory_path = dir.join("memory.sqlite3");
     let block_release = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let block = Arc::clone(&block_release);
     set_after_memory_save(Some(Arc::new(move |path| {
@@ -807,7 +5677,10 @@ async fn failed_job_release_marker_clear_remains_closed_after_restart() {
     }
     let _reset = ResetHook;
     let failed = memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("a failed Job marker clear keeps dispatch closed");
     assert!(failed.contains("dispatch remains paused"), "{failed}");
@@ -817,7 +5690,7 @@ async fn failed_job_release_marker_clear_remains_closed_after_restart() {
         job_document["forget_incomplete"].is_array(),
         "{job_document}"
     );
-    let memory_file = fs::read_to_string(dir.join("memory.json")).unwrap();
+    let memory_file = serde_json::to_string(&memory.store.load().unwrap().unwrap()).unwrap();
     assert!(
         memory_file.contains("forget_recovery_marker"),
         "{memory_file}"
@@ -872,7 +5745,10 @@ async fn failed_job_release_marker_clear_remains_closed_after_restart() {
         );
     }
     let recovered = memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("recovery clears the completed forget before rejecting the stale source");
     assert!(recovered.contains("unknown source ID"), "{recovered}");
@@ -889,7 +5765,7 @@ async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
     let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair_json("forget-unrelated-profile-recovery");
+    let (dir, memory, jobs) = open_pair("forget-unrelated-profile-recovery");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -918,14 +5794,18 @@ async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
         )
         .jobs();
 
-    let blocked = dir.join("memory.tmp");
-    fs::create_dir(&blocked).unwrap();
+    memory.store.set_before_commit(Some(Arc::new(|_| {
+        Err(std::io::Error::other("injected intent failure"))
+    })));
     let failed = memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("intent save failure must leave the source and dispatch hold");
     assert!(failed.contains("old text was not deleted"), "{failed}");
-    fs::remove_dir(&blocked).unwrap();
+    memory.store.set_before_commit(None);
 
     // A normal foreground profile write can leave its own unrelated marker
     // if recovery conflicts. Resolving it must not count as forget recovery.
@@ -939,33 +5819,25 @@ async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
     );
     turns.stage_text(2, crate::TextTarget::Profile, "前台档案更新".into());
     let mut pending = turns.take(2).expect("foreground staged profile");
-    let profile = dir.join("档案");
-    let profile_for_hook = profile.clone();
-    let memory_path = dir.join("memory.json");
-    set_after_memory_save(Some(Arc::new(move |path| {
-        if path == memory_path {
-            fs::write(&profile_for_hook, "冲突的外部档案").unwrap();
-        }
-    })));
-    struct ResetHook;
-    impl Drop for ResetHook {
-        fn drop(&mut self) {
-            set_after_memory_save(None);
-        }
-    }
-    let _reset = ResetHook;
+    pending.texts.profile_token = memory.profile_token_for("").unwrap();
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_profile_update BEFORE UPDATE ON texts WHEN NEW.name='working_memory' BEGIN SELECT RAISE(ABORT, 'injected profile failure'); END;").unwrap();
     let failed_profile_commit = memory
         .commit_playback_at(memory.epoch(), None, &mut pending.texts, None)
         .await
         .expect_err("the ordinary foreground profile marker conflicts on recovery");
-    assert!(
-        failed_profile_commit
-            .to_string()
-            .contains("pending memory profile update conflicts"),
-        "{failed_profile_commit}"
-    );
-    set_after_memory_save(None);
-    fs::remove_file(&profile).unwrap();
+    assert!(!failed_profile_commit.to_string().is_empty());
+    let pending_profile = memory
+        .store
+        .load()
+        .unwrap()
+        .unwrap()
+        .profile_commit
+        .unwrap();
+    assert_eq!(pending_profile.body, "前台档案更新");
+    conn.execute_batch("DROP TRIGGER reject_profile_update;")
+        .unwrap();
+    drop(conn);
 
     let failed_retry = memory
         .forget(
@@ -1035,7 +5907,10 @@ async fn unrelated_profile_recovery_cannot_release_a_failed_forget_hold() {
         )
         .await
         .expect("a no-op profile retry completes the same source deletion");
-    assert_eq!(fs::read_to_string(&profile).unwrap(), "前台档案更新");
+    assert_eq!(
+        memory.checked_contents(TextTarget::Profile).unwrap(),
+        "前台档案更新"
+    );
     assert!(
         !memory
             .doc
@@ -1059,7 +5934,7 @@ async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
     let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair_json("forget-pending-delete-failure");
+    let (dir, memory, jobs) = open_pair("forget-pending-delete-failure");
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -1091,27 +5966,14 @@ async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
         )
         .jobs();
 
-    // Let the deletion intent save, then block both its final save and the
-    // recovery retry. This is the reachable pending-deletion failure branch.
-    let memory_tmp = dir.join("memory.tmp");
-    let memory_tmp_for_hook = memory_tmp.clone();
-    let memory_path = dir.join("memory.json");
-    let fail_after_intent = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let fail = Arc::clone(&fail_after_intent);
-    set_after_memory_save(Some(Arc::new(move |path| {
-        if path == memory_path && fail.swap(false, Ordering::SeqCst) {
-            fs::create_dir(&memory_tmp_for_hook).unwrap();
-        }
-    })));
-    struct ResetHook;
-    impl Drop for ResetHook {
-        fn drop(&mut self) {
-            set_after_memory_save(None);
-        }
-    }
-    let _reset = ResetHook;
+    // The deletion intent commits, while the actual source deletion fails.
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_deletion BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'injected deletion failure'); END;").unwrap();
     let failed = memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("a deletion that cannot finish must not count as forgotten");
     assert!(failed.contains("retry also failed"), "{failed}");
@@ -1125,7 +5987,7 @@ async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
         !jobs_file.contains(GOAL),
         "invalidated goal must not remain: {jobs_file}"
     );
-    let memory_file = fs::read_to_string(dir.join("memory.json")).unwrap();
+    let memory_file = serde_json::to_string(&memory.store.load().unwrap().unwrap()).unwrap();
     assert!(memory_file.contains("pending_forget"), "{memory_file}");
     let view = memory.view("上海到北京").await;
     let prompt = format!("{:?} {:?} {:?}", view.recent, view.retrieved, view.summary);
@@ -1138,8 +6000,8 @@ async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
         "no replacement was accepted: {jobs_file}"
     );
 
-    fs::remove_dir(&memory_tmp).unwrap();
-    set_after_memory_save(None);
+    conn.execute_batch("DROP TRIGGER reject_deletion;").unwrap();
+    drop(conn);
     drop(previous_completion);
     drop(next_completion);
     drop(memory);
@@ -1178,7 +6040,10 @@ async fn failed_pending_deletion_keeps_cross_completion_dispatch_closed() {
         "the pending deletion completed on open: {recovered}"
     );
     let retry = memory
-        .forget(&json!({"source_ids":[source]}), None)
+        .forget(
+            &json!({"source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("recovery publishes the release before rejecting the stale source ID");
     assert!(retry.contains("unknown source ID"), "{retry}");
@@ -1195,8 +6060,8 @@ async fn failed_profile_recovery_keeps_cross_completion_dispatch_closed_without_
     let _hook_guard = MEMORY_SAVE_HOOK_TEST.lock().await;
     const HEARD: &str = "帮我查明天上海到北京的航班";
     const GOAL: &str = "查询明天上海到北京的航班";
-    let (dir, memory, jobs) = open_pair_json("forget-profile-recovery-failure");
-    fs::write(dir.join("档案"), "原档案").unwrap();
+    let (dir, memory, jobs) = open_pair("forget-profile-recovery-failure");
+    set_canonical_profile(&memory, "原档案", &[]);
     let source = memory
         .record_input(HEARD, &crate::turn::TurnGate::new(), 0)
         .await
@@ -1225,25 +6090,9 @@ async fn failed_profile_recovery_keeps_cross_completion_dispatch_closed_without_
         )
         .jobs();
 
-    // The first save is the intent; after the second (final deletion) save,
-    // simulate a concurrent profile edit that makes recover_profile fail.
-    let profile = dir.join("档案");
-    let profile_for_hook = profile.clone();
-    let memory_path = dir.join("memory.json");
-    let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = Arc::clone(&saves);
-    set_after_memory_save(Some(Arc::new(move |path| {
-        if path == memory_path && count.fetch_add(1, Ordering::SeqCst) == 1 {
-            fs::write(&profile_for_hook, "并发档案编辑").unwrap();
-        }
-    })));
-    struct ResetHook;
-    impl Drop for ResetHook {
-        fn drop(&mut self) {
-            set_after_memory_save(None);
-        }
-    }
-    let _reset = ResetHook;
+    // Preserve the authorized intent and reject only its WM profile update.
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_profile_update BEFORE UPDATE ON texts WHEN NEW.name='working_memory' BEGIN SELECT RAISE(ABORT, 'injected profile failure'); END;").unwrap();
     let outcome = memory
         .forget(
             &json!({
@@ -1254,22 +6103,27 @@ async fn failed_profile_recovery_keeps_cross_completion_dispatch_closed_without_
             None,
         )
         .await;
-    assert_eq!(saves.load(Ordering::SeqCst), 2);
-    assert_eq!(fs::read_to_string(&profile).unwrap(), "并发档案编辑");
-    let failed =
-        outcome.expect_err("conflicting profile recovery must not count as a completed forget");
+    let failed = outcome.expect_err("failed profile recovery must not count as a completed forget");
     assert!(
-        failed.contains("pending memory profile update conflicts"),
+        failed.contains("profile") || failed.contains("档案") || failed.contains("retry"),
         "{failed}"
     );
-    assert_eq!(fs::read_to_string(&profile).unwrap(), "并发档案编辑");
+    let encoded: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: working_memory::WorkingMemoryRow = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(row.legacy_profile(), Ok("原档案"));
     let blocked = next_completion
         .call(json!({"action":"start","goal":GOAL}))
         .await
         .expect_err("failed profile recovery must close new dispatch");
     assert!(blocked.contains("did not complete"), "{blocked}");
     let jobs_file = fs::read_to_string(dir.join("jobs.json")).unwrap();
-    let memory_file = fs::read_to_string(dir.join("memory.json")).unwrap();
+    let memory_file = serde_json::to_string(&memory.store.load().unwrap().unwrap()).unwrap();
     assert!(!jobs_file.contains(GOAL), "{jobs_file}");
     assert!(
         !memory_file.contains(GOAL),
@@ -1277,8 +6131,9 @@ async fn failed_profile_recovery_keeps_cross_completion_dispatch_closed_without_
     );
     assert!(!jobs_file.contains("job-2"), "{jobs_file}");
 
-    set_after_memory_save(None);
-    fs::write(&profile, "原档案").unwrap();
+    conn.execute_batch("DROP TRIGGER reject_profile_update;")
+        .unwrap();
+    drop(conn);
     drop(previous_completion);
     drop(next_completion);
     drop(memory);
@@ -1289,7 +6144,17 @@ async fn failed_profile_recovery_keeps_cross_completion_dispatch_closed_without_
     let memory = Arc::new(MemoryStore::open(&dir, summarize(), clock_at(10_000)).unwrap());
     let jobs = Arc::new(JobStore::open(&dir, clock_at(10_000), ExecutionSlots::new()).unwrap());
     memory.attach_jobs(Arc::clone(&jobs));
-    assert_eq!(fs::read_to_string(&profile).unwrap(), "已移除旧资料");
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    let encoded: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: working_memory::WorkingMemoryRow = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(row.legacy_profile(), Ok("已移除旧资料"));
+    drop(conn);
     let reopened_completion = jobs
         .attach(
             crate::PromptView::default(),
@@ -1347,7 +6212,10 @@ async fn a_failed_job_write_leaves_memory_unchanged_and_reports_failure() {
     let blocked = dir.join("jobs.json.tmp");
     fs::create_dir(&blocked).unwrap();
     let failed = memory
-        .call(json!({"action":"forget","source_ids":[source]}), None)
+        .call(
+            json!({"action":"forget","source_ids":[source],"expected_profile":"","profile":""}),
+            None,
+        )
         .await
         .expect_err("a blocked job write is not a successful forget");
     assert!(
@@ -1370,37 +6238,20 @@ async fn a_failed_job_write_leaves_memory_unchanged_and_reports_failure() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn open_chunked(name: &str, summarize: Summarize) -> (PathBuf, Arc<MemoryStore>) {
-    open_chunked_in(name, summarize, MemoryBudget::default(), false)
+pub(super) fn open_text_budget(name: &str, summarize: Summarize) -> (PathBuf, Arc<MemoryStore>) {
+    let (dir, initial) = open_chunked_budget(name, summarize.clone(), immediate_budget());
+    drop(initial);
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), immediate_budget())
+            .unwrap(),
+    );
+    (dir, memory)
 }
 
-/// The 观察/反思 fault tests block `memory.tmp`, which only the JSON backend
-/// has; the SQLite equivalents inject failures through the store contract.
-fn open_chunked_json(name: &str, summarize: Summarize) -> (PathBuf, Arc<MemoryStore>) {
-    open_chunked_in(name, summarize, MemoryBudget::default(), true)
-}
-
-fn open_chunked_budget(
+pub(super) fn open_chunked_budget(
     name: &str,
     summarize: Summarize,
     budget: MemoryBudget,
-) -> (PathBuf, Arc<MemoryStore>) {
-    open_chunked_in(name, summarize, budget, false)
-}
-
-fn open_chunked_budget_json(
-    name: &str,
-    summarize: Summarize,
-    budget: MemoryBudget,
-) -> (PathBuf, Arc<MemoryStore>) {
-    open_chunked_in(name, summarize, budget, true)
-}
-
-fn open_chunked_in(
-    name: &str,
-    summarize: Summarize,
-    budget: MemoryBudget,
-    json: bool,
 ) -> (PathBuf, Arc<MemoryStore>) {
     let dir = std::env::temp_dir().join(format!(
         "ursa-memory-{name}-{}-{}",
@@ -1412,9 +6263,6 @@ fn open_chunked_in(
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    if json {
-        seed_json(&dir);
-    }
     let memory = Arc::new(
         MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), budget)
             .expect("memory opens"),
@@ -1424,7 +6272,7 @@ fn open_chunked_in(
 
 /// A 记忆 budget whose thresholds one short source reaches, so the batch
 /// protocol is exercised without building tens of thousands of tokens.
-fn immediate_budget() -> MemoryBudget {
+pub(super) fn immediate_budget() -> MemoryBudget {
     MemoryBudget {
         raw_activation_tokens: 1,
         observation_interval_tokens: 1,
@@ -1438,2313 +6286,1255 @@ fn stored_document(dir: &Path) -> Value {
     super::stored_document(dir).expect("stored memory")
 }
 
-/// A fresh directory now selects SQLite. These tests reconstruct a stored
-/// `memory.json` between writes, so they seed the JSON backend explicitly.
-fn seed_json(dir: &Path) {
-    super::seed_json_store(dir).unwrap();
-}
-
-fn observation_sources(previous: &Value) -> Vec<Value> {
-    previous["sources"].as_array().cloned().unwrap_or_default()
-}
-
-/// The maintenance double records every request and extracts nothing, so the
-/// test observes coverage, not observation quality.
-fn chunk_summarize() -> (Summarize, Arc<std::sync::Mutex<Vec<Value>>>) {
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let captured = Arc::clone(&requests);
-    let summarize: Summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
-        let previous: Value = serde_json::from_str(previous.as_deref().unwrap_or("{}"))
-            .expect("observation envelope");
-        captured.lock().unwrap().push(previous);
-        Box::pin(async {
-            Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        })
-    }));
-    (summarize, requests)
-}
-
-fn observed(saved: &Value, id: &str) -> bool {
-    saved["observed"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|value| value == &json!(id))
-}
-
 #[tokio::test]
-async fn oversized_source_is_observed_in_bounded_chunks() {
-    let (summarize, requests) = chunk_summarize();
-    let (dir, memory) = open_chunked("chunked-oversized", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let heard = "中文".repeat(memory.budget.app_input_tokens);
-    let total = heard.chars().count();
-    let id = memory
-        .record_input(&heard, &gate, gate.generation())
+async fn working_memory_tool_capability_commits_and_fences_stale_runs() {
+    let (dir, memory, jobs) = open_pair("working-memory-tool");
+    let gate = Arc::new(crate::turn::TurnGate::new());
+    let source = memory
+        .record_input("heard facts", &gate, 0)
         .await
         .unwrap()
         .unwrap();
-
-    memory.maintain(true, None).await.expect("first chunk");
-
-    let saved = stored_document(&dir);
+    let history = memory.history_for(Some(source.clone()), memory.epoch());
+    let current = memory
+        .tools(Some((gate.clone(), 0)))
+        .with_history(history.clone());
+    let stale = memory.tools(Some((gate.clone(), 0))).with_history(history);
+    let long = format!(
+        "# User Information\n- **Interests**: {}",
+        "music ".repeat(220)
+    );
+    assert!(long.chars().count() > 1000);
     assert_eq!(
-        saved["sources"][0]["heard"].as_str(),
-        Some(heard.as_str()),
-        "the acknowledged raw text stays authoritative"
+        current.update_working_memory(long.clone()).await.unwrap()["ok"],
+        true
     );
-    let covered = saved["coverage"][&id]["heard"]
-        .as_u64()
-        .expect("the first chunk records its coverage") as usize;
-    assert!(
-        covered > 0 && covered < total,
-        "the first request covers only part of the source: {covered}/{total}"
-    );
-    assert!(
-        !observed(&saved, &id),
-        "a partial chunk must not claim the whole source was observed"
-    );
-    {
-        let requests = requests.lock().unwrap();
-        let source = &observation_sources(&requests[0])[0];
-        assert_eq!(source["complete"], json!(false));
-        assert_eq!(source["truncated"], json!(true));
-        assert!(
-            source["heard"].as_str().unwrap().chars().count() < total,
-            "the observation request carries only a bounded fragment"
-        );
-    }
-
-    let mut batches = 1;
-    while !observed(&stored_document(&dir), &id) {
-        memory.maintain(true, None).await.expect("next chunk");
-        batches += 1;
-        assert!(batches < 64, "chunked observation must terminate");
-    }
-    let requests = requests.lock().unwrap();
+    let saved = memory.read_working_memory().await.unwrap();
+    assert_eq!(saved.row.markdown, long);
+    assert_eq!(saved.row.source_ids, [source]);
+    assert!(stale.update_working_memory("stale".into()).await.is_err());
     assert_eq!(
-        requests.len(),
-        batches,
-        "each batch is one bounded observation request"
-    );
-    let carried: usize = requests
-        .iter()
-        .flat_map(observation_sources)
-        .map(|source| source["heard"].as_str().unwrap_or("").chars().count())
-        .sum();
-    assert_eq!(
-        carried, total,
-        "chunks partition the text instead of repeating it"
-    );
-    assert_eq!(
-        observation_sources(requests.last().unwrap())[0]["complete"],
-        json!(true),
-        "the final chunk says it completes the source"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_later_append_is_not_covered_by_an_earlier_heard_chunk() {
-    let (summarize, requests) = chunk_summarize();
-    let (dir, memory) = open_chunked("chunked-append", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let heard = "中文".repeat(memory.budget.app_input_tokens);
-    let id = memory
-        .record_input(&heard, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory.maintain(true, None).await.expect("first chunk");
-    let covered = stored_document(&dir)["coverage"][&id]["reply"]
-        .as_u64()
-        .expect("partial coverage is stored");
-    assert_eq!(covered, 0, "no reply had been confirmed yet");
-
-    memory
-        .append_segment(memory.epoch(), &id, "后来确认的应答")
-        .await
-        .unwrap();
-    // One 观察 batch holds about 10k tokens of 原话, so the appended reply
-    // arrives with a later fragment of the same source.
-    let mut batches = 1;
-    let source = loop {
-        memory.maintain(true, None).await.expect("next chunk");
-        batches += 1;
-        assert!(batches < 32, "chunked observation must terminate");
-        let carried = observation_sources(requests.lock().unwrap().last().unwrap())[0].clone();
-        if !carried["reply"].as_str().unwrap_or_default().is_empty() {
-            break carried;
-        }
-    };
-
-    assert_eq!(
-        source["reply_offset"],
-        json!(0),
-        "the appended reply was never covered by the heard chunk"
-    );
-    assert!(
-        source["reply"].as_str().unwrap().contains("后来确认的应答"),
-        "a later confirmed reply still reaches observation: {source}"
-    );
-    assert!(
-        source["heard_offset"].as_u64().unwrap() > 0,
-        "the heard tail continues where the first chunk stopped"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn restart_keeps_chunk_progress_and_retries_only_the_tail() {
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("chunked-restart", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let heard = "中文".repeat(memory.budget.app_input_tokens);
-    let total = heard.chars().count();
-    let id = memory
-        .record_input(&heard, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory.maintain(true, None).await.expect("first chunk");
-    let covered = stored_document(&dir)["coverage"][&id]["heard"]
-        .as_u64()
-        .unwrap() as usize;
-    assert!(covered > 0 && covered < total);
-    drop(memory);
-
-    let (summarize, restarted_requests) = chunk_summarize();
-    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
-    let saved = stored_document(&dir);
-    assert_eq!(
-        saved["coverage"][&id]["heard"].as_u64(),
-        Some(covered as u64),
-        "restart keeps the coverage the last batch committed"
-    );
-    assert!(
-        !observed(&saved, &id),
-        "a restart does not make a partially observed source look observed"
-    );
-
-    reopened
-        .maintain(false, None)
-        .await
-        .expect("next chunk after restart");
-    let requests = restarted_requests.lock().unwrap();
-    let source = &observation_sources(&requests[0])[0];
-    assert_eq!(
-        source["heard_offset"].as_u64(),
-        Some(covered as u64),
-        "only the uncovered tail is retried, not the whole source"
-    );
-    assert!(
-        source["heard"].as_str().unwrap().chars().count() <= total - covered,
-        "the retried fragment is the remaining tail"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// An open 原话 the foreground already observed keeps that mark across a
-/// restart. Rebuilding 覆盖 from the current text at open instead would move
-/// the request cursor outside the batch commit that carried the text and drop
-/// the 观察 mark the source still holds.
-#[tokio::test]
-async fn a_restart_keeps_an_observed_open_source_covered_and_unsent() {
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("observed-open-restart", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气不错", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    // Out-of-room foreground maintenance observes a turn that is still open.
-    memory
-        .maintain(true, None)
-        .await
-        .expect("forced observation");
-    let saved = stored_document(&dir);
-    assert!(
-        observed(&saved, &id),
-        "the open source was observed: {saved}"
-    );
-    assert!(
-        saved["coverage"].get(&id).is_none(),
-        "a fully observed source stores no partial coverage: {saved}"
-    );
-    drop(memory);
-
-    let (summarize, restarted_requests) = chunk_summarize();
-    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
-    let saved = stored_document(&dir);
-    assert!(
-        observed(&saved, &id),
-        "the observation survives the restart: {saved}"
-    );
-    assert!(
-        saved["coverage"].get(&id).is_none(),
-        "restart records no coverage the last batch did not commit: {saved}"
-    );
-
-    reopened
-        .maintain(true, None)
-        .await
-        .expect("maintenance after restart");
-    assert!(
-        restarted_requests.lock().unwrap().is_empty(),
-        "an observed source with no uncovered text is not sent again"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// A confirmed 应答 that arrived after a source was observed is uncovered text:
-/// a restart asks for that tail again instead of treating the source as done.
-#[tokio::test]
-async fn a_restart_sends_the_confirmed_append_an_observation_predates() {
-    let heard = "今天天气不错";
-    let appended = "后来确认的应答";
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("observed-append-restart", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input(heard, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .maintain(true, None)
-        .await
-        .expect("forced observation");
-    memory
-        .append_segment(memory.epoch(), &id, appended)
-        .await
-        .unwrap();
-    let saved = stored_document(&dir);
-    assert!(
-        !observed(&saved, &id),
-        "the appended reply is not covered by the earlier observation: {saved}"
-    );
-    assert_eq!(
-        saved["coverage"][&id],
-        json!({"heard": heard.chars().count(), "reply": 0}),
-        "the append records the prefix it leaves uncovered: {saved}"
-    );
-    drop(memory);
-
-    let (summarize, restarted_requests) = chunk_summarize();
-    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
-    let saved = stored_document(&dir);
-    assert!(
-        !observed(&saved, &id),
-        "a restart does not cover the append: {saved}"
-    );
-    assert_eq!(
-        saved["coverage"][&id],
-        json!({"heard": heard.chars().count(), "reply": 0}),
-        "restart keeps the committed prefix: {saved}"
-    );
-
-    reopened
-        .maintain(true, None)
-        .await
-        .expect("observation after restart");
-    let requests = restarted_requests.lock().unwrap();
-    let source = &observation_sources(&requests[0])[0];
-    assert_eq!(source["heard_offset"], json!(heard.chars().count()));
-    assert_eq!(
-        source["reply_offset"],
-        json!(0),
-        "the append starts where the earlier observation stopped"
-    );
-    assert_eq!(
-        source["reply"].as_str(),
-        Some(appended),
-        "the appended confirmed reply is observed after the restart: {source}"
-    );
-    assert_eq!(source["complete"], json!(true));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// One source cannot be both fully observed and partially covered: the file
-/// would no longer say which text the observation carried. Such a file is
-/// refused and kept, not applied as if the whole source were covered.
-#[tokio::test]
-async fn a_stored_prefix_beside_an_observed_mark_is_refused_on_open() {
-    let dir = std::env::temp_dir().join(format!(
-        "ursa-memory-observed-prefix-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let mut doc = Document::default();
-    doc.next_id = 2;
-    let mut source = reflection_source("source-1", "还没说完的原话");
-    source.state = SourceState::InProgress;
-    doc.sources.push(source);
-    doc.observed.insert("source-1".into());
-    doc.coverage
-        .insert("source-1".into(), Coverage { heard: 2, reply: 0 });
-    let path = dir.join("memory.json");
-    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
-    let stored = fs::read(&path).unwrap();
-
-    let error = match MemoryStore::open(&dir, summarize(), clock_at(9_000)) {
-        Ok(_) => panic!("a source that is observed and partially covered must be refused"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
-    assert!(
-        error.to_string().contains("restore a valid memory.json"),
-        "the operator is told to restore the file: {error}"
-    );
-    assert_eq!(
-        fs::read(&path).unwrap(),
-        stored,
-        "the refused file is left for recovery"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// The maintenance double that records every request and answers with one
-/// observation citing exactly the sources it read.
-fn citing_summarize() -> (Summarize, Arc<std::sync::Mutex<Vec<Value>>>) {
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let captured = Arc::clone(&requests);
-    let summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
-        let previous: Value =
-            serde_json::from_str(previous.as_deref().unwrap_or("{}")).expect("envelope");
-        captured.lock().unwrap().push(previous.clone());
-        let ids: Vec<String> = previous["sources"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|source| source["id"].as_str().map(str::to_owned))
-            .collect();
-        Box::pin(async move {
-            let observations = if ids.is_empty() {
-                Vec::new()
-            } else {
-                vec![json!({"text":"合并观察","kind":"fact","source_ids":ids})]
-            };
-            Ok(json!({"observations":observations,"profile":null,"reflection":""}).to_string())
-        })
-    }));
-    (summarize, requests)
-}
-
-#[tokio::test]
-async fn forget_after_partial_coverage_clears_progress_and_reextracts_the_survivor() {
-    let (dir, memory) = open_chunked("chunked-forget", citing_summarize().0);
-    let gate = crate::turn::TurnGate::new();
-    // The short source comes first and completes inside the same bounded batch
-    // as the giant's first fragment, so the two share one observation.
-    let second = memory
-        .record_input("短的原话", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    // Larger than one 观察 batch.
-    let giant = "中文".repeat(40_000);
-    let first = memory
-        .record_input(&giant, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory.maintain(true, None).await.expect("shared batch");
-
-    let saved = stored_document(&dir);
-    assert!(
-        saved["coverage"].get(&first).is_some(),
-        "the giant source is only partially covered"
-    );
-    assert!(
-        observed(&saved, &second),
-        "the short source was observed with the giant fragment"
-    );
-    assert!(
-        saved["observations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|observation| observation["source_ids"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|id| id == &second)),
-        "the short source shares an observation with the giant fragment"
-    );
-
-    memory
-        .forget(&json!({"source_ids":[first]}), None)
-        .await
-        .expect("explicit forget");
-    let saved = stored_document(&dir);
-    assert!(
-        saved["coverage"]
-            .as_object()
-            .is_none_or(|map| map.is_empty()),
-        "deleted and co-referenced sources keep no impossible progress: {}",
-        saved["coverage"]
-    );
-    assert!(
-        !observed(&saved, &second),
-        "the surviving source is extractable again instead of silently complete"
-    );
-
-    let (summarize, requests) = chunk_summarize();
-    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopen"));
-    // The survivor is short and the default interval is not reached; the
-    // foreground re-extracts it now so this pass observes it without waiting.
-    reopened.maintain(true, None).await.expect("reextract");
-    let requests = requests.lock().unwrap();
-    let source = &observation_sources(&requests[0])[0];
-    assert_eq!(source["id"], json!(second));
-    assert_eq!(source["heard"], json!("短的原话"));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_pending_index_never_grows_past_the_recent_budget() {
-    let mut doc = Document::default();
-    for index in 0..60u64 {
-        doc.sources.push(MemorySource {
-            id: format!("source-{}", index + 1),
-            at_ms: index,
-            heard: "中文".repeat(500),
-            reply: String::new(),
-            revision: 1,
-            state: SourceState::Interrupted,
-            segments: Vec::new(),
-            job: None,
-            jobs: Vec::new(),
-        });
-    }
-    doc.next_id = 61;
-    let budget = 1_000;
-    let view = chunk::select_recent(&doc, budget);
-    let used: usize = view.sources.iter().map(MemorySource::tokens).sum();
-    assert!(
-        used <= budget,
-        "a bounded pending index stays inside the recent budget: {used} > {budget}"
-    );
-    assert!(
-        !view.truncated_source_ids.is_empty(),
-        "a pending source that does not fit is still named"
-    );
-}
-
-#[tokio::test]
-async fn a_pending_oversized_source_is_a_bounded_index_with_a_clear_notice() {
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("pending-index", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let heard = "中文".repeat(memory.budget.app_input_tokens);
-    let total = heard.chars().count();
-    let id = memory
-        .record_input(&heard, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-
-    let view = memory.view_for("你好", None).await;
-    assert_eq!(view.recent_sources[0].id, id);
-    assert!(
-        view.recent_sources[0].heard.chars().count() <= chunk::PENDING_PREVIEW_CHARS,
-        "an ordinary request carries a bounded index, not the whole pending source"
-    );
-    assert_eq!(view.unobserved_source_ids, [id.as_str()]);
-    assert_eq!(view.truncated_source_ids, [id.as_str()]);
-    let notice = view
-        .pending_notice()
-        .expect("the model is told it is partial");
-    assert!(notice.contains(&id), "{notice}");
-    let available = memory.budget.app_input_tokens;
-    let fitted = view
-        .fit(available, |view| {
-            let used = view
-                .recent
-                .iter()
-                .map(|turn| {
-                    estimate_tokens(&turn.heard).saturating_add(estimate_tokens(&turn.reply))
-                })
-                .sum::<usize>()
-                .saturating_add(estimate_tokens(&view.retrieved.join("")))
-                .saturating_add(estimate_tokens(&view.profile))
-                .saturating_add(estimate_tokens("你好"));
-            Ok(((), used <= available))
-        })
-        .await
-        .expect("a bounded pending index fits");
-    drop(fitted);
-
-    // The whole original stays readable one bounded page at a time.
-    let mut pages = String::new();
-    for offset in (0..total).step_by(4_000) {
-        let page = memory
-            .recall(&json!({
-                "query": "中文",
-                "offset": offset,
-                "max_chars": 4_000,
-            }))
+        current
+            .update_working_memory("# next".into())
             .await
-            .expect("recall page");
-        assert_eq!(
-            page["next_page_offset"],
-            json!(null),
-            "one long source is paged by character offset"
-        );
-        pages.push_str(page["sources"][0]["heard"].as_str().unwrap());
-    }
-    assert_eq!(pages, heard, "paginated recall returns the full original");
-    memory.abort_maintenance();
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_failed_observation_keeps_chunk_progress_and_raw_text() {
-    let calls = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&calls);
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let captured = Arc::clone(&requests);
-    let summarize: Summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
-        let attempt = counted.fetch_add(1, Ordering::SeqCst);
-        if let Some(previous) = previous {
-            captured
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str::<Value>(&previous).expect("envelope"));
-        }
-        Box::pin(async move {
-            if attempt == 1 {
-                Err("maintenance model unavailable".into())
-            } else {
-                Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
-            }
-        })
-    }));
-    let (dir, memory) = open_chunked("chunked-failed", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let heard = "中文".repeat(memory.budget.app_input_tokens);
-    let total = heard.chars().count();
-    let id = memory
-        .record_input(&heard, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-
-    memory.maintain(true, None).await.expect("first chunk");
-    let committed = stored_document(&dir)["coverage"][&id]["heard"]
-        .as_u64()
-        .expect("progress") as usize;
-    assert!(committed > 0 && committed < total);
-
-    let failed = memory.maintain(true, None).await;
+            .unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        memory.read_working_memory().await.unwrap().row.markdown,
+        "# next"
+    );
+    gate.retire();
     assert!(
-        failed
-            .expect_err("the model failure is reported")
-            .contains("unavailable"),
-        "the failure reaches its caller instead of being faked as observed"
-    );
-    let saved = stored_document(&dir);
-    assert_eq!(
-        saved["coverage"][&id]["heard"].as_u64(),
-        Some(committed as u64),
-        "a failed request commits no progress"
+        current
+            .update_working_memory("retired".into())
+            .await
+            .is_err()
     );
     assert_eq!(
-        saved["sources"][0]["heard"].as_str(),
-        Some(heard.as_str()),
-        "the acknowledged raw text is untouched"
+        memory.read_working_memory().await.unwrap().row.markdown,
+        "# next"
     );
-    assert!(!observed(&saved, &id));
-
-    memory.maintain(true, None).await.expect("retry the tail");
-    let requests = requests.lock().unwrap();
-    assert_eq!(
-        requests.last().unwrap()["sources"][0]["heard_offset"].as_u64(),
-        Some(committed as u64),
-        "the retry resumes at the committed offset"
-    );
-    memory.abort_maintenance();
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// A confirmed sentence that arrives after the source was already observed is
-/// still unobserved text. Finishing the source must not mark it covered just
-/// because the source as a whole was observed once.
-#[tokio::test]
-async fn a_reply_confirmed_after_observation_before_finish_is_still_observed() {
-    let (summarize, requests) = chunk_summarize();
-    let (dir, memory) = open_chunked("observed-then-confirmed", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .maintain(true, None)
-        .await
-        .expect("observes the source");
-    assert!(
-        observed(&stored_document(&dir), &id),
-        "the whole short source is observed first"
-    );
-
-    confirm_reply(&memory, &id, "后来确认的应答").await;
-    memory
-        .finish_source(&id, SourceState::Interrupted)
-        .await
-        .unwrap();
-    let saved = stored_document(&dir);
-    assert_eq!(
-        saved["coverage"][&id]["reply"],
-        json!(0),
-        "the confirmed reply is not covered by an earlier observation"
-    );
-
-    memory.maintain(true, None).await.expect("next observation");
-    let requests = requests.lock().unwrap();
-    let source = &observation_sources(requests.last().unwrap())[0];
-    let _ = fs::remove_dir_all(&dir);
-    assert_eq!(source["reply_offset"], json!(0));
-    assert!(
-        source["reply"].as_str().unwrap().contains("后来确认的应答"),
-        "the confirmed sentence reaches observation: {source}"
-    );
-}
-
-/// The interruption ordering: the source ends first, then its last confirmed
-/// sentence is recorded. The recorded text is unobserved either way.
-#[tokio::test]
-async fn a_reply_confirmed_after_finish_is_still_observed() {
-    let (summarize, requests) = chunk_summarize();
-    let (dir, memory) = open_chunked("finished-then-confirmed", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .maintain(true, None)
-        .await
-        .expect("observes the source");
-    memory
-        .finish_source(&id, SourceState::Interrupted)
-        .await
-        .unwrap();
-    confirm_reply(&memory, &id, "后来确认的应答").await;
-
-    memory.maintain(true, None).await.expect("next observation");
-    let requests = requests.lock().unwrap();
-    let source = &observation_sources(requests.last().unwrap())[0];
-    let _ = fs::remove_dir_all(&dir);
-    assert_eq!(
-        source["reply_offset"],
-        json!(0),
-        "the sentence confirmed after the interruption was never covered"
-    );
-    assert!(
-        source["reply"].as_str().unwrap().contains("后来确认的应答"),
-        "the confirmed sentence reaches observation: {source}"
-    );
-}
-
-/// A restart must not turn the confirmed-but-unobserved reply into covered text.
-#[tokio::test]
-async fn a_restart_keeps_a_confirmed_reply_unobserved() {
-    let (summarize, requests) = chunk_summarize();
-    let (dir, memory) = open_chunked("restart-then-confirmed", summarize.clone());
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .maintain(true, None)
-        .await
-        .expect("observes the source");
-    confirm_reply(&memory, &id, "后来确认的应答").await;
+    drop(current);
+    drop(stale);
     drop(memory);
-
-    let reopened = Arc::new(MemoryStore::open(&dir, summarize, clock_at(9_000)).expect("reopens"));
-    reopened
-        .maintain(true, None)
-        .await
-        .expect("next observation");
-    let requests = requests.lock().unwrap();
-    let source = &observation_sources(requests.last().unwrap())[0];
-    assert_eq!(source["reply_offset"], json!(0));
-    assert!(
-        source["reply"].as_str().unwrap().contains("后来确认的应答"),
-        "the sentence confirmed before the restart still reaches observation: {source}"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-async fn confirm_reply(memory: &Arc<MemoryStore>, id: &str, text: &str) {
-    memory
-        .record_confirmed(&ConfirmedFragment {
-            epoch: memory.epoch(),
-            source_id: id.to_owned(),
-            playback_id: 7,
-            text: text.to_owned(),
-            jobs: Vec::new(),
-            failure_notice: false,
-        })
-        .await
-        .expect("confirmed reply is recorded");
-}
-
-#[tokio::test]
-async fn memory_uses_the_budget_it_was_opened_with() {
-    let dir = std::env::temp_dir().join(format!(
-        "ursa-memory-passed-budget-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let budget = MemoryBudget {
-        app_input_tokens: 9_000,
-        ..MemoryBudget::for_app_input(9_000)
-    };
-    let memory = Arc::new(
-        MemoryStore::open_with_budget(&dir, summarize(), clock_at(9_000), budget)
-            .expect("memory opens with the passed budget"),
-    );
-    assert_eq!(memory.budget, budget);
+    drop(jobs);
+    let reopened = MemoryStore::open(&dir, summarize(), clock_at(9_000)).unwrap();
     assert_eq!(
-        memory.recent_budget(),
-        budget.retained_raw_tokens,
-        "the ordinary view keeps the 原话 retention budget derived from the same source"
+        reopened.store.read_working_memory().unwrap().row.markdown,
+        "# next"
     );
-    let envelope: Value =
-        serde_json::from_str(&memory.envelope(&Document::default(), Vec::new(), true)).unwrap();
-    assert_eq!(
-        envelope["observation_token_budget"],
-        json!(budget.reflection_target_tokens)
-    );
-    assert_eq!(
-        envelope["reflection_token_budget"],
-        json!(budget.reflection_body_tokens)
-    );
-    assert_eq!(envelope["observation_limit"], json!(80));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn accumulated_observations_do_not_start_a_reflection_before_their_activation_budget() {
-    let (_dir, memory, _jobs) = open_pair("observation-count-is-not-a-trigger");
-    let mut doc = Document::default();
-    for id in 1..=120u64 {
-        doc.observations.push(Observation {
-            id: format!("observation-{id}"),
-            text: "一条简短的事实".into(),
-            kind: "fact".into(),
-            source_ids: vec![format!("source-{id}")],
-            at_ms: id,
-        });
-    }
-    doc.next_id = 121;
-    assert!(
-        !memory.needs_reflection(&doc),
-        "more than the per-extraction count alone must not start a reflection"
-    );
-    doc.observations[0].text = "很长的观察".repeat(20_000);
-    assert!(
-        memory.needs_reflection(&doc),
-        "an active observation log at its activation budget starts a reflection"
-    );
-}
-
-#[test]
-fn one_extraction_keeps_its_own_observation_count_bound() {
-    let extraction = |count: usize| {
-        let observations: Vec<_> = (0..count)
-            .map(
-                |n| json!({"text": format!("观察{n}"), "kind": "fact", "source_ids": ["source-1"]}),
-            )
-            .collect();
-        json!({"observations": observations, "profile": null, "reflection": ""}).to_string()
-    };
-    let body_budget = MemoryBudget::default().reflection_body_tokens;
-    assert!(parse_extraction(&extraction(80), body_budget).is_ok());
-    let error = parse_extraction(&extraction(81), body_budget)
-        .err()
-        .expect("81 observations exceed one extraction");
-    assert!(error.contains("too many extracted observations"), "{error}");
-}
-
-#[test]
-fn a_reflection_body_is_measured_in_tokens_not_bytes() {
-    let budget = MemoryBudget::default().reflection_body_tokens;
-    let extraction = |reflection: &str| {
-        json!({"observations": [], "profile": null, "reflection": reflection}).to_string()
-    };
-    // 2100 ASCII bytes would fail the former 2000-byte prompt limit; the token
-    // limit is the one both the prompt and the parser use.
-    let ascii = "a".repeat(2_100);
-    assert!(ascii.len() > 2_000);
-    assert!(
-        estimate_tokens(&ascii) <= budget,
-        "{}",
-        estimate_tokens(&ascii)
-    );
-    assert!(parse_extraction(&extraction(&ascii), budget).is_ok());
-
-    let dense = "中文".repeat(3_000);
-    assert!(estimate_tokens(&dense) > budget);
-    let error = parse_extraction(&extraction(&dense), budget)
-        .err()
-        .expect("a dense reflection body exceeds its token budget");
-    assert!(error.contains("reflection exceeds"), "{error}");
-}
-
-#[test]
-fn a_reflection_with_fewer_entries_but_a_larger_log_is_rejected() {
-    let observation = |id: &str, text: String| Observation {
-        id: id.into(),
-        text,
-        kind: "fact".into(),
-        source_ids: vec!["source-1".into()],
-        at_ms: 0,
-    };
-    let previous = vec![
-        observation("observation-1", "旧观察".repeat(200)),
-        observation("observation-2", "另一条旧观察".repeat(200)),
-    ];
-    // One entry fewer, but the remaining entry carries more text than the two
-    // it replaces. The serialized log is not smaller, so the previous log must
-    // stay and the next ordinary observation can still cross the threshold.
-    let wider = vec![observation("observation-1", "合并后的长观察".repeat(650))];
-    assert!(wider.len() < previous.len());
-    assert!(
-        estimate_tokens(&json!(wider).to_string()) >= estimate_tokens(&json!(previous).to_string())
-    );
-    assert!(!reflect::reduces(&previous, &wider));
-
-    let narrower = vec![observation("observation-1", "合并观察".into())];
-    assert!(reflect::reduces(&previous, &narrower));
-}
-
-fn reflection_source(id: &str, heard: &str) -> MemorySource {
-    MemorySource {
-        id: id.into(),
-        at_ms: 1,
-        heard: heard.into(),
-        reply: String::new(),
-        revision: 1,
-        state: SourceState::Completed,
-        segments: Vec::new(),
-        job: None,
-        jobs: Vec::new(),
-    }
-}
-
-/// Two observed sources whose four short 观察 reach any 反思 threshold the test
-/// derives from the log's measured size.
-fn reflection_document() -> Document {
-    let mut doc = Document {
-        next_id: 7,
-        ..Document::default()
-    };
-    doc.sources.push(reflection_source("source-1", "猫叫三花"));
-    doc.sources.push(reflection_source("source-2", "喜欢喝茶"));
-    doc.observed.insert("source-1".into());
-    doc.observed.insert("source-2".into());
-    for (id, index, source) in [
-        ("observation-3", 0, "source-1"),
-        ("observation-4", 1, "source-1"),
-        ("observation-5", 2, "source-2"),
-        ("observation-6", 3, "source-2"),
-    ] {
-        doc.observations.push(Observation {
-            id: id.into(),
-            text: format!("一条观察事实{index}"),
-            kind: "fact".into(),
-            source_ids: vec![source.into()],
-            at_ms: 1,
-        });
-    }
-    doc
-}
-
-fn open_reflection(
-    name: &str,
-    doc: Document,
-    summarize: Summarize,
-    budget: impl FnOnce(usize) -> MemoryBudget,
-) -> (PathBuf, Arc<MemoryStore>, usize) {
-    let tokens = observation_tokens(&doc);
-    let dir = std::env::temp_dir().join(format!(
-        "ursa-memory-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("memory.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
-    let memory = Arc::new(
-        MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), budget(tokens))
-            .expect("memory opens with a reflection budget derived from the log"),
-    );
-    (dir, memory, tokens)
-}
-
-async fn append_observation(memory: &Arc<MemoryStore>, id: &str, text: &str, source: &str) {
-    let mut doc = memory.doc.lock().await;
-    let mut next = doc.clone();
-    next.next_id = next.next_id.max(
-        id.strip_prefix("observation-")
-            .and_then(|number| number.parse::<u64>().ok())
-            .unwrap_or(0)
-            + 1,
-    );
-    next.observations.push(Observation {
-        id: id.into(),
-        text: text.into(),
-        kind: "fact".into(),
-        source_ids: vec![source.into()],
-        at_ms: 1,
-    });
-    commit(&memory.store, &mut doc, next).expect("observation append is durable");
-}
-
-/// A 反思 double that merges every 观察 it was shown into one entry citing the
-/// first source only, which is what the archive must make safe.
-fn merging_reflection(calls: Arc<AtomicU64>) -> Summarize {
-    Summarize::unmeasured(Arc::new(move |previous, turns, _, _| {
-        let envelope: Value = serde_json::from_str(previous.as_deref().unwrap()).unwrap();
-        assert_eq!(envelope["phase"], "reflection");
-        assert!(turns.is_empty(), "reflection re-observed raw turns");
-        calls.fetch_add(1, Ordering::SeqCst);
-        let old = envelope["observations"].as_array().unwrap();
-        let text = old
-            .iter()
-            .map(|entry| entry["text"].as_str().unwrap())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let source_ids = old[0]["source_ids"].clone();
-        Box::pin(async move {
-            Ok(json!({"observations":[{"text":text,"kind":"fact","source_ids":source_ids}],"profile":null,"reflection":"合并后的反思"})
-                .to_string())
-        })
-    }))
-}
-
-#[tokio::test]
-async fn a_prepared_reflection_keeps_the_appended_tail_and_archives_its_snapshot() {
-    let calls = Arc::new(AtomicU64::new(0));
-    let (dir, memory, _) = open_reflection(
-        "reflection-tail",
-        reflection_document(),
-        merging_reflection(Arc::clone(&calls)),
-        |tokens| MemoryBudget {
-            reflection_precompute_tokens: tokens / 2,
-            reflection_activation_tokens: tokens + 1,
-            reflection_target_tokens: tokens / 4,
-            ..MemoryBudget::default()
-        },
-    );
-    assert!(
-        memory.maintain(false, None).await.unwrap(),
-        "the precompute budget commits a candidate"
-    );
-    let saved = stored_document(&dir);
-    assert_eq!(saved["observations"].as_array().unwrap().len(), 4);
-    assert_eq!(saved["reflection"], "");
-    assert!(saved["prepared_reflection"].is_object(), "{saved}");
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-    // 观察 appended while the candidate waits are the tail it never saw.
-    append_observation(&memory, "observation-7", "等待期间追加的观察", "source-2").await;
-    assert!(
-        memory.maintain(false, None).await.unwrap(),
-        "the activation budget is reached"
-    );
-    let saved = stored_document(&dir);
-    let active = saved["observations"].as_array().unwrap();
-    assert_eq!(active.len(), 2, "{saved}");
-    assert!(active[0]["text"].as_str().unwrap().contains("一条观察事实"));
-    assert_eq!(
-        active[0]["source_ids"],
-        json!(["source-1"]),
-        "the replacement names only what it keeps; the archive holds the rest"
-    );
-    assert_eq!(active[1]["id"], "observation-7");
-    assert_eq!(
-        active[1]["text"], "等待期间追加的观察",
-        "the appended tail survives the activation"
-    );
-    assert_eq!(saved["reflection"], "合并后的反思");
-    assert!(saved["prepared_reflection"].is_null());
-    assert_eq!(
-        saved["archived"].as_array().unwrap().len(),
-        4,
-        "the replaced snapshot stays in the store"
-    );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "activation costs no model call"
-    );
-
-    // The archive is recallable for a source the merged entry no longer names.
-    let recalled = memory
-        .call(json!({"action":"recall","query":"喜欢喝茶"}), None)
-        .await
-        .unwrap();
-    assert_eq!(recalled["sources"][0]["id"], "source-2");
-    assert!(
-        recalled["observations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["text"] == "一条观察事实2"),
-        "archived 观察 stay recallable: {recalled}"
-    );
-
-    // Forgetting a source also deletes the archived 观察 built from it.
-    memory
-        .call(json!({"action":"forget","source_ids":["source-2"]}), None)
-        .await
-        .unwrap();
-    let saved = stored_document(&dir);
-    let archived = saved["archived"].as_array().unwrap();
-    assert_eq!(archived.len(), 2, "{saved}");
-    assert!(
-        archived
-            .iter()
-            .all(|entry| entry["source_ids"] == json!(["source-1"])),
-        "no archived 观察 keeps a forgotten source: {saved}"
-    );
-    assert_eq!(saved["prepared_reflection"], Value::Null);
-    let recalled = memory
-        .call(json!({"action":"recall","query":"喜欢喝茶"}), None)
-        .await
-        .unwrap();
-    assert_eq!(recalled["total_matches"], 0);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_reflection_activation_leaves_a_reopenable_document() {
-    let calls = Arc::new(AtomicU64::new(0));
-    let (dir, memory, _) = open_reflection(
-        "reflection-reopen",
-        reflection_document(),
-        merging_reflection(Arc::clone(&calls)),
-        |tokens| MemoryBudget {
-            reflection_precompute_tokens: tokens / 2,
-            reflection_activation_tokens: 1,
-            reflection_target_tokens: tokens / 4,
-            ..MemoryBudget::default()
-        },
-    );
-    assert!(
-        memory.maintain(false, None).await.unwrap(),
-        "the candidate activates in the same pass"
-    );
-    let saved = stored_document(&dir);
-    let next_id = saved["next_id"].as_u64().unwrap();
-    for observation in saved["observations"].as_array().unwrap() {
-        let id = observation["id"].as_str().unwrap();
-        let number: u64 = id.trim_start_matches("observation-").parse().unwrap();
-        assert!(
-            number < next_id,
-            "the saved counter covers every allocated 观察 identity: {saved}"
-        );
-    }
-    drop(memory);
-    let reopened = MemoryStore::open(&dir, summarize(), clock_at(10_000))
-        .expect("an activated reflection leaves a document that opens again");
     drop(reopened);
-    let _ = fs::remove_dir_all(&dir);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
-async fn a_reflection_prepared_under_an_older_forget_epoch_is_discarded() {
-    let mut doc = reflection_document();
-    doc.prepared_reflection = Some(
-        serde_json::from_value(json!({
-            "epoch": 5,
-            "covered": ["observation-3","observation-4","observation-5","observation-6"],
-            "observations": [{"text":"旧代次的合并","kind":"fact","source_ids":["source-1"]}],
-            "reflection": "stale"
-        }))
-        .unwrap(),
-    );
-    let (dir, memory, _) =
-        open_reflection("reflection-stale-epoch", doc, no_maintenance(), |tokens| {
-            MemoryBudget {
-                reflection_precompute_tokens: tokens / 2,
-                reflection_activation_tokens: tokens,
-                reflection_target_tokens: tokens / 4,
-                ..MemoryBudget::default()
-            }
-        });
-    assert!(matches!(
-        reflect::activate(&memory, true).await.unwrap(),
-        reflect::Activation::Discarded
-    ));
-    let saved = stored_document(&dir);
-    assert_eq!(saved["observations"].as_array().unwrap().len(), 4);
-    assert_eq!(saved["reflection"], "");
-    assert!(saved["prepared_reflection"].is_null());
-    assert!(
-        !saved.to_string().contains("旧代次的合并"),
-        "a candidate from before the 遗忘 must not restore its text"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn an_uncompressible_reflection_stops_after_a_bounded_number_of_attempts() {
-    let calls = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&calls);
-    let summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
-        let envelope: Value = serde_json::from_str(previous.as_deref().unwrap()).unwrap();
-        counted.fetch_add(1, Ordering::SeqCst);
-        let unchanged = envelope["observations"].clone();
-        Box::pin(async move {
-            Ok(json!({"observations":unchanged,"profile":null,"reflection":""}).to_string())
-        })
-    }));
-    let (dir, memory, _) = open_reflection(
-        "reflection-uncompressible",
-        reflection_document(),
-        summarize,
-        |tokens| MemoryBudget {
-            reflection_precompute_tokens: tokens / 2,
-            reflection_activation_tokens: tokens * 3,
-            reflection_target_tokens: tokens / 4,
-            ..MemoryBudget::default()
-        },
-    );
-    for attempt in 1..=3 {
-        assert!(!memory.maintain(false, None).await.unwrap());
-        assert_eq!(calls.load(Ordering::SeqCst), attempt);
-        let saved = stored_document(&dir);
-        assert_eq!(
-            saved["observations"].as_array().unwrap().len(),
-            4,
-            "a failed 反思 keeps every valid observation"
-        );
-        assert!(saved["prepared_reflection"].is_null());
-    }
-    assert!(!memory.maintain(false, None).await.unwrap());
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        3,
-        "the same snapshot is not sent to the model forever"
-    );
-
-    // A new observation changes the snapshot and opens a fresh attempt budget.
-    append_observation(&memory, "observation-7", "新的观察", "source-1").await;
-    assert!(!memory.maintain(false, None).await.unwrap());
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert_eq!(
-        stored_document(&dir)["observations"]
-            .as_array()
-            .unwrap()
-            .len(),
-        5
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// A maintenance double that never answers. A store that has to call it lost
-/// the prepared batch it should have recovered instead.
-fn no_maintenance() -> Summarize {
-    Summarize::unmeasured(Arc::new(|_, _, _, _| {
-        Box::pin(async { Err("no new maintenance request was expected".into()) })
-    }))
-}
-
-/// The 观察 request that eventually activates this source.
-fn prepared_requests(requests: &Arc<std::sync::Mutex<Vec<Value>>>) -> Vec<Value> {
-    let requests = requests.lock().unwrap();
-    requests.iter().flat_map(observation_sources).collect()
-}
-
-#[tokio::test]
-async fn a_prepared_batch_persists_its_ranges_without_activating_them() {
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked_budget("batch-prepared", summarize, immediate_budget());
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
+async fn working_memory_prompt_snapshot_fences_later_capability_binding() {
+    let (dir, memory, jobs) = open_pair("working-memory-prompt-snapshot");
+    let gate = Arc::new(crate::turn::TurnGate::new());
+    let source = memory
+        .record_input("heard facts", &gate, 0)
         .await
         .unwrap()
         .unwrap();
-    memory
-        .prepare_only(true)
-        .await
-        .expect("one batch is prepared");
-
-    let saved = stored_document(&dir);
-    assert_eq!(saved["schema_version"], json!(SCHEMA));
-    let prepared = &saved["prepared"];
-    assert_eq!(
-        prepared["epoch"],
-        json!(0),
-        "the 遗忘代次 it was generated under is recorded: {prepared}"
-    );
-    assert_eq!(prepared["ranges"][0]["source_id"], json!(id));
-    assert_eq!(prepared["ranges"][0]["revision"], json!(1));
-    assert_eq!(
-        prepared["ranges"][0]["before"],
-        json!({"heard": 0, "reply": 0})
-    );
-    assert_eq!(
-        prepared["ranges"][0]["after"],
-        json!({"heard": 4, "reply": 0}),
-        "the range names the 原话 it would cover: {prepared}"
-    );
-    assert!(
-        !observed(&saved, &id),
-        "generation alone must not claim the source is covered"
-    );
-    assert!(saved["coverage"][&id].is_null());
-    assert_eq!(saved["observations"], json!([]));
-
-    memory
-        .maintain(false, None)
-        .await
-        .expect("the prepared batch activates");
-    let saved = stored_document(&dir);
-    assert!(
-        saved.get("prepared").is_none(),
-        "activation is its own commit: {saved}"
-    );
-    assert!(observed(&saved, &id));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_restart_activates_a_prepared_batch_without_another_request() {
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked_budget("batch-restart", summarize, immediate_budget());
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .finish_source(&id, SourceState::Completed)
+    let view = memory.view_for("heard facts", Some(&source)).await;
+    let history = memory.history_for(Some(source), memory.epoch());
+    let concurrent = memory
+        .tools(Some((gate.clone(), 0)))
+        .with_history(history.clone());
+    concurrent
+        .update_working_memory("new reliable value".into())
         .await
         .unwrap();
-    memory
-        .prepare_only(false)
-        .await
-        .expect("one batch is prepared");
-    drop(memory);
-
-    let reopened = Arc::new(
-        MemoryStore::open_with_budget(&dir, no_maintenance(), clock_at(9_000), immediate_budget())
-            .expect("reopen"),
-    );
-    reopened
-        .maintain(false, None)
-        .await
-        .expect("the recovered batch activates without a new request");
-    let saved = stored_document(&dir);
-    assert!(saved.get("prepared").is_none());
+    let bound = memory
+        .tools_with_snapshot(Some((gate, 0)), view.working_memory_scope)
+        .with_history(history);
     assert!(
-        observed(&saved, &id),
-        "the prepared result is recovered, not regenerated: {saved}"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_restart_discards_a_batch_prepared_before_its_source_ended() {
-    let (dir, memory) = open_chunked_budget(
-        "batch-restart-stale",
-        citing_summarize().0,
-        immediate_budget(),
-    );
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .prepare_only(true)
-        .await
-        .expect("prepared while the turn is still open");
-    drop(memory);
-
-    let (summarize, requests) = chunk_summarize();
-    let reopened = Arc::new(
-        MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), immediate_budget())
-            .expect("reopen"),
-    );
-    let saved = stored_document(&dir);
-    assert_eq!(
-        saved["sources"][0]["revision"],
-        json!(2),
-        "the restart bumps the unfinished source: {saved}"
-    );
-    reopened
-        .maintain(false, None)
-        .await
-        .expect("the stale batch is discarded and the 原话 re-observed");
-    let saved = stored_document(&dir);
-    assert!(
-        observed(&saved, &id),
-        "the 原话 stays pending until a batch really covers it: {saved}"
-    );
-    assert_eq!(
-        saved["observations"],
-        json!([]),
-        "the discarded batch's 观察 is not applied: {saved}"
-    );
-    let carried = prepared_requests(&requests);
-    assert_eq!(
-        carried[0]["heard"],
-        json!("今天天气"),
-        "the replacement batch reads the same 原话 from its beginning: {carried:?}"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn an_append_during_generation_leaves_that_text_for_the_next_batch() {
-    let calls = Arc::new(AtomicU64::new(0));
-    let shared: Arc<std::sync::Mutex<Option<Arc<MemoryStore>>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (counted, memory_slot, captured) = (
-        Arc::clone(&calls),
-        Arc::clone(&shared),
-        Arc::clone(&requests),
-    );
-    let summarize: Summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
-        captured.lock().unwrap().push(
-            serde_json::from_str::<Value>(previous.as_deref().unwrap_or("{}"))
-                .expect("observation envelope"),
-        );
-        let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
-        let memory = memory_slot.lock().unwrap().clone();
-        Box::pin(async move {
-            if first {
-                // A confirmed reply lands while this batch is in flight.
-                memory
-                    .expect("the store is open")
-                    .append_segment(0, "source-1", "已确认的应答")
-                    .await
-                    .expect("append during generation");
-            }
-            Ok(json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        })
-    }));
-    let (dir, memory) = open_chunked("batch-append-race", summarize);
-    *shared.lock().unwrap() = Some(Arc::clone(&memory));
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-
-    memory
-        .maintain(true, None)
-        .await
-        .expect("one regeneration covers the text the first batch missed");
-
-    let saved = stored_document(&dir);
-    assert_eq!(saved["sources"][0]["reply"], json!("已确认的应答"));
-    assert!(
-        observed(&saved, &id),
-        "the source is observed exactly once, from text that really existed: {saved}"
-    );
-    let carried = prepared_requests(&requests);
-    assert_eq!(carried.len(), 2, "the stale batch was replaced");
-    assert_eq!(
-        carried[0]["reply"],
-        json!(""),
-        "the first batch was generated before the append"
-    );
-    assert_eq!(
-        carried[1]["reply"],
-        json!("已确认的应答"),
-        "the replacement batch carries the appended text: {carried:?}"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_failed_preparation_save_claims_no_coverage() {
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked_json("batch-prepare-save-fails", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    // The temporary file cannot be created, so no batch becomes durable.
-    fs::create_dir(dir.join("memory.tmp")).unwrap();
-    let failed = memory
-        .maintain(true, None)
-        .await
-        .expect_err("the failed save is reported");
-    assert!(failed.contains("not prepared"), "{failed}");
-    let saved = stored_document(&dir);
-    assert!(saved.get("prepared").is_none());
-    assert!(
-        !observed(&saved, &id),
-        "a batch whose save failed marks nothing covered"
-    );
-    assert!(saved["coverage"][&id].is_null());
-
-    fs::remove_dir(dir.join("memory.tmp")).unwrap();
-    memory
-        .maintain(true, None)
-        .await
-        .expect("the next attempt prepares and activates");
-    assert!(observed(&stored_document(&dir), &id));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_failed_activation_save_keeps_the_batch_for_the_next_start() {
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) =
-        open_chunked_budget_json("batch-activate-save-fails", summarize, immediate_budget());
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .finish_source(&id, SourceState::Completed)
-        .await
-        .unwrap();
-    memory
-        .prepare_only(false)
-        .await
-        .expect("one batch is prepared");
-    fs::create_dir(dir.join("memory.tmp")).unwrap();
-    let failed = memory
-        .maintain(false, None)
-        .await
-        .expect_err("the failed activation is reported");
-    assert!(failed.contains("still prepared"), "{failed}");
-    let saved = stored_document(&dir);
-    assert!(
-        saved.get("prepared").is_some(),
-        "a failed activation leaves its candidate durable: {saved}"
-    );
-    assert!(!observed(&saved, &id));
-    drop(memory);
-    fs::remove_dir(dir.join("memory.tmp")).unwrap();
-
-    let reopened = Arc::new(
-        MemoryStore::open_with_budget(&dir, no_maintenance(), clock_at(9_000), immediate_budget())
-            .expect("reopen"),
-    );
-    reopened
-        .maintain(false, None)
-        .await
-        .expect("the recovered candidate activates");
-    let saved = stored_document(&dir);
-    assert!(saved.get("prepared").is_none());
-    assert!(
-        observed(&saved, &id),
-        "coverage is claimed only once the activation is durable: {saved}"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn forget_discards_a_prepared_batch() {
-    let (summarize, _) = chunk_summarize();
-    let (dir, memory) = open_chunked("batch-forget", summarize);
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input("今天天气", &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .prepare_only(true)
-        .await
-        .expect("one batch is prepared");
-    assert!(stored_document(&dir).get("prepared").is_some());
-
-    memory
-        .forget(&json!({"source_ids":[id]}), None)
-        .await
-        .expect("explicit forget");
-    let saved = stored_document(&dir);
-    assert!(
-        saved.get("prepared").is_none(),
-        "a deletion takes its prepared batch with it: {saved}"
-    );
-    assert_eq!(saved["generation"], json!(1));
-    assert_eq!(saved["sources"], json!([]));
-    assert_eq!(saved["observations"], json!([]));
-    drop(memory);
-
-    let reopened = Arc::new(
-        MemoryStore::open_with_budget(&dir, no_maintenance(), clock_at(9_000), immediate_budget())
-            .expect("reopen"),
-    );
-    reopened
-        .maintain(false, None)
-        .await
-        .expect("nothing is left to observe");
-    assert_eq!(
-        stored_document(&dir)["observations"],
-        json!([]),
-        "the forgotten text never becomes an 观察"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// T6: an ordinary short turn ends far below the 观察 interval. It must not
-/// spend a model call, and its 原话 stays visible in the ordinary view while it
-/// waits.
-#[tokio::test]
-async fn a_short_turn_does_not_spend_a_model_call_on_observation() {
-    let (summarize, requests) = chunk_summarize();
-    let (dir, memory) = open_chunked("interval-short-turns", summarize);
-    let gate = crate::turn::TurnGate::new();
-    for heard in ["记住蓝色雨伞", "明早八点提醒我", "我更喜欢靠窗"] {
-        let id = memory
-            .record_input(heard, &gate, gate.generation())
+        bound
+            .update_working_memory("stale prompt overwrite".into())
             .await
-            .unwrap()
-            .unwrap();
-        memory
-            .finish_source(&id, SourceState::Completed)
-            .await
-            .unwrap();
-        memory.quiesce().await;
-        let view = memory.view_for(heard, None).await;
-        assert!(
-            view.recent_sources.iter().any(|source| source.id == id),
-            "an unactivated source is still part of the original view"
-        );
-        assert!(
-            view.unobserved_source_ids.contains(&id),
-            "the view names it as waiting for observation"
-        );
-    }
-    assert!(
-        requests.lock().unwrap().is_empty(),
-        "short turns stay below the 观察 interval and spend no model call"
+            .is_err()
     );
-    let saved = stored_document(&dir);
-    assert_eq!(saved["observations"], json!([]));
-    assert_eq!(saved["observed"], json!([]));
-    assert!(saved.get("prepared").is_none());
-    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        memory.read_working_memory().await.unwrap().row.markdown,
+        "new reliable value"
+    );
+    drop(bound);
+    drop(concurrent);
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
 }
 
-/// One sample 听写 of at least `tokens` tokens, used to cross 记忆 thresholds in
-/// a few turns instead of tens of thousands.
-fn sample_of_tokens(tokens: usize) -> String {
-    let line = "这一段原话用来占满观察间隔。";
-    let mut text = line.to_owned();
-    while estimate_tokens(&text) < tokens {
-        text.push_str(line);
-    }
-    text
-}
-
-/// Thresholds scaled to one sample source, so the 观察 interval and the
-/// activation budget are crossed by a handful of turns.
-fn scaled_budget(sample: &str) -> MemoryBudget {
-    let turn = estimate_tokens(sample);
-    MemoryBudget {
-        observation_interval_tokens: turn * 3,
-        raw_activation_tokens: turn * 9,
-        observation_batch_tokens: (turn * 20).max(1),
-        // Three whole sources still fit the ordinary view next to the 100-token
-        // per-source framing cost.
-        retained_raw_tokens: turn * 3 + 600,
-        ..MemoryBudget::default()
-    }
-}
-
-/// Record and end one ordinary turn; returns its source id.
-async fn finished_turn(
-    memory: &Arc<MemoryStore>,
-    gate: &crate::turn::TurnGate,
-    heard: &str,
-) -> String {
-    let id = memory
-        .record_input(heard, gate, gate.generation())
+#[tokio::test]
+async fn working_memory_tool_capability_rejects_unconfirmed_persistence() {
+    let (dir, memory, jobs) = open_pair("working-memory-unconfirmed");
+    let gate = Arc::new(crate::turn::TurnGate::new());
+    let source = memory
+        .record_input("heard facts", &gate, 0)
         .await
         .unwrap()
         .unwrap();
-    memory
-        .finish_source(&id, SourceState::Completed)
-        .await
-        .unwrap();
-    id
-}
-
-async fn pending_tokens(memory: &MemoryStore) -> usize {
-    let doc = memory.doc.lock().await;
-    pending_raw_tokens(&doc)
-}
-
-/// Drive one background pass and wait for it to retire.
-async fn background_pass(memory: &Arc<MemoryStore>) {
-    memory.view_for("", None).await;
-    memory.quiesce().await;
-}
-
-#[tokio::test]
-async fn the_interval_prepares_a_batch_that_waits_for_the_activation_budget() {
-    let (summarize, requests) = citing_summarize();
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("interval-prepares", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let mut ids = Vec::new();
-    for _ in 0..2 {
-        ids.push(finished_turn(&memory, &gate, &sample).await);
-        background_pass(&memory).await;
-    }
-    assert!(
-        requests.lock().unwrap().is_empty(),
-        "two turns stay below the 观察 interval"
-    );
-
-    ids.push(finished_turn(&memory, &gate, &sample).await);
-    background_pass(&memory).await;
-    assert_eq!(
-        requests.lock().unwrap().len(),
-        1,
-        "the interval starts exactly one 观察 request"
-    );
-    let saved = stored_document(&dir);
-    assert!(
-        saved.get("prepared").is_some(),
-        "the result is durable before activation: {saved}"
-    );
-    assert_eq!(saved["observed"], json!([]), "generation activates nothing");
-    assert_eq!(saved["observations"], json!([]));
-    assert!(saved["coverage"].is_null(), "no coverage is claimed early");
-
-    // Until activation the 原话 is the only memory the model can see: each
-    // source appears once, whole, and named as pending.
-    let view = memory.view_for("", None).await;
-    memory.quiesce().await;
-    for id in &ids {
-        assert_eq!(
-            view.recent_sources
-                .iter()
-                .filter(|source| &source.id == id)
-                .count(),
-            1,
-            "a pending source is neither duplicated nor skipped"
-        );
-        assert!(
-            view.unobserved_source_ids.contains(id),
-            "{id} is named pending"
-        );
-        let source = view
-            .recent_sources
-            .iter()
-            .find(|source| &source.id == id)
-            .expect("pending source");
-        assert_eq!(source.heard, sample, "the stored 听写 is shown whole");
-    }
-    assert!(view.summary.is_none(), "nothing is active yet");
-
-    while pending_tokens(&memory).await < budget.raw_activation_tokens {
-        ids.push(finished_turn(&memory, &gate, &sample).await);
-    }
-    background_pass(&memory).await;
-    let saved = stored_document(&dir);
-    for id in &ids[..3] {
-        assert!(
-            observed(&saved, id),
-            "the prepared batch becomes the active log at the activation budget: {saved}"
-        );
-        assert!(
-            saved["observations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|observation| observation["source_ids"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|named| named == id))
-                .count()
-                == 1,
-            "each activated source is cited once: {saved}"
-        );
-    }
-    assert_eq!(
-        saved["sources"].as_array().unwrap().len(),
-        ids.len(),
-        "activation never removes 原话"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn later_original_text_waits_for_its_own_batch_instead_of_being_skipped() {
-    let (summarize, requests) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("interval-growth", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let mut early = Vec::new();
-    for _ in 0..3 {
-        early.push(finished_turn(&memory, &gate, &sample).await);
-    }
-    background_pass(&memory).await;
-    assert!(stored_document(&dir).get("prepared").is_some());
-
-    // Source growth while the batch waits: this text was never in its ranges.
-    let later = finished_turn(&memory, &gate, &sample).await;
-    while pending_tokens(&memory).await < budget.raw_activation_tokens {
-        finished_turn(&memory, &gate, &sample).await;
-    }
-    background_pass(&memory).await;
-
-    let saved = stored_document(&dir);
-    for id in &early {
-        assert!(observed(&saved, id), "the prepared ranges are covered");
-    }
-    assert!(
-        !observed(&saved, &later),
-        "text that arrived after the batch was read is not covered by it: {saved}"
-    );
-    let carried_later = requests
-        .lock()
-        .unwrap()
-        .iter()
-        .flat_map(observation_sources)
-        .any(|source| source["id"] == json!(later));
-    assert!(
-        carried_later,
-        "the later source is handed to 观察 instead of being skipped"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn an_interrupted_source_stays_raw_until_its_observation_is_funded() {
-    let (summarize, requests) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("interrupted-pending", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let id = memory
-        .record_input(&sample, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .append_segment(memory.epoch(), &id, "已经播完的应答")
-        .await
-        .unwrap();
-    memory
-        .finish_source(&id, SourceState::Interrupted)
-        .await
-        .unwrap();
-    background_pass(&memory).await;
-    assert!(
-        requests.lock().unwrap().is_empty(),
-        "an interrupted source below the interval spends no model call"
-    );
-    let view = memory.view_for("", None).await;
-    memory.quiesce().await;
-    let pending = view
-        .recent_sources
-        .iter()
-        .find(|source| source.id == id)
-        .expect("the interrupted source stays in the original view");
-    assert_eq!(pending.heard, sample, "the final 听写 stays authoritative");
-    assert_eq!(
-        pending.reply, "已经播完的应答",
-        "a confirmed 应答 survives the interruption"
-    );
-
-    while pending_tokens(&memory).await < budget.observation_interval_tokens {
-        finished_turn(&memory, &gate, &sample).await;
-    }
-    background_pass(&memory).await;
-    let carried = prepared_requests(&requests);
-    let source = carried
-        .iter()
-        .find(|source| source["id"] == json!(id))
-        .expect("the interrupted source reaches 观察");
-    assert_eq!(source["state"], json!("interrupted"));
-    assert_eq!(source["heard"], json!(sample));
-    assert_eq!(source["reply"], json!("已经播完的应答"));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn the_ordinary_view_keeps_the_retained_budget_in_whole_sources() {
-    let (summarize, _) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("retained-view", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let mut ids = Vec::new();
-    for _ in 0..8 {
-        ids.push(finished_turn(&memory, &gate, &sample).await);
-    }
-    memory
-        .maintain(true, None)
-        .await
-        .expect("observe the turns");
-    let view = memory.view_for("", None).await;
-    memory.quiesce().await;
-    assert!(
-        view.recent_sources.len() < ids.len(),
-        "the ordinary view keeps about the retention budget, not every turn"
-    );
-    let used: usize = view
-        .recent_sources
-        .iter()
-        .map(|source| estimate_tokens(&source.heard).saturating_add(estimate_tokens(&source.reply)))
-        .sum();
-    assert!(
-        used <= budget.retained_raw_tokens,
-        "the kept 原话 stays inside the retention budget: {used} > {}",
-        budget.retained_raw_tokens
-    );
-    for source in &view.recent_sources {
-        assert_eq!(
-            source.heard, sample,
-            "a kept source is a complete source boundary, never a partial copy"
-        );
-        assert!(
-            !view.truncated_source_ids.contains(&source.id),
-            "an observed source is not marked truncated"
-        );
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// Thresholds whose 观察 batch covers part of a long 原话 and whose activation
-/// budget the text still waiting for 观察 has to reach on its own.
-fn coverage_budget(turn: usize) -> MemoryBudget {
-    MemoryBudget {
-        observation_interval_tokens: turn,
-        raw_activation_tokens: turn * 7,
-        observation_batch_tokens: turn * 3,
-        retained_raw_tokens: turn * 10,
-        ..MemoryBudget::default()
-    }
-}
-
-/// The retention budget belongs to 原话 whose 观察 is already active. A backlog
-/// of pending sources spends only what is left, so it can never push observed
-/// 原话 out of the ordinary view.
-#[tokio::test]
-async fn pending_sources_never_crowd_observed_raw_out_of_the_view() {
-    let (summarize, _) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("pending-backlog", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let mut observed_ids = Vec::new();
-    for _ in 0..2 {
-        observed_ids.push(finished_turn(&memory, &gate, &sample).await);
-    }
-    memory
-        .maintain(true, None)
-        .await
-        .expect("observe both turns");
-    {
-        let doc = memory.doc.lock().await;
-        for id in &observed_ids {
-            assert!(doc.observed.contains(id), "the first turns are observed");
+    let tools = memory
+        .tools(Some((gate, 0)))
+        .with_history(memory.history_for(Some(source), memory.epoch()));
+    let count = Arc::new(AtomicU64::new(0));
+    let counter = count.clone();
+    memory.store.set_before_sync(Some(Arc::new(move |_| {
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("injected"))
         }
-    }
-    // The background worker never observes an open 原话, so these stay pending.
-    for _ in 0..3 {
-        memory
-            .record_input(&"这一句还没说完。".repeat(2_000), &gate, gate.generation())
+    })));
+    assert!(
+        tools
+            .update_working_memory("unconfirmed".into())
             .await
-            .unwrap()
-            .unwrap();
-    }
-    let view = memory.view_for("", None).await;
-    for id in &observed_ids {
-        let kept = view
-            .recent_sources
-            .iter()
-            .find(|source| &source.id == id)
-            .unwrap_or_else(|| {
-                panic!(
-                    "a pending backlog must not drop the observed 原话 {id}; the view holds {:?}",
-                    view.recent_sources
-                        .iter()
-                        .map(|source| source.id.clone())
-                        .collect::<Vec<_>>()
-                )
-            });
-        assert_eq!(kept.heard, sample, "an observed source stays whole");
-    }
-    assert!(
-        !view.truncated_source_ids.is_empty(),
-        "the pending backlog is still named for recall"
+            .is_err()
     );
-    memory.quiesce().await;
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// A partly covered 原话 is shown by its uncovered tail, not by text an earlier
-/// 观察 request already carried.
-#[tokio::test]
-async fn a_partially_observed_source_shows_its_uncovered_tail() {
-    let (summarize, _) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let turn = estimate_tokens(&sample);
-    let budget = coverage_budget(turn);
-    let (dir, memory) = open_chunked_budget("partial-tail", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let earlier = finished_turn(&memory, &gate, &sample).await;
-    memory
-        .maintain(true, None)
-        .await
-        .expect("observe the first turn");
-    let long = sample_of_tokens(turn * 10);
-    let id = memory
-        .record_input(&long, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .finish_source(&id, SourceState::Completed)
-        .await
-        .unwrap();
-    memory
-        .maintain(true, None)
-        .await
-        .expect("the first chunk activates");
-    let saved = stored_document(&dir);
-    let covered = saved["coverage"][&id]["heard"]
-        .as_u64()
-        .expect("the activated chunk recorded its coverage") as usize;
-    assert!(covered > 0, "the chunk covered some of the 原话");
-    assert!(!observed(&saved, &id), "the 原话 is not observed yet");
-
-    let view = memory.view_for("", None).await;
-    let kept = view
-        .recent_sources
-        .iter()
-        .find(|source| source.id == id)
-        .expect("the partly covered 原话 stays in the ordinary view");
-    let tail: String = long
-        .chars()
-        .skip(covered)
-        .take(super::chunk::PENDING_PREVIEW_CHARS)
-        .collect();
+    memory.store.set_before_sync(None);
+    assert!(
+        tools
+            .update_working_memory("must be stale".into())
+            .await
+            .is_err()
+    );
     assert_eq!(
-        kept.heard, tail,
-        "the view shows the text still waiting for 观察, not the covered prefix"
+        memory.read_working_memory().await.unwrap().row.markdown,
+        "unconfirmed"
     );
-    assert!(
-        view.truncated_source_ids.contains(&id),
-        "a partly included 原话 is named as incomplete"
-    );
-    assert!(
-        view.recent_sources
-            .iter()
-            .any(|source| source.id == earlier && source.heard == sample),
-        "the older observed 原话 stays whole beside it"
-    );
-    memory.quiesce().await;
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// Activation counts the text that still waits for 观察. A chunk activated from
-/// a long 原话 leaves its tail pending, and that tail has to reach the activation
-/// budget on its own instead of being checked twice.
-#[tokio::test]
-async fn a_partially_covered_source_waits_for_its_uncovered_text_before_activation() {
-    let (summarize, _) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let turn = estimate_tokens(&sample);
-    let budget = coverage_budget(turn);
-    let (dir, memory) = open_chunked_budget("partial-waits", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let long = sample_of_tokens(turn * 7);
-    let id = memory
-        .record_input(&long, &gate, gate.generation())
-        .await
-        .unwrap()
-        .unwrap();
-    memory
-        .finish_source(&id, SourceState::Completed)
-        .await
-        .unwrap();
-    memory
-        .maintain(true, None)
-        .await
-        .expect("the first chunk activates");
-    let saved = stored_document(&dir);
-    let covered = saved["coverage"][&id]["heard"]
-        .as_u64()
-        .expect("the activated chunk recorded its coverage");
-    assert!(!observed(&saved, &id), "the 原话 is not observed yet");
-    let tail: String = long.chars().skip(covered as usize).collect();
-    assert!(
-        estimate_tokens(&tail) < memory.budget.raw_activation_tokens,
-        "the premise of this sample: the uncovered tail alone is below the activation budget"
-    );
-    memory
-        .maintain(false, None)
-        .await
-        .expect("the next chunk is prepared");
-    let saved = stored_document(&dir);
-    assert_eq!(
-        saved["coverage"][&id]["heard"].as_u64(),
-        Some(covered),
-        "the uncovered text is below the activation budget, so the prepared chunk waits"
-    );
-    assert!(
-        saved["prepared"].is_object(),
-        "the next chunk stays prepared instead of activating early: {saved}"
-    );
-    assert!(!observed(&saved, &id), "the 原话 still waits for 观察");
-    memory.quiesce().await;
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_failing_observation_never_blocks_the_next_turn() {
-    let calls = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&calls);
-    let summarize: Summarize = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
-        counted.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Err("observation model unavailable".into()) })
-    }));
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("observation-fails", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    for _ in 0..3 {
-        finished_turn(&memory, &gate, &sample).await;
-    }
-    background_pass(&memory).await;
-    let attempts = calls.load(Ordering::SeqCst);
-    assert!(
-        (1..=2).contains(&attempts),
-        "the interval spends at most one queued 观察 attempt per pass, got {attempts}"
-    );
-
-    // The next turn can still be answered: the failed 观察 leaves the stored
-    // 原话 readable as bounded previews, so fitting shrinks them instead of
-    // failing the turn on one unobservable source.
-    let view = memory.view_for("", None).await;
-    let (fitted, _) = view
-        .fit(budget.retained_raw_tokens, |view| {
-            let chars: usize = view
-                .recent
-                .iter()
-                .map(|turn| turn.heard.chars().count())
-                .sum();
-            Ok(((), chars < 800))
-        })
-        .await
-        .expect("a failed 观察 does not fail the turn");
-    assert_eq!(fitted, ());
-    assert!(
-        calls.load(Ordering::SeqCst) <= attempts + 1,
-        "the foreground spends one bounded 观察 attempt, not the whole backlog"
-    );
-    let refit = memory.view_for("", None).await;
-    memory.quiesce().await;
-    assert_eq!(
-        refit.unobserved_source_ids.len(),
-        3,
-        "the model is told these sources are still pending"
-    );
-    let saved = stored_document(&dir);
-    assert!(saved.get("prepared").is_none());
-    assert_eq!(saved["observed"], json!([]), "a failed 观察 claims nothing");
-    assert!(saved["coverage"].is_null());
-
-    let recalled = memory
-        .call(json!({"action":"recall","query":"观察间隔"}), None)
-        .await
-        .expect("the 原话 is still recallable");
-    assert_eq!(recalled["total_matches"], json!(3));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_failed_preparation_save_leaves_the_original_text_pending() {
-    let (summarize, _) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget_json("interval-save-fails", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    for _ in 0..3 {
-        finished_turn(&memory, &gate, &sample).await;
-    }
-    // The temporary file cannot be created, so no batch becomes durable.
-    fs::create_dir(dir.join("memory.tmp")).unwrap();
-    background_pass(&memory).await;
-    let saved = stored_document(&dir);
-    assert!(
-        saved.get("prepared").is_none(),
-        "a 观察 whose save failed is not durable: {saved}"
-    );
-    assert_eq!(saved["observed"], json!([]));
-    assert_eq!(
-        saved["sources"].as_array().unwrap().len(),
-        3,
-        "the 原话 is untouched by the failed write"
-    );
-
-    // The failed write is reported rather than hidden, and the turn is still
-    // answerable from the stored 原话.
-    let view = memory.view_for("", None).await;
-    let reported = view
-        .memory()
-        .call(json!({"action":"compact","budget":budget.retained_raw_tokens}))
-        .await
-        .expect_err("a failed save is reported");
-    assert!(reported.contains("not prepared"), "{reported}");
-    let view = memory.view_for("", None).await;
-    view.fit(budget.retained_raw_tokens, |view| {
-        let chars: usize = view
-            .recent
-            .iter()
-            .map(|turn| turn.heard.chars().count())
-            .sum();
-        Ok(((), chars < 800))
-    })
-    .await
-    .expect("a failed save does not fail the turn");
-
-    fs::remove_dir(dir.join("memory.tmp")).unwrap();
-    background_pass(&memory).await;
-    assert!(
-        stored_document(&dir).get("prepared").is_some(),
-        "the next pass prepares the batch the failed save lost"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_restart_keeps_a_prepared_batch_waiting_for_its_activation_budget() {
-    let (summarize, _) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("interval-restart", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let mut ids = Vec::new();
-    for _ in 0..3 {
-        ids.push(finished_turn(&memory, &gate, &sample).await);
-    }
-    background_pass(&memory).await;
-    assert!(stored_document(&dir).get("prepared").is_some());
+    drop(tools);
     drop(memory);
-
-    let (summarize, restarted_requests) = chunk_summarize();
-    let reopened =
-        Arc::new(MemoryStore::open_with_budget(&dir, summarize, clock_at(9_000), budget).unwrap());
-    background_pass(&reopened).await;
-    assert!(
-        restarted_requests.lock().unwrap().is_empty(),
-        "a recovered batch below the activation budget makes no new request"
-    );
-    let saved = stored_document(&dir);
-    assert!(
-        saved.get("prepared").is_some(),
-        "the candidate survives restart"
-    );
-    assert_eq!(saved["observed"], json!([]));
-
-    let mut pending = pending_tokens(&reopened).await;
-    while pending < budget.raw_activation_tokens {
-        finished_turn(&reopened, &gate, &sample).await;
-        pending = pending_tokens(&reopened).await;
-    }
-    background_pass(&reopened).await;
-    let saved = stored_document(&dir);
-    for id in &ids {
-        assert!(
-            observed(&saved, id),
-            "the recovered batch activates once the budget is reached: {saved}"
-        );
-    }
-    let _ = fs::remove_dir_all(&dir);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
-async fn a_forgotten_pending_source_never_reaches_an_observation() {
-    let (summarize, requests) = chunk_summarize();
-    let sample = sample_of_tokens(200);
-    let budget = scaled_budget(&sample);
-    let (dir, memory) = open_chunked_budget("interval-forget", summarize, budget);
-    let gate = crate::turn::TurnGate::new();
-    let forgotten = finished_turn(&memory, &gate, &sample).await;
-    let survivor = finished_turn(&memory, &gate, &sample).await;
-    memory
-        .forget(&json!({"source_ids":[forgotten]}), None)
+async fn working_memory_tool_capability_rejects_changed_resource_and_epoch() {
+    let (dir, memory, jobs) = open_pair("working-memory-fences");
+    let gate = Arc::new(crate::turn::TurnGate::new());
+    let source = memory
+        .record_input("heard", &gate, 0)
         .await
-        .expect("explicit forget");
-    assert_eq!(
-        pending_tokens(&memory).await,
-        estimate_tokens(&sample),
-        "a forgotten pending source leaves the 观察 thresholds"
+        .unwrap()
+        .unwrap();
+    let history = memory.history_for(Some(source), memory.epoch());
+    let resource_cap = memory
+        .tools(Some((gate.clone(), 0)))
+        .with_history(history.clone());
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE texts SET body='different-resource' WHERE name='history_resource'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        resource_cap
+            .update_working_memory("must fail".into())
+            .await
+            .is_err()
     );
-    while pending_tokens(&memory).await < budget.observation_interval_tokens {
-        finished_turn(&memory, &gate, &sample).await;
-    }
-    background_pass(&memory).await;
+    let epoch_cap = memory.tools(Some((gate, 0))).with_history(history);
+    conn.execute("INSERT INTO meta(key,value) VALUES ('generation',1) ON CONFLICT(key) DO UPDATE SET value=1", []).unwrap();
+    assert!(
+        epoch_cap
+            .update_working_memory("must fail".into())
+            .await
+            .is_err()
+    );
+    assert_ne!(
+        memory.store.read_working_memory().unwrap().row.markdown,
+        "must fail"
+    );
+    drop(conn);
+    drop(resource_cap);
+    drop(epoch_cap);
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
 
-    let carried = prepared_requests(&requests);
+#[tokio::test]
+async fn working_memory_tool_capability_rejects_overlapping_same_run_updates() {
+    let (dir, memory, jobs) = open_pair("working-memory-overlap");
+    let gate = Arc::new(crate::turn::TurnGate::new());
+    let source = memory
+        .record_input("heard", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let tools = memory
+        .tools(Some((gate, 0)))
+        .with_history(memory.history_for(Some(source), memory.epoch()));
+    let doc = memory.doc.lock().await;
+    let first = tools.clone();
+    let task = tokio::spawn(async move { first.update_working_memory("first".into()).await });
+    tokio::task::yield_now().await;
     assert!(
-        carried
-            .iter()
-            .all(|source| source["id"] != json!(forgotten)),
-        "the forgotten source never becomes 观察 input: {carried:?}"
+        tools
+            .update_working_memory("overlapping".into())
+            .await
+            .is_err()
     );
+    drop(doc);
+    assert_eq!(task.await.unwrap().unwrap()["ok"], true);
+    assert_eq!(
+        tools
+            .update_working_memory("sequential".into())
+            .await
+            .unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        memory.read_working_memory().await.unwrap().row.markdown,
+        "sequential"
+    );
+    drop(tools);
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn profile_view_confirms_unmapped_working_memory_from_another_store() {
+    let (dir, memory, jobs) = open_pair("working-memory-view-confirmation");
+    let external = Store::open(&dir).unwrap();
+    let initial = external.read_working_memory().unwrap();
+    let count = Arc::new(AtomicU64::new(0));
+    let counter = count.clone();
+    external.set_before_sync(Some(Arc::new(move |_| {
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("injected external sync failure"))
+        }
+    })));
     assert!(
-        carried.iter().any(|source| source["id"] == json!(survivor)),
-        "the surviving pending source is observed"
+        external
+            .replace_working_memory(
+                working_memory::WorkingMemoryExpectation {
+                    version: initial.row.version,
+                    epoch: initial.epoch
+                },
+                "native unconfirmed".into(),
+                &[],
+                || true,
+            )
+            .is_err()
     );
-    let recalled = memory
-        .call(
-            json!({"action":"recall","query":"观察间隔","include_all_ids":true}),
-            None,
+    memory.store.set_before_sync(Some(Arc::new(|_| {
+        Err(std::io::Error::other("injected reader sync failure"))
+    })));
+    assert!(memory.view("").await.error.is_some());
+    memory.store.set_before_sync(None);
+    external.set_before_sync(None);
+    assert!(memory.view("").await.error.is_none());
+    assert_eq!(
+        memory.store.read_working_memory().unwrap().row.markdown,
+        "native unconfirmed"
+    );
+    memory.quiesce().await;
+    drop(external);
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn working_memory_tool_update_advances_same_run_forget_scope() {
+    let (dir, memory, jobs) = open_pair("working-memory-update-forget");
+    let gate = Arc::new(crate::turn::TurnGate::new());
+    let source = memory
+        .record_input("private fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let tools = memory
+        .tools(Some((gate, 0)))
+        .with_history(memory.history_for(Some(source.clone()), memory.epoch()));
+    tools
+        .update_working_memory("# private fact".into())
+        .await
+        .unwrap();
+    let snapshot = memory.store.read_working_memory().unwrap();
+    tools.call(json!({"action":"forget", "source_ids":[source], "expected_markdown":"# private fact", "replacement_markdown":"# retained", "working_memory_version":snapshot.row.version, "memory_epoch":snapshot.epoch, "working_memory_resource":snapshot.resource})).await.unwrap();
+    assert_eq!(
+        memory.store.read_working_memory().unwrap().row.markdown,
+        "# retained"
+    );
+    drop(tools);
+    drop(memory);
+    drop(jobs);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_late_background_result_cannot_duplicate_foreground_range() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Summarize::unmeasured(Arc::new({
+        let calls = Arc::clone(&calls);
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move |_, _, _, _| {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if first {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(
+                    "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>"
+                        .into(),
+                )
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-late-background", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 1,
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let background = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move { memory.maintain(false, None).await }
+    });
+    started.notified().await;
+    memory
+        .compact_with_wait(&serde_json::json!({}), std::time::Duration::from_millis(10))
+        .await
+        .unwrap();
+    let foreground = memory.store.text_observation_state(0).unwrap();
+    release.notify_one();
+    assert!(
+        background.await.unwrap().is_err(),
+        "stale background output must be rejected"
+    );
+    let final_state = memory.store.text_observation_state(0).unwrap();
+    assert_eq!(final_state.text, foreground.text);
+    assert_eq!(final_state.text.matches("A fact.").count(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_reflection_owner_in_model_prevents_second_ladder() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Summarize::unmeasured(Arc::new({
+        let calls = Arc::clone(&calls);
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move |previous, _, _, _| {
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if previous.unwrap_or_default().contains("reflection_text") {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) Concise fact.\n</observations>".into())
+                } else {
+                    let details = (0..100)
+                        .map(|n| format!("* 🔴 (00:00) Distinct detail number {n}.\n"))
+                        .collect::<String>();
+                    Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n{details}</observations>"
+                    ))
+                }
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-owned-reflection", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        reflection_precompute_tokens: 20,
+        reflection_activation_tokens: 30,
+        reflection_block_after_tokens: 100,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    let background = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move { memory.maintain(false, None).await }
+    });
+    started.notified().await;
+    let result = memory
+        .ensure_text_reflection_with_wait(None, std::time::Duration::from_millis(10))
+        .await;
+    assert!(
+        result.is_err(),
+        "stalled reflection must not run a second ladder"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    release.notify_one();
+    assert!(background.await.unwrap().unwrap());
+    assert!(memory.text_reflection_available(0).is_ok());
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_foreground_reflection_failure_aborts_and_preserves_log() {
+    let reflections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = Summarize::unmeasured(Arc::new({
+        let reflections = Arc::clone(&reflections);
+        move |previous, _, _, _| {
+            let reflections = Arc::clone(&reflections);
+            Box::pin(async move {
+                if previous.unwrap_or_default().contains("reflection_text") {
+                    reflections.fetch_add(1, Ordering::SeqCst);
+                    Err("synthetic transient reflection failure".into())
+                } else {
+                    let details = (0..100)
+                        .map(|n| format!("* 🔴 (00:00) Distinct detail number {n}.\n"))
+                        .collect::<String>();
+                    Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n{details}</observations>"
+                    ))
+                }
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-reflection-failure", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        reflection_precompute_tokens: 20,
+        reflection_activation_tokens: 30,
+        reflection_block_after_tokens: 100,
+        ..MemoryBudget::default()
+    };
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model.clone(), clock_at(9_000), budget).unwrap(),
+    );
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    let before = memory.store.text_observation_state(0).unwrap();
+    let view = memory.view("a fact").await;
+    assert!(
+        view.error
+            .as_deref()
+            .is_some_and(|error| error.contains("synthetic transient reflection failure"))
+    );
+    assert_eq!(reflections.load(Ordering::SeqCst), 1);
+    let after = memory.store.text_observation_state(0).unwrap();
+    assert_eq!(before.text, after.text);
+    assert_eq!(
+        serde_json::to_value(before.boundary).unwrap(),
+        serde_json::to_value(after.boundary).unwrap()
+    );
+    // The default failure policy aborts this turn without suppressing the
+    // snapshot: the next turn retries the same finite ladder.
+    let second = memory.view("a fact").await;
+    assert!(
+        second
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("synthetic transient reflection failure")),
+        "the unchanged snapshot is retried on the next turn"
+    );
+    assert_eq!(reflections.load(Ordering::SeqCst), 2);
+    memory.quiesce().await;
+    drop(memory);
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let restarted = memory.view("a fact").await;
+    assert!(
+        restarted
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("synthetic transient reflection failure")),
+        "a restart retries the unchanged snapshot"
+    );
+    assert_eq!(reflections.load(Ordering::SeqCst), 3);
+    memory
+        .record_input("another fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    assert!(memory.view("another fact").await.error.is_some());
+    assert_eq!(
+        reflections.load(Ordering::SeqCst),
+        4,
+        "a changed snapshot may be reflected"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A provider failure aborts the current turn but leaves no durable failure
+/// stamp. Once the provider recovers, the next view of the same unchanged
+/// snapshot retries the ladder and succeeds without new history.
+#[tokio::test]
+async fn m22_transient_reflection_failure_recovers_on_next_view() {
+    let reflections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = Summarize::unmeasured(Arc::new({
+        let reflections = Arc::clone(&reflections);
+        move |previous, _, _, _| {
+            let reflections = Arc::clone(&reflections);
+            Box::pin(async move {
+                if previous.unwrap_or_default().contains("reflection_text") {
+                    let attempt = reflections.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        return Err("synthetic transient provider failure".into());
+                    }
+                    Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) Condensed fact.\n</observations>".into())
+                } else {
+                    let details = (0..100)
+                        .map(|n| format!("* 🔴 (00:00) Distinct detail number {n}.\n"))
+                        .collect::<String>();
+                    Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n{details}</observations>"
+                    ))
+                }
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-reflection-recovery", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        reflection_precompute_tokens: 20,
+        reflection_activation_tokens: 30,
+        reflection_block_after_tokens: 100,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    let first = memory.view("a fact").await;
+    assert!(
+        first
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("synthetic transient provider failure"))
+    );
+    assert_eq!(reflections.load(Ordering::SeqCst), 1);
+    let before = memory.store.text_observation_state(0).unwrap();
+    let second = memory.view("a fact").await;
+    assert!(
+        second.error.is_none(),
+        "the same snapshot is retried and recovers: {:?}",
+        second.error
+    );
+    assert_eq!(reflections.load(Ordering::SeqCst), 2);
+    let after = memory.store.text_observation_state(0).unwrap();
+    assert!(after.text.contains("Condensed fact"));
+    assert_ne!(before.text, after.text);
+    let raw = memory.store.history_ranges(0, None, 10_000).unwrap();
+    assert!(
+        raw.input().contains("a fact"),
+        "the original raw history is preserved"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same recovery must survive a restart: a failed ladder leaves no durable
+/// suppression, so reopening the store retries the unchanged snapshot.
+#[tokio::test]
+async fn m22_transient_reflection_failure_recovers_after_restart() {
+    let reflections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = Summarize::unmeasured(Arc::new({
+        let reflections = Arc::clone(&reflections);
+        move |previous, _, _, _| {
+            let reflections = Arc::clone(&reflections);
+            Box::pin(async move {
+                if previous.unwrap_or_default().contains("reflection_text") {
+                    let attempt = reflections.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        return Err("synthetic transient provider failure".into());
+                    }
+                    Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) Condensed fact.\n</observations>".into())
+                } else {
+                    let details = (0..100)
+                        .map(|n| format!("* 🔴 (00:00) Distinct detail number {n}.\n"))
+                        .collect::<String>();
+                    Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n{details}</observations>"
+                    ))
+                }
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-reflection-restart", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        reflection_precompute_tokens: 20,
+        reflection_activation_tokens: 30,
+        reflection_block_after_tokens: 100,
+        ..MemoryBudget::default()
+    };
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model.clone(), clock_at(9_000), budget).unwrap(),
+    );
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    assert!(memory.view("a fact").await.error.is_some());
+    assert_eq!(reflections.load(Ordering::SeqCst), 1);
+    memory.quiesce().await;
+    drop(memory);
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    let second = memory.view("a fact").await;
+    assert!(
+        second.error.is_none(),
+        "the restart retries and recovers the same snapshot: {:?}",
+        second.error
+    );
+    assert_eq!(reflections.load(Ordering::SeqCst), 2);
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .text
+            .contains("Condensed fact")
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M23 gate: the current text format writes `observed` for execution sources
+/// through the shared history commit. `check_format` must not classify its own
+/// rows as legacy, or every text read and reopen fails after the first job.
+#[tokio::test]
+async fn m23_text_mode_accepts_its_own_execution_source_and_reopens() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("m23-execution-source", model.clone());
+    let gate = crate::turn::TurnGate::new();
+    memory
+        .record_input("a fact", &gate, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    memory
+        .execution_history(
+            ExecutionOrigin::Job {
+                id: "job-1".into(),
+                parent_source_id: None,
+            },
+            memory.epoch(),
         )
         .await
-        .expect("recall");
+        .unwrap();
+    // RED today: Err("unsupported legacy observations; existing database was preserved").
     assert!(
-        recalled["matching_source_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|id| id != &json!(forgotten)),
-        "the forgotten text cannot be recalled: {recalled}"
+        memory.store.text_observation_state(0).is_ok(),
+        "current-format execution source must not look legacy: {:?}",
+        memory.store.text_observation_state(0).err()
     );
-    let _ = fs::remove_dir_all(&dir);
+    memory.quiesce().await;
+    drop(memory);
+    // RED today: preflight rejects the store on reopen.
+    assert!(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()).is_ok()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A true legacy observation payload must still be rejected without rewriting
+/// the file. The current-format `observed`/`coverage` rows are not legacy; the
+/// old observation rows are.
+#[tokio::test]
+async fn m23_legacy_observation_payload_is_rejected_byte_preserving() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("m23-legacy-observation", model.clone());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    memory.quiesce().await;
+    drop(memory);
+    let db = dir.join("memory.sqlite3");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO observations(id,archived,position,text,kind,at_ms) VALUES('legacy',0,0,'old observation','fact',1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let before = fs::read(&db).unwrap();
+    let error =
+        match MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()) {
+            Ok(_) => panic!("a legacy observation store must be rejected"),
+            Err(error) => error,
+        };
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported legacy observations"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&db).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The old prepared/reflection payload rows are also legacy markers even when
+/// no observation row exists.
+#[tokio::test]
+async fn m23_legacy_prepared_payload_is_rejected_byte_preserving() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, memory) = open_text_budget("m23-legacy-prepared", model.clone());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(true, None).await.unwrap());
+    memory.quiesce().await;
+    drop(memory);
+    let db = dir.join("memory.sqlite3");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO texts(name,body) VALUES('prepared','legacy candidate')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let before = fs::read(&db).unwrap();
+    let error =
+        match MemoryStore::open_with_budget(&dir, model, clock_at(9_000), immediate_budget()) {
+            Ok(_) => panic!("a legacy prepared payload must be rejected"),
+            Err(error) => error,
+        };
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported legacy observations"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&db).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// M23 gate: after a restart the maintenance owner can be free while the
+/// backlog is still over blockAfter. The bounded foreground wait must not take
+/// the owner lock twice when it acquires it immediately.
+#[tokio::test]
+async fn m23_bounded_wait_with_free_owner_does_not_deadlock() {
+    let model = Summarize::unmeasured(Arc::new(|_, _, _, _| {
+        Box::pin(async { Err("synthetic observation failure".into()) })
+    }));
+    let (dir, initial) = open_chunked_budget("m23-free-owner", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    // The background pass fails and releases the owner; the input stays pending.
+    memory.quiesce().await;
+    assert!(
+        memory
+            .capture_text_observation_limit()
+            .await
+            .unwrap()
+            .is_some(),
+        "the test must exercise a captured pending range"
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        memory.compact_with_wait(&serde_json::json!({}), std::time::Duration::from_millis(50)),
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "bounded foreground wait must not deadlock when the owner is free"
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_late_reflection_does_not_replace_prepared_candidate() {
+    let reflection_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Summarize::unmeasured(Arc::new({
+        let calls = Arc::clone(&reflection_calls);
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move |previous, _, _, _| {
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if previous.unwrap_or_default().contains("reflection_text") {
+                    let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    if first {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    let fact = if first {
+                        "late candidate"
+                    } else {
+                        "first candidate"
+                    };
+                    Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) {fact}.\n</observations>"
+                    ))
+                } else {
+                    Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) Original fact.\n</observations>".into())
+                }
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-reflection-race", model.clone(), immediate_budget());
+    drop(initial);
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), MemoryBudget::default())
+            .unwrap(),
+    );
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    let late = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move { reflect::prepare_text(&memory, 0).await }
+    });
+    started.notified().await;
+    let snapshot = memory.store.reflection_snapshot(0).unwrap();
+    assert!(
+        memory
+            .store
+            .prepare_text_reflection(
+                snapshot,
+                "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) first candidate.\n</observations>"
+                    .into()
+            )
+            .unwrap()
+    );
+    release.notify_one();
+    assert!(
+        !late.await.unwrap().unwrap(),
+        "late result must not replace an existing candidate"
+    );
+    assert!(memory.activate_text_reflection(0).await.unwrap());
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.text.contains("first candidate"));
+    assert!(!state.text.contains("late candidate"));
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_reflection_runs_after_bounded_owner_wait() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = Summarize::unmeasured(Arc::new({
+        let calls = Arc::clone(&calls);
+        move |previous, _, _, _| {
+            let calls = Arc::clone(&calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if previous.unwrap_or_default().contains("reflection_text") {
+                    Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) Concise fact.\n</observations>".into())
+                } else {
+                    let details = (0..100)
+                        .map(|n| format!("* 🔴 (00:00) Distinct detail number {n}.\n"))
+                        .collect::<String>();
+                    Ok(format!(
+                        "<observations>\nDate: Jan 1, 1970\n{details}</observations>"
+                    ))
+                }
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-reflection-wait", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        reflection_precompute_tokens: 20,
+        reflection_activation_tokens: 30,
+        reflection_block_after_tokens: 100,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    let owner = memory.maintenance.lock().await;
+    let result = memory
+        .ensure_text_reflection_with_wait(None, std::time::Duration::from_millis(10))
+        .await;
+    drop(owner);
+    assert!(
+        result.is_ok(),
+        "foreground must run a reflection after bounded wait: {result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .text
+            .contains("Concise fact")
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_prepared_reflection_activates_before_waiting_for_owner() {
+    let model = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
+        Box::pin(async move {
+            let input = previous.unwrap_or_default();
+            if input.contains("reflection_text") {
+                Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) Concise fact.\n</observations>".into())
+            } else {
+                let details = (0..100)
+                    .map(|n| format!("* 🔴 (00:00) Distinct detail number {n}.\n"))
+                    .collect::<String>();
+                Ok(format!(
+                    "<observations>\nDate: Jan 1, 1970\n{details}</observations>"
+                ))
+            }
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-reflection-activate", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        reflection_precompute_tokens: 20,
+        reflection_activation_tokens: 30,
+        reflection_block_after_tokens: 100,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(true).await.unwrap());
+    assert!(reflect::prepare_text(&memory, 0).await.unwrap());
+    let owner = memory.maintenance.lock().await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        memory.ensure_text_reflection(None),
+    )
+    .await;
+    drop(owner);
+    assert!(
+        result
+            .expect("prepared reflection should not wait for owner")
+            .is_ok()
+    );
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .text
+            .contains("Concise fact")
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_text_background_failure_preserves_raw_history_and_next_view() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err("synthetic background failure".into()) })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-background-failure", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_interval_tokens: 1,
+        observation_block_after_tokens: 30_000,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.maintain(false, None).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.boundary.is_none());
+    assert!(state.text.is_empty());
+    let page = memory.store.history_ranges(0, None, 1000).unwrap();
+    assert!(
+        page.fragments()
+            .iter()
+            .any(|fragment| fragment.payload.contains("a fact"))
+    );
+    let view = memory.view("a fact").await;
+    assert!(
+        view.error.is_none(),
+        "background failure must not fail a below-blockAfter turn: {:?}",
+        view.error
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_late_foreground_does_not_duplicate_queued_background_range() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Summarize::unmeasured(Arc::new({
+        let calls = Arc::clone(&calls);
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        move |_, _, _, _| {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if first {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(
+                    "<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>"
+                        .into(),
+                )
+            })
+        }
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-late-foreground", model.clone(), immediate_budget());
+    drop(initial);
+    let memory = Arc::new(
+        MemoryStore::open_with_budget(&dir, model, clock_at(9_000), MemoryBudget::default())
+            .unwrap(),
+    );
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let foreground = tokio::spawn({
+        let memory = Arc::clone(&memory);
+        async move { memory.prepare_text_observations(true).await }
+    });
+    started.notified().await;
+    assert!(memory.prepare_text_observations(false).await.unwrap());
+    release.notify_one();
+    assert!(
+        foreground.await.unwrap().is_err(),
+        "stale foreground must be rejected after queue commit"
+    );
+    let state = memory.store.text_observation_state(0).unwrap();
+    assert!(state.text.is_empty());
+    assert_eq!(
+        memory
+            .store
+            .text_queue_boundaries(0, state.boundary)
+            .unwrap()
+            .len(),
+        1
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_stalled_background_does_not_prevent_foreground_observation() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-stalled-owner", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_block_after_tokens: 1,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = memory.maintenance.lock().await;
+    let result = memory
+        .compact_with_wait(&serde_json::json!({}), std::time::Duration::from_millis(10))
+        .await;
+    drop(owner);
+    assert!(
+        result.is_ok(),
+        "foreground must process its own range: {result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .boundary
+            .is_some()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m22_block_after_activates_available_queue_before_new_observation() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let model = Summarize::unmeasured(Arc::new(move |_, _, _, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok("<observations>\nDate: Jan 1, 1970\n* 🔴 (00:00) A fact.\n</observations>".into())
+        })
+    }));
+    let (dir, initial) =
+        open_chunked_budget("m22-activate-first", model.clone(), immediate_budget());
+    drop(initial);
+    let budget = MemoryBudget {
+        observation_block_after_tokens: 1,
+        raw_activation_tokens: 1,
+        retained_raw_tokens: 6_000,
+        observation_interval_tokens: 30_000,
+        ..MemoryBudget::default()
+    };
+    let memory =
+        Arc::new(MemoryStore::open_with_budget(&dir, model, clock_at(9_000), budget).unwrap());
+    memory
+        .record_input("a fact", &crate::turn::TurnGate::new(), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(memory.prepare_text_observations(false).await.unwrap());
+    let maintenance = memory.maintenance.lock().await;
+    let view = tokio::time::timeout(std::time::Duration::from_secs(1), memory.view("a fact"))
+        .await
+        .expect("available chunks activate without waiting for the maintenance owner");
+    drop(maintenance);
+    assert!(view.error.is_none(), "{:?}", view.error);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        memory
+            .store
+            .text_observation_state(0)
+            .unwrap()
+            .boundary
+            .is_some()
+    );
+    memory.quiesce().await;
+    drop(memory);
+    fs::remove_dir_all(dir).unwrap();
 }

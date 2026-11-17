@@ -2,7 +2,8 @@
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use server::{
-    CompletionStream, PromptView, SessionDoubles, Summarize, TextTarget, sync1, sync3, sync4,
+    CompletionStream, PromptView, SessionDoubles, Summarize, TextTarget, WriteOutcome, sync1,
+    sync3, sync4,
 };
 use std::{
     path::PathBuf,
@@ -64,7 +65,10 @@ impl Fixture {
                 if input == "block" || input == "write-block" || input == "cancel-self" {
                     let wait = wait.clone();
                     if input == "write-block" {
-                        view.write(TextTarget::Profile, "background profile");
+                        assert_eq!(
+                            view.write(TextTarget::Profile, "background profile"),
+                            WriteOutcome::Staged
+                        );
                     }
                     if input == "cancel-self" {
                         let tasks = view.tasks().call(json!({"action":"list"})).unwrap();
@@ -102,9 +106,15 @@ impl Fixture {
                 }
             } else {
                 *last_view.lock().unwrap() = view.clone();
-                let value = match view.tasks().call(cmd.lock().unwrap().clone()) {
-                    Ok(value) => value,
-                    Err(error) => json!({"error":error}),
+                let command = cmd.lock().unwrap().clone();
+                let value = if command["action"] == "fixture_write_profile" {
+                    let text = command["text"].as_str().unwrap();
+                    json!({"staged": view.write(TextTarget::Profile, text) == WriteOutcome::Staged})
+                } else {
+                    match view.tasks().call(command) {
+                        Ok(value) => value,
+                        Err(error) => json!({"error":error}),
+                    }
                 };
                 tx.send(value).unwrap();
                 Ok("Acknowledged.".to_string().into())
@@ -720,6 +730,29 @@ async fn background_self_cancel_is_not_reactivated_by_completion() {
     server.shutdown().await;
 }
 
+fn persisted_profile(dir: &std::path::Path) -> (String, u64) {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: Value = serde_json::from_str(&body).unwrap();
+    let markdown = row["markdown"].as_str().unwrap();
+    let start = row["legacy_facts"]["body_start"].as_u64().unwrap() as usize;
+    let end = row["legacy_facts"]["body_end"].as_u64().unwrap() as usize;
+    (
+        markdown[start..end].to_owned(),
+        row["version"].as_u64().unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn background_text_conflict_retains_human_edit_and_records_commit_failure() {
     let mut f = Fixture::new();
@@ -734,16 +767,30 @@ async fn background_text_conflict_retains_human_edit_and_records_commit_failure(
         .await;
     f.now.fetch_add(1_000, Ordering::SeqCst);
     f.wait_effects(1).await;
-    std::fs::write(f.dir.join("档案"), "human profile").unwrap();
+    let before = persisted_profile(&f.dir);
+    let human = f
+        .request(
+            &mut socket,
+            json!({"action":"fixture_write_profile","text":"human profile"}),
+            true,
+        )
+        .await;
+    assert_eq!(human["staged"], true);
+    let saved = persisted_profile(&f.dir);
+    assert_eq!(saved.0, "human profile");
+    assert_eq!(saved.1, before.1 + 1);
+    assert!(!f.dir.join("档案").exists());
     f.release.add_permits(1);
     let result = f.finished(&mut socket, task["id"].clone()).await;
     assert_eq!(result["latest"]["status"], "failed");
+    let error = result["latest"]["error"].as_str().unwrap();
     assert!(
-        result["latest"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("档案 changed since completion began")
+        error.contains("档案 changed since completion began"),
+        "{error}"
     );
+    assert!(error.contains("retained current version"), "{error}");
+    assert_eq!(persisted_profile(&f.dir), saved);
+    assert!(!f.dir.join("档案").exists());
     f.request(&mut socket, json!({"action":"list"}), true).await;
     assert_eq!(f.view.lock().unwrap().profile, "human profile");
     server.shutdown().await;

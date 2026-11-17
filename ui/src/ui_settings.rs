@@ -1,15 +1,11 @@
-//! 设置里的档位与显示值：电脑客户端和固件共用同一份规则。
+//! 设置里的档位与显示值：固件界面和主机界面测试共用同一份规则。
 //!
-//! 两个二进制各自编译同一份 `client/ui/app.slint`，所以各自有一份生成的界面类型；
-//! 这个文件用 `#[path]` 被两个 crate 分别包含，规则只有一份——与 `face_ui.rs` 同一套做法。
-//! 界面只按当前值决定按钮可用状态，实际档位由这里决定，两边不会各存一套档位表。
+//! 界面只按当前值决定按钮可用状态，实际档位由这里决定，固件和测试不会各存一套档位表。
 
 /// 设置里的音量档，从静音到满格。
 pub const VOLUME_STEPS: [i32; 6] = [0, 20, 40, 60, 80, 100];
 /// 设置里的亮度档：屏幕至少要能看清，最低一档是 20。
 pub const BRIGHTNESS_STEPS: [i32; 5] = [20, 40, 60, 80, 100];
-/// 开机那一档音量。
-pub const DEFAULT_VOLUME: i32 = 100;
 /// 开机那一档亮度，跟 `bsp_display_brightness_set(80)` 对齐。
 pub const DEFAULT_BRIGHTNESS: i32 = 80;
 
@@ -60,9 +56,8 @@ mod tests {
     #[test]
     fn volume_steps_cover_the_supported_levels_and_stop_at_the_ends() {
         assert_eq!(VOLUME_STEPS, [0, 20, 40, 60, 80, 100]);
-        assert!(VOLUME_STEPS.contains(&DEFAULT_VOLUME));
 
-        let mut volume = DEFAULT_VOLUME;
+        let mut volume = VOLUME_STEPS[VOLUME_STEPS.len() - 1];
         let mut walked = vec![volume];
         for _ in 0..VOLUME_STEPS.len() + 3 {
             volume = step_volume(volume, false);

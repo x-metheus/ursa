@@ -200,6 +200,7 @@ pub fn load() -> Result<Config, String> {
     let correction = load_correction(&text, get)?;
     let context_budget = server::context::ContextBudget::resolve(&get)?;
     let memory_budget = server::MemoryBudget::resolve(&get, context_budget.app_input_tokens)?;
+    memory_budget.validate_maintenance_reserve(context_budget.maintenance_output_tokens)?;
     Ok(Config {
         transcribe,
         text,

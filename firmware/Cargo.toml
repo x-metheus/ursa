@@ -8,8 +8,8 @@ publish = false
 
 [features]
 default = []
-face-debug = []
-face-30fps = []
+face-debug = ["ursa-ui/face-debug"]
+face-30fps = ["ursa-ui/face-30fps"]
 
 [[bin]]
 name = "ursa-firmware"
@@ -41,11 +41,11 @@ protocol = { path = "../protocol" }
 qrcode = "0.14"
 ursa-loopback = { path = "../loopback" }
 ursa-provision = { path = "../provision" }
+ursa-ui = { path = "../ui" }
 slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software", "software-renderer-path"] }
 
 [build-dependencies]
 embuild = "0.33"
-slint-build = "1.18"
 
 [[package.metadata.esp-idf-sys.extra_components]]
 component_dirs = ["components/panel", "components/afe"]

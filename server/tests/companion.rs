@@ -1,6 +1,6 @@
 //! WebSocket seam for 人格 and 档案. The test is the client and hears playback.
-//! The text-model double sees those texts and picks the PCM. The test does not
-//! read the files back.
+//! The text-model double sees those texts and picks the PCM. Profile assertions
+//! also inspect the persisted WM Facts mapping.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -158,6 +158,26 @@ fn memory_dir() -> PathBuf {
     dir
 }
 
+fn persisted_profile(dir: &std::path::Path) -> String {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("memory.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM texts WHERE name='working_memory'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let row: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let text = row["markdown"].as_str().unwrap();
+    let start = row["legacy_facts"]["body_start"].as_u64().unwrap() as usize;
+    let end = row["legacy_facts"]["body_end"].as_u64().unwrap() as usize;
+    text[start..end].to_owned()
+}
+
 #[tokio::test]
 async fn planted_persona_changes_playback() {
     let dir = memory_dir();
@@ -173,16 +193,39 @@ async fn planted_persona_changes_playback() {
 }
 
 #[tokio::test]
-async fn planted_profile_changes_playback() {
+async fn current_profile_changes_playback_after_restart() {
     let dir = memory_dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("档案"), "喜欢短句").unwrap();
+    let mut seed = doubles();
+    seed.complete = Arc::new(|_, view| {
+        assert_eq!(
+            view.write(TextTarget::Profile, "喜欢短句"),
+            WriteOutcome::Staged
+        );
+        Box::pin(futures::stream::iter(std::iter::once(Ok(WITHOUT_PERSONA
+            .to_owned()
+            .into())))) as CompletionStream
+    });
+    let first = server::bind(seed, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(first.local_addr).await;
+    say(&mut socket).await;
+    playback(&mut socket).await;
+    timeout(Duration::from_secs(3), async {
+        while persisted_profile(&dir) != "喜欢短句" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    first.shutdown().await;
+    assert_eq!(persisted_profile(&dir), "喜欢短句");
 
     let bound = server::bind(doubles(), &dir, "127.0.0.1:0").await.unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     let played = playback(&mut socket).await;
     assert_eq!(played, pcm_frame(0x3C3C));
+    assert_eq!(persisted_profile(&dir), "喜欢短句");
+    assert!(!dir.join("档案").exists());
     bound.shutdown().await;
 }
 
@@ -489,7 +532,8 @@ fn profile_write() -> SessionDoubles {
 
 #[tokio::test]
 async fn profile_write_is_heard_on_the_next_connection() {
-    let bound = server::bind(profile_write(), memory_dir(), "127.0.0.1:0")
+    let dir = memory_dir();
+    let bound = server::bind(profile_write(), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut first = open(bound.local_addr).await;
@@ -501,6 +545,8 @@ async fn profile_write_is_heard_on_the_next_connection() {
     say(&mut second).await;
     let played = playback(&mut second).await;
     assert_eq!(played, pcm_frame(0x7777));
+    assert_eq!(persisted_profile(&dir), "新的档案");
+    assert!(!dir.join("档案").exists());
     bound.shutdown().await;
 }
 

@@ -143,15 +143,6 @@ impl JitterBuffer {
         Some(self.samples.drain(..count).collect())
     }
 
-    /// Take up to `count` samples, or return None if empty.
-    pub fn pop_up_to(&mut self, count: usize) -> Option<Vec<i16>> {
-        if self.samples.is_empty() {
-            return None;
-        }
-        let take = count.min(self.samples.len());
-        Some(self.samples.drain(..take).collect())
-    }
-
     /// Record the PCM endpoint. The output driver must still prove consumption.
     pub fn mark_end(&mut self, id: u64) {
         if self.consumed_samples >= self.received_samples {

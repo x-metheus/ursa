@@ -11,7 +11,7 @@ pub const TICK_MS: u64 = 400;
 pub const IDLE_SLEEP_MS: u64 = 60_000;
 /// 60 秒换算成节拍。
 pub const IDLE_SLEEP_TICKS: u32 = (IDLE_SLEEP_MS / TICK_MS) as u32;
-static BRIGHTNESS: AtomicI32 = AtomicI32::new(crate::ui_settings::DEFAULT_BRIGHTNESS);
+static BRIGHTNESS: AtomicI32 = AtomicI32::new(ursa_ui::ui_settings::DEFAULT_BRIGHTNESS);
 static AWAKE: AtomicBool = AtomicBool::new(true);
 static IDLE_TICKS: AtomicU32 = AtomicU32::new(0);
 
@@ -21,7 +21,7 @@ unsafe extern "C" {
 
 /// 设置里的亮度按钮被按一下：在档位里走一档，到端点就停住，写进背光，并算一次活动。
 pub fn step_brightness(up: bool) -> i32 {
-    let next = crate::ui_settings::step_brightness(BRIGHTNESS.load(Ordering::Relaxed), up);
+    let next = ursa_ui::ui_settings::step_brightness(BRIGHTNESS.load(Ordering::Relaxed), up);
     BRIGHTNESS.store(next, Ordering::Relaxed);
     write_backlight(next);
     note_activity();

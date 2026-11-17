@@ -16,7 +16,8 @@ unsafe extern "C" {
 }
 
 /// 对话已经占用采集和播放。这条环回循环不跟着起，免得抢麦克风和喇叭。
-#[allow(dead_code)]
+/// 需要量麦克风和喇叭时手动接上，所以默认没有调用者。
+#[allow(dead_code, reason = "opt-in diagnostic loop, not started by default")]
 pub fn start() {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
@@ -32,7 +33,7 @@ pub fn start() {
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "only started by the opt-in loopback diagnostic")]
 fn audio() {
     let channels = usize::from(ursa_loopback::CAPTURE_CHANNELS);
     let frame_samples = protocol::SAMPLES_PER_FRAME * channels;

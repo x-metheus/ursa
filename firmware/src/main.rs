@@ -8,15 +8,9 @@ mod talk;
 mod volume;
 mod web;
 
-#[path = "../../client/src/face_ui.rs"]
-mod face_ui;
-
-#[path = "../../client/src/ui_settings.rs"]
-mod ui_settings;
-
-use ui_settings::next_clock_format;
-
-slint::include_modules!();
+use slint::ComponentHandle;
+use ursa_ui::ui_settings::next_clock_format;
+use ursa_ui::{face_ui, AppWindow};
 
 fn main() {
     esp_idf_svc::sys::link_patches();

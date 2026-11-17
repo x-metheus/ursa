@@ -2,21 +2,14 @@
 //!
 //! 测试只走 `AppWindow` 的公开属性、回调与渲染结果，控件位置读界面导出的命中几何，
 //! 不复制一份布局常量。
-#![cfg(feature = "ui")]
-
-slint::include_modules!();
-
-#[path = "../src/face_ui.rs"]
-mod face_ui;
-
-#[path = "../src/ui_settings.rs"]
-mod ui_settings;
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use slint::ComponentHandle;
 use slint::platform::{PointerEventButton, WindowEvent};
+use ursa_ui::{AppWindow, HitRect, SettingsLevel, ui_settings};
 
 fn app() -> AppWindow {
     let options = i_slint_backend_testing::TestingBackendOptions {

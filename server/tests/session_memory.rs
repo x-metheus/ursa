@@ -25,18 +25,54 @@ const NO_MEMORY_REPLY: &str = "No earlier turn.";
 const FIRST_SAMPLE: i16 = 8_000;
 const SECOND_SAMPLE: i16 = 12_000;
 
-/// The 观察 cadence this file's short samples need: one completed turn reaches
-/// the 观察 interval and activation budget, so a test checks when maintenance
-/// runs instead of the production 6k interval.
-fn observing_options() -> server::SessionOptions {
-    server::SessionOptions {
-        memory_budget: Some(server::MemoryBudget {
-            observation_interval_tokens: 1,
-            raw_activation_tokens: 1,
-            ..server::MemoryBudget::default()
-        }),
-        ..Default::default()
+struct HistorySource {
+    id: String,
+    heard: String,
+    reply: String,
+}
+
+/// The selected formal-history turns as (heard, reply) pairs. The current
+/// combination reads turns from history, not from a document preview.
+fn history_turns(view: &server::PromptView) -> Vec<(String, String)> {
+    history_sources(view)
+        .into_iter()
+        .map(|source| (source.heard, source.reply))
+        .collect()
+}
+
+fn history_sources(view: &server::PromptView) -> Vec<HistorySource> {
+    let history = view.memory().history();
+    let Some(window) = history.selected_snapshot() else {
+        return Vec::new();
+    };
+    let mut sources: Vec<HistorySource> = Vec::new();
+    for message in &window.messages {
+        let id = message["source_id"].as_str().unwrap_or_default().to_owned();
+        let parts: Vec<String> = message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part["text"].as_str().map(str::to_owned))
+            .collect();
+        if message["role"] == "user" {
+            sources.push(HistorySource {
+                id,
+                heard: parts.first().cloned().unwrap_or_default(),
+                reply: String::new(),
+            });
+        } else if message["role"] == "assistant"
+            && let Some(source) = sources.iter_mut().find(|source| source.id == id)
+        {
+            source.reply = parts.concat();
+        }
     }
+    sources
+}
+
+fn history_source(view: &server::PromptView, heard: &str) -> Option<HistorySource> {
+    history_sources(view)
+        .into_iter()
+        .find(|source| source.heard == heard)
 }
 
 fn remembering() -> SessionDoubles {
@@ -51,10 +87,9 @@ fn remembering() -> SessionDoubles {
             })
         }),
         complete: Arc::new(|transcript, view| {
-            let reply = if view
-                .recent
+            let reply = if history_turns(&view)
                 .iter()
-                .any(|turn| turn.heard == FIRST_TRANSCRIPT && turn.reply == FIRST_REPLY)
+                .any(|(heard, reply)| heard == FIRST_TRANSCRIPT && reply == FIRST_REPLY)
                 && transcript == SECOND_TRANSCRIPT
             {
                 MEMORY_REPLY
@@ -111,6 +146,16 @@ fn onset_frames() -> usize {
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// These fixtures assert the legacy document observation path; the public
+/// default bind is the current text combination.
+async fn legacy_bind(
+    doubles: SessionDoubles,
+    dir: impl AsRef<std::path::Path>,
+    addr: &str,
+) -> std::io::Result<server::BoundSession> {
+    server::bind_with_options(doubles, dir, addr, server::SessionOptions::default()).await
+}
 
 async fn open(addr: SocketAddr) -> Socket {
     let url = format!("ws://{addr}");
@@ -180,7 +225,7 @@ async fn playback(socket: &mut Socket) -> Vec<u8> {
 
 #[tokio::test]
 async fn same_session_second_utterance_uses_the_prior_turn() {
-    let bound = server::bind(remembering(), memory_dir(), "127.0.0.1:0")
+    let bound = legacy_bind(remembering(), memory_dir(), "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -197,7 +242,7 @@ async fn same_session_second_utterance_uses_the_prior_turn() {
 
 #[tokio::test]
 async fn new_connection_still_remembers_the_previous_session() {
-    let bound = server::bind(remembering(), memory_dir(), "127.0.0.1:0")
+    let bound = legacy_bind(remembering(), memory_dir(), "127.0.0.1:0")
         .await
         .unwrap();
     let mut first = open(bound.local_addr).await;
@@ -220,7 +265,7 @@ async fn new_connection_still_remembers_the_previous_session() {
 #[tokio::test]
 async fn restarted_server_still_remembers_the_previous_session() {
     let dir = memory_dir();
-    let bound = server::bind(remembering(), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(remembering(), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut first = open(bound.local_addr).await;
@@ -230,7 +275,7 @@ async fn restarted_server_still_remembers_the_previous_session() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     bound.shutdown().await;
 
-    let bound = server::bind(remembering(), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(remembering(), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut second = open(bound.local_addr).await;
@@ -246,7 +291,7 @@ async fn restarted_server_still_remembers_the_previous_session() {
 #[tokio::test]
 async fn a_new_session_store_is_sqlite_and_a_restart_keeps_the_confirmed_turn() {
     let dir = memory_dir();
-    let bound = server::bind(remembering(), &dir, "127.0.0.1:0")
+    let bound = legacy_bind(remembering(), &dir, "127.0.0.1:0")
         .await
         .unwrap();
     let mut first = open(bound.local_addr).await;
@@ -276,19 +321,18 @@ async fn a_new_session_store_is_sqlite_and_a_restart_keeps_the_confirmed_turn() 
         let memory = view.memory();
         Box::pin(futures::stream::once(async move {
             if transcript == SECOND_TRANSCRIPT
-                && view
-                    .recent
+                && history_turns(&view)
                     .iter()
-                    .any(|turn| turn.heard == FIRST_TRANSCRIPT && turn.reply == FIRST_REPLY)
+                    .any(|(heard, reply)| heard == FIRST_TRANSCRIPT && reply == FIRST_REPLY)
             {
                 memory
-                    .call(serde_json::json!({"action":"forget","source_ids":["source-1"]}))
+                    .call(serde_json::json!({"action":"forget","source_ids":["source-1"], "expected_profile":"", "profile":""}))
                     .await?;
             }
             Ok(MEMORY_REPLY.to_owned().into())
         })) as CompletionStream
     });
-    let bound = server::bind(forgetting, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = legacy_bind(forgetting, &dir, "127.0.0.1:0").await.unwrap();
     let mut second = open(bound.local_addr).await;
     say(&mut second, SECOND_SAMPLE).await;
     assert_eq!(playback(&mut second).await, memory_pcm());
@@ -335,22 +379,18 @@ async fn interrupted_final_transcript_is_recalled_once_before_any_answer() {
         Box::pin(futures::stream::once(async move {
             assert_eq!(transcript, SECOND_TRANSCRIPT);
             assert_eq!(
-                view.recent
+                history_turns(&view)
                     .iter()
-                    .filter(|turn| turn.heard == FIRST_TRANSCRIPT)
+                    .filter(|(heard, _)| heard == FIRST_TRANSCRIPT)
                     .count(),
                 1
             );
             assert!(
-                view.recent
+                history_turns(&view)
                     .iter()
-                    .all(|turn| turn.heard != SECOND_TRANSCRIPT)
+                    .all(|(heard, _)| heard != SECOND_TRANSCRIPT)
             );
-            let source = view
-                .recent_sources
-                .iter()
-                .find(|source| source.heard == FIRST_TRANSCRIPT)
-                .unwrap();
+            let source = history_source(&view, FIRST_TRANSCRIPT).unwrap();
             assert!(source.reply.is_empty());
             let recalled = view
                 .memory()
@@ -362,7 +402,7 @@ async fn interrupted_final_transcript_is_recalled_once_before_any_answer() {
             Ok(MEMORY_REPLY.to_string().into())
         })) as CompletionStream
     });
-    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
+    let bound = legacy_bind(doubles, memory_dir(), "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -399,7 +439,7 @@ async fn final_input_survives_failure_disconnect_and_process_restart() {
                 Box::pin(futures::stream::pending()) as CompletionStream
             }
         });
-        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
         let mut socket = open(bound.local_addr).await;
         say(&mut socket, FIRST_SAMPLE).await;
         let initial = timeout(Duration::from_secs(3), received.recv())
@@ -442,16 +482,16 @@ async fn final_input_survives_failure_disconnect_and_process_restart() {
             Box::pin(futures::stream::once(async move {
                 assert_eq!(transcript, SECOND_TRANSCRIPT);
                 assert_eq!(
-                    view.recent
+                    history_turns(&view)
                         .iter()
-                        .filter(|turn| turn.heard == FIRST_TRANSCRIPT)
+                        .filter(|(heard, _)| heard == FIRST_TRANSCRIPT)
                         .count(),
                     1
                 );
                 assert!(
-                    view.recent
+                    history_turns(&view)
                         .iter()
-                        .all(|turn| turn.heard != SECOND_TRANSCRIPT)
+                        .all(|(heard, _)| heard != SECOND_TRANSCRIPT)
                 );
                 let recalled = view
                     .memory()
@@ -469,7 +509,7 @@ async fn final_input_survives_failure_disconnect_and_process_restart() {
                 Ok(MEMORY_REPLY.to_owned().into())
             })) as CompletionStream
         });
-        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
         let mut socket = open(bound.local_addr).await;
         say(&mut socket, SECOND_SAMPLE).await;
         assert_eq!(playback(&mut socket).await, memory_pcm());
@@ -479,7 +519,7 @@ async fn final_input_survives_failure_disconnect_and_process_restart() {
 }
 
 #[tokio::test]
-async fn schema_two_source_identity_and_observation_associations_survive_upgrade() {
+async fn schema_two_sources_and_observations_are_refused_without_import() {
     let dir = memory_dir();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("memory.json"), serde_json::json!({
@@ -489,35 +529,14 @@ async fn schema_two_source_identity_and_observation_associations_survive_upgrade
         "observations":[{"id":"observation-18","text":"The user asked about gate seven.","kind":"question","source_ids":["source-7"],"at_ms":1234}],
         "reflection":"Gate seven was discussed.","profile_sources":["source-7"],"profile_commit":null
     }).to_string()).unwrap();
-    let mut doubles = remembering();
-    doubles.complete = Arc::new(|_, view| {
-        Box::pin(futures::stream::once(async move {
-            let recalled = view
-                .memory()
-                .call(serde_json::json!({"action":"recall","source_ids":["source-7"]}))
-                .await
-                .unwrap();
-            assert_eq!(recalled["sources"][0]["heard"], FIRST_TRANSCRIPT);
-            assert_eq!(recalled["sources"][0]["reply"], FIRST_REPLY);
-            assert_eq!(recalled["sources"][0]["at_ms"], 1234);
-            assert_eq!(recalled["sources"][0]["state"], "completed");
-            assert_eq!(recalled["observations"][0]["id"], "observation-18");
-            assert_eq!(recalled["observations"][0]["source_ids"][0], "source-7");
-            Ok(MEMORY_REPLY.to_owned().into())
-        })) as CompletionStream
-    });
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
-    let mut socket = open(bound.local_addr).await;
-    say(&mut socket, SECOND_SAMPLE).await;
-    assert_eq!(playback(&mut socket).await, memory_pcm());
-    bound.shutdown().await;
-    let bound = server::bind(remembering(), &dir, "127.0.0.1:0")
-        .await
-        .unwrap();
-    let mut socket = open(bound.local_addr).await;
-    say(&mut socket, SECOND_SAMPLE).await;
-    assert_eq!(playback(&mut socket).await, memory_pcm());
-    bound.shutdown().await;
+    let before = std::fs::read(dir.join("memory.json")).unwrap();
+    assert!(
+        legacy_bind(remembering(), &dir, "127.0.0.1:0")
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(dir.join("memory.json")).unwrap(), before);
+    assert!(!dir.join("memory.sqlite3").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -531,7 +550,7 @@ async fn incompatible_or_damaged_memory_is_reported_without_replacing_data() {
         let dir = memory_dir();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("memory.json"), original).unwrap();
-        let result = server::bind(remembering(), &dir, "127.0.0.1:0").await;
+        let result = legacy_bind(remembering(), &dir, "127.0.0.1:0").await;
         assert!(result.is_err(), "invalid memory must fail startup");
         assert_eq!(
             std::fs::read_to_string(dir.join("memory.json")).unwrap(),
@@ -555,11 +574,7 @@ async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
             )])) as CompletionStream;
         }
         Box::pin(futures::stream::once(async move {
-            let original = view
-                .recent_sources
-                .iter()
-                .find(|source| source.heard == FIRST_TRANSCRIPT)
-                .unwrap();
+            let original = history_source(&view, FIRST_TRANSCRIPT).unwrap();
             assert_eq!(original.reply, "First sentence.Second sentence.");
             let recalled = view
                 .memory()
@@ -584,7 +599,7 @@ async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
             Ok(MEMORY_REPLY.into())
         })) as CompletionStream
     });
-    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
+    let bound = legacy_bind(doubles, memory_dir(), "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -663,7 +678,7 @@ async fn voice_interruption_preserves_the_new_answer_and_whole_confirmation() {
             Box::pin(futures::stream::iter([Ok(text.to_owned().into())])) as CompletionStream
         });
         let dir = memory_dir();
-        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
         let mut socket = open(bound.local_addr).await;
         say(&mut socket, FIRST_SAMPLE).await;
         // The old answer is delivered but not confirmed. New voice, not a
@@ -724,210 +739,6 @@ async fn voice_interruption_preserves_the_new_answer_and_whole_confirmation() {
 }
 
 #[tokio::test]
-async fn ordinary_maintenance_observes_one_completed_snapshot_after_all_segments() {
-    let (observed, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
-    let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
-    let mut doubles = remembering();
-    doubles.complete = Arc::new(move |_, view| {
-        sent.send(view).unwrap();
-        Box::pin(futures::stream::iter([
-            Ok(server::CompletionEvent::Text("First sentence.".into())),
-            Ok(server::CompletionEvent::Boundary),
-            Ok(server::CompletionEvent::Text("Second sentence.".into())),
-            Ok(server::CompletionEvent::Boundary),
-        ])) as CompletionStream
-    });
-    doubles.summarize = Summarize::unmeasured(sync4(
-        move |previous: Option<String>, turns: Vec<server::FinishedTurn>, _, _| {
-            let snapshot = serde_json::from_str::<serde_json::Value>(&previous.unwrap()).unwrap();
-            assert_eq!(turns.len(), 1);
-            assert_eq!(turns[0].heard, FIRST_TRANSCRIPT);
-            observed.send(snapshot).unwrap();
-            Ok(serde_json::json!({"observations":[],"profile":null,"reflection":""}).to_string())
-        },
-    ));
-    let bound =
-        server::bind_with_options(doubles, memory_dir(), "127.0.0.1:0", observing_options())
-            .await
-            .unwrap();
-    let mut socket = open(bound.local_addr).await;
-    say(&mut socket, FIRST_SAMPLE).await;
-    let view = timeout(Duration::from_secs(3), views.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let (segments, final_id) = timeout(Duration::from_secs(3), async {
-        let mut segments = Vec::new();
-        loop {
-            if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
-                if let Some(id) = protocol::parse_segment_end(&text) {
-                    segments.push(id);
-                }
-                if let Some(id) = protocol::parse_audio_end(&text) {
-                    break (segments, id);
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(segments.len(), 2);
-    for id in segments {
-        socket
-            .send(Message::Text(protocol::played_text(id).into()))
-            .await
-            .unwrap();
-        socket.send(Message::Ping(vec![7].into())).await.unwrap();
-        timeout(Duration::from_secs(3), async {
-            while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
-        })
-        .await
-        .unwrap();
-        assert!(
-            timeout(Duration::from_millis(80), snapshots.recv())
-                .await
-                .is_err(),
-            "ordinary maintenance started before the final playback confirmation"
-        );
-    }
-    socket
-        .send(Message::Text(protocol::played_text(final_id).into()))
-        .await
-        .unwrap();
-    let snapshot = timeout(Duration::from_secs(3), snapshots.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(snapshot["sources"].as_array().unwrap().len(), 1);
-    assert_eq!(snapshot["sources"][0]["heard"], FIRST_TRANSCRIPT);
-    assert_eq!(
-        snapshot["sources"][0]["reply"],
-        "First sentence.Second sentence."
-    );
-    assert_eq!(
-        snapshot["sources"][0]["segments"].as_array().unwrap().len(),
-        2
-    );
-    assert_eq!(snapshot["sources"][0]["state"], "completed");
-    view.memory()
-        .call(serde_json::json!({"action":"compact","budget":0}))
-        .await
-        .unwrap();
-    assert!(
-        timeout(Duration::from_millis(80), snapshots.recv())
-            .await
-            .is_err(),
-        "a short completed source was summarized more than once"
-    );
-    bound.shutdown().await;
-}
-
-#[tokio::test]
-async fn forced_observation_of_a_played_segment_cannot_cover_later_completion_state() {
-    let (observed, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
-    let release = Arc::new(tokio::sync::Notify::new());
-    let released = release.clone();
-    let calls = Arc::new(AtomicU64::new(0));
-    let mut doubles = remembering();
-    let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
-    doubles.complete = Arc::new(move |_, view| {
-        sent.send(view).unwrap();
-        Box::pin(futures::stream::iter([Ok(FIRST_REPLY.into())])) as CompletionStream
-    });
-    doubles.summarize = Summarize::unmeasured(Arc::new(move |previous, _, _, _| {
-        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
-        let released = released.clone();
-        let observed = observed.clone();
-        Box::pin(async move {
-            let snapshot = serde_json::from_str::<serde_json::Value>(&previous.unwrap()).unwrap();
-            observed.send(snapshot.clone()).unwrap();
-            if first {
-                released.notified().await;
-            }
-            Ok(serde_json::json!({"observations":[{"text":snapshot["sources"][0]["state"],"kind":"fact","source_ids":[snapshot["sources"][0]["id"]]}],"profile":null,"reflection":""}).to_string())
-        })
-    }));
-    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
-        .await
-        .unwrap();
-    let mut socket = open(bound.local_addr).await;
-    say(&mut socket, FIRST_SAMPLE).await;
-    let view = timeout(Duration::from_secs(3), views.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let (segment, final_id) = timeout(Duration::from_secs(3), async {
-        let mut segment = None;
-        loop {
-            if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
-                if let Some(id) = protocol::parse_segment_end(&text) {
-                    segment = Some(id);
-                }
-                if let Some(id) = protocol::parse_audio_end(&text) {
-                    break (segment.unwrap(), id);
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
-    socket
-        .send(Message::Text(protocol::played_text(segment).into()))
-        .await
-        .unwrap();
-    socket.send(Message::Ping(vec![6].into())).await.unwrap();
-    timeout(Duration::from_secs(3), async {
-        while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
-    })
-    .await
-    .unwrap();
-    let tools = view.memory().clone();
-    let compact = tokio::spawn(async move {
-        tools
-            .call(serde_json::json!({"action":"compact","budget":0}))
-            .await
-    });
-    let old = timeout(Duration::from_secs(3), snapshots.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(old["sources"][0]["state"], "in_progress");
-    socket
-        .send(Message::Text(protocol::played_text(final_id).into()))
-        .await
-        .unwrap();
-    // A ping response orders the final confirmation before releasing maintenance.
-    socket.send(Message::Ping(vec![7].into())).await.unwrap();
-    timeout(Duration::from_secs(3), async {
-        while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
-    })
-    .await
-    .unwrap();
-    release.notify_one();
-    let new = timeout(Duration::from_secs(3), snapshots.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(new["sources"][0]["id"], old["sources"][0]["id"]);
-    assert_eq!(new["sources"][0]["reply"], FIRST_REPLY);
-    assert_eq!(new["sources"][0]["state"], "completed");
-    timeout(Duration::from_secs(3), compact)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let recalled = view
-        .memory()
-        .call(serde_json::json!({"action":"recall","source_ids":[old["sources"][0]["id"]]}))
-        .await
-        .unwrap();
-    let observations = recalled["observations"].as_array().unwrap();
-    assert_eq!(observations.len(), 1);
-    assert_eq!(observations[0]["text"], "completed");
-    bound.shutdown().await;
-}
-
-#[tokio::test]
 async fn forgetting_input_before_delayed_segment_confirmation_cannot_restore_it() {
     let (sent, mut views) = tokio::sync::mpsc::unbounded_channel();
     let mut doubles = remembering();
@@ -946,9 +757,9 @@ async fn forgetting_input_before_delayed_segment_confirmation_cannot_restore_it(
         }
         Box::pin(futures::stream::once(async move {
             assert!(
-                view.recent
+                history_turns(&view)
                     .iter()
-                    .all(|turn| turn.heard != FIRST_TRANSCRIPT)
+                    .all(|(heard, _)| heard != FIRST_TRANSCRIPT)
             );
             let recalled = view
                 .memory()
@@ -959,7 +770,7 @@ async fn forgetting_input_before_delayed_segment_confirmation_cannot_restore_it(
             Ok(MEMORY_REPLY.into())
         })) as CompletionStream
     });
-    let bound = server::bind(doubles, memory_dir(), "127.0.0.1:0")
+    let bound = legacy_bind(doubles, memory_dir(), "127.0.0.1:0")
         .await
         .unwrap();
     let mut socket = open(bound.local_addr).await;
@@ -987,7 +798,7 @@ async fn forgetting_input_before_delayed_segment_confirmation_cannot_restore_it(
         .await
         .unwrap();
     view.memory()
-        .call(serde_json::json!({"action":"forget","source_ids":ids["matching_source_ids"]}))
+        .call(serde_json::json!({"action":"forget","source_ids":ids["matching_source_ids"], "expected_profile":"", "profile":""}))
         .await
         .unwrap();
     socket
@@ -1005,4 +816,68 @@ async fn forgetting_input_before_delayed_segment_confirmation_cannot_restore_it(
         .unwrap();
     assert_eq!(playback(&mut socket).await, memory_pcm());
     bound.shutdown().await;
+}
+
+#[tokio::test]
+async fn current_sqlite_history_keeps_range_ids_across_restarts() {
+    let dir = memory_dir();
+    let bound = legacy_bind(remembering(), &dir, "127.0.0.1:0")
+        .await
+        .unwrap();
+    let mut first = open(bound.local_addr).await;
+    say(&mut first, FIRST_SAMPLE).await;
+    playback(&mut first).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bound.shutdown().await;
+    let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+    conn.execute(
+        "UPDATE sources SET job='job-legacy', jobs='[\"job-legacy\"]' WHERE id='source-1'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(!dir.join("memory.json").exists());
+    for _ in 0..2 {
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut doubles = remembering();
+        doubles.complete = Arc::new(move |_, view| {
+            let sent = sent.clone();
+            Box::pin(futures::stream::once(async move {
+                let history = view.memory().history();
+                let page = history.page(None, 20).await?;
+                let user = history.read_message("source-1:user", None, 1000).await?;
+                let assistant = history
+                    .read_message("source-1:assistant", None, 1000)
+                    .await?;
+                sent.send((
+                    page,
+                    user.fragments().to_vec(),
+                    assistant.fragments().to_vec(),
+                ))
+                .unwrap();
+                Ok(MEMORY_REPLY.to_owned().into())
+            })) as CompletionStream
+        });
+        let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let mut socket = open(bound.local_addr).await;
+        say(&mut socket, SECOND_SAMPLE).await;
+        let (page, user, assistant) = timeout(Duration::from_secs(3), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page["messages"][0]["id"], "source-1:user");
+        assert_eq!(page["messages"][1]["id"], "source-1:assistant");
+        assert_eq!(page["messages"][0]["jobs"][0], "job-legacy");
+        assert_eq!(user[0].message_id, "source-1:user");
+        assert_eq!(user[0].payload, FIRST_TRANSCRIPT);
+        assert_eq!(assistant[0].message_id, "source-1:assistant");
+        assert_eq!(assistant[0].payload, FIRST_REPLY);
+        assert_eq!(playback(&mut socket).await, memory_pcm());
+        bound.shutdown().await;
+        let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+        let tools: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('history_tools','history_origins')", [], |r| r.get(0)).unwrap();
+        assert_eq!(tools, 0);
+        assert!(!dir.join("memory.json").exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

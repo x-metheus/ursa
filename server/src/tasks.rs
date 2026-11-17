@@ -65,6 +65,8 @@ struct Task {
     id: String,
     revision: u64,
     prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_id: Option<String>,
     schedule: String,
     next_run: Option<u64>,
     cancelled: bool,
@@ -117,6 +119,14 @@ pub(crate) struct TaskStore {
     /// Shared with 独立任务; neither starts while the other holds it.
     slots: Arc<ExecutionSlots>,
 }
+
+/// What a `scheduled_tasks` read actually publishes, split by host ownership:
+/// the sources that own the prompts, and the tasks whose shown latest result or
+/// error came from a real execution.
+pub(crate) struct TaskReadScope {
+    pub(crate) definitions: Vec<String>,
+    pub(crate) executed: Vec<String>,
+}
 #[derive(Default)]
 pub(crate) struct StagedTasks {
     snapshot: Vec<Task>,
@@ -127,12 +137,14 @@ enum Operation {
         id: String,
         schedule: String,
         prompt: String,
+        source_id: Option<String>,
     },
     Update {
         id: String,
         revision: u64,
         schedule: Option<String>,
         prompt: Option<String>,
+        source_id: Option<String>,
     },
     Cancel {
         id: String,
@@ -263,7 +275,54 @@ impl TaskStore {
             operations: Vec::new(),
         }
     }
+
+    /// The host-owned content a `scheduled_tasks` read actually publishes.
+    /// `definitions` own the prompts (the source that created or last edited
+    /// them); `executed` names tasks whose shown latest result or error came from
+    /// a real run, so the host origin graph can resolve that execution source.
+    /// A missed, interrupted or still-running execution carries only scheduler
+    /// status, not an execution body, so it adds no execution id. These ids come
+    /// from the store, never from the model or the returned body.
+    pub(crate) fn read_scope(&self, action: &str, id: Option<&str>) -> TaskReadScope {
+        let state = self.state.lock().expect("tasks");
+        let selected: Vec<&Task> = match action {
+            "get" => id
+                .and_then(|id| state.doc.tasks.iter().find(|task| task.id == id))
+                .into_iter()
+                .collect(),
+            "list" => state.doc.tasks.iter().collect(),
+            _ => Vec::new(),
+        };
+        let mut definitions = Vec::new();
+        let mut executed = Vec::new();
+        for task in selected {
+            definitions.extend(task.source_id.clone());
+            if task
+                .latest
+                .as_ref()
+                .is_some_and(|latest| matches!(latest.status.as_str(), "succeeded" | "failed"))
+            {
+                executed.push(task.id.clone());
+            }
+        }
+        definitions.sort_unstable();
+        definitions.dedup();
+        TaskReadScope {
+            definitions,
+            executed,
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn call(&self, staged: &mut StagedTasks, args: Value) -> Result<Value, String> {
+        self.call_with_source(staged, args, None)
+    }
+
+    pub(crate) fn call_with_source(
+        &self,
+        staged: &mut StagedTasks,
+        args: Value,
+        source_id: Option<&str>,
+    ) -> Result<Value, String> {
         let mut state = self.state.lock().expect("tasks");
         self.recover(&mut state)?;
         let field = |name: &str| {
@@ -286,19 +345,24 @@ impl TaskStore {
             return Err(format!("unexpected argument {key} for {action}"));
         }
         if action == "list" {
-            return serde_json::to_value(&state.doc.tasks).map_err(|e| e.to_string());
+            return state
+                .doc
+                .tasks
+                .iter()
+                .map(public_task)
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array);
         }
         if action == "get" {
             let id = field("id")?;
-            return serde_json::to_value(
+            return public_task(
                 state
                     .doc
                     .tasks
                     .iter()
                     .find(|t| t.id == id)
                     .ok_or("task not found")?,
-            )
-            .map_err(|e| e.to_string());
+            );
         }
         let now = (self.clock)();
         let operation = match action {
@@ -314,6 +378,7 @@ impl TaskStore {
                     id: format!("task-{}", state.reserved),
                     schedule,
                     prompt,
+                    source_id: source_id.map(str::to_owned),
                 }
             }
             "update" | "cancel" => {
@@ -350,6 +415,7 @@ impl TaskStore {
                         revision: task.revision,
                         schedule,
                         prompt,
+                        source_id: source_id.map(str::to_owned),
                     }
                 }
             }
@@ -570,12 +636,21 @@ fn validate(schedule: &str, prompt: &str, now: u64) -> Result<(), String> {
         .ok_or("schedule has no representable future trigger")?;
     Ok(())
 }
+fn public_task(task: &Task) -> Result<Value, String> {
+    let mut value = serde_json::to_value(task).map_err(|error| error.to_string())?;
+    value
+        .as_object_mut()
+        .expect("serialized task")
+        .remove("source_id");
+    Ok(value)
+}
 fn apply(doc: &mut Document, operation: &Operation, now: u64) -> Result<(), String> {
     match operation {
         Operation::Create {
             id,
             schedule,
             prompt,
+            source_id,
         } => {
             validate(schedule, prompt, now)?;
             if doc.tasks.iter().any(|t| &t.id == id) {
@@ -585,6 +660,7 @@ fn apply(doc: &mut Document, operation: &Operation, now: u64) -> Result<(), Stri
                 id: id.clone(),
                 revision: 0,
                 prompt: prompt.clone(),
+                source_id: source_id.clone(),
                 schedule: schedule.clone(),
                 next_run: Schedule::parse(schedule)?.next(None, now),
                 cancelled: false,
@@ -598,6 +674,7 @@ fn apply(doc: &mut Document, operation: &Operation, now: u64) -> Result<(), Stri
             revision,
             schedule,
             prompt,
+            source_id,
         } => {
             let task = doc
                 .tasks
@@ -610,6 +687,9 @@ fn apply(doc: &mut Document, operation: &Operation, now: u64) -> Result<(), Stri
                 );
             }
             if let Some(prompt) = prompt {
+                if task.prompt != *prompt && source_id.is_some() {
+                    task.source_id = source_id.clone();
+                }
                 task.prompt = prompt.clone();
             }
             if let Some(schedule) = schedule {
@@ -688,6 +768,11 @@ pub(crate) async fn run(
                                 view,
                                 Arc::clone(&memory),
                                 Arc::clone(&store),
+                                crate::memory::ExecutionOrigin::Scheduled {
+                                    id: task.id.clone(),
+                                    revision: task.revision,
+                                    parent_source_id: task.source_id.clone(),
+                                },
                             )
                             .await?;
                             if let Some(mut pending) = pending {
@@ -731,6 +816,115 @@ mod tests {
     use super::*;
     use crate::memory::MemoryStore;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[tokio::test]
+    async fn staged_task_sources_follow_the_prompt_and_survive_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "ursa-task-source-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let clock: Clock = Arc::new(|| 1_000_000);
+        let memory = Arc::new(
+            MemoryStore::open(
+                &dir,
+                crate::Summarize::unmeasured(Arc::new(|_, _, _, _| {
+                    Box::pin(async { Ok(String::new()) })
+                })),
+                Arc::clone(&clock),
+            )
+            .unwrap(),
+        );
+        let store =
+            Arc::new(TaskStore::open(&dir, Arc::clone(&clock), ExecutionSlots::new()).unwrap());
+        let turns = Arc::new(crate::turn_state::TurnSlot::new());
+        for (generation, source, args) in [
+            (
+                1,
+                "source-create",
+                json!({"action":"create","schedule":"every 1d","prompt":"first"}),
+            ),
+            (
+                2,
+                "source-time",
+                json!({"action":"update","id":"task-1","schedule":"every 2d"}),
+            ),
+            (
+                3,
+                "source-prompt",
+                json!({"action":"update","id":"task-1","prompt":"second"}),
+            ),
+        ] {
+            let view = turns.prepare(
+                generation,
+                memory.view("").await,
+                Arc::clone(&memory),
+                Arc::clone(&store),
+            );
+            turns.set_source(generation, source.into());
+            if generation == 1 {
+                assert!(view.tasks.call(json!({"action":"create","schedule":"every 1d","prompt":"forged","source_id":"forged"})).is_err());
+            }
+            view.tasks.call(args).unwrap();
+            let before: Value =
+                serde_json::from_slice(&fs::read(dir.join("tasks.json")).unwrap()).unwrap();
+            if generation == 1 {
+                assert!(before["tasks"].as_array().unwrap().is_empty());
+            }
+            store.commit(turns.take(generation).unwrap().tasks).unwrap();
+            let saved: Value =
+                serde_json::from_slice(&fs::read(dir.join("tasks.json")).unwrap()).unwrap();
+            assert_eq!(
+                saved["tasks"][0]["source_id"],
+                if generation == 3 {
+                    "source-prompt"
+                } else {
+                    "source-create"
+                }
+            );
+        }
+        let reopened = TaskStore::open(&dir, clock, ExecutionSlots::new()).unwrap();
+        assert_eq!(
+            reopened.snapshot().snapshot[0].source_id.as_deref(),
+            Some("source-prompt")
+        );
+        let public = reopened
+            .call(
+                &mut reopened.snapshot(),
+                json!({"action":"get","id":"task-1"}),
+            )
+            .unwrap();
+        assert!(public.get("source_id").is_none());
+        let listed = reopened
+            .call(&mut reopened.snapshot(), json!({"action":"list"}))
+            .unwrap();
+        assert!(listed[0].get("source_id").is_none());
+        let mut internal = reopened.snapshot();
+        reopened
+            .call(
+                &mut internal,
+                json!({"action":"update","id":"task-1","prompt":"internal"}),
+            )
+            .unwrap();
+        reopened.commit(internal).unwrap();
+        let mut legacy: Value =
+            serde_json::from_slice(&fs::read(dir.join("tasks.json")).unwrap()).unwrap();
+        assert_eq!(legacy["tasks"][0]["source_id"], "source-prompt");
+        legacy["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_id");
+        drop(reopened);
+        fs::write(dir.join("tasks.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let reopened =
+            TaskStore::open(&dir, Arc::new(|| 1_000_000), ExecutionSlots::new()).unwrap();
+        assert!(reopened.snapshot().snapshot[0].source_id.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_finished_result_survives_an_earlier_uncertain_write() {
@@ -999,7 +1193,6 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("档案"), OLD_FACT).unwrap();
         let now = Arc::new(AtomicU64::new(1_000_000));
         let clock: Clock = {
             let now = Arc::clone(&now);
@@ -1017,16 +1210,19 @@ mod tests {
             )
             .unwrap(),
         );
+        memory.set_profile_for_test(OLD_FACT);
         let jobs = Arc::new(
             crate::jobs::JobStore::open(&dir, Arc::clone(&clock), ExecutionSlots::new()).unwrap(),
         );
-        memory.attach_jobs(jobs);
+        memory.attach_jobs(jobs.clone());
         let source = memory
             .record_input("帮我记下护照号", &crate::turn::TurnGate::new(), 0)
             .await
             .unwrap()
             .expect("source");
-        fs::create_dir(dir.join("档案.tmp")).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_profile_update BEFORE UPDATE ON texts WHEN OLD.name='working_memory' BEGIN SELECT RAISE(ABORT, 'profile update blocked'); END;").unwrap();
+        drop(conn);
         let failed = memory
             .view("")
             .await
@@ -1044,6 +1240,26 @@ mod tests {
             "the forget must report failure, not success: {failed}"
         );
 
+        assert!(memory.checked_contents(crate::TextTarget::Profile).is_err());
+        let conn = rusqlite::Connection::open_with_flags(
+            dir.join("memory.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM texts WHERE name='working_memory'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let row: Value = serde_json::from_str(&body).unwrap();
+        let markdown = row["markdown"].as_str().unwrap();
+        let start = row["legacy_facts"]["body_start"].as_u64().unwrap() as usize;
+        let end = row["legacy_facts"]["body_end"].as_u64().unwrap() as usize;
+        assert_eq!(&markdown[start..end], OLD_FACT);
+        assert!(!dir.join("档案").exists());
+        drop(conn);
         let slots = ExecutionSlots::new();
         let tasks = Arc::new(TaskStore::open(&dir, Arc::clone(&clock), slots).unwrap());
         let mut staged = tasks.snapshot();
@@ -1108,6 +1324,18 @@ mod tests {
             "the prompt profile must hide the old fact: {}",
             prompt.profile
         );
+        assert!(jobs.has_incomplete_forget());
+        let conn = rusqlite::Connection::open(dir.join("memory.sqlite3")).unwrap();
+        conn.execute_batch("DROP TRIGGER reject_profile_update;")
+            .unwrap();
+        drop(conn);
+        memory.recover_attached_forget().await.unwrap();
+        assert!(!jobs.has_incomplete_forget());
+        assert_eq!(
+            memory.checked_contents(crate::TextTarget::Profile).unwrap(),
+            REPLACEMENT
+        );
+        assert!(!dir.join("档案").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

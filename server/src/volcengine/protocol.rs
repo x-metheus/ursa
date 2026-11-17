@@ -22,7 +22,6 @@ pub const SERIALIZATION_JSON: u8 = 0b0001;
 
 // Compression
 pub const COMPRESSION_NONE: u8 = 0b0000;
-pub const COMPRESSION_GZIP: u8 = 0b0001;
 
 // Flags
 pub const FLAG_NONE: u8 = 0b0000;

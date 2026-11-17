@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "reference": {
+    "repository": "https://github.com/mastra-ai/mastra",
+    "revision": "22b24cc40ad2923b22e11cfa2b5264b4ae0f1ffc",
+    "memory_source": "packages/memory/src/index.ts",
+    "observer_source": "packages/memory/src/processors/observational-memory/observer-agent.ts",
+    "history_source": "packages/core/src/processors/memory/message-history.ts"
+  },
+  "token_accounting": {
+    "production_estimator": "Ursa configured tokenizer; not Mastra tokenx",
+    "schedule_weights": "Synthetic integer token weights, not measured text or provider usage"
+  },
+  "cases": [
+    {
+      "id": "agent-and-user-identity",
+      "scope": "instructions and working memory",
+      "input": {
+        "persona": "你的名字叫小熊，说话温和简洁。",
+        "heard": "我叫小林。",
+        "profile": "名字：小林"
+      },
+      "expected": {
+        "agent_name": "小熊",
+        "user_name": "小林",
+        "persona_location": "agent instructions",
+        "user_facts_location": "working memory data",
+        "persona_is_user_message": false,
+        "persona_is_observation_source": false
+      }
+    },
+    {
+      "id": "stable-message-id",
+      "scope": "message history",
+      "events": [
+        {"id": "heard-a", "role": "user", "text": "我喜欢红色。"},
+        {"id": "heard-a", "role": "user", "text": "我喜欢红色。"},
+        {"id": "heard-b", "role": "user", "text": "我喜欢红色。"}
+      ],
+      "expected": {
+        "message_ids": ["heard-a", "heard-b"],
+        "message_count": 2,
+        "deduplicate_by": "stable ID, not text"
+      }
+    },
+    {
+      "id": "tool-result-not-yet-spoken",
+      "scope": "message history and observational memory",
+      "events": [
+        {"id": "heard-c", "kind": "final_input", "text": "看看周五会不会下雨。"},
+        {"id": "call-a", "kind": "tool_call", "call_id": "weather-a", "name": "test_weather", "arguments": {"day": "2026-11-13"}},
+        {"id": "result-a", "kind": "tool_result", "call_id": "weather-a", "result": {"day": "2026-11-13", "rain": true}},
+        {"id": "reply-a", "kind": "generated_reply", "text": "周五有雨。", "playback_confirmed": false}
+      ],
+      "expected": {
+        "tool_call_ids": ["weather-a"],
+        "observable_tool_result_ids": ["result-a"],
+        "heard_reply_text": "",
+        "tool_finished": true,
+        "result_spoken": false,
+        "replay_tool_on_restart": false
+      }
+    },
+    {
+      "id": "interrupted-confirmed-prefix",
+      "scope": "voice delivery and message history",
+      "events": [
+        {"id": "heard-d", "kind": "final_input", "text": "继续讲小狐狸的故事。"},
+        {"id": "part-a", "kind": "generated_reply", "playback_id": 11, "text": "小狐狸走到了桥边。"},
+        {"id": "part-b", "kind": "generated_reply", "playback_id": 12, "text": "桥后有一座蓝色房子。"},
+        {"kind": "playback_confirmed", "playback_id": 11},
+        {"kind": "interrupted"}
+      ],
+      "expected": {
+        "final_input_retained": true,
+        "heard_reply_text": "小狐狸走到了桥边。",
+        "unheard_reply_text": "桥后有一座蓝色房子。",
+        "state": "interrupted",
+        "replay_audio_on_restart": false,
+        "story_is_personal_fact": false
+      }
+    },
+    {
+      "id": "dated-correction-negation-number",
+      "scope": "working memory and observational memory",
+      "events": [
+        {"id": "heard-e", "at": "2026-11-11T09:00:00+08:00", "kind": "final_input", "text": "我喜欢蓝色，每天七点四十分出门。"},
+        {"id": "heard-f", "at": "2026-11-12T09:00:00+08:00", "kind": "final_input", "text": "现在我更喜欢红色了，出门时间没改。不要给我的茶加糖。"}
+      ],
+      "expected": {
+        "current_color": "红色",
+        "departure_time": "07:40",
+        "add_sugar": false,
+        "raw_source_ids_retained": ["heard-e", "heard-f"],
+        "correction_is_forgetting": false
+      }
+    },
+    {
+      "id": "buffered-window-retention",
+      "scope": "observational memory scheduling",
+      "synthetic_token_weights": [6000, 6000, 6000, 6000, 6000],
+      "ready_chunks": [
+        {"start": 0, "end": 6000},
+        {"start": 6000, "end": 12000},
+        {"start": 12000, "end": 18000},
+        {"start": 18000, "end": 24000},
+        {"start": 24000, "end": 30000}
+      ],
+      "expected": {
+        "activation_threshold": 30000,
+        "activation_end": 24000,
+        "remaining_raw_tokens": 6000,
+        "multiple_chunks_before_activation": true,
+        "coverage_has_gaps": false,
+        "coverage_overlaps": false
+      }
+    },
+    {
+      "id": "working-memory-write-before-playback",
+      "scope": "working memory ownership",
+      "events": [
+        {"id": "heard-g", "kind": "final_input", "text": "我想学会弹小星星。"},
+        {"kind": "working_memory_update", "goals": "学会弹小星星", "persisted": true},
+        {"kind": "interrupted", "reply_playback_confirmed": false},
+        {"kind": "observation_activation", "prepared_before_working_memory_update": true},
+        {"kind": "restart"}
+      ],
+      "expected": {
+        "goal_after_restart": "学会弹小星星",
+        "working_memory_owner": "main agent tool",
+        "observation_overwrites_working_memory": false,
+        "update_requires_playback": false
+      }
+    },
+    {
+      "id": "forget-invalidates-derived-state",
+      "scope": "cross-layer forgetting",
+      "events": [
+        {"id": "heard-h", "kind": "final_input", "text": "我给这盆植物起名叫小绿。"},
+        {"kind": "prepare_observation", "source_ids": ["heard-h"], "epoch": 4},
+        {"kind": "forget", "source_ids": ["heard-h"], "new_epoch": 5},
+        {"kind": "late_observation_result", "source_ids": ["heard-h"], "epoch": 4},
+        {"kind": "restart"}
+      ],
+      "expected": {
+        "deleted_source_ids": ["heard-h"],
+        "derived_fact_reappears": false,
+        "late_result_accepted": false,
+        "unrelated_history_deleted": false
+      }
+    }
+  ]
+}

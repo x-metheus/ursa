@@ -133,8 +133,9 @@ pub type TextWrite = Arc<dyn Fn(TextTarget, &str) -> WriteOutcome + Send + Sync>
 /// 档案 seam: the staged 人格 or 档案 text → the refreshed 档案.
 pub type ProfileRefresh = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
-/// Startup-only optional processing. Existing session callers stay disabled.
-#[derive(Clone, Default)]
+/// Startup-only optional processing. 记忆 is always the current combination
+/// (MessageHistory + Working Memory + thread OM); there is no other mode.
+#[derive(Clone)]
 pub struct SessionOptions {
     pub correct: Option<CorrectTranscript>,
     pub voice_samples: Option<Arc<voice_samples::VoiceSamples>>,
@@ -153,6 +154,23 @@ pub struct SessionOptions {
     /// 记忆 thresholds resolved by the startup entry. Unset keeps the defaults,
     /// for callers that do not read the production configuration.
     pub memory_budget: Option<crate::MemoryBudget>,
+}
+
+impl Default for SessionOptions {
+    /// MessageHistory, the nine-field Markdown Working Memory and the
+    /// thread-scoped text observation log. The only 记忆 combination.
+    fn default() -> Self {
+        Self {
+            correct: None,
+            voice_samples: None,
+            before_job_start: None,
+            after_job_save: None,
+            before_job_dir_sync: None,
+            max_retries: None,
+            synthesize_streaming: None,
+            memory_budget: None,
+        }
+    }
 }
 
 impl SessionOptions {
@@ -302,9 +320,11 @@ pub enum BackgroundRun {
 }
 
 /// What the text model sees besides the new 听写.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct PromptView {
     pub summary: Option<String>,
+    /// Continuation hints from the active observation, when still applicable.
+    pub observation_continuation: Option<String>,
     pub recent: Vec<FinishedTurn>,
     pub retrieved: Vec<String>,
     pub recent_sources: Vec<MemorySource>,
@@ -322,6 +342,9 @@ pub struct PromptView {
     pub persona: String,
     /// 档案 text, or empty when that file is missing.
     pub profile: String,
+    /// Reliable Working Memory snapshot selected for this model run.
+    pub working_memory: Option<String>,
+    pub(crate) working_memory_scope: Option<crate::memory::ProfileToken>,
     /// `Some` when this completion runs outside the 语音轮; `None` for an
     /// ordinary 应答.
     pub background: Option<BackgroundRun>,
@@ -335,6 +358,11 @@ pub struct PromptView {
 }
 
 impl PromptView {
+    /// Default Markdown structure used by the Working Memory owner.
+    pub fn working_memory_template() -> &'static str {
+        crate::memory::working_memory_template()
+    }
+
     /// Tell the model which pending sources are incomplete instead of
     /// presenting a truncated fragment as the whole 听写.
     pub fn pending_notice(&self) -> Option<String> {
@@ -438,5 +466,31 @@ impl PromptView {
             refresh_profile,
         };
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_options_select_the_current_memory_combination() {
+        let template = PromptView::working_memory_template();
+        for field in [
+            "First Name",
+            "Last Name",
+            "Location",
+            "Occupation",
+            "Interests",
+            "Goals",
+            "Events",
+            "Facts",
+            "Projects",
+        ] {
+            assert!(
+                template.contains(&format!("**{field}**:")),
+                "working memory template is missing {field}"
+            );
+        }
     }
 }

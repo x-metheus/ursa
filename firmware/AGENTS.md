@@ -33,7 +33,7 @@
 
 ## 代码结构与边界
 
-- [../client/ui/app.slint](../client/ui/app.slint) 是共用界面，由固件构建脚本编译。界面变化应同时考虑电脑和板端的软件渲染路径。
+- [../ui/app.slint](../ui/app.slint) 是设备界面，由 `ursa-ui` 的构建脚本编译；熊脸动画驱动和设置档位规则在 [../ui/src](../ui/src)。界面变化要同时通过 `cargo test -p ursa-ui` 和固件构建。
 - `src/platform.rs`、`src/talk.rs` 负责板端语音交互适配；`src/screen.rs` 负责屏幕。
 - `src/web/` 提供设备管理接口与 Flash 静态资源。保持固定大小分块传输，避免将整个资源复制进内存。
 - `src/provision.rs` 对接 Wi-Fi、NVS 和板端配网状态；不依赖硬件的规则放在根 workspace 的 `provision/`。
@@ -57,6 +57,6 @@
 
 ## 验证
 
-- 在根目录用 `cargo test -p ursa-provision`、`cargo test -p ursa-loopback` 验证对应的主机逻辑。
+- 在根目录用 `cargo test -p ursa-provision`、`cargo test -p ursa-loopback` 验证对应的主机逻辑；界面变化用 `cargo test -p ursa-ui`。
 - 管理页变化先通过类型检查和前端构建，再构建固件。
 - 编译成功不能代替板上测试。涉及采集、播放、回声、认证模式、屏幕或触摸时，分别报告构建结果与实际板级验证。

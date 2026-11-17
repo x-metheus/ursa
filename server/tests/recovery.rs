@@ -7,6 +7,16 @@ use futures::{SinkExt, StreamExt};
 use server::{CompletionEvent, CompletionStream, SessionDoubles, Summarize, sync1, sync3, sync4};
 use tokio_tungstenite::tungstenite::Message;
 
+/// These fixtures assert the legacy document view's recent turns; the public
+/// default bind is the current text combination.
+async fn legacy_bind(
+    doubles: SessionDoubles,
+    dir: impl AsRef<std::path::Path>,
+    addr: &str,
+) -> std::io::Result<server::BoundSession> {
+    server::bind_with_options(doubles, dir, addr, server::SessionOptions::default()).await
+}
+
 #[tokio::test]
 async fn a_transient_transcription_recovers_without_repeating_the_user_input() {
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -33,7 +43,7 @@ async fn a_transient_transcription_recovers_without_repeating_the_user_input() {
     };
     let dir = memory_dir();
     std::fs::create_dir_all(&dir).unwrap();
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
         .await
         .unwrap();
@@ -219,11 +229,24 @@ async fn a_later_segment_retries_without_replaying_the_confirmed_segment() {
     let doubles = SessionDoubles {
         complete: Arc::new(move |heard, view| {
             if heard == "new request" {
-                let remembered = view.recent_sources.iter().any(|source| {
-                    source.heard == "original request"
-                        && source.reply.contains("First sentence.")
-                        && source.reply.contains("Second sentence.")
+                let messages = view
+                    .memory()
+                    .history()
+                    .selected_snapshot()
+                    .map(|window| window.messages.clone())
+                    .unwrap_or_default();
+                let heard = messages.iter().any(|message| {
+                    message["role"] == "user" && message["parts"][0]["text"] == "original request"
                 });
+                let replies: Vec<String> = messages
+                    .iter()
+                    .filter(|message| message["role"] == "assistant")
+                    .flat_map(|message| message["parts"].as_array().cloned().unwrap_or_default())
+                    .filter_map(|part| part["text"].as_str().map(str::to_owned))
+                    .collect();
+                let remembered = heard
+                    && replies.iter().any(|text| text == "First sentence.")
+                    && replies.iter().any(|text| text == "Second sentence.");
                 let text = if remembered {
                     "Remembered."
                 } else {
@@ -268,7 +291,7 @@ async fn a_later_segment_retries_without_replaying_the_confirmed_segment() {
         ..answering()
     };
     let dir = memory_dir();
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
         .await
         .unwrap();
@@ -337,7 +360,7 @@ async fn exhausted_transcription_and_synthesis_leave_the_next_request_usable() {
             ..answering()
         };
         let dir = memory_dir();
-        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
         let (mut socket, _) =
             tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
                 .await
@@ -422,7 +445,7 @@ async fn interrupting_a_retry_delay_discards_old_audio_and_accepts_the_new_input
             ..answering()
         };
         let dir = memory_dir();
-        let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+        let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
         let (mut socket, _) =
             tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
                 .await
@@ -522,7 +545,7 @@ async fn synthesis_recovery_restores_the_still_running_tool_state() {
         ..answering()
     };
     let dir = memory_dir();
-    let bound = server::bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{}", bound.local_addr))
         .await
         .unwrap();

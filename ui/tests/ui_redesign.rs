@@ -1,18 +1,14 @@
-//! 客户端界面契约：翻页、回调、七态熊脸、设置几何与电池状态。
+//! 设备界面契约：翻页、回调、七态熊脸、设置几何与电池状态。
 //!
 //! 测试只走 `AppWindow` 的公开属性、回调与渲染结果，不碰组件内部变量。
-#![cfg(feature = "ui")]
-
-slint::include_modules!();
-
-#[path = "../src/face_ui.rs"]
-mod face_ui;
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use slint::ComponentHandle;
 use slint::platform::{PointerEventButton, WindowEvent};
+use ursa_ui::{AppWindow, SettingsLevel, UiBusinessState, face_ui};
 
 fn app() -> AppWindow {
     let options = i_slint_backend_testing::TestingBackendOptions {
