@@ -4,9 +4,9 @@
 
 状态：用户已确认「设置页与动画并行实施」的意图与能力地图，本规格按该授权直接实施并在主机侧验证；板端触控与可读性仍待板上实测。
 
-上游：[已确认的能力地图](CAPABILITY-MAP-device-ui.md)、[小熊形象与动画规格](SPEC-bear-animation.md)。
+上游：已确认的能力地图、[小熊形象与动画规格](bear-animation.md)。
 
-本文中的尺寸、档位和手势阈值是本次实施与验收要求，不代表当前实现已经满足。电脑界面、固件编译和板上运行是三种不同的验证结果，分别报告。
+本文中的尺寸、档位和手势阈值是本次实施与验收要求，不代表当前实现已经满足。界面测试、固件编译和板上运行是三种不同的验证结果，分别报告。
 
 ## 1. 目标
 
@@ -33,20 +33,9 @@
 
 `bear-animation` 负责小熊形象、动作与共享配色。本模块只消费共享配色（`Theme`）并保证设置在深色主题下文字与控件可读、二维码保持深色码点配浅色底。小熊绘制、`face_ui.rs`、`protocol` 的面部引擎和轮廓构建不在本模块修改。
 
-## 2. 实施前依据
+## 2. 核心规格
 
-以下记录基准 `7440ee4` 的旧布局与行为；本次实现已由第 3 节描述的新布局和接口替换：
-
-- [共用界面](client/ui/app.slint) 的设置页是一列 5 张 240×42 卡片，Wi-Fi 卡片兼作二级页入口；没有调节控件。
-- 翻页只在松手时按 36px 位移判断，拖动过程中页面不动；同一段位移既用于翻页也用于点击，界限只靠 15px。
-- 音量与亮度各只有「点一下走一档」，档位循环，从最小按一下会跳到最大。
-- 设置值以 `[SettingItem]` 的 `detail` 文本存放，[共用设置逻辑](client/src/ui_settings.rs) 通过标题字符串在模型里查找并改写。
-- 二级页只有 Wi-Fi；返回靠页面顶部的胶囊或向右轻扫。
-- 电池指示器在标题右侧；未读到电量显示「未知」，充电时显示绿色填充。
-
-## 3. 核心规格
-
-### 3.1 页面层级与页面索引
+### 2.1 页面层级与页面索引
 
 - 页面索引只有 0（小熊）和 1（设置）。设置内部的层级用 `settings-level` 表示：`controls`（音量、亮度与次级页入口）、`more`（Wi-Fi、对讲模式、时钟）、`wifi`（配网二维码）。
 - 层级之间是一条连续的横向序列：小熊 | 设置控件 | 次级页 | 配网。往里一层向左，退一层向右。
@@ -54,7 +43,7 @@
 - 分页点只在顶层（设置控件层与小熊页）显示，二级页靠返回胶囊表明位置。
 - 主屏（页面 0）的按下只唤醒屏幕，不派发任何设置或互动回调。
 
-### 3.2 音量与亮度控件
+### 2.2 音量与亮度控件
 
 - 音量档位固定为 0、20、40、60、80、100；亮度档位固定为 20、40、60、80、100。
 - 两项各占一张卡片：左侧标题，右上当前值（音量为数字，亮度带 `%`），下方两个直接调节按钮。
@@ -63,9 +52,9 @@
 - 到端点时对应按钮显示为不可用（背景与符号同时变暗），且不再派发回调。
 - 调节只由宿主改值：界面派发 `volume-down` / `volume-up` / `brightness-down` / `brightness-up`，宿主写硬件后回填 `volume` / `screen-brightness`。界面按当前值决定按钮可用状态。
 - 唤醒计时与背光由宿主负责；界面不自己改值，避免界面与硬件各存一份。
-- 调档算一次活动：电脑客户端与固件在改值后都要清零闲置熄屏计时，和亮度一致；否则刚调完音量，屏幕还会按原来的闲置时间熄掉。
+- 调档算一次活动：固件在改值后要清零闲置熄屏计时，和亮度一致；否则刚调完音量，屏幕还会按原来的闲置时间熄掉。
 
-### 3.3 次级页与配网页
+### 2.3 次级页与配网页
 
 - 次级页顶部是「返回」胶囊（80×44），下面三行：Wi-Fi（名称 + 箭头）、对讲模式（按键/实时）、时钟（24 小时制/12 小时制）。行高 52，整行可点。
 - 点 Wi-Fi 行进入配网页，并派发 `wifi-opened`；离开配网页派发 `wifi-closed`。
@@ -73,7 +62,7 @@
 - 二维码保持深色码点、浅色底和完整留白：卡片固定为浅色（不随主题反色），码点四周留白不少于 4 个模块当量。
 - 网络名与信号文字单行省略，不越出圆屏。
 
-### 3.4 水平手势导航
+### 2.4 水平手势导航
 
 - 按下后先看方向：横向位移超过 8px 且明显大于纵向（1.2 倍）才算翻页手势；纵向为主则本次手势不翻页。
 - 一旦判定为翻页手势，页面横向偏移等于手指位移（跟手）；到达首尾边界时改为三分之一位移的阻尼，明确表示不能继续。
@@ -84,7 +73,7 @@
 - 导航拖动不派发点击：位移超过 14px 或已判定为拖动时不派发任何控件回调。
 - 键盘左右方向键与横向手势等价：右键往里一层，左键退一层。
 
-### 3.5 圆屏布局与可读性
+### 2.5 圆屏布局与可读性
 
 - 所有设置内容落在以 (180,180) 为圆心、半径 178 的范围内，不被圆形屏幕裁掉。
 - 版式固定、不滚动：标题与电池在 y 32..60，音量卡 y 66..154，亮度卡 y 160..248，次级页入口 y 254..298，分页点 y 308..320。
@@ -92,20 +81,20 @@
 - 文字对比度以共享主题提供的语义颜色为准；次要文字使用 `Theme.muted`，不可用符号在此基础上降低不透明度。
 - 启用按钮的底色为 `Theme.surface.brighter(0.25)`，与卡片区分；端点背景退回卡片色并降低符号不透明度。按压时用强调色填充、以背景色画符号，松开即恢复。
 
-### 3.6 状态呈现
+### 2.6 状态呈现
 
 - 电池：读到电量时按比例填充并显示百分比；充电中填充为绿色并显示充电文字；没有读数显示「未知」，不能把读不到画成 0%。
 - 对讲模式与时钟格式显示协议与宿主给出的当前值，不由界面自行推断。
 - Wi-Fi 名称、信号与配网入口文字沿用宿主提供的值，未接上时显示「未接上」。
 
-## 4. 可执行检查
+## 3. 可执行检查
 
 | 编号 | 检查 | 位置 |
 | --- | --- | --- |
-| S1 | 页面索引仍是 0/1，层级只改 `settings-level`；主屏点击不派发任何回调 | `client/tests/ui_device_settings.rs` |
-| S2 | 音量/亮度档位夹在端点，不循环；共享步进函数与界面一致 | `client/src/ui_settings.rs` 单元测试 |
-| S3 | 四个调节按钮命中区 ≥ 44px，点中心派发对应回调，页面与层级不变 | `client/tests/ui_device_settings.rs` |
-| S4 | 端点按钮变暗且不派发；界面值不变 | `client/tests/ui_device_settings.rs` |
+| S1 | 页面索引仍是 0/1，层级只改 `settings-level`；主屏点击不派发任何回调 | `ui/tests/ui_device_settings.rs` |
+| S2 | 音量/亮度档位夹在端点，不循环；共享步进函数与界面一致 | `ui/src/ui_settings.rs` 单元测试 |
+| S3 | 四个调节按钮命中区 ≥ 44px，点中心派发对应回调，页面与层级不变 | `ui/tests/ui_device_settings.rs` |
+| S4 | 端点按钮变暗且不派发；界面值不变 | `ui/tests/ui_device_settings.rs` |
 | S5 | 拖动过程中页面跟手（位移等于手指位移），边界处阻尼为三分之一 | 同上 |
 | S6 | 短而快且方向一致的轻扫完成翻页；反向采样、没有采样、慢而不足的轻扫都回到原位 | 同上 |
 | S7 | 纵向拖动不翻页；按住时退出取消并回到原位；按固件顺序先松手再退出保留已完成翻页且无点击 | 同上 |
@@ -113,93 +102,58 @@
 | S9 | 次级页与配网页可进入、可返回，返回层级正确 | 同上 |
 | S10 | 设置页内容都在半径 178 的圆内；两张卡片与四个按钮真的画出来 | 同上（渲染快照） |
 | S11 | 二维码卡片为浅色、码点为深色、四周留白足够 | 同上（渲染快照） |
-| S12 | 电池正常/充电/未知三态呈现正确 | `client/tests/ui_device_settings.rs`；充电态另有 `client/tests/ui_redesign.rs` 既有检查 |
-| S13 | 调节音量与亮度都算一次活动，闲置熄屏计时被清零 | `client/src/bin/ui.rs` 单元测试 |
+| S12 | 电池正常/充电/未知三态呈现正确 | `ui/tests/ui_device_settings.rs`；充电态另有 `ui/tests/ui_redesign.rs` 既有检查 |
+| S13 | 调节音量与亮度都算一次活动，闲置熄屏计时被清零 | 固件 `volume::step` / `screen::step_brightness` 调用 `screen::note_activity`；板上验证 |
 
-## 5. 验收标准
+## 4. 验收标准
 
 1. 上述 S1–S13 全部通过，且没有放宽或删除既有小熊回归检查（颜色、几何与文字可读性断言按实际新布局维护）。
-2. `cargo test -p client --features ui` 与 `cargo test -p client --features ui,face-30fps` 通过；`cargo fmt --all -- --check` 通过。
+2. `cargo test -p ursa-ui` 与 `cargo test -p ursa-ui --features face-30fps` 通过；`cargo fmt --all -- --check` 通过。
 3. 固件侧回调、音量与亮度适配与新接口一致；固件编译与板上触控由集成方执行并单独报告。
 4. 设置文案在嵌入字体中有对应字形；主机回退字体不能代替板端字形。真实字体大小、对比度与二维码可扫性须板上确认。
 
-## 6. 技术栈、结构与代码风格
+## 5. 技术栈、结构与代码风格
 
-电脑使用 Rust edition 2024，固件使用 edition 2021 与独立 `esp` 工具链；两端编译同一份 Slint 1.18 界面，使用软件渲染。沿用现有依赖，不新增界面后端、运行时或通用设置框架。
+`ursa-ui` 使用 Rust edition 2024，固件使用 edition 2021 与独立 `esp` 工具链；固件编译 `ursa-ui` 的同一份 Slint 1.18 界面，使用软件渲染。沿用现有依赖，不新增界面后端、运行时或通用设置框架。
 
 | 路径 | 职责 |
 | --- | --- |
-| [client/ui/app.slint](client/ui/app.slint) | `SettingsPage`、`MorePage`、`WifiPage`、`StepButton`、共享命中几何与水平手势 |
-| [client/src/ui_settings.rs](client/src/ui_settings.rs) | 两端通过 `#[path]` 共用的档位、端点夹住与时钟格式切换 |
-| [client/src/bin/ui.rs](client/src/bin/ui.rs) | 电脑窗口回调、闲置活动计时、软件截图与动作序列 |
-| [firmware/src/main.rs](firmware/src/main.rs) | 板端回调与当前值回填；Wi-Fi 状态仍来自配网模块 |
-| [firmware/src/volume.rs](firmware/src/volume.rs)、[screen.rs](firmware/src/screen.rs) | 硬件写入成功后回填音量/亮度，刷新活动时间 |
-| [client/tests/ui_device_settings.rs](client/tests/ui_device_settings.rs) | 真实公共窗口指针、层级、回调、端点与圆屏/二维码渲染回归 |
-| [client/tests/ui_redesign.rs](client/tests/ui_redesign.rs) | 共用深色主题、电池及既有动画软件渲染回归 |
-| [client/ui/fonts/NotoSansSC-subset.otf](client/ui/fonts/NotoSansSC-subset.otf) | 两端嵌入的设置字体子集 |
+| [ui/app.slint](../../ui/app.slint) | `SettingsPage`、`MorePage`、`WifiPage`、`StepButton`、共享命中几何与水平手势 |
+| [ui/src/ui_settings.rs](../../ui/src/ui_settings.rs) | 档位、端点夹住与时钟格式切换；固件和界面测试共用 |
+| [firmware/src/main.rs](../../firmware/src/main.rs) | 板端回调与当前值回填；Wi-Fi 状态仍来自配网模块 |
+| [firmware/src/volume.rs](../../firmware/src/volume.rs)、[screen.rs](../../firmware/src/screen.rs) | 硬件写入成功后回填音量/亮度，刷新活动时间 |
+| [ui/tests/ui_device_settings.rs](../../ui/tests/ui_device_settings.rs) | 真实公共窗口指针、层级、回调、端点与圆屏/二维码渲染回归 |
+| [ui/tests/ui_redesign.rs](../../ui/tests/ui_redesign.rs) | 共用深色主题、电池及既有动画软件渲染回归 |
+| [ui/fonts/NotoSansSC-subset.otf](../../ui/fonts/NotoSansSC-subset.otf) | 嵌入的设置字体子集 |
 
-遵守 [AGENTS.md](AGENTS.md)、[固件指南](firmware/AGENTS.md) 与 [术语](GLOSSARY.md)，Rust 用默认 rustfmt。属性、控件枚举与回调分别只有一套拼写；命中矩形由组件输出，测试与手势读取同一份，避免绘制与点击坐标漂移。注释解释圆屏、软件渲染与手势约束。
+遵守 [AGENTS.md](../../AGENTS.md)、[固件指南](../../firmware/AGENTS.md) 与 [术语](../glossary.md)，Rust 用默认 rustfmt。属性、控件枚举与回调分别只有一套拼写；命中矩形由组件输出，测试与手势读取同一份，避免绘制与点击坐标漂移。注释解释圆屏、软件渲染与手势约束。
 
-启动音量在共用设置和硬件路径中均为 100，亮度为 80。固件从 `volume::volume()` / `screen::brightness()` 初始化；音频就绪后的实际音量经 `take_volume()` 更新，硬件写入失败不回填成功值。电脑窗口使用相同档位，作为没有真实音频硬件的界面夹具。Wi-Fi 打开/关闭事件由公共窗口测试验证，固件保留事件日志及原有配网轮询；电脑夹具不提供设备管理服务。
+启动音量由 `ursa_loopback::DEFAULT_VOLUME` 决定，为 100；亮度默认值在 `ursa-ui` 的设置规则里，为 80。固件从 `volume::volume()` / `screen::brightness()` 初始化；音频就绪后的实际音量经 `take_volume()` 更新，硬件写入失败不回填成功值。界面测试使用相同档位验证按钮状态。Wi-Fi 打开/关闭事件由公共窗口测试验证，固件保留事件日志及原有配网轮询。
 
-## 7. 实际命令
+## 6. 命令
 
-在根目录执行：
+模块相关的测试目标：
 
-```sh
-cargo test -p protocol
-cargo test -p client --features ui
-cargo test -p client --features ui,face-30fps
-cargo test
-cargo build -p client --bin ui --features ui
-cargo clippy
-cargo fmt --all -- --check
-```
+| 用途 | 命令 |
+| --- | --- |
+| 设置界面回归 | `cargo test -p ursa-ui --test ui_device_settings` |
+| 界面交互回归 | `cargo test -p ursa-ui --test ui_redesign` |
 
-本机并行工作线共享 `/home/colin/storage/Projects/ursa/target`；所有根 Cargo 检查均通过 `.git/ursa-device-ui-cargo.lock` 的 `flock` 顺序执行。无需加 `-D warnings`。
+通用构建与检查命令见 [README](../../README.md)。设置字体由 `fonttools` 的 `pyftsubset` 生成，169 字符，44,960 字节。
 
-真实软件渲染截图（生成后退出窗口）：
+## 7. 测试策略
 
-```sh
-URSA_UI_PAGE=1 URSA_UI_BATTERY=57% URSA_UI_SCREENSHOT=/tmp/ursa-controls.png cargo run -p client --bin ui --features ui
-URSA_UI_MORE=1 URSA_UI_SCREENSHOT=/tmp/ursa-more.png cargo run -p client --bin ui --features ui
-URSA_UI_WIFI=1 URSA_UI_SCREENSHOT=/tmp/ursa-wifi.png cargo run -p client --bin ui --features ui
-URSA_UI_PAGE=1 URSA_UI_BATTERY=57% URSA_UI_CHARGING=1 URSA_UI_SCREENSHOT=/tmp/ursa-charging.png cargo run -p client --bin ui --features ui
-```
-
-`URSA_UI_WIFI` 展示设备尚未接上时的占位卡；自动测试另外注入与固件同形的码图，逐像素检查浅底深码与四边不少于 4 模块的留白。`URSA_UI_MORE` 只选截图初始层级，不改变正式导航。动画回放命令见[动画规格](SPEC-bear-animation.md#10-命令)，离线序列生成速度不能视作实际 FPS。
-
-固件在 `firmware/` 执行，先确保已有 `web/dist/index.html`：
-
-```sh
-cargo build
-cargo build --features face-debug
-cargo build --features face-debug,face-30fps
-cargo fmt -- --check
-```
-
-上述命令只编译和检查。本轮不执行 `cargo run`、烧录或设备控制。
-
-字体使用系统 Noto Sans CJK SC（`/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc` 的 font 2）与 `fonttools` 的 `pyftsubset` 生成。保留原有 159 个 Unicode 字符，补齐设置会显示的 `中充制小式按模知讲实`，共 169 字符；文件由 42,456 增至 44,960 字节。生成依据与 cmap 核对记录在本轮日志目录，未引入 Cargo 依赖。
-
-## 8. 测试策略
-
-- 单元测试验证实际步进值、越界输入、全部端点和当前时钟格式，覆盖 S2；电脑窗口真实回调验证 S13 的活动计时。
+- 单元测试验证实际步进值、越界输入、全部端点和当前时钟格式，覆盖 S2；固件回调与 `screen::note_activity` 的接线按 S13 在板上验证。
 - 公共窗口注入真实指针事件并推进 mock time，验证 S1/S3–S9：同向和反向 16ms 速度采样、无采样、慢拖、纵拖、按住时退出取消、固件先松手再退出保留已提交翻页、控件拖动以及不可用按钮的拖动；记录位置与实际回调，不能只检查内部函数。
 - 软件快照验证 S10–S12：三层内容全部位于半径 178、十个命中矩形四角均安全且尺寸至少 44px、四个调节按钮确实绘制、电池正常/充电/未知三态、二维码浅底深码与四边完整留白。
-- 普通与强制 `face-30fps` 都运行全部客户端测试。保留白熊几何、透明合成、极端姿态、短业务态、隐藏/恢复和复用帧缓冲的检查；旧卡片布局断言改为新布局的完整宽度、空隙和安全圆检查。
+- 普通与强制 `face-30fps` 都运行全部界面测试。保留白熊几何、透明合成、极端姿态、短业务态、隐藏/恢复和复用帧缓冲的检查；旧卡片布局断言改为新布局的完整宽度、空隙和安全圆检查。
 - 实际观察主屏、控件、次级页、配网页、充电状态与关键动画帧；板上触摸、扫码、语音并行、熄屏唤醒与性能单独验证。
 
-## 9. 行为边界
+## 8. 行为边界
 
 始终保留独立设置页、`page=0/1` 语义、主屏点击预留、当前硬件值回填及全部原有设置能力。修改行为须补可复现测试；验收记录区分主机测试、固件构建与板上运行。
 
 新增依赖/后端、改变协议或业务态、修改熄屏策略/降档阈值、引入主屏互动、改变档位或 Flash 分区、烧录设备均须另行确认；本轮授权的既定实现与集成不重复设审批门。
 
-禁止为通过测试删断言、降阈值或跳过失败；禁止手改 `target/`、`web/dist/` 或在截图和日志中暴露网络凭据与用户数据；不得把电脑回放或编译成功写成板上验收通过。
+禁止为通过测试删断言、降阈值或跳过失败；禁止手改 `target/`、`web/dist/` 或在截图和日志中暴露网络凭据与用户数据；不得把界面测试或编译成功写成板上验收通过。
 
-## 10. 本轮验证记录（2026-11-10）
-
-实现与两条工作线的独立复审修复已整合，集成复审追加真实固件 `PointerReleased` → `PointerExited` 顺序的公共窗口回归（100px 拖动完成后仍停在设置页，无控件回调）。最终根检出结果和剩余验证见 [tasks/todo.md](tasks/todo.md) 的 UI 节。运行证据放在临时目录 `/tmp/ursa-device-ui-final/`（`logs/`、真实截图与普通/降档确定性回放）；该路径是本机交接证据，不是持久文档附件。
-
-主机验证、固件三种配置编译与真实软件截图分别记录；板端 FPS、音频/触摸并行、背光和实屏可读性、真实扫码、峰值内存均未执行。本节不宣称 S1–S13 已经覆盖真实硬件行为。

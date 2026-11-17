@@ -1,6 +1,57 @@
 # 记忆基线采集（T0）
 
-这是[记忆观察与反思改进方案](../tasks/memory-om-plan.md) T0 的隔离基线，用于在 T1 之后用同一组样本比较正确性、维护次数和前台等待。它只打开临时目录里的 `memory.json`，不读取 `URSA_DATA_DIR`，不访问生产记忆，也不调用任何真实模型。
+这是记忆基线的历史与当前采集说明。历史 T0/T8/T10 段使用旧 document 路径；M25 段使用当前 MessageHistory + Working Memory + thread OM（SQLite）。两者都只打开临时目录，不读取 `URSA_DATA_DIR`，不访问生产记忆，也不调用任何真实模型。
+
+## Mastra 三层对齐实施前基线（M00，2026-11-12）
+
+本节是新改造开始前的实际运行结果；下方 T0/T8/T10 保留历史口径，没有重写旧结论。
+
+| 命令 | 当前结果 |
+| --- | --- |
+| `cargo test -p server` | exit 0；合计 522 passed、0 failed、5 ignored（19 个测试结果块，含 doc-tests） |
+| `cargo build -p server` | exit 0 |
+| `tools/memory-baseline.sh` | exit 0；1 个隔离测量测试通过，199 filtered out；没有真实模型调用 |
+
+命令顺序执行，测试/构建日志和摘要保存在 `/tmp/ursa-mastra-checkpoint-a/baseline-{server-test,server-build,memory}.log` 与 `baseline-results.json`。本次测量 JSON 为 `/home/colin/.cache/ursa/memory-baseline/20261112T154338Z.json`，包含现有 JSON/SQLite 两后端结果；这是当前旧 OM 的本地基线，不是新三层实现的验收。
+
+新合成样本与语义映射见 [Mastra 对照样本](research/mastra-memory-fixtures.md)。目标行为将随 M01 起各任务 接入实际请求、消息存储和状态机测试；样本文件存在不代表相应功能已实现。
+
+## M25：当前组合的本地基线（2026-11-14）
+
+本段是 M23 默认入口修正后的实际本地测量：`SessionOptions::default()` 选择 MessageHistory + 九字段 Markdown Working Memory + thread OM，存储为 SQLite。维护 double 返回固定合成 `<observations>` 文本，不联系 provider。
+
+| 命令 | 结果 |
+| --- | --- |
+| `tools/memory-baseline.sh`（`URSA_CARGO_LOCK` 指向共享锁） | exit 0；历史 document 报告与当前 text 报告各 1 个 ignored 测量测试通过 |
+| `cargo test -p server --lib memory::baseline` | 通过（含短测试 `baseline_text_combination_is_current`） |
+| `cargo build -p server` | exit 0 |
+
+本次 text 报告：`/tmp/ursa-mastra-completion/herdr-parallel/m25b-text.json`；M25 运行时脚本还同时跑了历史 document 报告，M28 退役旧 OM 后脚本只写 `URSA_MEMORY_BASELINE_TEXT_OUT`。脚本同时记录实际 `cargo_lock` 与 `context_budget`；两项 `*_BLOCK_AFTER_TOKENS` 也会被 unset，避免外部覆盖改变测量。
+
+| 指标 | 本次本地结果 |
+| --- | ---: |
+| 短轮次 | 4（否定/数字/更正/故事各一轮） |
+| 短轮次期间维护调用 | 0（默认 6k 观察间隔，未到阈值） |
+| 显式观察调用 | 13（4 轮 + 打断 + 工具对 + 其他待处理消息，每次一个 bounded page） |
+| 维护失败 | 0 |
+| 已激活观察块 | 4 |
+| 长来源准备 chunk | 10 |
+| 长来源维护调用 | 5 |
+| 激活后队列块 | 0 |
+| 活跃观察 token | 98 |
+| 剩余未观察原话 token | 39 |
+| 存储文件字节 | 147456（SQLite 页分配） |
+| 前台均值 / 最大 | 23.346 ms / 35.368 ms |
+| 视图均值 / 最大 | 22.295 ms / 34.462 ms |
+| 输入追加均值 | 0.258 ms |
+| 应答追加均值 | 0.223 ms |
+| finish 均值 | 0.175 ms |
+| fit 均值 | 0.388 ms |
+| 维护等待均值 / 最大 | 91.389 ms / 151.849 ms |
+
+样本断言：否定原话、数字原话、故事原话、打断原话均保留；跨天更正来源被遗忘后从历史、Working Memory 和活跃观察范围移除，无关 Interests 保留；工具结果进入观察但标记为 not spoken；长来源跨多个准备 chunk，激活消费至少一个 chunk。`json_backend` 明确记录为 `unsupported: the current text format requires SQLite`。
+
+限制：这是 debug 构建、单次运行、共享机器上的本地数字；维护 double 只返回合成文本，token 数由本地 `estimate_tokens` 计算，不是 provider usage、真实压缩质量或网络延迟。T0/T8/T10 的数字保留为旧 document 路径历史，不能与上表直接比较。
 
 ## 运行
 
@@ -10,20 +61,19 @@ tools/memory-baseline.sh
 
 脚本做的事：
 
-- 用 `flock` 串行化共享 Cargo 缓存构建；
+- 用 `flock` 串行化共享 Cargo 缓存构建；默认锁在 `$CARGO_TARGET_DIR/.om-cargo.lock`，可用 `URSA_CARGO_LOCK` 指向共享锁；
 - 清掉 `URSA_APP_INPUT_TOKENS`、`URSA_MODEL_CONTEXT_TOKENS`、`URSA_OUTPUT_TOKENS`、`URSA_MAINTENANCE_OUTPUT_TOKENS`、`URSA_MEMORY_*` 和 `URSA_TOKENIZER_FILE` 的外部覆盖，固定使用默认预算（T4 起：应用输入 131072，模型窗口 262144，业务输出预留 4096，维护输出预留 32768）；T0–T3 的旧日志记录的是当时的应用输入 32768，前后不能直接比较；
-- 用同一组样本分别跑 JSON 与 SQLite 两个后端（各自新建临时目录），日志里 `runs` 每项带 `backend`；
-- 运行 `cargo test -p server --lib memory::baseline::reports -- --ignored --nocapture --test-threads=1`；
-- 把 JSON 日志写到仓库外：
-  `${XDG_CACHE_HOME:-$HOME/.cache}/ursa/memory-baseline/<UTC 时间>.json`。
+- 只跑当前 text 组合报告（MessageHistory + Working Memory + thread OM）；历史 document 报告入口已随旧 OM 退役删除，T0/T8/T10 数字只作为历史 artifact 保留；
+- 运行 `cargo test -p server --lib memory::baseline::reports_text_combination_baseline`；
+- 把 JSON 日志写到仓库外：`URSA_MEMORY_BASELINE_TEXT_OUT`，默认 `${XDG_CACHE_HOME:-$HOME/.cache}/ursa/memory-baseline/<UTC 时间>-text.json`。
 
 也可以手动指定日志路径：
 
 ```text
-URSA_MEMORY_BASELINE_OUT=/tmp/ursa-memory-baseline.json tools/memory-baseline.sh
+URSA_MEMORY_BASELINE_TEXT_OUT=/tmp/ursa-memory-baseline-text.json tools/memory-baseline.sh
 ```
 
-测量部分标记为 `#[ignore]`，因为计时不适合每次 `cargo test` 都跑；`memory::baseline` 里另有三个短测试（工具结果边界、跨天更正、T10 质量样本）留在常规测试集中。
+测量部分标记为 `#[ignore]`，因为计时不适合每次 `cargo test` 都跑；`memory::baseline` 里另有四个短测试（工具结果边界、跨天更正、T10 质量样本、当前 text 组合 `baseline_text_combination_is_current`）留在常规测试集中。
 
 ## 样本与行为断言
 
@@ -51,88 +101,9 @@ URSA_MEMORY_BASELINE_OUT=/tmp/ursa-memory-baseline.json tools/memory-baseline.sh
 - `store_bytes`：场景结束时该目录所用存储文件的大小；`run.backend` 是 `json` 或 `sqlite`。SQLite 文件按页分配，空库也占约 90 KB，不能与 `memory.json` 的字节数直接比较内容大小。
 - `context_budget`：本次实际解析出的预算；未设置外部覆盖时应为默认值。
 
-## T8：SQLite 与 JSON 的同条件本地对比
-
-新目录默认使用 `memory.sqlite3`；带 `memory.json` 的目录继续用 JSON 后端。上面的样本在 T8 之后对两个后端各跑一遍，断言相同，只有存储实现不同。一次默认预算（应用输入 131072、模型窗口 262144）的本地结果：
-
-| 指标（30 轮长故事 / 超长来源） | JSON | SQLite |
-| --- | ---: | ---: |
-| 长故事：每次听写追加均值 | 0.75 ms | 0.36 ms |
-| 长故事：每次确认应答追加均值 | 0.79 ms | 0.36 ms |
-| 超长来源：每次听写追加均值 | 0.91 ms | 0.22 ms |
-| 长故事：分页召回单页均值 | 5.85 ms | 5.82 ms |
-| 长故事：存储文件字节 | 58989 | 135168（页分配） |
-| 超长来源：存储文件字节 | 37108 | 155648（页分配） |
-| 维护调用 / 失败 | 1 / 0（长故事），2 / 0（超长来源） | 同左 |
-| 超长来源分批与重启后短输入 | 2 批，成功 | 2 批，成功 |
-
-解释与限制：
-
-- 这些是 debug 配置、单次运行、共享机器上的本地数字；差异只有零点几毫秒，不能当作 release 基准或 provider 延迟。
-- JSON 每次写回整份文档，追加成本随文件增长；SQLite 每次事务只插入新的片段行并更新该来源的小字段，所以同一场景里长故事与超长来源的追加反而更快。两者在这个规模下都远小于一次前台请求的时间。
-- **没有消除全量内存驻留**：两个后端在打开时都把整份文档读进内存，`PromptView`、召回打分和覆盖判断仍遍历内存中的全部来源与观察。SQLite 只改变了持久化和分页读取，来源数量很大时内存占用仍随历史线性增长。分页只在加载（每页 256 行）和 `recall` 的结果分页上生效。
-- SQLite 文件按 4 KB 页分配，空库也约 90 KB；文件字节数不能当作「存了多少原话」的指标。
-
-## T10：本地质量样本
-
-T10 要求的一组隔离样本都在同一台机器、同一组 T0 条件（默认预算、两个后端各从空目录开始、确定性维护 double）下运行。样本覆盖事实、否定、数字、故事续接、跨天更正、打断和遗忘，断言只针对"什么进入了观察请求"和"存储里留下了什么"：
-
-| 样本 | 断言 |
-| --- | --- |
-| 事实 | 原话逐字进入观察请求，来源保留 |
-| 否定 | "不要把糖加进茶里"逐字进入请求，仍可按原措辞召回 |
-| 数字 | "七点四十分"逐字进入请求 |
-| 故事续接 | "旅人走到了山顶"与前面的故事来源同时保留 |
-| 跨天更正 | 两条来源相隔一天、都可召回，观察类型为 `correction` |
-| 打断 | 来源结束为 `Interrupted`，低于观察阈值时仍待处理且未标记为已观察，原话仍在常规视图里 |
-| 遗忘 | 按来源 ID 核对：指定来源被删除，其观察和归档观察一并清除，其余来源（含打断来源）完整保留 |
-
-这些**不是语言理解或延迟结论**：维护 double 返回固定合成文本，不联系任何 provider。日志里 `t10.language_understanding` 明确写明这一点，`t10.provider_usage` 为 `null`，`model_calls` 为 `0`。
-
-## T10：30k/40k 与较小预算的本地对照
-
-同一组 30 轮故事样本，两种记忆预算各跑一遍（两个后端结果几乎相同，下表取 JSON 后端）：
-
-| 指标 | 默认 30k/40k | 1k/2k 小预算 |
-| --- | ---: | ---: |
-| 维护调用 | 1 | 7 |
-| 维护失败 | 0 | 0 |
-| 已激活来源 | 0 | 24 |
-| 待处理原话 token | 9690 | 1938 |
-| 活跃观察 token | 1（空日志） | 841 |
-| 观察/原话 token 比 | 0.0 | 0.087 |
-| 前台均值 | 43.7 ms | 32.0 ms |
-| 维护等待均值 | 44.1 ms | 23.0 ms |
-| 全部来源保留 / 都能召回 | 是 | 是 |
-| 默认视图仍装进应用输入预算 | 是 | 是 |
-
-读法与限制：
-
-- 默认节奏下 9690 token 的故事只预生成 1 个批次、一个来源都没激活：30k 激活阈值没有到。这不是缺陷，而是"未激活原话的观察阈值"的实际含义；小预算只是把同一批次切得更细，因此调用更多、激活更早。
-- "观察/原话 token 比"是**合成 double 的文本长度**，不是模型压缩质量；真实压缩率需要真实模型样本。
-- 前台与维护等待都是 debug 构建、单次运行、共享机器上的毫秒数，只用于同条件比较，不是 release 基准或 provider 延迟。
-- 没有启用空闲预生成策略；本轮不据此调整 30k/40k 默认值，因为缺少真实模型的 usage 与质量证据。
-
 ## 缓存和比较条件
 
 所有命令共用主工作区的 `target/`（脚本通过 `git-common-dir` 解析，也可用 `CARGO_TARGET_DIR` 覆盖），并用该目录的 `.om-cargo.lock` 串行运行。日志记录 `cargo_target_dir` 和 `debug_assertions`。
 
 这是 **test 配置的本地测量**，不是 release 基准，也不是 provider 的 token usage 或网络延迟。T10 的 `provider_usage` 保持 `null`：本轮没有可用的隔离 provider 凭据，因此真实模型的 usage、质量和延迟仍未验证，T10 中对应的验收项保持未勾选。前后比较必须使用同一构建配置、同一机器负载和同一组样本（两个后端各自从空目录开始）；不要把不同缓存条件、不同构建配置或真实模型调用与本地数字混在一起。真实模型的质量和 usage 需要另用隔离数据、按现有在线样本规则单独记录；本基线明确记录 `real_model: false` 和 `model_calls: 0`。
 
-## 失败证据与 T1 前后对比
-
-T0 日志（`/tmp/ursa-memory-baseline-final3.json`）的 `oversized_source.known_failure` 保存了修复前的两次失败：第一次是下一条短输入，第二次是重启后的短输入；阶段、错误文本和“本地合成边界”的范围说明都在该字段里。这份日志不随代码更新，作为修复前证据保留。
-
-T1 之后同一场景的日志记录 `fixed_by: "T1"`、`observation_batches`、`observation_failures`、`tail_page_heard_chars` 和重启后的维护次数。一次默认预算（应用输入 32768、模型窗口 262144）的本地结果：
-
-| 指标 | T0（修复前） | T1（修复后） |
-| --- | ---: | ---: |
-| 超长来源 | 约 42005 合成的维护 token 上限下失败 | 96007 字符 / 56005 token，按 32768 预算分 2 批 |
-| 观察失败 | 4 / 4 | 0 |
-| 下一条短输入 | 失败 | 成功装配 |
-| 重启后的短输入 | 失败 | 成功装配 |
-| 原话保留 | 是 | 是（96007 字符不变） |
-| 分页召回 | 1 页 / 1 条匹配 | 1 页 / 1 条匹配，且可按 `offset` 读到尾部 |
-| `memory.json` | 216906 B（场景中途） | 289309 B |
-
-这些仍是 test 配置、单次运行、共享机器上的本地测量，只用于同条件前后比较，不是 release 基准或 provider usage。若某次运行出现其他场景断言失败，测试仍会先写日志再报错，便于保留失败现场；日志路径在标准输出中打印。
