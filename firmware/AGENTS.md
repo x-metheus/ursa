@@ -34,11 +34,11 @@
 ## 代码结构与边界
 
 - [ui/app.slint](ui/app.slint) 是板端屏幕布局。[src/ui/](src/ui/) 驱动熊脸动画，构建脚本将字体和轮廓资源编进固件。界面从 `settings` 读取配置。
-- `src/platform.rs`、`src/talk.rs` 负责板端语音交互适配；`src/screen.rs` 负责屏幕。
+- `src/talk.rs` 连接 BOOT 按键、采集、播放 DMA 和 WebSocket；`src/voice/` 维护按键语音会话。`src/platform.rs` 和 `src/screen.rs` 负责屏幕。
 - `src/web/` 提供设备管理接口与 Flash 静态资源。保持固定大小分块传输，避免将整个资源复制进内存。
-- [src/settings/](src/settings/) 管理设备的已保存网络、服务端地址、对讲模式、音量、亮度和时钟格式。[src/wifi.rs](src/wifi.rs) 推进无线连接、扫描和配网热点。
-- `src/audio/` 实现 PCM 转换、采集电平和播放抖动缓冲。
-- `components/panel/` 包含屏幕、触摸、ES8311、ES7210 和 I2S 的板级 C 代码；`components/afe/` 封装 ESP-SR AFE。
+- [src/settings/](src/settings/) 管理设备的已保存网络、服务端地址、音量、亮度和时钟格式。[src/wifi.rs](src/wifi.rs) 推进无线连接、扫描和配网热点。
+- `src/audio/` 实现播放抖动缓冲和 Spoken segment 的样本位置跟踪。
+- `components/panel/` 包含屏幕、触摸、ES8311、ES7210、功放和 I2S 的板级 C 代码。按键语音直接使用单路麦克风。
 
 ## 配网与持久化约束
 

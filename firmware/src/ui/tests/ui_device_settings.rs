@@ -28,7 +28,6 @@ fn app() -> AppWindow {
     ui.set_min_brightness(20);
     ui.set_max_brightness(100);
     ui.set_screen_brightness(80);
-    ui.set_intercom_mode("按键".into());
     ui.set_clock_format("24小时制".into());
     ui.window().set_size(slint::LogicalSize::new(360.0, 360.0));
     settle();
@@ -111,7 +110,6 @@ struct Counters {
     volume_up: Rc<Cell<u32>>,
     brightness_down: Rc<Cell<u32>>,
     brightness_up: Rc<Cell<u32>>,
-    intercom: Rc<Cell<u32>>,
     clock: Rc<Cell<u32>>,
     wifi_opened: Rc<Cell<u32>>,
     wifi_closed: Rc<Cell<u32>>,
@@ -124,7 +122,6 @@ impl Counters {
             volume_up: Rc::new(Cell::new(0)),
             brightness_down: Rc::new(Cell::new(0)),
             brightness_up: Rc::new(Cell::new(0)),
-            intercom: Rc::new(Cell::new(0)),
             clock: Rc::new(Cell::new(0)),
             wifi_opened: Rc::new(Cell::new(0)),
             wifi_closed: Rc::new(Cell::new(0)),
@@ -133,7 +130,6 @@ impl Counters {
         ui.on_volume_up(counter(&counters.volume_up));
         ui.on_brightness_down(counter(&counters.brightness_down));
         ui.on_brightness_up(counter(&counters.brightness_up));
-        ui.on_intercom_mode_tapped(counter(&counters.intercom));
         ui.on_clock_format_tapped(counter(&counters.clock));
         ui.on_wifi_opened(counter(&counters.wifi_opened));
         ui.on_wifi_closed(counter(&counters.wifi_closed));
@@ -145,7 +141,6 @@ impl Counters {
             + self.volume_up.get()
             + self.brightness_down.get()
             + self.brightness_up.get()
-            + self.intercom.get()
             + self.clock.get()
     }
 }
@@ -252,9 +247,10 @@ fn settings_nest_into_the_secondary_page_and_return_to_the_right_level() {
     assert!(!ui.get_wifi_open());
     assert_eq!(counters.wifi_closed.get(), 1);
 
-    tap(&ui, center(&areas.intercom_entry));
+    let before = counters.total();
+    tap(&ui, (180.0, 180.0));
+    assert_eq!(counters.total(), before, "语音按键说明没有屏幕操作");
     tap(&ui, center(&areas.clock_entry));
-    assert_eq!(counters.intercom.get(), 1, "对讲模式行可点");
     assert_eq!(counters.clock.get(), 1, "时钟行可点");
     assert_eq!(ui.get_settings_level(), SettingsLevel::More, "行点击不换层");
 
@@ -698,7 +694,6 @@ fn settings_content_and_controls_stay_inside_the_round_screen() {
         ("more-entry", &areas.more_entry),
         ("more-back", &areas.more_back),
         ("wifi-entry", &areas.wifi_entry),
-        ("intercom-entry", &areas.intercom_entry),
         ("clock-entry", &areas.clock_entry),
         ("wifi-back", &areas.wifi_back),
     ];

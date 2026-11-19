@@ -22,6 +22,7 @@ typedef struct { void *dma_buf; size_t size; } i2s_event_data_t;
 #define portENTER_CRITICAL_ISR(lock) ((void) (lock))
 #define portEXIT_CRITICAL_ISR(lock) ((void) (lock))
 #define pdMS_TO_TICKS(ms) (ms)
+static bool test_speaker_enabled;
 static TickType_t test_ticks;
 static TickType_t xTaskGetTickCount(void) { return test_ticks; }
 static void (*test_delay_hook)(void);
@@ -45,6 +46,7 @@ static void vTaskDelay(TickType_t ticks)
 #include "esp_lcd_touch.h"
 #include "esp_attr.h"
 #include "esp_rom_sys.h"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -259,7 +261,21 @@ static DRAM_ATTR struct {
     bool ready;
     bool fault;
     bool active;
+    bool speaker_enabled;
+    unsigned mute_eofs;
 } output;
+
+/* The codec config uses the board's active-high amplifier enable. Both the
+ * clear and the subsequent enable run in task context under output_lock. */
+static void ursa_speaker_enable(bool enabled)
+{
+#ifdef URSA_AUDIO_OUTPUT_SELF_TEST
+    test_speaker_enabled = enabled;
+#else
+    gpio_set_level(BSP_POWER_AMP_IO, enabled);
+#endif
+    output.speaker_enabled = enabled;
+}
 
 /* The only DMA writer: IDF clears before on_sent, never after it (v5.5.3). */
 static bool IRAM_ATTR ursa_audio_on_sent(i2s_chan_handle_t channel,
@@ -279,6 +295,9 @@ static bool IRAM_ATTR ursa_audio_on_sent(i2s_chan_handle_t channel,
     }
     if (!output.fault) {
         output.dma[index].buffer = event->dma_buf;
+        if (output.mute_eofs != 0) {
+            output.mute_eofs--;
+        }
         /* EOF advances the cyclic DMA ring to the next descriptor, not this refill. */
         size_t next = (index + 1) % URSA_PLAYBACK_DMA_DESCRIPTORS;
         output.active = output.dma[next].buffer != NULL && output.dma[next].audible;
@@ -352,6 +371,18 @@ void ursa_audio_clear(void)
     output.count = 0;
     output.dequeued = output.written;
     output.generation++;
+    output.active = false;
+    output.deferred = 0;
+    for (size_t i = 0; i < URSA_PLAYBACK_DMA_DESCRIPTORS; i++) {
+        output.dma[i].endpoint = 0;
+        output.dma[i].audible = false;
+    }
+    if (output.ready) {
+        ursa_speaker_enable(false);
+        /* Let the ISR clear every descriptor on its next pass. One additional
+         * EOF proves the last stale descriptor has drained from the I2S FIFO. */
+        output.mute_eofs = URSA_PLAYBACK_DMA_DESCRIPTORS + 1;
+    }
     portEXIT_CRITICAL(&output_lock);
 }
 
@@ -368,7 +399,7 @@ esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t
             portEXIT_CRITICAL(&output_lock);
             return ESP_ERR_INVALID_STATE;
         }
-        size_t count = URSA_PLAYBACK_BUF_SAMPLES - output.count;
+        size_t count = output.mute_eofs == 0 ? URSA_PLAYBACK_BUF_SAMPLES - output.count : 0;
         if (count > (size_t) samples) {
             count = (size_t) samples;
         }
@@ -377,6 +408,14 @@ esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t
             ? count : URSA_PLAYBACK_BUF_SAMPLES - tail;
         memcpy(output.pcm + tail, mono, first * sizeof(*mono));
         memcpy(output.pcm, mono + first, (count - first) * sizeof(*mono));
+        if (!output.speaker_enabled) {
+            for (size_t i = 0; i < count; i++) {
+                if (mono[i] != 0) {
+                    ursa_speaker_enable(true);
+                    break;
+                }
+            }
+        }
         output.count += count;
         output.written += count;
         portEXIT_CRITICAL(&output_lock);
@@ -512,6 +551,7 @@ esp_err_t ursa_audio_start(int rate, int volume)
     }
     portENTER_CRITICAL(&output_lock);
     output.ready = !output.fault;
+    ursa_speaker_enable(false);
     bool ready = output.ready;
     portEXIT_CRITICAL(&output_lock);
     if (!ready) {
@@ -590,8 +630,38 @@ static void test_short_audio_activity(void)
     memset(&output, 0, sizeof(output));
 }
 
+static void test_clear_mutes_loaded_dma_and_rejects_stale_writes(void)
+{
+    unsigned char dma[URSA_PLAYBACK_DMA_DESCRIPTORS][URSA_PLAYBACK_DMA_FRAMES * URSA_PLAYBACK_SAMPLE_BYTES];
+    int16_t pcm[] = { 0x1234 };
+    output.ready = true;
+    assert(ursa_audio_write(pcm, 1) == ESP_OK);
+    test_eof(dma[0], sizeof(dma[0]));
+    assert(dma[0][2] == 0x34);
+    assert(test_speaker_enabled);
+    uint64_t stale = ursa_audio_generation();
+    ursa_audio_clear();
+    assert(!test_speaker_enabled);
+    assert(!ursa_audio_output_active());
+    assert(ursa_audio_write_generation(pcm, 1, stale) == ESP_ERR_INVALID_STATE);
+    for (size_t i = 1; i <= URSA_PLAYBACK_DMA_DESCRIPTORS; i++) {
+        test_eof(dma[i % URSA_PLAYBACK_DMA_DESCRIPTORS], sizeof(dma[0]));
+        assert(ursa_audio_output_position() == 0);
+        assert(!test_speaker_enabled);
+    }
+    assert(ursa_audio_write(pcm, 1) == ESP_ERR_TIMEOUT);
+    test_eof(dma[1], sizeof(dma[1]));
+    int16_t silence = 0;
+    assert(ursa_audio_write(&silence, 1) == ESP_OK);
+    assert(!test_speaker_enabled);
+    assert(ursa_audio_write(pcm, 1) == ESP_OK);
+    assert(test_speaker_enabled);
+    memset(&output, 0, sizeof(output));
+}
+
 int main(void)
 {
+    test_clear_mutes_loaded_dma_and_rejects_stale_writes();
     test_short_audio_activity();
     unsigned char dma[3][240 * 8];
     int16_t pcm[512] = {0x1234, -1};
@@ -634,6 +704,9 @@ int main(void)
     assert(ursa_audio_output_position() == 640);
     test_eof(dma[0], sizeof(dma[0]));
     assert(ursa_audio_output_position() == 640);
+    for (size_t i = 0; i < URSA_PLAYBACK_DMA_DESCRIPTORS; i++) {
+        test_eof(dma[(i + 1) % 3], sizeof(dma[0]));
+    }
     assert(ursa_audio_write(pcm, 80) == ESP_OK);
     test_eof(dma[1], sizeof(dma[1]));
     assert(ursa_audio_output_position() == 640);

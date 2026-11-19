@@ -200,7 +200,6 @@ export struct SettingsHitAreas {
     more-entry: HitRect,
     more-back: HitRect,
     wifi-entry: HitRect,
-    intercom-entry: HitRect,
     clock-entry: HitRect,
     wifi-back: HitRect,
 }
@@ -217,7 +216,6 @@ export enum SettingControl {
     more-entry,
     more-back,
     wifi-entry,
-    intercom-entry,
     clock-entry,
     wifi-back,
 }
@@ -454,24 +452,22 @@ component SettingsPage inherits Rectangle {
         x: 60px;
         y: 254px;
         height: 44px;
-        title: "Wi-Fi / 对讲 / 时钟";
+        title: "Wi-Fi / 时钟";
         detail: "";
         show-chevron: true;
         pressed: root.pressed-control == SettingControl.more-entry;
     }
 }
 
-// 设置的次级页：Wi-Fi、对讲模式、时钟。
+// 设置的次级页：Wi-Fi、语音提示、时钟。
 component MorePage inherits Rectangle {
     background: Theme.background;
     in property <string> wifi-name: "未接上";
-    in property <string> intercom-mode;
     in property <string> clock-format;
     in property <SettingControl> pressed-control: SettingControl.none;
 
     out property <HitRect> back: back-mark.area;
     out property <HitRect> wifi-entry: wifi-row.area;
-    out property <HitRect> intercom-entry: intercom-row.area;
     out property <HitRect> clock-entry: clock-row.area;
 
     back-mark := BackButton {
@@ -489,12 +485,11 @@ component MorePage inherits Rectangle {
         pressed: root.pressed-control == SettingControl.wifi-entry;
     }
 
-    intercom-row := SettingRow {
+    SettingRow {
         x: 60px;
         y: 156px;
-        title: "对讲模式";
-        detail: root.intercom-mode;
-        pressed: root.pressed-control == SettingControl.intercom-entry;
+        title: "BOOT 键";
+        detail: "按键时讲话";
     }
 
     clock-row := SettingRow {
@@ -625,7 +620,6 @@ export component AppWindow inherits Window {
     in property <int> screen-brightness;
     in property <int> min-brightness;
     in property <int> max-brightness;
-    in property <string> intercom-mode;
     in property <string> clock-format;
 
     private property <bool> can-decrease-volume: root.volume > root.min-volume;
@@ -654,7 +648,6 @@ export component AppWindow inherits Window {
     callback volume-up();
     callback brightness-down();
     callback brightness-up();
-    callback intercom-mode-tapped();
     callback clock-format-tapped();
     callback screen-wake();
 
@@ -699,7 +692,6 @@ export component AppWindow inherits Window {
         more-entry: settings-page.more-entry,
         more-back: more-page.back,
         wifi-entry: more-page.wifi-entry,
-        intercom-entry: more-page.intercom-entry,
         clock-entry: more-page.clock-entry,
         wifi-back: wifi-page.back,
     };
@@ -720,7 +712,6 @@ export component AppWindow inherits Window {
         if root.settings-level == SettingsLevel.more {
             if root.inside(x, y, root.hit-areas.more-back) { return SettingControl.more-back; }
             if root.inside(x, y, root.hit-areas.wifi-entry) { return SettingControl.wifi-entry; }
-            if root.inside(x, y, root.hit-areas.intercom-entry) { return SettingControl.intercom-entry; }
             if root.inside(x, y, root.hit-areas.clock-entry) { return SettingControl.clock-entry; }
             return SettingControl.none;
         }
@@ -777,8 +768,6 @@ export component AppWindow inherits Window {
             root.brightness-down();
         } else if control == SettingControl.brightness-up && root.can-increase-brightness {
             root.brightness-up();
-        } else if control == SettingControl.intercom-entry {
-            root.intercom-mode-tapped();
         } else if control == SettingControl.clock-entry {
             root.clock-format-tapped();
         } else if control == SettingControl.more-entry {
@@ -857,7 +846,6 @@ export component AppWindow inherits Window {
                 width: 360px;
                 height: 100%;
                 wifi-name: root.wifi-name;
-                intercom-mode: root.intercom-mode;
                 clock-format: root.clock-format;
                 pressed-control: root.pressed-control;
             }

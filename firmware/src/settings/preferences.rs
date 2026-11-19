@@ -1,42 +1,8 @@
-//! 对讲、时钟和设备控制的档位规则。
+//! 时钟和设备控制的档位规则。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static REALTIME_INTERCOM: AtomicBool = AtomicBool::new(false);
 static CLOCK_12_HOUR: AtomicBool = AtomicBool::new(false);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IntercomMode {
-    /// 按住 BOOT 键时上行，松手发送 finish。
-    Button,
-    /// 持续上行，由停说或打断结束。
-    Realtime,
-}
-
-impl IntercomMode {
-    fn from_realtime(realtime: bool) -> Self {
-        if realtime {
-            Self::Realtime
-        } else {
-            Self::Button
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Button => "按键",
-            Self::Realtime => "实时",
-        }
-    }
-}
-
-pub fn intercom_mode() -> IntercomMode {
-    IntercomMode::from_realtime(REALTIME_INTERCOM.load(Ordering::Relaxed))
-}
-
-pub fn toggle_intercom_mode() -> IntercomMode {
-    IntercomMode::from_realtime(!REALTIME_INTERCOM.fetch_xor(true, Ordering::Relaxed))
-}
 
 fn clock_label(twelve_hour: bool) -> &'static str {
     if twelve_hour {
@@ -157,14 +123,5 @@ mod tests {
         assert_eq!(toggle_clock_format(), "12小时制");
         assert_eq!(clock_format(), "12小时制");
         assert_eq!(toggle_clock_format(), "24小时制");
-    }
-
-    #[test]
-    fn intercom_mode_defaults_to_button_and_toggles() {
-        assert_eq!(intercom_mode(), IntercomMode::Button);
-        assert_eq!(intercom_mode().as_str(), "按键");
-        assert_eq!(toggle_intercom_mode(), IntercomMode::Realtime);
-        assert_eq!(intercom_mode().as_str(), "实时");
-        assert_eq!(toggle_intercom_mode(), IntercomMode::Button);
     }
 }

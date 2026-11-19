@@ -1,4 +1,4 @@
-#[cfg(target_os = "espidf")]
+#[cfg(any(target_os = "espidf", test))]
 mod audio;
 #[cfg(target_os = "espidf")]
 mod battery;
@@ -13,6 +13,8 @@ mod settings;
 #[cfg(target_os = "espidf")]
 mod talk;
 mod ui;
+#[cfg(any(target_os = "espidf", test))]
+mod voice;
 #[cfg(target_os = "espidf")]
 mod web;
 #[cfg(target_os = "espidf")]
@@ -31,7 +33,6 @@ fn main() {
     let ui = AppWindow::new().expect("界面");
     let _face_animation = face_ui::start(&ui);
     let weak = ui.as_weak();
-    ui.set_intercom_mode(settings::intercom_mode().as_str().into());
     ui.set_clock_format(settings::clock_format().into());
     ui.set_min_volume(settings::MIN_VOLUME);
     ui.set_max_volume(settings::MAX_VOLUME);
@@ -40,14 +41,6 @@ fn main() {
     ui.set_screen_brightness(settings::brightness());
     ui.set_volume(settings::volume());
     battery::refresh(&ui);
-    let weak_intercom = weak.clone();
-    ui.on_intercom_mode_tapped(move || {
-        let Some(ui) = weak_intercom.upgrade() else {
-            return;
-        };
-        let mode = settings::toggle_intercom_mode();
-        ui.set_intercom_mode(mode.as_str().into());
-    });
     let weak_volume = weak.clone();
     ui.on_volume_up(move || {
         let Some(ui) = weak_volume.upgrade() else {

@@ -4707,6 +4707,7 @@ dependencies = [
  "log",
  "protocol",
  "qrcode",
+ "serde_json",
  "slint",
  "slint-build",
 ]

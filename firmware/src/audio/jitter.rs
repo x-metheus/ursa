@@ -32,7 +32,7 @@ pub struct JitterBuffer {
     fade_in_remaining: usize,
     fade_in_total: usize,
     last_sample: i16,
-    clear_fade_sample: i16,
+    last_audio_output_end: u64,
     /// Marker endpoints in cumulative received PCM samples.
     pending_ends: VecDeque<(u64, u64)>,
     /// Endpoints in the output stream, including startup/underrun silence.
@@ -55,7 +55,7 @@ impl JitterBuffer {
             fade_in_remaining: 0,
             fade_in_total: 0,
             last_sample: 0,
-            clear_fade_sample: 0,
+            last_audio_output_end: 0,
             pending_ends: VecDeque::new(),
             output_ends: VecDeque::new(),
             received_samples: 0,
@@ -78,7 +78,9 @@ impl JitterBuffer {
         self.idle_unprimed_frames = 0;
         self.starved = false;
         self.fade_in_remaining = 0;
-        self.clear_fade_sample = self.last_sample;
+        self.last_sample = 0;
+        self.last_audio_output_end = 0;
+        self.output_samples = 0;
         // 打断作废这条应答的播完确认：没播完的，和已放完但还没上行的，都不再送。
         self.pending_ends.clear();
         self.output_ends.clear();
@@ -94,14 +96,11 @@ impl JitterBuffer {
         self.clear_serial
     }
 
-    pub fn is_playing(&self) -> bool {
-        self.primed
-    }
-
     /// Record the PCM endpoint. The output driver must still prove consumption.
     pub fn mark_end(&mut self, id: u64) {
         if self.consumed_samples >= self.received_samples {
-            self.output_ends.push_back((id, self.output_samples));
+            self.last_sample = 0;
+            self.output_ends.push_back((id, self.last_audio_output_end));
         } else {
             self.pending_ends.push_back((id, self.received_samples));
         }
@@ -123,16 +122,17 @@ impl JitterBuffer {
         let mut out = vec![0i16; frame_samples];
 
         if !self.primed {
-            let should_prime = if self.samples.len() >= HIGH_WATERMARK_SAMPLES {
-                true
-            } else if !self.samples.is_empty() {
-                self.idle_unprimed_frames += 1;
-                // 有数据但不到高水位: 连续 300ms 没有新数据就先用现有音频开播.
-                self.idle_unprimed_frames >= OPEN_TIMEOUT_FRAMES
-            } else {
-                self.idle_unprimed_frames = 0;
-                false
-            };
+            let should_prime =
+                if !self.pending_ends.is_empty() || self.samples.len() >= HIGH_WATERMARK_SAMPLES {
+                    true
+                } else if !self.samples.is_empty() {
+                    self.idle_unprimed_frames += 1;
+                    // 有数据但不到高水位: 连续 300ms 没有新数据就先用现有音频开播.
+                    self.idle_unprimed_frames >= OPEN_TIMEOUT_FRAMES
+                } else {
+                    self.idle_unprimed_frames = 0;
+                    false
+                };
 
             if should_prime {
                 self.primed = true;
@@ -142,26 +142,6 @@ impl JitterBuffer {
                 self.fade_in_remaining = FADE_IN_SAMPLES;
                 self.fade_in_total = FADE_IN_SAMPLES;
             } else {
-                let fade_val = if self.clear_fade_sample != 0 {
-                    let v = self.clear_fade_sample;
-                    self.clear_fade_sample = 0;
-                    v
-                } else if self.last_sample != 0 {
-                    let v = self.last_sample;
-                    self.last_sample = 0;
-                    v
-                } else {
-                    0
-                };
-                if fade_val != 0 {
-                    let fade_len = FADE_OUT_SAMPLES.min(frame_samples);
-                    let start = fade_val as f32;
-                    for (i, item) in out.iter_mut().take(fade_len).enumerate() {
-                        let factor = (fade_len - 1 - i) as f32 / fade_len as f32;
-                        *item = (start * factor) as i16;
-                    }
-                    self.last_sample = 0;
-                }
                 return out;
             }
         }
@@ -179,19 +159,10 @@ impl JitterBuffer {
                 // This only changes playback activity; output markers follow samples.
             }
             // Soft Zero / PLC: fade down last_sample if it was non-zero
-            let fade_val = if self.clear_fade_sample != 0 {
-                let v = self.clear_fade_sample;
-                self.clear_fade_sample = 0;
-                v
-            } else if self.last_sample != 0 {
-                let v = self.last_sample;
-                self.last_sample = 0;
-                v
-            } else {
-                0
-            };
+            let fade_val = std::mem::take(&mut self.last_sample);
             if fade_val != 0 {
                 let fade_len = FADE_OUT_SAMPLES.min(frame_samples);
+                self.last_audio_output_end = output_start + fade_len as u64;
                 let start = fade_val as f32;
                 for (i, item) in out.iter_mut().take(fade_len).enumerate() {
                     let factor = (fade_len - 1 - i) as f32 / fade_len as f32;
@@ -206,7 +177,7 @@ impl JitterBuffer {
         let was_starved = self.starved || self.empty_frames > 0;
         self.empty_frames = 0;
         self.starved = false;
-        if was_starved && self.last_sample == 0 && self.clear_fade_sample == 0 {
+        if was_starved && self.last_sample == 0 {
             // Resuming from starvation: apply a smooth fade-in to avoid pop
             self.fade_in_remaining = FADE_OUT_SAMPLES;
             self.fade_in_total = FADE_OUT_SAMPLES;
@@ -218,14 +189,7 @@ impl JitterBuffer {
         }
         let consumed_before = self.consumed_samples;
         self.consumed_samples += available as u64;
-        while let Some(&(id, end)) = self.pending_ends.front() {
-            if end > self.consumed_samples {
-                break;
-            }
-            self.pending_ends.pop_front();
-            self.output_ends
-                .push_back((id, output_start + end - consumed_before));
-        }
+        self.last_audio_output_end = output_start + available as u64;
 
         // If we ran out of samples mid-frame:
         if available < frame_samples {
@@ -233,6 +197,7 @@ impl JitterBuffer {
             if available > 0 {
                 let tail_start = out[available - 1];
                 let tail_len = FADE_OUT_SAMPLES.min(frame_samples - available);
+                self.last_audio_output_end += tail_len as u64;
                 for step in 0..tail_len {
                     let factor = (tail_len - 1 - step) as f32 / tail_len as f32;
                     out[available + step] = (tail_start as f32 * factor) as i16;
@@ -252,20 +217,20 @@ impl JitterBuffer {
             self.fade_in_remaining -= ramp_samples;
         }
 
-        // Blend previous pending clear/interrupt fade-out if clear_fade_sample was non-zero
-        if self.clear_fade_sample != 0 {
-            let fade_len = FADE_OUT_SAMPLES.min(frame_samples);
-            let start = self.clear_fade_sample as f32;
-            for (i, item) in out.iter_mut().take(fade_len).enumerate() {
-                let factor = (fade_len - 1 - i) as f32 / fade_len as f32;
-                let decay = (start * factor) as i16;
-                *item = item.saturating_add(decay);
-            }
-            self.clear_fade_sample = 0;
-        }
-
-        // Record the actual emitted endpoint AFTER all fades/blends
         self.last_sample = out[frame_samples - 1];
+        while let Some(&(id, end)) = self.pending_ends.front() {
+            if end > self.consumed_samples {
+                break;
+            }
+            self.pending_ends.pop_front();
+            let endpoint = if end == self.consumed_samples {
+                self.last_sample = 0;
+                self.last_audio_output_end
+            } else {
+                output_start + end - consumed_before
+            };
+            self.output_ends.push_back((id, endpoint));
+        }
 
         out
     }

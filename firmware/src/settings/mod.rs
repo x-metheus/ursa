@@ -9,8 +9,7 @@ mod controls;
 mod nvs;
 
 pub use preferences::{
-    clock_format, intercom_mode, toggle_clock_format, toggle_intercom_mode, IntercomMode,
-    MAX_BRIGHTNESS, MAX_VOLUME, MIN_BRIGHTNESS, MIN_VOLUME,
+    clock_format, toggle_clock_format, MAX_BRIGHTNESS, MAX_VOLUME, MIN_BRIGHTNESS, MIN_VOLUME,
 };
 
 #[cfg(target_os = "espidf")]
