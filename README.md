@@ -51,7 +51,7 @@
 | 主题 | 入口 |
 | --- | --- |
 | 文档索引 | [docs/README.md](docs/README.md) |
-| 术语 | [docs/glossary.md](docs/glossary.md) |
+| 术语 | [docs/glossary/](docs/glossary/README.md) |
 | 规格 | [docs/specs/](docs/specs/) |
 | 架构决策 | [docs/adr/](docs/adr/) |
 | 调研 | [docs/research/](docs/research/) |
