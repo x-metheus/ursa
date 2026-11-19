@@ -20,8 +20,10 @@ use rig::{
     streaming::{Item, StreamEvent},
     tool::{Tool, ToolContext, ToolResult, rmcp::McpConnection},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+
+use crate::scheduled_tasks::{CompletedOccurrence, ScheduleClock, ScheduleRuntime, SystemClock};
 
 mod deletion;
 mod memory;
@@ -61,6 +63,7 @@ pub struct Agent {
     sessions: Sessions,
     recall: Recall,
     observer: RigAgent,
+    schedules: Arc<ScheduleRuntime>,
 }
 
 struct Turn {
@@ -79,9 +82,32 @@ impl Agent {
         data_dir: &Path,
         mcp: Option<McpConnection>,
     ) -> Result<Self, AgentError> {
+        Self::start_with_schedule_clock(
+            rig,
+            observation_model,
+            embedding_model,
+            data_dir,
+            mcp,
+            Arc::new(SystemClock),
+        )
+    }
+
+    /// Start the same Agent with an injected scheduler clock. Speech and device
+    /// connections are independent of the scheduler's lifetime.
+    pub fn start_with_schedule_clock(
+        rig: RigAgent,
+        observation_model: DynModel<operation::Completion>,
+        embedding_model: DynModel<operation::Embedding>,
+        data_dir: &Path,
+        mcp: Option<McpConnection>,
+        clock: Arc<dyn ScheduleClock>,
+    ) -> Result<Self, AgentError> {
         let sessions = Sessions::open(data_dir)?;
         let recall = Recall::new(sessions.clone(), embedding_model);
+        let schedules =
+            ScheduleRuntime::start(data_dir, clock, observation_model.clone(), mcp.clone())?;
         rig.tool_server_handle().add_tool(recall.clone());
+        rig.tool_server_handle().add_tool(schedules.management());
         let observer = AgentBuilder::new(observation_model).build();
         let turn_observer = observer.clone();
         let (turns, mut receive) = mpsc::channel::<Turn>(8);
@@ -100,7 +126,12 @@ impl Agent {
             sessions,
             recall,
             observer,
+            schedules,
         })
+    }
+
+    pub fn subscribe_scheduled_executions(&self) -> broadcast::Receiver<CompletedOccurrence> {
+        self.schedules.subscribe()
     }
 
     pub async fn history(&self, id: &ConversationId) -> Result<Vec<Original>, AgentError> {

@@ -43,16 +43,16 @@ async fn main() {
 
 async fn run() -> Result<(), AgentError> {
     let mut args = env::args().skip(1).peekable();
-    let usage = "usage: voice [--conversation ID] [--agent-only TEXT]";
+    let usage = "usage: voice [--conversation ID] [--agent-only [TEXT]]";
     let conversation = if args.peek().is_some_and(|flag| flag == "--conversation") {
         args.next();
         args.next().ok_or(usage)?.parse()?
     } else {
         ConversationId::default()
     };
-    let text = match (args.next(), args.next(), args.next()) {
-        (None, None, None) => None,
-        (Some(flag), Some(text), None) if flag == "--agent-only" => Some(text),
+    let (agent_only, text) = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => (false, None),
+        (Some(flag), text, None) if flag == "--agent-only" => (true, text),
         _ => return Err(usage.into()),
     };
     let dotenv = fs::read_to_string(".env").unwrap_or_default();
@@ -62,7 +62,7 @@ async fn run() -> Result<(), AgentError> {
                 .find_map(|(key, value)| (key == name).then(|| value.to_owned()))
         })
     };
-    let (model, speech_routes) = if text.is_some() {
+    let (model, speech_routes) = if agent_only {
         (
             config::route_endpoint(&config::ROUTES[1], &env_value)?,
             None,
@@ -98,6 +98,10 @@ async fn run() -> Result<(), AgentError> {
                     Reply::Failed => return Err("Agent turn failed".into()),
                 }
             }
+            return Ok(());
+        }
+        (None, None) => {
+            tokio::signal::ctrl_c().await?;
             return Ok(());
         }
         (None, Some(routes)) => routes,
