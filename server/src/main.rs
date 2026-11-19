@@ -1,118 +1,95 @@
-//! 服务端 binary. Configuration comes from the environment; `server::bind`
-//! is the session entry.
+//! Assemble the Agent and, in normal mode, its Voice Server.
 
-mod cloud;
-mod config;
-mod correction;
+use std::env;
 
-use cloud::prompts;
-
-fn main() {
-    load_dotenv();
-    run_server();
-}
+use server::{
+    agent::{Agent, AgentError, ConversationId, Persona, Reply},
+    config::Config,
+    providers::{models, speech},
+};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
-async fn run_server() {
+async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    init_tracing();
-    let config = match config::load() {
-        Ok(config) => config,
-        Err(message) => {
-            tracing::error!("{message}");
-            std::process::exit(1);
-        }
-    };
-    if let Err(message) = run(config).await {
-        tracing::error!("{message}");
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
+    if let Err(error) = run().await {
+        eprintln!("{error}");
         std::process::exit(1);
     }
 }
 
-fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("server=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
-}
-fn load_dotenv() {
-    if let Ok(content) = std::fs::read_to_string(".env") {
-        for (key, value) in config::dotenv_entries(&content) {
-            if std::env::var_os(key).is_none() {
-                // SAFETY: this runs before starting the async runtime or any application threads.
-                unsafe { std::env::set_var(key, value) };
-            }
+async fn run() -> Result<(), AgentError> {
+    let mut args = env::args().skip(1).peekable();
+    let usage = "usage: server [--conversation ID] [--agent-only [TEXT]]";
+    let conversation = if args.peek().is_some_and(|flag| flag == "--conversation") {
+        args.next();
+        args.next().ok_or(usage)?.parse()?
+    } else {
+        ConversationId::default()
+    };
+    let (agent_only, text) = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => (false, None),
+        (Some(flag), text, None) if flag == "--agent-only" => (true, text),
+        _ => return Err(usage.into()),
+    };
+    let config = Config::load(agent_only)?;
+    let persona = match config.persona_file {
+        Some(path) => {
+            Persona::load(&path).map_err(|error| format!("URSA_PERSONA_FILE: {error}"))?
         }
+        None => Persona::default(),
+    };
+    let agent = models::build_agent(
+        config.text,
+        config.recall,
+        &config.data_dir,
+        persona,
+        config.http_timeout,
+        config.mcp_url,
+        config.mcp_token,
+    )
+    .await?;
+    let Some(voice) = config.voice else {
+        return run_agent_only(agent, conversation, text).await;
+    };
+
+    let http = reqwest::Client::builder()
+        .timeout(config.http_timeout)
+        .build()?;
+    let transcribe = speech::transcribe(http.clone(), voice.transcribe);
+    let synthesize = speech::synthesize_streaming(http, voice.synthesize, voice.synthesis_voice);
+    let listener = TcpListener::bind(voice.bind_addr).await?;
+    println!("ws://{}", listener.local_addr()?);
+    tokio::select! {
+        result = server::voice_server::serve(listener, agent, conversation, transcribe, synthesize) => result?,
+        signal = tokio::signal::ctrl_c() => signal?,
     }
+    Ok(())
 }
 
-async fn run(config: config::Config) -> Result<(), String> {
-    tracing::info!(
-        provider = %config.transcribe.provider,
-        kind = ?config.transcribe.kind,
-        url = %config.transcribe.base_url,
-        model = %config.transcribe.model,
-        "听写"
-    );
-    tracing::info!(
-        provider = %config.text.provider,
-        kind = ?config.text.kind,
-        url = %config.text.base_url,
-        model = %config.text.model,
-        "文本模型"
-    );
-    tracing::info!(
-        tokenizer = server::context::tokenizer_name(),
-        app_input_budget_tokens = config.context_budget.app_input_tokens,
-        configured_model_window_tokens = config.context_budget.model_context_tokens,
-        output_reserve_tokens = config.context_budget.output_tokens,
-        maintenance_output_reserve_tokens = config.context_budget.maintenance_output_tokens,
-        raw_activation_tokens = config.memory_budget.raw_activation_tokens,
-        observation_interval_tokens = config.memory_budget.observation_interval_tokens,
-        retained_raw_tokens = config.memory_budget.retained_raw_tokens,
-        observation_batch_tokens = config.memory_budget.observation_batch_tokens,
-        reflection_precompute_tokens = config.memory_budget.reflection_precompute_tokens,
-        reflection_activation_tokens = config.memory_budget.reflection_activation_tokens,
-        reflection_body_tokens = config.memory_budget.reflection_body_tokens,
-        "上下文与记忆预算（tokenizer 估算，模型窗口由配置提供）"
-    );
-    tracing::info!(
-        provider = %config.synthesize.provider,
-        kind = ?config.synthesize.kind,
-        url = %config.synthesize.base_url,
-        model = %config.synthesize.model,
-        voice = %config.synthesize_voice.as_deref().unwrap_or("未设置"),
-        "合成"
-    );
-    let doubles = cloud::doubles(&config).await?;
-    let samples = server::voice_samples::VoiceSamples::from_env()?.map(std::sync::Arc::new);
-    let options = server::SessionOptions {
-        correct: config
-            .correction
-            .clone()
-            .map(|config| correction::build(reqwest::Client::new(), config)),
-        voice_samples: samples,
-        max_retries: Some(config.max_retries),
-        synthesize_streaming: cloud::synthesize_streaming(&config)?,
-        before_job_start: None,
-        memory_budget: Some(config.memory_budget),
-        ..Default::default()
+async fn run_agent_only(
+    agent: Agent,
+    conversation: ConversationId,
+    text: Option<String>,
+) -> Result<(), AgentError> {
+    let Some(text) = text else {
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
     };
-    let memory_dir = config.data_dir.clone();
-    std::fs::create_dir_all(&memory_dir).map_err(|err| format!("记忆目录: {err}"))?;
-    let bound = server::bind_with_options(doubles, &memory_dir, &config.bind_addr, options)
-        .await
-        .map_err(|err| format!("session socket failed: {err}"))?;
-    tracing::info!(
-        addr = %bound.local_addr,
-        data_dir = %config.data_dir.display(),
-        http_timeout_secs = config.http_timeout.as_secs(),
-        max_retries = config.max_retries,
-        "listening"
-    );
-    let _ = tokio::signal::ctrl_c().await;
-    bound.shutdown().await;
+    let mut replies = agent
+        .ask(conversation, text, Vec::new(), CancellationToken::new())
+        .await?;
+    while let Some(reply) = replies.recv().await {
+        match reply {
+            Reply::Segment(text) => println!("{text}"),
+            Reply::Background(segment) => println!("{}", segment.text),
+            Reply::Failed => return Err("Agent turn failed".into()),
+        }
+    }
+    agent.wait_for_jobs().await;
     Ok(())
 }

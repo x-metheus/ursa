@@ -18,8 +18,8 @@ use rig::{
 use rmcp::{model::ClientConfig, transport::StreamableHttpClientTransport};
 use serde_json::{Value, json};
 use server::{
-    scheduled_tasks::ScheduleClock,
-    voice_agent::{Agent, ConversationId, Reply},
+    agent::scheduled_tasks::ScheduleClock,
+    agent::{Agent, ConversationId, Reply},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -139,7 +139,7 @@ impl Fixture {
     }
 
     pub async fn voice(&self) -> (Child, String) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_voice"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_server"));
         cmd.current_dir(self.data())
             .env_clear()
             .env("URSA_PROVIDER_TEST_API_KEY", "fixture")

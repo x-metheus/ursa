@@ -5,7 +5,7 @@ use rig::{
     message::{AssistantContent, AssistantMessage, CallId, ToolName},
 };
 use rig_memory::{Files, LogRecord};
-use server::voice_agent::{Original, SourceRef};
+use server::agent::{Original, SourceRef};
 
 use super::*;
 

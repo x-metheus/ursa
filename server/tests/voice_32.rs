@@ -6,7 +6,7 @@ use rig::{
     providers::openai::wire::OpenAIConfig,
 };
 use serde_json::{Value, json};
-use server::voice_agent::{Agent, ConversationId, Reply};
+use server::agent::{Agent, ConversationId, Reply};
 use tokio::{net::TcpListener, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -268,7 +268,7 @@ impl Provider {
     }
 
     async fn cli(&self, data: &Path, input: &str) -> String {
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_voice"))
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_server"))
             .current_dir(data)
             .env_clear()
             .env("URSA_PROVIDER_FIXTURE_API_KEY", "fixture")

@@ -1,0 +1,51 @@
+# #37 服务端切换与结构走读
+
+`cargo run -p server` 从工作目录的 `.env` 和进程环境读取配置，可从空的 `URSA_DATA_DIR` 启动。`--agent-only` 启动同一个 Agent 并运行到收到 Ctrl-C，`--agent-only TEXT` 提交一轮文本。两种用法只需要文本路由的必填配置。`--conversation ID` 可选，放在 `--agent-only` 之前。
+
+[main.rs](../src/main.rs) 解析启动模式、组装依赖、监听退出信号。[config.rs](../src/config.rs) 验证配置，独立模式跳过听写、合成和设备监听配置。[文本模型适配](../src/providers/models.rs) 将配置转成 Rig 的文本和 Recall 模型，并在配置 MCP 时通过 Streamable HTTP 连接服务。工具描述来自服务的 `tools/list`。配置错误、存储打开失败或 MCP 握手失败都会使启动失败。
+
+依赖方向从入口指向适配器、Voice Server 和 Agent。Voice Server 通过 Agent 的文本请求、回复和交付接口交换数据，通过语音接口接收实际听写与合成适配器。[Agent](../src/agent/mod.rs) 使用 Rig、文本模型、持久化和工具接口。设备消息和语音适配由 Agent 外部处理。独立模式、设备模式和集成测试共用 Agent 实现。
+
+## 按键语音与打断
+
+[Voice Server `serve` 与 `session`](../src/voice_server/mod.rs) 接收 WebSocket 连接。`ButtonDown` 进入录音，录音中的二进制帧提供 PCM，`ButtonUp` 提交样本给已配置的听写适配器。转写文本、Conversation ID、前一轮播放事实及取消令牌经 `Agent::ask_with_result_delivery` 进入 `run_turn`。Agent 回复提供文本和可选的后台结果标识。Voice Server 逐段合成、发送音频和 `SegmentEnd`，再等当前段的 `PlaybackAck`。
+
+- **设备状态与播放**由 `session` 的 `Phase` 和 `Playback` 持有。新按键丢弃旧播放、取消旧轮前台读取并废弃正在交付的结果。旧确认通过 `PlaybackAckIgnored` 返回。连接关闭丢弃该连接的播放事实。录音超限、听写和合成失败走 `TurnFailed`，WebSocket 读写或超时错误结束该连接。火山 HTTP 合成在收到终止行前遇到 EOF 会报错，Voice Server 不发该段的 `SegmentEnd`。[设备会话](../src/voice_server/mod.rs) · [火山流式合成](../src/providers/speech/volcengine/tts.rs)
+- **Conversation 与 Message History**由 Agent 的 `Sessions` 持有。`run_turn` 在模型调用前写入用户输入。打断或模型失败时，已生成的文本、已知的工具结果及不明的工具结果由 `PartialHistory` 和工具观察记录写回同一个 Rig 日志。输入保存失败会在调用模型前终止。删除经同一个 Conversation 写锁执行，未完成的删除用持久标记约束读取和写入，可用相同消息标识重试。Observational Memory 保存派生上下文，Recall 用原文标识回到该日志。[Conversation 存储](../src/agent/conversations.rs) · [前台轮次](../src/agent/mod.rs) · [删除事务](../src/agent/deletion.rs)
+- **Working Memory**由 `WorkingMemory` 管理。它持有用户级的文件写锁，根据本轮明确陈述更新 `working-memory.json`。取消令牌在文件替换前再次检查。资料不可读时，本轮上下文明确标记不可用。Agent Persona 来自启动配置，模型通过前台工具访问的可写对象是 Working Memory。[Working Memory 与 Persona](../src/agent/working_memory.rs)
+
+## 前台转 Job 与结果交付
+
+[Rig Job 工具和执行器](../src/agent/jobs/rig_run.rs) 接收目标、已核实事实、剩余工作及未知操作。`Jobs::accept` 持久化后才启动独立 Job 并允许 Agent 回复接纳确认。保存失败由前台工具返回拒绝。前台的 handoff hook 封住同一工作之后的分派。已经接纳的 Job 有自己的取消令牌，设备按键与断线只终止前台 Voice turn。
+
+- **Job 与 Job Result**由每个数据目录的 `Jobs::Owner` 持有。`fence_dispatch` 在调用外部工具前写下操作标记，`confirm_effect` 记录已知结果。`finish` 先保存最终状态，再发出 `JobCompletion`。重启将未完成工作保留为结果未知，避免重发可能已产生效果的操作。结果写入重试只重试保存，模型或外部工具失败可经 Job 查询接口查看。[Job 存储与恢复](../src/agent/jobs.rs) · [持久替换](../src/durable.rs)
+- **后台结果交付**由每连接的 `ResultDelivery` 管理，Voice Server 持有当前播放器和唯一的段确认。Agent 将完成事件转换成带 Conversation、Connection 和结果标识的 `BackgroundResult`，`ResultDelivery` 按输入和结果相关性决定合并、等待空闲或退出自动交付。`begin` 认领结果，当前段确认后由 `confirm` 消除重复播报。打断或失败走 `abandon`。断线丢弃交付状态，重连可查询已保存结果，自动交付取自新连接的实时事件。[后台结果状态](../src/agent/background_results.rs) · [设备确认](../src/voice_server/mod.rs)
+
+## 定时触发到完成
+
+`manage_scheduled_tasks` 通过 [Management](../src/agent/scheduled_tasks/tools.rs) 写入计划。播报需当前连接上的明确提醒请求，任务包含触发规则、执行指令、任务类型及相应来源。`ScheduleRuntime` 启动的 `run` 等待时钟，调用 `Store::claim` 在同一事务认领本次触发并推进下次时间，再用已配置模型和 MCP 工具执行。`Store::finish` 提交结果，只有已完成的播报类型会进入同一条 `ResultDelivery` 路径。
+
+- **Scheduled Task 与 Scheduled Execution**由每个数据目录的 `ScheduleRuntime` 和 SQLite `Store` 持有。修改和取消通过计划版本校验约束尚未认领的触发。读取或认领失败在调度循环重试，写入结果失败以同一 occurrence ID 重试保存。重启时 `Store::recover` 跳过停机漏触发，将已认领但没有已保存结果的执行记为未知。设备离线时继续执行并保存结果。[调度循环](../src/agent/scheduled_tasks/mod.rs) · [计划和执行存储](../src/agent/scheduled_tasks/store.rs) · [执行结果](../src/agent/scheduled_tasks/execution.rs)
+
+## 协议交接给 #38
+
+[`protocol::voice`](../../protocol/src/voice.rs) 定义双向带类型的 JSON 消息。上行录音使用 16 kHz、16 位小端单声道 PCM 二进制帧。下行 PCM 位于 `Audio { segment, samples }` JSON 消息中；`SegmentEnd` 与 `PlaybackAck` 使用同一个段标识。固件应在音频实际播完后确认，按下或断线时撤销旧待确认段。当前固件仍使用 `protocol` 根模块里的旧帧、状态及播放接口，固件迁移在 #38 进行。
+
+## 验证记录
+
+- 默认 `cargo run -p server` 使用空数据目录及本地 HTTP/MCP 测试服务。进程创建 Scheduled Task 数据库和 Job 锁，完成带测试 Bearer Token 的 MCP `initialize`、`notifications/initialized`、`tools/list`，接受 WebSocket，收到 `button_down` 后返回 `recording`，收到 SIGINT 后以 0 退出。
+- `cargo run -p server -- --agent-only` 只配置文本路由，从空目录创建调度库、持有 Job 锁，等待 SIGINT 后以 0 退出。`voice_29` 的普通测试以无参数的生产二进制启动，模拟设备走真实 OpenAI 兼容听写、Rig 对话、本地 MCP 的 `station_reading` 工具和火山 HTTP 流式合成。用例确认第一段，打断正在流式发送的第二段，拒绝两个迟到确认，并核验下一轮模型上下文中的生成文本、工具结果和确认状态。`agent_starts_without_voice_configuration` 用同一二进制在无听写和合成配置以及无效设备监听地址的情况下完成文本轮次。[语音集成测试](../tests/voice_29.rs)
+- `voice_30`、`voice_32` 验证普通记忆读取、Observation/Recall、删除失败隔离、Working Memory 与 Persona。`voice_33` 验证持久接纳、接纳写失败、打断和离线完成、取消及重启后未知操作保护。`voice_34` 至 `voice_36` 验证相关结果合并、空闲交付、确认去重、离线后查询、三种时间规则、漏触发、独立 Agent 安静执行和播报条件。[集成测试](../tests/)
+- `cargo test --locked --workspace --offline` 通过 133 项，两项正式验收按原有 `ignore` 跳过。`cargo check --locked --workspace --all-targets --offline`、`cargo clippy --locked --workspace --all-targets --all-features --offline -- -D warnings` 和 `cargo fmt --all -- --check` 通过。固件独立锁文件以 `cargo tree --locked --offline --manifest-path firmware/Cargo.toml -p protocol --target x86_64-unknown-linux-gnu --depth 1` 验证。
+
+### 配置模型的合成输入样例
+
+使用预检脚本，将项目配置的文本路由以进程环境传入生产二进制。三轮都使用 `--agent-only TEXT`，共用隔离的临时数据目录。三轮退出码均为 0，样例环境未传入项目的语音或 MCP 设置。
+
+| 输入 | 模型原文 |
+| --- | --- |
+| 你叫什么名字？请用一句话回答。 | 我叫皮皮，是陪你聊天、讲故事、解答问题的小伙伴。 |
+| 请只在这一轮用正式语气介绍自己，只说一句话。 | 我是皮皮，一款专为儿童设计、用于解答问题、聊天和讲故事的语音陪伴助手。 |
+| 用一句话解释为什么天空在晴天看起来是蓝色的。 | 因为阳光穿过空气时，蓝光最容易被空气里的小分子“撞散”到四面八方，所以我们抬头看到满天都是蓝色。 |
+
+第二轮语气更正式，同时为自己添了未由 Persona 指定的目标受众。实际模型验证范围为这三轮文本回复；听写、合成和 MCP 的端到端证据来自本地服务。实体按键、DMA 播放确认及固件迁移属于 #38。正式命令仍记录于 [#29](issue-29-voice-acceptance.md) 和 [#31](issue-31-memory-deletion-acceptance.md)，留给维护者执行。

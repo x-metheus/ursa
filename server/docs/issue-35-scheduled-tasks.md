@@ -1,6 +1,6 @@
 # Scheduled Tasks
 
-The Rig Agent owns scheduling in both Voice Server mode (`cargo run -p server --bin voice`) and headless mode (`cargo run -p server --bin voice -- --agent-only`). Headless mode uses the text and optional MCP configuration and runs until interrupted. `--agent-only TEXT` runs a single foreground turn and exits.
+The Rig Agent owns scheduling in both Voice Server mode (`cargo run -p server`) and headless mode (`cargo run -p server -- --agent-only`). Headless mode uses the text and optional MCP configuration and runs until interrupted. `--agent-only TEXT` runs a single foreground turn and exits.
 
 `manage_scheduled_tasks` accepts one-off delays and fixed intervals in seconds, and daily local times with an optional IANA timezone. An omitted timezone uses the server's local zone. A daily schedule skips nonexistent times at a DST transition and uses the earlier instant for a repeated wall time. A timing edit starts a new schedule. An instruction-only edit preserves the next due time. Cancel fences future occurrences. An occurrence already claimed can finish. The results action returns up to 20 recent completed executions for a task, including after cancellation.
 

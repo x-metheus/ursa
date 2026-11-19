@@ -32,7 +32,11 @@ type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[tokio::test]
 async fn button_voice_retains_generated_facts_after_interrupt() {
     tokio::time::timeout(TIMEOUT, async {
-        scenario(false, &mut Fixture::start().await).await;
+        let mut fixture = Fixture::start().await;
+        let data = fixture.directory.path().join("data");
+        assert!(!data.exists());
+        scenario(false, &mut fixture).await;
+        assert!(data.join("voice-sessions").is_dir());
     })
     .await
     .unwrap();
@@ -94,6 +98,10 @@ async fn agent_starts_without_voice_configuration() {
                 agent.env_remove(format!("URSA_{route}_{setting}"));
             }
         }
+        agent
+            .env_remove("URSA_PROVIDER_TEST_TTS_API_KEY")
+            .env_remove("URSA_PROVIDER_TEST_TTS_KIND")
+            .env("URSA_BIND_ADDR", "invalid voice bind");
         let output = agent
             .args(["--agent-only", FOLLOW_UP])
             .output()
@@ -424,7 +432,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_voice")));
+        let mut cmd = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_server")));
         cmd.current_dir(self.directory.path())
             .env_clear()
             .env("URSA_PROVIDER_TEST_API_KEY", "fixture")

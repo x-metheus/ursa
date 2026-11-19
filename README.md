@@ -11,6 +11,8 @@
 3. 构建：`cargo build`
 4. 运行服务端：`cargo run -p server`
 
+首次启动可以使用空数据目录。独立调试 Agent 用 `cargo run -p server -- --agent-only '请自我介绍'`，只需要文本模型配置。当前固件在 #38 中接入新的按键语音协议，服务端链路可先用模拟设备验证。见 [服务端结构与验证](server/docs/issue-37-cutover.md)。
+
 管理页依赖：`npm --prefix web ci`。
 
 ## 命令
@@ -37,7 +39,7 @@
 | 路径 | 职责 |
 | --- | --- |
 | `protocol/` | 客户端与服务端共用的消息、语音交互和界面状态定义 |
-| `server/` | 云端模型接入、应答、会话、记忆、定时任务和独立任务 |
+| `server/` | 独立 Agent、设备侧 Voice Server 和模型适配 |
 | `firmware/` | ESP32-S3 客户端、Slint 屏幕界面、音频、配网、设备设置和管理接口 |
 | `web/` | 手机管理页；Svelte、TypeScript、Vite、daisyUI |
 

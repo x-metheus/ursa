@@ -10,7 +10,7 @@ use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post
 use rig::{AgentBuilder, http_client::ReqwestClient, providers::openai::wire::OpenAIConfig};
 use rig_memory::{DirStore, Store};
 use serde_json::{Value, json};
-use server::voice_agent::{Agent, ConversationId, Reply};
+use server::agent::{Agent, ConversationId, Reply};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify},

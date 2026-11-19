@@ -1,20 +1,6 @@
-//! Operator configuration for 听写, the text model, 合成, and the
-//! address the 会话 listens on.
-//!
-//! A provider is a named credential and protocol family. A route names the
-//! provider, endpoint URL and model for one capability. `volc_agent_plan` is
-//! the Agent Plan speech protocol; other providers are OpenAI-compatible unless
-//! their `URSA_PROVIDER_<NAME>_KIND` says otherwise. No vendor hostname is
-//! sniffed and no vendor credential is built in.
-//!
-//! `URSA_BIND_ADDR` is the numeric `ip:port` to listen on. Unset or blank means
-//! [`DEFAULT_BIND_ADDR`] (`0.0.0.0:8080`). `URSA_DATA_DIR` is where memory,
-//! 人格, 档案, tasks and jobs live. `URSA_HTTP_TIMEOUT_SECS` and
-//! `URSA_MAX_RETRIES` bound model HTTP calls and transient retries. Optional
-//! vendor knobs (`URSA_MCP_URL`, `URSA_MCP_TOKEN`) are resolved here too, so
-//! nothing secret or deployment specific is built in.
+//! Operator configuration for the Agent and optional Voice Server.
 
-use std::env;
+use std::{env, fs, io, path::PathBuf, time::Duration};
 
 /// Protocol family of a registered provider.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,7 +40,7 @@ impl ProviderKind {
 }
 
 /// One resolved model route: provider credential, protocol, URL and model.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Endpoint {
     pub provider: String,
     pub kind: ProviderKind,
@@ -66,6 +52,69 @@ pub struct Endpoint {
 impl Endpoint {
     pub fn is_volc_agent_plan(&self) -> bool {
         matches!(self.kind, ProviderKind::VolcAgentPlan)
+    }
+}
+
+pub struct Config {
+    pub text: Endpoint,
+    pub recall: Endpoint,
+    pub data_dir: PathBuf,
+    pub persona_file: Option<PathBuf>,
+    pub http_timeout: Duration,
+    pub mcp_url: Option<String>,
+    pub mcp_token: Option<String>,
+    pub voice: Option<VoiceConfig>,
+}
+
+pub struct VoiceConfig {
+    pub transcribe: Endpoint,
+    pub synthesize: Endpoint,
+    pub synthesis_voice: Option<String>,
+    pub bind_addr: String,
+}
+
+impl Config {
+    pub fn load(agent_only: bool) -> Result<Self, String> {
+        let dotenv = match fs::read_to_string(".env") {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("read .env: {error}")),
+        };
+        Self::from_env(agent_only, &|name| {
+            env::var(name).ok().or_else(|| {
+                dotenv_entries(&dotenv)
+                    .find_map(|(key, value)| (key == name).then(|| value.to_owned()))
+            })
+        })
+    }
+
+    fn from_env(agent_only: bool, get: &impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let (text, voice) = if agent_only {
+            (route_endpoint(&TEXT, get)?, None)
+        } else {
+            let (transcribe, text, synthesize) = resolve_routes(get)?;
+            let voice = VoiceConfig {
+                transcribe,
+                synthesize,
+                synthesis_voice: value(get, "URSA_SYNTHESIZE_VOICE"),
+                bind_addr: parse_bind_addr(get("URSA_BIND_ADDR").as_deref())?,
+            };
+            (text, Some(voice))
+        };
+        Ok(Self {
+            recall: recall_endpoint(&text, get)?,
+            text,
+            voice,
+            data_dir: parse_data_dir(get("URSA_DATA_DIR").as_deref()),
+            persona_file: value(get, "URSA_PERSONA_FILE").map(PathBuf::from),
+            http_timeout: parse_positive_seconds(
+                "URSA_HTTP_TIMEOUT_SECS",
+                get("URSA_HTTP_TIMEOUT_SECS").as_deref(),
+                DEFAULT_HTTP_TIMEOUT_SECS,
+            )?,
+            mcp_url: value(get, "URSA_MCP_URL"),
+            mcp_token: value(get, "URSA_MCP_TOKEN"),
+        })
     }
 }
 
@@ -86,67 +135,28 @@ impl Capability {
     }
 }
 
-/// Independent, optional 听写纠错 dependencies, resolved once at startup.
-#[derive(Clone, Debug)]
-pub struct Correction {
-    pub endpoint: Endpoint,
-    pub timeout: std::time::Duration,
-    pub terms: Vec<String>,
-}
-
-#[path = "config/reasoning.rs"]
-pub mod reasoning;
-
-/// Everything the server binary needs before it can open a 会话.
-pub struct Config {
-    pub transcribe: Endpoint,
-    pub text: Endpoint,
-    pub synthesize: Endpoint,
-    /// Voice name sent with 合成. Unset means the request omits it.
-    pub synthesize_voice: Option<String>,
-    /// Ask the text model not to spend the reply on a hidden thinking trace.
-    pub disable_thinking: bool,
-    pub reasoning: reasoning::Reasoning,
-    /// Numeric `ip:port` the 会话 socket listens on.
-    pub bind_addr: String,
-    /// Absolute developer-owned prompt path, resolved once and read every model run.
-    pub system_prompt_file: std::path::PathBuf,
-    /// Directory for memory, 人格, 档案, tasks and jobs.
-    pub data_dir: std::path::PathBuf,
-    /// Timeout for each HTTP request to a model endpoint.
-    pub http_timeout: std::time::Duration,
-    /// Retries after the first transient failure.
-    pub max_retries: usize,
-    /// MCP gateway URL. Unset means no MCP tools.
-    pub mcp_url: Option<String>,
-    /// Bearer token for the MCP gateway. Unset means no auth header.
-    pub mcp_token: Option<String>,
-    pub context_budget: server::context::ContextBudget,
-    /// 记忆 thresholds resolved against `context_budget.app_input_tokens`.
-    pub memory_budget: server::MemoryBudget,
-    pub correction: Option<Correction>,
-}
-
-pub(super) struct Route {
+struct Route {
     provider: &'static str,
     base_url: &'static str,
     model: &'static str,
     capability: Capability,
 }
 
-pub(super) const ROUTES: [Route; 3] = [
+const TEXT: Route = Route {
+    provider: "URSA_TEXT_PROVIDER",
+    base_url: "URSA_TEXT_BASE_URL",
+    model: "URSA_TEXT_MODEL",
+    capability: Capability::Text,
+};
+
+const ROUTES: [Route; 3] = [
     Route {
         provider: "URSA_TRANSCRIBE_PROVIDER",
         base_url: "URSA_TRANSCRIBE_BASE_URL",
         model: "URSA_TRANSCRIBE_MODEL",
         capability: Capability::Transcribe,
     },
-    Route {
-        provider: "URSA_TEXT_PROVIDER",
-        base_url: "URSA_TEXT_BASE_URL",
-        model: "URSA_TEXT_MODEL",
-        capability: Capability::Text,
-    },
+    TEXT,
     Route {
         provider: "URSA_SYNTHESIZE_PROVIDER",
         base_url: "URSA_SYNTHESIZE_BASE_URL",
@@ -155,10 +165,7 @@ pub(super) const ROUTES: [Route; 3] = [
     },
 ];
 
-/// Read configuration from the environment.
-///
-/// Missing or blank variables are an error that names each one.
-pub(super) fn dotenv_entries(content: &str) -> impl Iterator<Item = (&str, &str)> {
+fn dotenv_entries(content: &str) -> impl Iterator<Item = (&str, &str)> {
     content.lines().filter_map(|line| {
         let line = line.trim();
         if line.starts_with('#') {
@@ -173,71 +180,7 @@ pub(super) fn dotenv_entries(content: &str) -> impl Iterator<Item = (&str, &str)
     })
 }
 
-pub fn load() -> Result<Config, String> {
-    let get = |name: &str| env::var(name).ok();
-    let (transcribe, text, synthesize) = resolve_routes(&get)?;
-    if std::env::var_os("URSA_TOKENIZER_FILE").is_none()
-        && !matches!(
-            text.model.as_str(),
-            "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-pro" | "deepseek-v4.1-flash"
-        )
-    {
-        return Err(format!(
-            "no verified bundled tokenizer for model {}; set URSA_TOKENIZER_FILE to its Hugging Face tokenizer.json",
-            text.model
-        ));
-    }
-    server::context::validate_tokenizer()?;
-    let bind_addr = parse_bind_addr(env::var("URSA_BIND_ADDR").ok().as_deref())?;
-    let synthesize_voice = match env::var("URSA_SYNTHESIZE_VOICE") {
-        Ok(voice) if !voice.trim().is_empty() => Some(voice.trim().to_string()),
-        _ => None,
-    };
-    let disable_thinking = matches!(
-        env::var("URSA_TEXT_DISABLE_THINKING")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1" | "true" | "yes")
-    );
-    let reasoning = reasoning::Reasoning::resolve(&text.model, disable_thinking, &get)?;
-    let data_dir = parse_data_dir(env::var("URSA_DATA_DIR").ok().as_deref());
-    let http_timeout = parse_positive_seconds(
-        "URSA_HTTP_TIMEOUT_SECS",
-        env::var("URSA_HTTP_TIMEOUT_SECS").ok().as_deref(),
-        DEFAULT_HTTP_TIMEOUT_SECS,
-    )?;
-    let max_retries = parse_retries(
-        env::var("URSA_MAX_RETRIES").ok().as_deref(),
-        server::retry::MAX_RETRIES,
-    )?;
-    let mcp_url = optional_trimmed(env::var("URSA_MCP_URL").ok());
-    let mcp_token = optional_trimmed(env::var("URSA_MCP_TOKEN").ok());
-    let correction = load_correction(&text, get)?;
-    let context_budget = server::context::ContextBudget::resolve(&get)?;
-    let memory_budget = server::MemoryBudget::resolve(&get, context_budget.app_input_tokens)?;
-    memory_budget.validate_maintenance_reserve(context_budget.maintenance_output_tokens)?;
-    Ok(Config {
-        transcribe,
-        text,
-        synthesize,
-        synthesize_voice,
-        disable_thinking,
-        reasoning,
-        bind_addr,
-        system_prompt_file: crate::prompts::configured_path()?,
-        data_dir,
-        http_timeout,
-        max_retries,
-        mcp_url,
-        mcp_token,
-        context_budget,
-        memory_budget,
-        correction,
-    })
-}
-
-pub(super) fn resolve_routes(
+fn resolve_routes(
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<(Endpoint, Endpoint, Endpoint), String> {
     let mut missing = Vec::new();
@@ -285,7 +228,7 @@ fn collect_provider_missing(
     Ok(())
 }
 
-pub(super) fn route_endpoint(
+fn route_endpoint(
     route: &Route,
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<Endpoint, String> {
@@ -317,8 +260,7 @@ pub(super) fn route_endpoint(
     })
 }
 
-#[allow(dead_code)] // Used by voice; the legacy startup has its own memory routes.
-pub(super) fn voice_recall_endpoint(
+fn recall_endpoint(
     text: &Endpoint,
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<Endpoint, String> {
@@ -383,7 +325,7 @@ pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
 ///
 /// Missing or blank uses [`DEFAULT_DATA_DIR`]. The path is kept as written;
 /// relative paths stay relative to the process working directory.
-pub fn parse_data_dir(value: Option<&str>) -> std::path::PathBuf {
+fn parse_data_dir(value: Option<&str>) -> std::path::PathBuf {
     match value.map(str::trim).filter(|path| !path.is_empty()) {
         Some(path) => std::path::PathBuf::from(path),
         None => std::path::PathBuf::from(DEFAULT_DATA_DIR),
@@ -394,7 +336,7 @@ pub fn parse_data_dir(value: Option<&str>) -> std::path::PathBuf {
 ///
 /// Missing or blank uses `default`. Zero and non-integers are an error that
 /// names the variable.
-pub fn parse_positive_seconds(
+fn parse_positive_seconds(
     name: &str,
     value: Option<&str>,
     default: u64,
@@ -410,28 +352,11 @@ pub fn parse_positive_seconds(
     Ok(std::time::Duration::from_secs(seconds))
 }
 
-/// Resolve `URSA_MAX_RETRIES`.
-///
-/// Missing or blank uses `default`. Zero is valid and means no retry.
-pub fn parse_retries(value: Option<&str>, default: usize) -> Result<usize, String> {
-    let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
-        return Ok(default);
-    };
-    raw.parse::<usize>()
-        .map_err(|_| "URSA_MAX_RETRIES must be a non-negative integer".to_string())
-}
-
-pub(super) fn optional_trimmed(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
 /// Resolve `URSA_BIND_ADDR`.
 ///
 /// Missing or blank uses [`DEFAULT_BIND_ADDR`]. Any other value must be a
 /// numeric `ip:port`, such as `192.168.1.10:8080` or `[::]:8080`.
-pub fn parse_bind_addr(value: Option<&str>) -> Result<String, String> {
+fn parse_bind_addr(value: Option<&str>) -> Result<String, String> {
     let Some(addr) = value.map(str::trim).filter(|addr| !addr.is_empty()) else {
         return Ok(DEFAULT_BIND_ADDR.to_string());
     };
@@ -441,86 +366,11 @@ pub fn parse_bind_addr(value: Option<&str>) -> Result<String, String> {
     Ok(addr.to_string())
 }
 
-fn load_correction(
-    text: &Endpoint,
-    get: impl Fn(&str) -> Option<String>,
-) -> Result<Option<Correction>, String> {
-    // The optional model name is the switch. Without it the other correction
-    // values are ignored, so stale tuning never turns the feature on.
-    let read = |name: &str| value(&get, name);
-    let Some(model) = read("URSA_CORRECTION_MODEL") else {
-        return Ok(None);
-    };
-    // The correction route may reuse the text provider. A different provider
-    // brings its own key and needs an explicit URL.
-    let provider = read("URSA_CORRECTION_PROVIDER").unwrap_or_else(|| text.provider.clone());
-    let same_provider = provider == text.provider;
-    let (kind, api_key) = if same_provider {
-        (text.kind, text.api_key.clone())
-    } else {
-        let suffix = provider_suffix(&provider, Capability::Text)?;
-        let kind = provider_kind(&suffix, &get)?;
-        if !kind.serves(Capability::Text) {
-            return Err(format!(
-                "provider {provider} ({}) cannot serve 文本",
-                kind.label()
-            ));
-        }
-        let api_key = read(&format!("URSA_PROVIDER_{suffix}_API_KEY"))
-            .ok_or_else(|| format!("missing configuration: URSA_PROVIDER_{suffix}_API_KEY"))?;
-        (kind, api_key)
-    };
-    let base_url = match read("URSA_CORRECTION_BASE_URL") {
-        Some(url) => url,
-        None if same_provider => text.base_url.clone(),
-        None => {
-            return Err(
-                "missing configuration: URSA_CORRECTION_BASE_URL (required when \
-                 URSA_CORRECTION_PROVIDER differs from the text provider)"
-                    .to_string(),
-            );
-        }
-    }
-    .trim_end_matches('/')
-    .to_owned();
-    let timeout = match read("URSA_CORRECTION_TIMEOUT_MS") {
-        None => 500,
-        Some(value) => value
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .ok_or_else(|| {
-                "URSA_CORRECTION_TIMEOUT_MS must be a positive integer in milliseconds".to_string()
-            })?,
-    };
-    let terms = match read("URSA_CORRECTION_TERMS_FILE") {
-        None => Vec::new(),
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|error| format!("URSA_CORRECTION_TERMS_FILE: {error}"))?
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    };
-    Ok(Some(Correction {
-        endpoint: Endpoint {
-            provider,
-            kind,
-            base_url,
-            api_key,
-            model,
-        },
-        timeout: std::time::Duration::from_millis(timeout),
-        terms,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         DEFAULT_BIND_ADDR, DEFAULT_DATA_DIR, DEFAULT_HTTP_TIMEOUT_SECS, parse_bind_addr,
-        parse_data_dir, parse_positive_seconds, parse_retries,
+        parse_data_dir, parse_positive_seconds,
     };
 
     #[test]
@@ -562,17 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn retries_allow_zero_and_reject_non_integers() {
-        assert_eq!(parse_retries(None, 2).unwrap(), 2);
-        assert_eq!(parse_retries(Some(" 0 "), 2).unwrap(), 0);
-        assert_eq!(parse_retries(Some("5"), 2).unwrap(), 5);
-        for value in ["-1", "1.5", "abc"] {
-            let error = parse_retries(Some(value), 2).expect_err(value);
-            assert!(error.contains("URSA_MAX_RETRIES"), "{error}");
-        }
-    }
-
-    #[test]
     fn missing_or_blank_bind_addr_defaults_to_all_interfaces() {
         assert_eq!(parse_bind_addr(None).unwrap(), DEFAULT_BIND_ADDR);
         assert_eq!(parse_bind_addr(Some("")).unwrap(), DEFAULT_BIND_ADDR);
@@ -606,7 +445,7 @@ mod tests {
             api_key: "chat-key".into(),
             model: "chat-model".into(),
         };
-        let defaults = super::voice_recall_endpoint(&text, &|name| {
+        let defaults = super::recall_endpoint(&text, &|name| {
             (name == "URSA_PROVIDER_CHAT_API_KEY").then(|| "chat-key".into())
         })
         .unwrap();
@@ -620,120 +459,18 @@ mod tests {
             "URSA_VOICE_RECALL_MODEL" => Some("embed-model".into()),
             _ => None,
         };
-        let routed = super::voice_recall_endpoint(&text, &configured).unwrap();
+        let routed = super::recall_endpoint(&text, &configured).unwrap();
         assert_eq!(routed.base_url, "https://embed.example/v1");
         assert_eq!(routed.api_key, "embed-key");
         assert_eq!(routed.model, "embed-model");
-        let error = super::voice_recall_endpoint(&text, &|name| {
+        let error = super::recall_endpoint(&text, &|name| {
             (name != "URSA_VOICE_RECALL_BASE_URL")
                 .then(|| configured(name))
                 .flatten()
         })
-        .unwrap_err();
+        .err()
+        .expect("invalid Recall route");
         assert!(error.contains("URSA_VOICE_RECALL_BASE_URL"));
-    }
-
-    #[test]
-    fn correction_uses_the_text_endpoint_unless_overridden_and_model_is_the_switch() {
-        let text = super::Endpoint {
-            provider: "text-provider".into(),
-            kind: super::ProviderKind::OpenAi,
-            base_url: "http://127.0.0.1:9000/v1".into(),
-            api_key: "text-key".into(),
-            model: "text-model".into(),
-        };
-        // No correction model: other correction values never turn it on.
-        let disabled = super::load_correction(&text, |name| match name {
-            "URSA_CORRECTION_TIMEOUT_MS" => Some("invalid".into()),
-            "URSA_CORRECTION_TERMS_FILE" => Some("/does/not/exist".into()),
-            "URSA_CORRECTION_BASE_URL" => Some("http://127.0.0.1:9999/v1".into()),
-            _ => None,
-        })
-        .unwrap();
-        assert!(disabled.is_none());
-
-        // A model name alone reuses the text endpoint and key.
-        let minimal = super::load_correction(&text, |name| match name {
-            "URSA_CORRECTION_MODEL" => Some(" light-text-model ".into()),
-            _ => None,
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(minimal.endpoint.base_url, "http://127.0.0.1:9000/v1");
-        assert_eq!(minimal.endpoint.api_key, "text-key");
-        assert_eq!(minimal.endpoint.model, "light-text-model");
-        assert_eq!(minimal.timeout, std::time::Duration::from_millis(500));
-        assert!(minimal.terms.is_empty());
-
-        let configured = |name: &str| match name {
-            "URSA_CORRECTION_MODEL" => Some("light-text-model".into()),
-            "URSA_CORRECTION_BASE_URL" => Some("http://127.0.0.1:9999/v1/".into()),
-            _ => None,
-        };
-        let correction = super::load_correction(&text, configured).unwrap().unwrap();
-        assert_eq!(correction.endpoint.base_url, "http://127.0.0.1:9999/v1");
-        assert_eq!(correction.endpoint.api_key, "text-key");
-        for value in ["0", "-1", "1.5", "invalid", "18446744073709551616"] {
-            let error = super::load_correction(&text, |name| {
-                if name == "URSA_CORRECTION_TIMEOUT_MS" {
-                    Some(value.into())
-                } else {
-                    configured(name)
-                }
-            })
-            .err()
-            .unwrap();
-            assert!(error.contains("URSA_CORRECTION_TIMEOUT_MS"), "{error}");
-        }
-        let correction = super::load_correction(&text, |name| {
-            if name == "URSA_CORRECTION_TIMEOUT_MS" {
-                Some("1250".into())
-            } else {
-                configured(name)
-            }
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(correction.timeout, std::time::Duration::from_millis(1250));
-        let path =
-            std::env::temp_dir().join(format!("ursa-correction-terms-{}", std::process::id()));
-        let with_file = |name: &str| {
-            if name == "URSA_CORRECTION_TERMS_FILE" {
-                Some(path.to_str().unwrap().to_string())
-            } else {
-                configured(name)
-            }
-        };
-        assert!(
-            super::load_correction(&text, with_file)
-                .err()
-                .unwrap()
-                .contains("URSA_CORRECTION_TERMS_FILE")
-        );
-        std::fs::write(&path, "  专名甲  \n\n 专名乙\n").unwrap();
-        assert_eq!(
-            super::load_correction(&text, with_file)
-                .unwrap()
-                .unwrap()
-                .terms,
-            ["专名甲", "专名乙"]
-        );
-        std::fs::write(&path, "").unwrap();
-        assert!(
-            super::load_correction(&text, with_file)
-                .unwrap()
-                .unwrap()
-                .terms
-                .is_empty()
-        );
-        std::fs::write(&path, [0xff]).unwrap();
-        assert!(
-            super::load_correction(&text, with_file)
-                .err()
-                .unwrap()
-                .contains("URSA_CORRECTION_TERMS_FILE")
-        );
-        std::fs::remove_file(path).unwrap();
     }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -833,7 +570,9 @@ mod tests {
             "volc",
             Some("volc_agent_plan"),
         );
-        let error = super::resolve_routes(&env_owned(&pairs)).unwrap_err();
+        let error = super::resolve_routes(&env_owned(&pairs))
+            .err()
+            .expect("invalid routes");
         assert!(
             error.contains("cannot serve") && error.contains("文本"),
             "{error}"
@@ -848,7 +587,7 @@ mod tests {
             ("URSA_SYNTHESIZE_PROVIDER", "volc"),
             ("URSA_PROVIDER_VOLC_KIND", "volc_agent_plan"),
         ]);
-        let error = super::resolve_routes(&get).unwrap_err();
+        let error = super::resolve_routes(&get).err().expect("invalid routes");
         for name in [
             "URSA_TRANSCRIBE_BASE_URL",
             "URSA_TRANSCRIBE_MODEL",
@@ -874,7 +613,9 @@ mod tests {
             "tts",
             None,
         );
-        let error = super::resolve_routes(&env_owned(&pairs)).unwrap_err();
+        let error = super::resolve_routes(&env_owned(&pairs))
+            .err()
+            .expect("invalid routes");
         assert!(error.contains("URSA_PROVIDER_ARK_KIND"), "{error}");
         assert!(error.contains("openai or volc_agent_plan"), "{error}");
 
@@ -883,38 +624,9 @@ mod tests {
             "ark",
             None,
         );
-        let error = super::resolve_routes(&env_owned(&pairs)).unwrap_err();
+        let error = super::resolve_routes(&env_owned(&pairs))
+            .err()
+            .expect("invalid routes");
         assert!(error.contains("lowercase"), "{error}");
-    }
-
-    #[test]
-    fn correction_on_another_provider_needs_its_key_and_url() {
-        let text = super::Endpoint {
-            provider: "text-provider".into(),
-            kind: super::ProviderKind::OpenAi,
-            base_url: "http://127.0.0.1:9000/v1".into(),
-            api_key: "text-key".into(),
-            model: "text-model".into(),
-        };
-        let configured = |name: &str| match name {
-            "URSA_CORRECTION_MODEL" => Some("light-model".into()),
-            "URSA_CORRECTION_PROVIDER" => Some("other".into()),
-            "URSA_PROVIDER_OTHER_API_KEY" => Some("other-key".into()),
-            "URSA_CORRECTION_BASE_URL" => Some("http://other.invalid/v1/".into()),
-            _ => None,
-        };
-        let correction = super::load_correction(&text, configured).unwrap().unwrap();
-        assert_eq!(correction.endpoint.provider, "other");
-        assert_eq!(correction.endpoint.api_key, "other-key");
-        assert_eq!(correction.endpoint.base_url, "http://other.invalid/v1");
-
-        let missing_url = |name: &str| match name {
-            "URSA_CORRECTION_MODEL" => Some("light-model".into()),
-            "URSA_CORRECTION_PROVIDER" => Some("other".into()),
-            "URSA_PROVIDER_OTHER_API_KEY" => Some("other-key".into()),
-            _ => None,
-        };
-        let error = super::load_correction(&text, missing_url).unwrap_err();
-        assert!(error.contains("URSA_CORRECTION_BASE_URL"), "{error}");
     }
 }

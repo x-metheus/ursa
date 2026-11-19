@@ -21,14 +21,6 @@ pub(crate) struct WriteFailure {
     visible: bool,
 }
 impl WriteFailure {
-    pub(crate) fn new(phase: SavePhase, error: io::Error, visible: bool) -> Self {
-        Self {
-            phase,
-            error,
-            visible,
-        }
-    }
-
     pub(crate) fn visible(&self) -> bool {
         self.visible
     }
@@ -54,8 +46,6 @@ pub(crate) struct DurableFile {
     path: PathBuf,
     temporary: PathBuf,
     state: Mutex<State>,
-    #[cfg(test)]
-    before_sync: Mutex<Option<crate::JobDirectorySyncHook>>,
 }
 impl DurableFile {
     pub(crate) fn new(path: PathBuf, temporary: PathBuf) -> Self {
@@ -63,8 +53,6 @@ impl DurableFile {
             path,
             temporary,
             state: Mutex::new(State::default()),
-            #[cfg(test)]
-            before_sync: Mutex::new(None),
         }
     }
 
@@ -113,7 +101,7 @@ impl DurableFile {
     }
 
     /// `rename` may refuse a stale turn at the exact commit point. The sync
-    /// hook is supplied by the Job fault harness; neither hook owns the write.
+    /// seam supports fault injection at the directory durability boundary.
     pub(crate) fn replace_guarded(
         &self,
         bytes: &[u8],
@@ -154,100 +142,61 @@ impl DurableFile {
 
     fn sync(&self, before_sync: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
         before_sync(&self.path)?;
-        #[cfg(test)]
-        if let Some(hook) = self.before_sync.lock().expect("file sync hook").clone() {
-            hook(&self.path)?;
-        }
         File::open(self.path.parent().expect("document directory"))?.sync_all()
-    }
-
-    /// Update the caller's document whenever the new bytes became visible,
-    /// while still returning an error until their durability is established.
-    pub(crate) fn commit<T: serde::Serialize>(&self, current: &mut T, next: T) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::other)?;
-        let saved = self.replace(&bytes);
-        if saved
-            .as_ref()
-            .map_or_else(|error| error.visible(), |_| true)
-        {
-            *current = next;
-        }
-        saved.map_err(WriteFailure::into_io)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_sync(&self, hook: Option<crate::JobDirectorySyncHook>) {
-        *self.before_sync.lock().expect("file sync hook") = hook;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    fn file(name: &str) -> DurableFile {
-        let dir = std::env::temp_dir().join(format!(
-            "ursa-durable-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn document(dir: &Path) -> DurableFile {
         DurableFile::new(dir.join("document.json"), dir.join("document.tmp"))
     }
 
     #[test]
-    fn a_visible_document_is_adopted_and_retried_before_the_next_change() {
-        let file = file("retry");
-        let mut current = "old".to_owned();
-        file.commit(&mut current, "old".to_owned()).unwrap();
-        let fail = Arc::new(AtomicBool::new(true));
-        let failure = Arc::clone(&fail);
-        file.set_before_sync(Some(Arc::new(move |_| {
-            if failure.load(Ordering::SeqCst) {
-                Err(std::io::Error::other("directory sync unavailable"))
-            } else {
-                Ok(())
-            }
-        })));
-        assert!(file.commit(&mut current, "heard".to_owned()).is_err());
-        assert_eq!(
-            current, "heard",
-            "a visible sentence must not be rolled back in memory"
-        );
-        assert!(file.commit(&mut current, "later".to_owned()).is_err());
-        assert_eq!(
-            current, "heard",
-            "the next change waits for the earlier write"
-        );
-        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "\"heard\"");
-        fail.store(false, Ordering::SeqCst);
-        file.commit(&mut current, "later".to_owned()).unwrap();
-        assert_eq!(current, "later");
-        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "\"later\"");
-        std::fs::remove_dir_all(file.path().parent().unwrap()).unwrap();
+    fn a_visible_document_is_retried_before_the_next_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = document(dir.path());
+        file.replace(b"old").unwrap();
+        let rename = |tmp: &Path, path: &Path| fs::rename(tmp, path).map(|()| true);
+        let fail_sync = |_: &Path| Err(io::Error::other("directory sync unavailable"));
+
+        let first = file
+            .replace_guarded(b"heard", rename, fail_sync)
+            .unwrap_err();
+        assert!(first.visible());
+        assert!(file.has_pending());
+        let next = file
+            .replace_guarded(b"later", rename, fail_sync)
+            .unwrap_err();
+        assert_eq!(next.phase, SavePhase::BeforeRename);
+        assert_eq!(fs::read(file.path()).unwrap(), b"heard");
+
+        file.retry().unwrap();
+        assert!(!file.has_pending());
+        file.replace(b"later").unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), b"later");
     }
 
     #[test]
     fn an_unverified_rename_stops_writes_until_the_file_is_reopened() {
-        let file = file("unverified");
-        file.set_before_sync(Some(Arc::new(|path| {
-            std::fs::write(path, b"external change")?;
-            Err(std::io::Error::other("directory sync unavailable"))
-        })));
-        let mut current = "old".to_owned();
-        assert!(file.commit(&mut current, "candidate".to_owned()).is_err());
-        assert_eq!(current, "old");
-        file.set_before_sync(None);
-        assert!(file.commit(&mut current, "later".to_owned()).is_err());
-        assert_eq!(
-            std::fs::read_to_string(file.path()).unwrap(),
-            "external change"
-        );
-        std::fs::remove_dir_all(file.path().parent().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = document(dir.path());
+        let error = file
+            .replace_guarded(
+                b"candidate",
+                |tmp, path| fs::rename(tmp, path).map(|()| true),
+                |path| {
+                    fs::write(path, b"external change")?;
+                    Err(io::Error::other("directory sync unavailable"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.phase, SavePhase::AfterRename);
+        assert!(!error.visible());
+        assert!(file.replace(b"later").is_err());
+        assert_eq!(fs::read(file.path()).unwrap(), b"external change");
+        document(dir.path()).replace(b"later").unwrap();
     }
 }

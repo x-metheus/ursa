@@ -1,24 +1,17 @@
 #[allow(dead_code)]
-#[path = "../src/config.rs"]
-mod config;
-#[allow(dead_code)]
 #[path = "voice_33/fixture.rs"]
 mod fixture;
-#[allow(dead_code)]
-#[path = "../src/prompts.rs"]
-mod prompts;
-#[allow(dead_code)]
-#[path = "../src/cloud/speech.rs"]
-mod speech;
-#[path = "../src/voice_server.rs"]
-mod voice_server;
+use server::{
+    config::{Endpoint, ProviderKind},
+    providers::speech,
+    voice_server,
+};
 
 use std::{io, time::Duration};
 
-use config::{Endpoint, ProviderKind};
 use fixture::{Device, Fixture, Request, ask, segment, tool};
 use serde_json::{Value, json};
-use server::voice_agent::{Agent, ConversationId, JobCompletion, JobId, JobState};
+use server::agent::{Agent, ConversationId, JobCompletion, JobId, JobState};
 use tokio::{
     net::TcpListener,
     sync::{broadcast, mpsc},
@@ -308,7 +301,7 @@ impl System {
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
-            .with_env_filter("server::voice_agent::background_results=debug")
+            .with_env_filter("server::agent::background_results=debug")
             .with_writer(move || TraceWriter {
                 output: Vec::new(),
                 events: events.clone(),

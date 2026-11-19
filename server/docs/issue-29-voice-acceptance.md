@@ -2,9 +2,9 @@
 
 ## 运行入口
 
-在仓库根目录执行 `cargo run --locked -p server --bin voice`，启动本次新增的 WebSocket 入口。沿用 `.env.example` 中的 `URSA_TEXT_*`、`URSA_TRANSCRIBE_*`、`URSA_SYNTHESIZE_*` 路由设置及相应 provider 密钥。工作目录的 `.env` 可提供默认值，进程环境优先。`URSA_MCP_URL` 和 `URSA_MCP_TOKEN` 配置 MCP Streamable HTTP，`URSA_BIND_ADDR` 配置监听地址。新入口在标准输出打印监听 URL。
+在仓库根目录执行 `cargo run --locked -p server`，启动本次新增的 WebSocket 入口。沿用 `.env.example` 中的 `URSA_TEXT_*`、`URSA_TRANSCRIBE_*`、`URSA_SYNTHESIZE_*` 路由设置及相应 provider 密钥。工作目录的 `.env` 可提供默认值，进程环境优先。`URSA_MCP_URL` 和 `URSA_MCP_TOKEN` 配置 MCP Streamable HTTP，`URSA_BIND_ADDR` 配置监听地址。新入口在标准输出打印监听 URL。
 
-无设备调试可运行 `cargo run --locked -p server --bin voice -- --agent-only '请自我介绍'`。该模式只需文本路由的配置，MCP 可选。旧入口仍可用 `cargo run --locked -p server --bin server` 启动。
+无设备调试可运行 `cargo run --locked -p server -- --agent-only '请自我介绍'`。该模式只需文本路由的配置，MCP 可选。
 
 ## 维护者正式验收
 

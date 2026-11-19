@@ -1,6 +1,9 @@
-//! Wire contract shared by the client and the server.
+//! Wire contracts shared by the device and the server.
 //!
-//! A binary frame is one 20 ms block of 16 kHz, 16-bit, little-endian, mono PCM.
+//! The push-to-talk contract is defined in [`voice`]. Current firmware still
+//! uses the legacy frame and playback exports below until issue #38.
+//!
+//! In the legacy contract, a binary frame is one 20 ms block of 16 kHz, 16-bit, little-endian, mono PCM.
 //! A text frame [`clear_text`] tells the client to drop audio not yet played.
 //! [`segment_end_text`] marks a complete spoken segment; [`audio_end_text`]
 //! separately closes a successful 应答. [`played_text`] acknowledges each marker
@@ -139,6 +142,7 @@ pub fn decode_pcm(bytes: &[u8]) -> Option<Vec<i16>> {
 
 pub mod debounce;
 pub mod face;
+pub mod voice;
 
 /// The seven connection and dialogue facts presented by the face.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

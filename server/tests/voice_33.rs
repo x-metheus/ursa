@@ -5,7 +5,7 @@ use std::{fs, time::Duration};
 
 use fixture::{CANCEL, Device, Fixture, HANDOFF, LOOKUP, ask, handoff, segment, tool};
 use serde_json::{Value, json};
-use server::voice_agent::{ConversationId, Job, JobId, JobOutcome, JobState};
+use server::agent::{ConversationId, Job, JobId, JobOutcome, JobState};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     time::timeout,

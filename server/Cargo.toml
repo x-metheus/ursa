@@ -4,21 +4,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
-default-run = "server"
-
-[[bin]]
-name = "voice"
-path = "src/voice_main.rs"
-test = false
 
 [dependencies]
-async-trait = "0.1"
 base64 = "0.22"
 blake3 = "1.8"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
-# crates.io publishes 0.1.0 only; 0.1.1 is the git tag.
-flowcat-core = { git = "https://github.com/AreevAI/flowcat", tag = "v0.1.1", default-features = false }
 futures = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 protocol = { path = "../protocol" }
@@ -29,14 +20,13 @@ rmcp = { version = "3.5", default-features = false, features = ["client", "trans
 serde = { version = "1", features = ["derive"] }
 schemars = "1.2"
 serde_json = "1"
-tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 minimp3 = "0.5"
 tokio-util = "0.7"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
@@ -45,3 +35,4 @@ futures = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time", "test-util"] }
 tokio-tungstenite = "0.26"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

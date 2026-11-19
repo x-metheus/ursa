@@ -24,9 +24,9 @@ use rig::{
 use rmcp::{model::ClientConfig, transport::StreamableHttpClientTransport};
 use serde_json::{Value, json};
 use server::{
-    StreamingSynthesize, Transcribe,
-    scheduled_tasks::{CompletedOccurrence, Outcome, ScheduleClock, TaskType},
-    voice_agent::{Agent, ConversationId, Reply},
+    agent::scheduled_tasks::{CompletedOccurrence, Outcome, ScheduleClock, TaskType},
+    agent::{Agent, ConversationId, Reply},
+    voice_server::{self, StreamingSynthesize, Transcribe},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -37,8 +37,6 @@ use tokio_util::sync::CancellationToken;
 
 // Compile the same Voice Server adapter used by the voice binary so the test
 // can inject a clock without adding a test switch to the production entrypoint.
-#[path = "../src/voice_server.rs"]
-mod voice_server;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const ONE: &str = "十秒后写入一次性记录";

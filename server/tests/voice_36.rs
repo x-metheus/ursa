@@ -1,12 +1,11 @@
 use std::{io, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use config::{Endpoint, ProviderKind};
 use futures::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
 use server::{
-    scheduled_tasks::{CompletedOccurrence, ScheduleClock},
-    voice_agent::{Agent, ConversationId},
+    agent::scheduled_tasks::{CompletedOccurrence, ScheduleClock},
+    agent::{Agent, ConversationId},
 };
 use tokio::{
     net::TcpListener,
@@ -16,19 +15,13 @@ use tokio::{
 };
 
 #[allow(dead_code)]
-#[path = "../src/config.rs"]
-mod config;
-#[allow(dead_code)]
 #[path = "voice_33/fixture.rs"]
 mod fixture;
-#[allow(dead_code)]
-#[path = "../src/prompts.rs"]
-mod prompts;
-#[allow(dead_code)]
-#[path = "../src/cloud/speech.rs"]
-mod speech;
-#[path = "../src/voice_server.rs"]
-mod voice_server;
+use server::{
+    config::{Endpoint, ProviderKind},
+    providers::speech,
+    voice_server,
+};
 
 use fixture::{
     ANNOUNCE, ANNOUNCE_INTERVAL, ANNOUNCE_SECOND, ANNOUNCE_THIRD, Device, Fixture, RECORD, Request,
@@ -728,7 +721,7 @@ fn delivery_trace() -> (
     let (send, receive) = mpsc::unbounded_channel();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_env_filter("server::voice_agent::background_results=trace")
+        .with_env_filter("server::agent::background_results=trace")
         .with_writer(move || TraceWriter(Vec::new(), send.clone()))
         .finish();
     (receive, tracing::subscriber::set_default(subscriber))

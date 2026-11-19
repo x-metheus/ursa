@@ -1,0 +1,805 @@
+//! The Agent owns the conversation and runs Rig without a device or speech dependency.
+
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use futures::{Stream, StreamExt, stream};
+use rig::{
+    Agent as RigAgent, AgentBuilder, DynModel,
+    agent::{
+        AgentHook, DispatchAction, DispatchEvent, HookContext, ModelTurnAction, ModelTurnFinished,
+        MultiTurnStreamItem, OutcomeAction, OutcomeEvent,
+    },
+    completion::{AssistantContent, AssistantMessage, Message},
+    message::{CallId, ToolCall, ToolResultContent, UserContent},
+    operation,
+    streaming::{Item, StreamEvent},
+    tool::{Tool, ToolResult, rmcp::McpConnection},
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use scheduled_tasks::{
+    AnnouncementOrigin, AnnouncementRequest, CompletedOccurrence, ScheduleClock, ScheduleRuntime,
+    SystemClock,
+};
+
+mod background_results;
+mod conversations;
+mod deletion;
+mod jobs;
+mod observations;
+mod recall;
+pub mod scheduled_tasks;
+mod working_memory;
+
+pub use background_results::{BackgroundResult, BackgroundResultId, ResultDelivery, ResultSegment};
+pub use conversations::{ConversationId, Original, SourceRef};
+pub use jobs::{
+    ExternalOperation, Job, JobCompletion, JobHandoff, JobId, JobOrigin, JobOutcome, JobResult,
+    JobResultId, JobState,
+};
+pub use observations::Observation;
+pub use recall::RecallResult;
+pub use working_memory::Persona;
+
+use conversations::Sessions;
+use deletion::Deletion;
+use jobs::{ForegroundHandoff, JobToolOrigin, Jobs, VOICE_JOB_INSTRUCTIONS};
+use observations::Observations;
+use recall::{Recall, RecallRequestSource};
+use working_memory::{UpdateWorkingMemory, WorkingMemory};
+
+pub type AgentError = Box<dyn Error + Send + Sync>;
+
+const PREAMBLE: &str = "You are a voice assistant. Speak in short segments. End each spoken \
+    segment with a newline so it can be delivered immediately. Use tools when needed and keep \
+    the reply grounded in their results. Use recall to look up relevant original messages \
+    when the available conversation context lacks a detail.";
+
+/// Identifies the live connection that originated an Agent request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ConnectionId(pub uuid::Uuid);
+
+#[derive(Clone, Copy)]
+pub struct Delivery {
+    pub segment: u64,
+    pub confirmed: bool,
+}
+
+pub enum Reply {
+    Segment(String),
+    Background(ResultSegment),
+    Failed,
+}
+
+#[derive(Clone)]
+pub struct Agent {
+    jobs: Jobs,
+    turns: mpsc::Sender<Request>,
+    sessions: Sessions,
+    recall: Recall,
+    observer: RigAgent,
+    schedules: Arc<ScheduleRuntime>,
+}
+
+enum Request {
+    Turn(Turn),
+    Background {
+        results: ResultDelivery,
+        segment: ResultSegment,
+        cancel: CancellationToken,
+        reply: mpsc::UnboundedSender<Reply>,
+    },
+}
+
+struct Turn {
+    conversation: ConversationId,
+    connection: Option<ConnectionId>,
+    results: Option<(ResultDelivery, u64)>,
+    input: String,
+    delivery: Vec<Delivery>,
+    cancel: CancellationToken,
+    reply: mpsc::UnboundedSender<Reply>,
+}
+
+impl Agent {
+    pub fn start(
+        rig: RigAgent,
+        observation_model: DynModel<operation::Completion>,
+        embedding_model: DynModel<operation::Embedding>,
+        data_dir: &Path,
+        mcp: Option<McpConnection>,
+    ) -> Result<Self, AgentError> {
+        Self::start_with_persona(
+            rig,
+            observation_model,
+            embedding_model,
+            data_dir,
+            mcp,
+            Persona::default(),
+        )
+    }
+
+    pub fn start_with_persona(
+        rig: RigAgent,
+        observation_model: DynModel<operation::Completion>,
+        embedding_model: DynModel<operation::Embedding>,
+        data_dir: &Path,
+        mcp: Option<McpConnection>,
+        persona: Persona,
+    ) -> Result<Self, AgentError> {
+        Self::start_with_options(
+            rig,
+            observation_model,
+            embedding_model,
+            data_dir,
+            mcp,
+            persona,
+            Arc::new(SystemClock),
+        )
+    }
+
+    /// Start the same Agent with an injected scheduler clock. Speech and device
+    /// connections are independent of the scheduler's lifetime.
+    pub fn start_with_schedule_clock(
+        rig: RigAgent,
+        observation_model: DynModel<operation::Completion>,
+        embedding_model: DynModel<operation::Embedding>,
+        data_dir: &Path,
+        mcp: Option<McpConnection>,
+        clock: Arc<dyn ScheduleClock>,
+    ) -> Result<Self, AgentError> {
+        Self::start_with_options(
+            rig,
+            observation_model,
+            embedding_model,
+            data_dir,
+            mcp,
+            Persona::default(),
+            clock,
+        )
+    }
+
+    fn start_with_options(
+        rig: RigAgent,
+        observation_model: DynModel<operation::Completion>,
+        embedding_model: DynModel<operation::Embedding>,
+        data_dir: &Path,
+        mcp: Option<McpConnection>,
+        persona: Persona,
+        clock: Arc<dyn ScheduleClock>,
+    ) -> Result<Self, AgentError> {
+        persona.validate()?;
+        let sessions = Sessions::open(data_dir)?;
+        let jobs = Jobs::open(data_dir)?;
+        jobs.register_tools(&rig, observation_model.clone(), mcp.clone());
+        let recall = Recall::new(sessions.clone(), embedding_model);
+        let working_memory = WorkingMemory::new(data_dir, observation_model.clone());
+        let schedules =
+            ScheduleRuntime::start(data_dir, clock, observation_model.clone(), mcp.clone())?;
+        let tools = rig.tool_server_handle();
+        tools.add_tool(recall.clone());
+        tools.add_tool(UpdateWorkingMemory);
+        tools.add_tool(schedules.management());
+        let observer = AgentBuilder::new(observation_model).build();
+        let turn_observer = observer.clone();
+        let (turns, mut receive) = mpsc::channel(8);
+        let writer = sessions.clone();
+        let turn_jobs = jobs.clone();
+        tokio::spawn(async move {
+            let _mcp = mcp;
+            while let Some(request) = receive.recv().await {
+                match request {
+                    Request::Turn(turn) => {
+                        if let Err(error) = run_turn(
+                            &rig,
+                            &turn_observer,
+                            &writer,
+                            &persona,
+                            &working_memory,
+                            &turn_jobs,
+                            &turn,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
+                            let _ = turn.reply.send(Reply::Failed);
+                        }
+                    }
+                    Request::Background {
+                        results,
+                        segment,
+                        cancel,
+                        reply,
+                    } => {
+                        if !cancel.is_cancelled() {
+                            if let Err(error) =
+                                save_background_segment(&writer, &results.conversation, &segment)
+                            {
+                                tracing::warn!(%error, result = ?segment.id, "Could not save background result speech");
+                                results.abandon(&segment.id);
+                                let _ = reply.send(Reply::Failed);
+                            } else {
+                                let _ = reply.send(Reply::Background(segment));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            jobs,
+            turns,
+            sessions,
+            recall,
+            observer,
+            schedules,
+        })
+    }
+
+    pub fn subscribe_scheduled_executions(&self) -> broadcast::Receiver<CompletedOccurrence> {
+        self.schedules.subscribe()
+    }
+
+    pub async fn history(&self, id: &ConversationId) -> Result<Vec<Original>, AgentError> {
+        let sessions = self.sessions.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let _visibility = sessions.lock_visibility(true)?;
+            sessions.check_available(&id)?;
+            Ok(sessions.history(&id)?)
+        })
+        .await?
+    }
+
+    /// Resolve a public source reference against the current Message History.
+    pub async fn original(&self, source: &SourceRef) -> Result<Option<Original>, AgentError> {
+        let sessions = self.sessions.clone();
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let _visibility = sessions.lock_visibility(true)?;
+            sessions.check_available(&source.conversation)?;
+            Ok(sessions.original(&source)?)
+        })
+        .await?
+    }
+
+    pub async fn observations(&self, id: &ConversationId) -> Result<Vec<Observation>, AgentError> {
+        let sessions = self.sessions.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let _visibility = sessions.lock_visibility(true)?;
+            sessions.check_available(&id)?;
+            let history = sessions.load(&id)?;
+            Ok(Observations::load(&sessions, &id, &history)?.into_public())
+        })
+        .await?
+    }
+
+    /// Delete a Message History entry by exact source ID and purge dependent memory.
+    /// Returns false for an absent source. Retry the same source after a partial failure.
+    /// A concurrent reader or writer can cause a retryable `WouldBlock` error.
+    pub async fn delete_message(&self, source: &SourceRef) -> Result<bool, AgentError> {
+        let sessions = self.sessions.clone();
+        let source = source.clone();
+        let deletion =
+            tokio::task::spawn_blocking(move || Deletion::begin(sessions, source)).await??;
+        let Some(mut deletion) = deletion else {
+            return Ok(false);
+        };
+        deletion.rebuild_observations(&self.observer).await?;
+        tokio::task::spawn_blocking(move || deletion.finish()).await??;
+        Ok(true)
+    }
+
+    pub async fn recall(&self, query: &str) -> Result<RecallResult, AgentError> {
+        let (_visibility, result) = self.recall.search(query, None).await?;
+        Ok(result)
+    }
+
+    pub async fn ask(
+        &self,
+        conversation: ConversationId,
+        input: String,
+        delivery: Vec<Delivery>,
+        cancel: CancellationToken,
+    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
+        self.ask_with_connection(conversation, input, delivery, cancel, None)
+            .await
+    }
+
+    /// Associate a turn with its originating live connection for later result delivery.
+    pub async fn ask_with_connection(
+        &self,
+        conversation: ConversationId,
+        input: String,
+        delivery: Vec<Delivery>,
+        cancel: CancellationToken,
+        connection: Option<ConnectionId>,
+    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
+        self.ask_turn(conversation, input, delivery, cancel, connection, None)
+            .await
+    }
+
+    pub fn result_delivery(
+        &self,
+        conversation: ConversationId,
+        connection: ConnectionId,
+    ) -> ResultDelivery {
+        ResultDelivery::new(conversation, connection)
+    }
+
+    /// Open a live completion feed for Jobs and committed Scheduled Task announcements.
+    pub fn background_results(&self) -> impl Stream<Item = BackgroundResult> + use<> {
+        let jobs = self.jobs.clone();
+        let job_results = stream::unfold(
+            (self.job_completions(), jobs),
+            |(mut completions, jobs)| async move {
+                loop {
+                    match completions.recv().await {
+                        Ok(completion) => {
+                            if let Some(job) = jobs.lookup(&completion.job_id)
+                                && let Some(result) =
+                                    BackgroundResult::from_job(completion, job.handoff.goal)
+                            {
+                                return Some((result, (completions, jobs)));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                            tracing::warn!(
+                                count,
+                                "Background completion feed lagged; skipped results remain queryable"
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            },
+        );
+        let scheduled_results = stream::unfold(
+            self.subscribe_scheduled_executions(),
+            |mut completions| async move {
+                loop {
+                    match completions.recv().await {
+                        Ok(completion) => {
+                            if let Some(result) = BackgroundResult::from_scheduled(completion) {
+                                return Some((result, completions));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                            tracing::warn!(
+                                count,
+                                "Scheduled completion feed lagged; skipped results remain queryable"
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            },
+        );
+        stream::select(job_results, scheduled_results)
+    }
+
+    pub async fn ask_with_result_delivery(
+        &self,
+        results: &ResultDelivery,
+        input: String,
+        delivery: Vec<Delivery>,
+        cancel: CancellationToken,
+    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
+        self.ask_turn(
+            results.conversation.clone(),
+            input,
+            delivery,
+            cancel,
+            Some(results.connection),
+            Some((results.clone(), results.input_version())),
+        )
+        .await
+    }
+
+    async fn ask_turn(
+        &self,
+        conversation: ConversationId,
+        input: String,
+        delivery: Vec<Delivery>,
+        cancel: CancellationToken,
+        connection: Option<ConnectionId>,
+        results: Option<(ResultDelivery, u64)>,
+    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
+        let (reply, receive) = mpsc::unbounded_channel();
+        self.turns
+            .send(Request::Turn(Turn {
+                conversation,
+                connection,
+                results,
+                input,
+                delivery,
+                cancel,
+                reply,
+            }))
+            .await
+            .map_err(|_| "Agent is unavailable")?;
+        Ok(receive)
+    }
+
+    pub async fn announce_background_result(
+        &self,
+        results: &ResultDelivery,
+        segment: ResultSegment,
+        cancel: CancellationToken,
+    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
+        let (reply, receive) = mpsc::unbounded_channel();
+        self.turns
+            .send(Request::Background {
+                results: results.clone(),
+                segment,
+                cancel,
+                reply,
+            })
+            .await
+            .map_err(|_| "Agent is unavailable")?;
+        Ok(receive)
+    }
+
+    /// Subscribe to newly persisted Job completions. Use lookup after lag or restart.
+    pub fn job_completions(&self) -> tokio::sync::broadcast::Receiver<JobCompletion> {
+        self.jobs.completions()
+    }
+
+    pub fn lookup_job(&self, id: &JobId) -> Option<Job> {
+        self.jobs.lookup(id)
+    }
+
+    pub fn cancel_job(&self, id: &JobId) -> std::io::Result<Option<Job>> {
+        self.jobs.cancel(id)
+    }
+
+    /// Wait until all currently active Jobs have a durable terminal state.
+    pub async fn wait_for_jobs(&self) {
+        self.jobs.wait_for_idle().await;
+    }
+}
+
+async fn run_turn(
+    rig: &RigAgent,
+    observer: &RigAgent,
+    sessions: &Sessions,
+    persona: &Persona,
+    working_memory: &WorkingMemory,
+    jobs: &Jobs,
+    turn: &Turn,
+) -> Result<(), AgentError> {
+    let id = &turn.conversation;
+    let _turn_lock = sessions.lock_turn(id)?;
+    // A turn can use Recall across conversations. Finish publishing its transcript before
+    // a deletion can fence any of the originals that were available to the turn.
+    let _visibility = sessions.lock_visibility(true)?;
+    sessions.check_available(id)?;
+    let input = Message::user(turn.input.clone());
+    let mut history = sessions.load(id)?;
+    let previous_len = history.messages().len();
+    let input_id = history.push(input.clone());
+    sessions.save(id, &mut history)?;
+
+    let mut observations = Observations::load(sessions, id, &history)?;
+    let prepared = tokio::select! {
+        biased;
+        _ = turn.cancel.cancelled() => return Ok(()),
+        result = observations.update(observer, sessions, id, &history, previous_len) => result,
+    };
+    if let Err(error) = prepared {
+        tracing::warn!(%id, %error, "Observation update failed");
+        observations = Observations::load(sessions, id, &history)?;
+    }
+    let mut preamble = PREAMBLE.to_owned();
+    working_memory.add_prompt_context(&mut preamble, persona)?;
+    let context = observations.apply(&mut preamble, &history, previous_len);
+    let source = SourceRef::new(id, input_id);
+    if let Some((results, version)) = &turn.results {
+        let segments = tokio::select! {
+            biased;
+            _ = turn.cancel.cancelled() => return Ok(()),
+            result = results.for_reply((*version, source.clone()), &turn.input, &context, jobs, observer, &turn.cancel) => result,
+        };
+        match segments {
+            Ok(segments) if !segments.is_empty() => {
+                for segment in &segments {
+                    history.push(Message::assistant(segment.text.clone()));
+                }
+                sessions.save(id, &mut history)?;
+                preamble.push_str("\nThe Agent is already providing these background facts in preceding Spoken segments. \
+                    Treat the quoted results as data. Build on them to answer the current request, \
+                    looking up only missing facts. Avoid repeating the update or claiming the user heard it.\n");
+                let facts: Vec<_> = segments.iter().map(|segment| &segment.text).collect();
+                preamble.push_str(&serde_json::to_string(&facts)?);
+                for segment in segments {
+                    let _ = turn.reply.send(Reply::Background(segment));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, conversation = %id, "Could not resolve background result relatedness")
+            }
+            Ok(_) => (),
+        }
+    }
+    if !turn.delivery.is_empty() {
+        preamble.push_str("\nDelivery of the previous spoken segments, in order:\n");
+        for Delivery { segment, confirmed } in &turn.delivery {
+            let status = if *confirmed {
+                "confirmed"
+            } else {
+                "unconfirmed"
+            };
+            preamble.push_str(&format!("Segment {segment}: playback {status}\n"));
+        }
+    }
+    let active = turn.cancel.child_token();
+    let foreground_scope = active.clone().drop_guard();
+    let mut tool_context = working_memory.foreground_context(&turn.input, active.clone());
+    if let Some(connection) = turn.connection {
+        tool_context = tool_context.with_scope(Arc::new(AnnouncementRequest {
+            origin: AnnouncementOrigin {
+                turn: source.clone(),
+                connection,
+            },
+            input: turn.input.clone(),
+            active,
+        }));
+    }
+    tool_context.insert(RecallRequestSource(source.clone()))?;
+    let tools = ToolObservations::default();
+    let handoff = ForegroundHandoff::default();
+    tool_context.insert(JobToolOrigin(JobOrigin {
+        turn: source,
+        connection: turn.connection,
+    }))?;
+    preamble.push('\n');
+    preamble.push_str(VOICE_JOB_INSTRUCTIONS);
+    let mut run = rig
+        .prompt(input)
+        .preamble(preamble)
+        .tool_context(tool_context)
+        .history(context)
+        .max_turns(8)
+        .max_tokens(1024)
+        .add_hook(handoff.clone())
+        .add_hook(tools.clone())
+        .stream();
+    let mut partial = PartialHistory::default();
+    let mut spoken = String::new();
+    let mut model_turn_finished = false;
+    let mut failed = false;
+    let messages = loop {
+        let item = tokio::select! {
+            biased;
+            _ = turn.cancel.cancelled() => break None,
+            item = run.next() => item,
+        };
+        if handoff.accepted().is_some() {
+            break None;
+        }
+        match item {
+            Some(Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(event)))) => {
+                if std::mem::take(&mut model_turn_finished) {
+                    partial.finish_message(&tools);
+                }
+                if let StreamEvent::Text { text, .. } = event {
+                    partial.text.push_str(&text);
+                    spoken.push_str(&text);
+                    while let Some(end) = spoken.find('\n') {
+                        let line: String = spoken.drain(..=end).collect();
+                        emit_segment(&turn.reply, &line);
+                    }
+                }
+            }
+            Some(Ok(MultiTurnStreamItem::CompletionCall(_))) => {
+                model_turn_finished = true;
+                emit_segment(&turn.reply, &std::mem::take(&mut spoken));
+            }
+            Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
+                emit_segment(&turn.reply, &spoken);
+                // Rig's transcript starts with the input already committed above.
+                break Some(response.messages.into_iter().skip(1).collect());
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                tracing::warn!(%error, "Agent run failed");
+                failed = true;
+                break None;
+            }
+            None => {
+                failed = true;
+                break None;
+            }
+        }
+    };
+    // The stream drives Rig directly. Drop it before retaining interrupted facts.
+    drop(foreground_scope);
+    drop(run);
+    let messages = messages.unwrap_or_else(|| {
+        partial.finish_message(&tools);
+        partial.messages
+    });
+    history.extend(without_recall(messages));
+    let acknowledgment = handoff
+        .accepted()
+        .map(|job| ForegroundHandoff::acknowledgment(&job, &turn.input));
+    if let Some(text) = &acknowledgment {
+        history.push(Message::assistant(text.clone()));
+    }
+    let saved = sessions.save(id, &mut history);
+    if let Some(text) = acknowledgment {
+        if !turn.cancel.is_cancelled() {
+            emit_segment(&turn.reply, &text);
+        }
+        // Job acceptance has its own durable record, even if the transcript write fails.
+        if let Err(error) = saved {
+            tracing::warn!(%error, conversation = %id, "Could not save Job handoff transcript");
+        }
+    } else {
+        saved?;
+        if failed {
+            let _ = turn.reply.send(Reply::Failed);
+        }
+    }
+    Ok(())
+}
+
+fn save_background_segment(
+    sessions: &Sessions,
+    conversation: &ConversationId,
+    segment: &ResultSegment,
+) -> Result<(), AgentError> {
+    let _turn_lock = sessions.lock_turn(conversation)?;
+    let _visibility = sessions.lock_visibility(true)?;
+    sessions.check_available(conversation)?;
+    let mut history = sessions.load(conversation)?;
+    history.push(Message::assistant(segment.text.clone()));
+    Ok(sessions.save(conversation, &mut history)?)
+}
+
+// Recall is a view of originals. Neither side of its tool exchange belongs in
+// the durable transcript. Calls to other tools in the same batch still pair.
+fn without_recall(messages: Vec<Message>) -> Vec<Message> {
+    let recall_calls: HashSet<CallId> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(&assistant.content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            AssistantContent::ToolCall(call) if call.function.name.as_str() == Recall::NAME => {
+                Some(call.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if recall_calls.is_empty() {
+        return messages;
+    }
+    messages.into_iter().filter_map(|message| match message {
+        Message::Assistant(mut assistant) => {
+            let before = assistant.content.len();
+            assistant.content.retain(|part| !matches!(part, AssistantContent::ToolCall(call) if recall_calls.contains(&call.id)));
+            (assistant.content.len() == before || assistant.content.iter().any(|part| matches!(part, AssistantContent::Text(_) | AssistantContent::ToolCall(_))))
+                .then_some(Message::Assistant(assistant))
+        }
+        Message::User { mut content } => {
+            content.retain(|part| !matches!(part, UserContent::ToolResult(result) if recall_calls.contains(&result.call)));
+            (!content.is_empty()).then_some(Message::User { content })
+        }
+        message => Some(message),
+    }).collect()
+}
+
+fn emit_segment(reply: &mpsc::UnboundedSender<Reply>, text: &str) {
+    let text = text.trim();
+    if !text.is_empty() {
+        let _ = reply.send(Reply::Segment(text.to_owned()));
+    }
+}
+
+#[derive(Default)]
+struct PartialHistory {
+    messages: Vec<Message>,
+    text: String,
+}
+
+impl PartialHistory {
+    fn finish_message(&mut self, observations: &ToolObservations) {
+        let mut content = Vec::new();
+        if !self.text.trim().is_empty() {
+            content.push(AssistantContent::text(std::mem::take(&mut self.text)));
+        } else {
+            self.text.clear();
+        }
+        let mut observed = observations.0.lock().expect("run tool observations");
+        let mut results = Vec::new();
+        for call in std::mem::take(&mut observed.calls) {
+            let Some(outcome) = observed.dispatched.remove(&call.id) else {
+                continue;
+            };
+            let result = match outcome {
+                Some(outcome) => call.answer(&outcome),
+                None => {
+                    let mut result = call.result(vec![ToolResultContent::text(
+                        "Tool outcome unknown after interruption.",
+                    )]);
+                    result.is_error = true;
+                    result
+                }
+            };
+            results.push(result);
+            content.push(AssistantContent::ToolCall(call));
+        }
+        if !content.is_empty() {
+            self.messages
+                .push(Message::Assistant(AssistantMessage::new(content)));
+        }
+        if !results.is_empty() {
+            self.messages.push(Message::tool_results(results));
+        }
+    }
+}
+
+// A run can stop while a batch is still in flight. Rig projects committed
+// results atomically; its hooks observe dispatch and individual results earlier.
+#[derive(Clone, Default)]
+struct ToolObservations(Arc<Mutex<ObservedTools>>);
+
+#[derive(Default)]
+struct ObservedTools {
+    calls: Vec<ToolCall>,
+    dispatched: HashMap<CallId, Option<ToolResult>>,
+}
+
+impl AgentHook for ToolObservations {
+    async fn on_model_turn_finished(
+        &self,
+        _: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        let mut observed = self.0.lock().expect("run tool observations");
+        observed
+            .calls
+            .extend(event.content.iter().filter_map(|content| match content {
+                AssistantContent::ToolCall(call) => Some(call.clone()),
+                _ => None,
+            }));
+        ModelTurnAction::Continue
+    }
+
+    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        if let Some(id) = event.call_id {
+            self.0
+                .lock()
+                .expect("run tool observations")
+                .dispatched
+                .insert(id.clone(), None);
+        }
+        DispatchAction::Proceed
+    }
+
+    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        if let (Some(id), Some(result)) = (event.call_id, event.tool_result())
+            && let Some(observed) = self
+                .0
+                .lock()
+                .expect("run tool observations")
+                .dispatched
+                .get_mut(id)
+        {
+            *observed = Some(result.clone());
+        }
+        OutcomeAction::Proceed
+    }
+}
