@@ -157,8 +157,12 @@ async fn persona_defaults_and_configuration_survive_turn_local_style() {
         assert_eq!(context(requests.last().unwrap(), PERSONA), configured);
         for request in requests.iter() {
             let tools = request["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 2);
             assert!(has_tool(request, "recall") && has_tool(request, SAVE_TOOL));
+            assert!(tools.iter().all(|tool| {
+                tool["function"]["name"].as_str().is_some_and(|name| {
+                    matches!(name, "recall" | SAVE_TOOL | "manage_scheduled_tasks")
+                })
+            }));
         }
     }).await.unwrap();
 }
