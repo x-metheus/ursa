@@ -104,6 +104,7 @@ async fn run() -> Result<(), AgentError> {
                     Reply::Failed => return Err("Agent turn failed".into()),
                 }
             }
+            agent.wait_for_jobs().await;
             return Ok(());
         }
         (None, None) => {

@@ -160,7 +160,15 @@ async fn persona_defaults_and_configuration_survive_turn_local_style() {
             assert!(has_tool(request, "recall") && has_tool(request, SAVE_TOOL));
             assert!(tools.iter().all(|tool| {
                 tool["function"]["name"].as_str().is_some_and(|name| {
-                    matches!(name, "recall" | SAVE_TOOL | "manage_scheduled_tasks")
+                    matches!(
+                        name,
+                        "recall"
+                            | SAVE_TOOL
+                            | "manage_scheduled_tasks"
+                            | "job_submit"
+                            | "job_lookup"
+                            | "job_cancel"
+                    )
                 })
             }));
         }

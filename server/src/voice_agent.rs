@@ -26,17 +26,23 @@ use tokio_util::sync::CancellationToken;
 use crate::scheduled_tasks::{CompletedOccurrence, ScheduleClock, ScheduleRuntime, SystemClock};
 
 mod deletion;
+mod jobs;
 mod memory;
 mod observations;
 mod profile;
 mod recall;
 
+pub use jobs::{
+    ConnectionId, ExternalOperation, Job, JobCompletion, JobHandoff, JobId, JobOrigin, JobOutcome,
+    JobResult, JobResultId, JobState,
+};
 pub use memory::{ConversationId, Original, SourceRef};
 pub use observations::Observation;
 pub use profile::Persona;
 pub use recall::RecallResult;
 
 use deletion::Deletion;
+use jobs::{ForegroundHandoff, JobToolOrigin, Jobs, VOICE_JOB_INSTRUCTIONS};
 use memory::Sessions;
 use observations::Observations;
 use profile::{UpdateWorkingMemory, WorkingMemory};
@@ -62,6 +68,7 @@ pub enum Reply {
 
 #[derive(Clone)]
 pub struct Agent {
+    jobs: Jobs,
     turns: mpsc::Sender<Turn>,
     sessions: Sessions,
     recall: Recall,
@@ -71,6 +78,7 @@ pub struct Agent {
 
 struct Turn {
     conversation: ConversationId,
+    connection: Option<ConnectionId>,
     input: String,
     delivery: Vec<Delivery>,
     cancel: CancellationToken,
@@ -146,6 +154,8 @@ impl Agent {
     ) -> Result<Self, AgentError> {
         persona.validate()?;
         let sessions = Sessions::open(data_dir)?;
+        let jobs = Jobs::open(data_dir)?;
+        jobs.register_tools(&rig, observation_model.clone(), mcp.clone());
         let recall = Recall::new(sessions.clone(), embedding_model);
         let working_memory = WorkingMemory::new(data_dir, observation_model.clone());
         let schedules =
@@ -177,6 +187,7 @@ impl Agent {
             }
         });
         Ok(Self {
+            jobs,
             turns,
             sessions,
             recall,
@@ -252,10 +263,24 @@ impl Agent {
         delivery: Vec<Delivery>,
         cancel: CancellationToken,
     ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
+        self.ask_with_connection(conversation, input, delivery, cancel, None)
+            .await
+    }
+
+    /// Associate a turn with its originating live connection for later result delivery.
+    pub async fn ask_with_connection(
+        &self,
+        conversation: ConversationId,
+        input: String,
+        delivery: Vec<Delivery>,
+        cancel: CancellationToken,
+        connection: Option<ConnectionId>,
+    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
         let (reply, receive) = mpsc::unbounded_channel();
         self.turns
             .send(Turn {
                 conversation,
+                connection,
                 input,
                 delivery,
                 cancel,
@@ -264,6 +289,24 @@ impl Agent {
             .await
             .map_err(|_| "Agent is unavailable")?;
         Ok(receive)
+    }
+
+    /// Subscribe to newly persisted Job completions. Use lookup after lag or restart.
+    pub fn job_completions(&self) -> tokio::sync::broadcast::Receiver<JobCompletion> {
+        self.jobs.completions()
+    }
+
+    pub fn lookup_job(&self, id: &JobId) -> Option<Job> {
+        self.jobs.lookup(id)
+    }
+
+    pub fn cancel_job(&self, id: &JobId) -> std::io::Result<Option<Job>> {
+        self.jobs.cancel(id)
+    }
+
+    /// Wait until all currently active Jobs have a durable terminal state.
+    pub async fn wait_for_jobs(&self) {
+        self.jobs.wait_for_idle().await;
     }
 }
 
@@ -316,6 +359,13 @@ async fn run_turn(
     let mut tool_context = working_memory.foreground_context(&turn.input, active);
     tool_context.insert(RecallRequestSource(SourceRef::new(id, input_id)))?;
     let tools = ToolObservations::default();
+    let handoff = ForegroundHandoff::default();
+    tool_context.insert(JobToolOrigin(JobOrigin {
+        turn: SourceRef::new(id, input_id),
+        connection: turn.connection,
+    }))?;
+    preamble.push('\n');
+    preamble.push_str(VOICE_JOB_INSTRUCTIONS);
     let mut run = rig
         .prompt(input)
         .preamble(preamble)
@@ -323,6 +373,7 @@ async fn run_turn(
         .history(context)
         .max_turns(8)
         .max_tokens(1024)
+        .add_hook(handoff.clone())
         .add_hook(tools.clone())
         .stream();
     let mut partial = PartialHistory::default();
@@ -335,6 +386,9 @@ async fn run_turn(
             _ = turn.cancel.cancelled() => break None,
             item = run.next() => item,
         };
+        if handoff.accepted().is_some() {
+            break None;
+        }
         match item {
             Some(Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(event)))) => {
                 if std::mem::take(&mut model_turn_finished) {
@@ -378,9 +432,26 @@ async fn run_turn(
         partial.messages
     });
     history.extend(without_recall(messages));
-    sessions.save(id, &mut history)?;
-    if failed {
-        let _ = turn.reply.send(Reply::Failed);
+    let acknowledgment = handoff
+        .accepted()
+        .map(|job| ForegroundHandoff::acknowledgment(&job, &turn.input));
+    if let Some(text) = &acknowledgment {
+        history.push(Message::assistant(text.clone()));
+    }
+    let saved = sessions.save(id, &mut history);
+    if let Some(text) = acknowledgment {
+        if !turn.cancel.is_cancelled() {
+            emit_segment(&turn.reply, &text);
+        }
+        // Job acceptance has its own durable record, even if the transcript write fails.
+        if let Err(error) = saved {
+            tracing::warn!(%error, conversation = %id, "Could not save Job handoff transcript");
+        }
+    } else {
+        saved?;
+        if failed {
+            let _ = turn.reply.send(Reply::Failed);
+        }
     }
     Ok(())
 }
@@ -509,12 +580,15 @@ impl AgentHook for ToolObservations {
     }
 
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if let (Some(id), Some(result)) = (event.call_id, event.tool_result()) {
-            self.0
+        if let (Some(id), Some(result)) = (event.call_id, event.tool_result())
+            && let Some(observed) = self
+                .0
                 .lock()
                 .expect("run tool observations")
                 .dispatched
-                .insert(id.clone(), Some(result.clone()));
+                .get_mut(id)
+        {
+            *observed = Some(result.clone());
         }
         OutcomeAction::Proceed
     }
