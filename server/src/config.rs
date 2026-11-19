@@ -316,6 +316,30 @@ pub(super) fn route_endpoint(
     })
 }
 
+#[allow(dead_code)] // Used by voice; the legacy startup has its own memory routes.
+pub(super) fn voice_recall_endpoint(
+    text: &Endpoint,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Endpoint, String> {
+    const RECALL: Route = Route {
+        provider: "URSA_VOICE_RECALL_PROVIDER",
+        base_url: "URSA_VOICE_RECALL_BASE_URL",
+        model: "URSA_VOICE_RECALL_MODEL",
+        capability: Capability::Text,
+    };
+    let provider = value(get, RECALL.provider).unwrap_or_else(|| text.provider.clone());
+    route_endpoint(&RECALL, &|name| match name {
+        "URSA_VOICE_RECALL_PROVIDER" => Some(provider.clone()),
+        "URSA_VOICE_RECALL_BASE_URL" if provider == text.provider => {
+            value(get, name).or_else(|| Some(text.base_url.clone()))
+        }
+        "URSA_VOICE_RECALL_MODEL" => {
+            value(get, name).or_else(|| Some("text-embedding-3-small".into()))
+        }
+        _ => get(name),
+    })
+}
+
 fn provider_kind(
     suffix: &str,
     get: &impl Fn(&str) -> Option<String>,
@@ -570,6 +594,42 @@ mod tests {
         assert!(err.contains("URSA_BIND_ADDR"), "{err}");
         assert!(err.contains("8080"), "{err}");
         assert!(parse_bind_addr(Some("localhost:8080")).is_err());
+    }
+
+    #[test]
+    fn voice_recall_inherits_the_text_route_or_uses_a_registered_embedding_provider() {
+        let text = super::Endpoint {
+            provider: "chat".into(),
+            kind: super::ProviderKind::OpenAi,
+            base_url: "https://chat.example/v1".into(),
+            api_key: "chat-key".into(),
+            model: "chat-model".into(),
+        };
+        let defaults = super::voice_recall_endpoint(&text, &|name| {
+            (name == "URSA_PROVIDER_CHAT_API_KEY").then(|| "chat-key".into())
+        })
+        .unwrap();
+        assert_eq!(defaults.base_url, text.base_url);
+        assert_eq!(defaults.api_key, text.api_key);
+        assert_eq!(defaults.model, "text-embedding-3-small");
+        let configured = |name: &str| match name {
+            "URSA_VOICE_RECALL_PROVIDER" => Some("embed".into()),
+            "URSA_PROVIDER_EMBED_API_KEY" => Some("embed-key".into()),
+            "URSA_VOICE_RECALL_BASE_URL" => Some("https://embed.example/v1/".into()),
+            "URSA_VOICE_RECALL_MODEL" => Some("embed-model".into()),
+            _ => None,
+        };
+        let routed = super::voice_recall_endpoint(&text, &configured).unwrap();
+        assert_eq!(routed.base_url, "https://embed.example/v1");
+        assert_eq!(routed.api_key, "embed-key");
+        assert_eq!(routed.model, "embed-model");
+        let error = super::voice_recall_endpoint(&text, &|name| {
+            (name != "URSA_VOICE_RECALL_BASE_URL")
+                .then(|| configured(name))
+                .flatten()
+        })
+        .unwrap_err();
+        assert!(error.contains("URSA_VOICE_RECALL_BASE_URL"));
     }
 
     #[test]

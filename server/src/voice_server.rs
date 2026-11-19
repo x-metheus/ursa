@@ -12,7 +12,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::voice_agent::{Agent, Delivery, Reply};
+use server::voice_agent::{Agent, ConversationId, Delivery, Reply};
 
 const MAX_RECORDING_SAMPLES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,6 +41,7 @@ enum VoiceEvent {
 pub async fn serve(
     listener: TcpListener,
     agent: Agent,
+    conversation: ConversationId,
     transcribe: Transcribe,
     synthesize: StreamingSynthesize,
 ) -> std::io::Result<()> {
@@ -55,8 +56,15 @@ pub async fn serve(
         else {
             continue;
         };
-        if let Err(error) =
-            session(socket, &agent, &transcribe, &synthesize, &mut next_segment).await
+        if let Err(error) = session(
+            socket,
+            &agent,
+            &conversation,
+            &transcribe,
+            &synthesize,
+            &mut next_segment,
+        )
+        .await
         {
             tracing::debug!(%error, "voice device disconnected");
         }
@@ -142,6 +150,7 @@ impl Phase {
 async fn session(
     mut socket: Socket,
     agent: &Agent,
+    conversation: &ConversationId,
     transcribe: &Transcribe,
     synthesize: &StreamingSynthesize,
     next_segment: &mut u64,
@@ -204,7 +213,7 @@ async fn session(
                 Work::Transcript(Ok(text)) if !text.trim().is_empty() => {
                     utterance += 1;
                     let cancel = CancellationToken::new();
-                    let replies = agent.ask(text.clone(), previous_delivery.clone(), cancel.clone()).await?;
+                    let replies = agent.ask(conversation.clone(), text.clone(), previous_delivery.clone(), cancel.clone()).await?;
                     phase = Phase::Reply(Playback {
                         replies, _cancel_on_drop: cancel.drop_guard(), heard: text, facts: Vec::new(),
                         segment: SegmentPlayback::Idle,

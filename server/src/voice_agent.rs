@@ -1,28 +1,46 @@
 //! The Agent owns the conversation and runs Rig without a device or speech dependency.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    error::Error,
+    path::Path,
     sync::{Arc, Mutex},
 };
 
 use futures::StreamExt;
 use rig::{
-    Agent as RigAgent,
+    Agent as RigAgent, AgentBuilder, DynModel,
     agent::{
         AgentHook, DispatchAction, DispatchEvent, HookContext, ModelTurnAction, ModelTurnFinished,
         MultiTurnStreamItem, OutcomeAction, OutcomeEvent,
     },
     completion::{AssistantContent, AssistantMessage, Message},
-    message::{CallId, ToolCall, ToolResultContent},
+    message::{CallId, ToolCall, ToolResultContent, UserContent},
+    operation,
     streaming::{Item, StreamEvent},
-    tool::{ToolResult, rmcp::McpConnection},
+    tool::{Tool, ToolContext, ToolResult, rmcp::McpConnection},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod memory;
+mod observations;
+mod recall;
+
+pub use memory::{ConversationId, Original, SourceRef};
+pub use observations::Observation;
+pub use recall::RecallResult;
+
+use memory::Sessions;
+use observations::Observations;
+use recall::{Recall, RecallRequestSource};
+
+pub type AgentError = Box<dyn Error + Send + Sync>;
+
 const PREAMBLE: &str = "You are Pipi, a voice assistant. Speak in short segments. End each spoken \
     segment with a newline so it can be delivered immediately. Use tools when needed and keep \
-    the reply grounded in their results.";
+    the reply grounded in their results. Use recall to look up relevant original messages \
+    when the available conversation context lacks a detail.";
 
 #[derive(Clone, Copy)]
 pub struct Delivery {
@@ -36,9 +54,14 @@ pub enum Reply {
 }
 
 #[derive(Clone)]
-pub struct Agent(mpsc::Sender<Turn>);
+pub struct Agent {
+    turns: mpsc::Sender<Turn>,
+    sessions: Sessions,
+    recall: Recall,
+}
 
 struct Turn {
+    conversation: ConversationId,
     input: String,
     delivery: Vec<Delivery>,
     cancel: CancellationToken,
@@ -46,27 +69,73 @@ struct Turn {
 }
 
 impl Agent {
-    pub fn start(rig: RigAgent, mcp: Option<McpConnection>) -> Self {
-        let (send, mut receive) = mpsc::channel::<Turn>(8);
+    pub fn start(
+        rig: RigAgent,
+        observation_model: DynModel<operation::Completion>,
+        embedding_model: DynModel<operation::Embedding>,
+        data_dir: &Path,
+        mcp: Option<McpConnection>,
+    ) -> Result<Self, AgentError> {
+        let sessions = Sessions::open(data_dir)?;
+        let recall = Recall::new(sessions.clone(), embedding_model);
+        rig.tool_server_handle().add_tool(recall.clone());
+        let observer = AgentBuilder::new(observation_model).build();
+        let (turns, mut receive) = mpsc::channel::<Turn>(8);
+        let writer = sessions.clone();
         tokio::spawn(async move {
             let _mcp = mcp;
-            let mut history = Vec::new();
             while let Some(turn) = receive.recv().await {
-                run_turn(&rig, &mut history, turn).await;
+                if let Err(error) = run_turn(&rig, &observer, &writer, &turn).await {
+                    tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
+                    let _ = turn.reply.send(Reply::Failed);
+                }
             }
         });
-        Self(send)
+        Ok(Self {
+            turns,
+            sessions,
+            recall,
+        })
+    }
+
+    pub async fn history(&self, id: &ConversationId) -> Result<Vec<Original>, AgentError> {
+        let sessions = self.sessions.clone();
+        let id = id.clone();
+        Ok(tokio::task::spawn_blocking(move || sessions.history(&id)).await??)
+    }
+
+    /// Resolve a public source reference against the current Message History.
+    pub async fn original(&self, source: &SourceRef) -> Result<Option<Original>, AgentError> {
+        let sessions = self.sessions.clone();
+        let source = source.clone();
+        Ok(tokio::task::spawn_blocking(move || sessions.original(&source)).await??)
+    }
+
+    pub async fn observations(&self, id: &ConversationId) -> Result<Vec<Observation>, AgentError> {
+        let sessions = self.sessions.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let history = sessions.load(&id)?;
+            Ok(Observations::load(&sessions, &id, &history)?.into_public())
+        })
+        .await?
+    }
+
+    pub async fn recall(&self, query: &str) -> Result<RecallResult, AgentError> {
+        self.recall.search(query, None).await
     }
 
     pub async fn ask(
         &self,
+        conversation: ConversationId,
         input: String,
         delivery: Vec<Delivery>,
         cancel: CancellationToken,
     ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
         let (reply, receive) = mpsc::unbounded_channel();
-        self.0
+        self.turns
             .send(Turn {
+                conversation,
                 input,
                 delivery,
                 cancel,
@@ -78,13 +147,36 @@ impl Agent {
     }
 }
 
-async fn run_turn(rig: &RigAgent, history: &mut Vec<Message>, turn: Turn) {
-    let input = Message::user(turn.input);
+async fn run_turn(
+    rig: &RigAgent,
+    observer: &RigAgent,
+    sessions: &Sessions,
+    turn: &Turn,
+) -> Result<(), AgentError> {
+    let id = &turn.conversation;
+    let _turn_lock = sessions.lock_turn(id)?;
+    let input = Message::user(turn.input.clone());
+    let mut history = sessions.load(id)?;
+    let previous_len = history.messages().len();
+    let input_id = history.push(input.clone());
+    sessions.save(id, &mut history)?;
+
+    let mut observations = Observations::load(sessions, id, &history)?;
+    let prepared = tokio::select! {
+        biased;
+        _ = turn.cancel.cancelled() => return Ok(()),
+        result = observations.update(observer, sessions, id, &history, previous_len) => result,
+    };
+    if let Err(error) = prepared {
+        tracing::warn!(%id, %error, "Observation update failed");
+        observations = Observations::load(sessions, id, &history)?;
+    }
     let mut preamble = PREAMBLE.to_owned();
+    let context = observations.apply(&mut preamble, &history, previous_len);
     if !turn.delivery.is_empty() {
         preamble.push_str("\nDelivery of the previous spoken segments, in order:\n");
-        for Delivery { segment, confirmed } in turn.delivery {
-            let status = if confirmed {
+        for Delivery { segment, confirmed } in &turn.delivery {
+            let status = if *confirmed {
                 "confirmed"
             } else {
                 "unconfirmed"
@@ -92,11 +184,14 @@ async fn run_turn(rig: &RigAgent, history: &mut Vec<Message>, turn: Turn) {
             preamble.push_str(&format!("Segment {segment}: playback {status}\n"));
         }
     }
+    let mut tool_context = ToolContext::default();
+    tool_context.insert(RecallRequestSource(SourceRef::new(id, input_id)))?;
     let tools = ToolObservations::default();
     let mut run = rig
-        .prompt(input.clone())
+        .prompt(input)
         .preamble(preamble)
-        .history(history.iter().cloned())
+        .tool_context(tool_context)
+        .history(context)
         .max_turns(8)
         .max_tokens(1024)
         .add_hook(tools.clone())
@@ -104,10 +199,11 @@ async fn run_turn(rig: &RigAgent, history: &mut Vec<Message>, turn: Turn) {
     let mut partial = PartialHistory::default();
     let mut spoken = String::new();
     let mut model_turn_finished = false;
-    loop {
+    let mut failed = false;
+    let messages = loop {
         let item = tokio::select! {
             biased;
-            _ = turn.cancel.cancelled() => break,
+            _ = turn.cancel.cancelled() => break None,
             item = run.next() => item,
         };
         match item {
@@ -130,27 +226,68 @@ async fn run_turn(rig: &RigAgent, history: &mut Vec<Message>, turn: Turn) {
             }
             Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
                 emit_segment(&turn.reply, &spoken);
-                history.extend(response.messages);
-                return;
+                // Rig's transcript starts with the input already committed above.
+                break Some(response.messages.into_iter().skip(1).collect());
             }
             Some(Ok(_)) => {}
             Some(Err(error)) => {
                 tracing::warn!(%error, "Agent run failed");
-                let _ = turn.reply.send(Reply::Failed);
-                break;
+                failed = true;
+                break None;
             }
             None => {
-                let _ = turn.reply.send(Reply::Failed);
-                break;
+                failed = true;
+                break None;
             }
         }
-    }
-    // The stream drives Rig directly. Drop it to cancel even if the provider is
-    // stalled mid-response, then retain every fact observed before cancellation.
+    };
+    // The stream drives Rig directly. Drop it before retaining interrupted facts.
     drop(run);
-    partial.finish_message(&tools);
-    history.push(input);
-    history.extend(partial.messages);
+    let messages = messages.unwrap_or_else(|| {
+        partial.finish_message(&tools);
+        partial.messages
+    });
+    history.extend(without_recall(messages));
+    sessions.save(id, &mut history)?;
+    if failed {
+        let _ = turn.reply.send(Reply::Failed);
+    }
+    Ok(())
+}
+
+// Recall is a view of originals. Neither side of its tool exchange belongs in
+// the durable transcript. Calls to other tools in the same batch still pair.
+fn without_recall(messages: Vec<Message>) -> Vec<Message> {
+    let recall_calls: HashSet<CallId> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(&assistant.content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            AssistantContent::ToolCall(call) if call.function.name.as_str() == Recall::NAME => {
+                Some(call.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if recall_calls.is_empty() {
+        return messages;
+    }
+    messages.into_iter().filter_map(|message| match message {
+        Message::Assistant(mut assistant) => {
+            let before = assistant.content.len();
+            assistant.content.retain(|part| !matches!(part, AssistantContent::ToolCall(call) if recall_calls.contains(&call.id)));
+            (assistant.content.len() == before || assistant.content.iter().any(|part| matches!(part, AssistantContent::Text(_) | AssistantContent::ToolCall(_))))
+                .then_some(Message::Assistant(assistant))
+        }
+        Message::User { mut content } => {
+            content.retain(|part| !matches!(part, UserContent::ToolResult(result) if recall_calls.contains(&result.call)));
+            (!content.is_empty()).then_some(Message::User { content })
+        }
+        message => Some(message),
+    }).collect()
 }
 
 fn emit_segment(reply: &mpsc::UnboundedSender<Reply>, text: &str) {

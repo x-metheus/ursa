@@ -63,6 +63,7 @@ pub use types::{
     Summarize, SummarizeExtract, SynthesisStream, Synthesize, TEXT_CHAR_LIMIT, TextTarget,
     TextWrite, TextWriter, Transcribe, WriteOutcome,
 };
+pub mod voice_agent;
 pub mod voice_samples;
 pub mod volcengine;
 

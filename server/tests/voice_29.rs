@@ -31,9 +31,11 @@ type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[tokio::test]
 async fn button_voice_retains_generated_facts_after_interrupt() {
-    tokio::time::timeout(TIMEOUT, scenario(false))
-        .await
-        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        scenario(false, &mut Fixture::start().await).await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -116,11 +118,48 @@ async fn agent_starts_without_voice_configuration() {
 #[tokio::test]
 #[ignore = "formal #29 acceptance run by the maintainer"]
 async fn maintainer_acceptance_29() {
-    tokio::time::timeout(TIMEOUT, scenario(true)).await.unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        scenario(true, &mut Fixture::start().await).await;
+    })
+    .await
+    .unwrap();
 }
 
-async fn scenario(report: bool) {
-    let mut fixture = Fixture::start().await;
+#[tokio::test]
+async fn interrupted_history_survives_voice_server_restart_and_device_reconnect() {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut fixture = Fixture::start().await;
+        scenario(false, &mut fixture).await;
+
+        let (mut server, url) = fixture.voice().await;
+        for connection in 1..=2 {
+            let (mut device, _) = connect_async(&url).await.unwrap();
+            send(&mut device, json!({"type":"button_down"})).await;
+            expect(&mut device, json!({"type":"recording"}), false).await;
+            record(&mut device, 22).await;
+            assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
+            let request = fixture.events.recv().await.unwrap();
+            let messages = &request["model"];
+            assert!(has_message(messages, "user", INPUT));
+            assert!(has_message(messages, "assistant", FIRST));
+            assert!(has_message(messages, "assistant", SECOND));
+            assert_tool_exchange(messages);
+            let follow_ups: usize = messages.as_array().unwrap().iter()
+                .filter(|message| message["role"] == "user")
+                .map(|message| message["content"].to_string().matches(FOLLOW_UP).count())
+                .sum();
+            assert_eq!(follow_ups, connection + 1, "{messages}");
+            assert!(!messages.to_string().contains("obsolete model tail"));
+            device.close(None).await.unwrap();
+        }
+        server.kill().await.unwrap();
+        println!("{}", json!({"voice_process_restarted":true,"device_connections_after_restart":2,"persisted": ["accepted input", "both generated segments", "paired MCP call and result"]}));
+    })
+    .await
+    .unwrap();
+}
+
+async fn scenario(report: bool, fixture: &mut Fixture) {
     let (mut server, url) = fixture.voice().await;
     let (mut device, _) = connect_async(url).await.unwrap();
 
@@ -140,9 +179,12 @@ async fn scenario(report: bool) {
     }
     let first_request = fixture.events.recv().await.unwrap();
     assert!(has_message(&first_request["model"], "user", INPUT));
-    assert_eq!(
-        first_request["tools"][0]["function"]["name"],
-        "station_reading"
+    assert!(
+        first_request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "station_reading")
     );
     let tool = fixture.events.recv().await.unwrap();
     assert_eq!(tool["mcp"]["name"], "station_reading");

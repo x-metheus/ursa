@@ -1,6 +1,6 @@
-//! Independent entry for the #29 Agent and Voice Server.
+//! Independent entry for the Agent and Voice Server.
 
-use std::{env, fs};
+use std::{env, fs, path::Path};
 
 use rig::{
     AgentBuilder,
@@ -17,6 +17,8 @@ use rmcp::{
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use server::voice_agent::{Agent, AgentError, ConversationId, Reply};
+
 // Reuse the legacy route validation and provider adapters without starting its session.
 #[allow(dead_code)]
 mod config;
@@ -25,7 +27,6 @@ mod prompts;
 #[allow(dead_code)]
 #[path = "cloud/speech.rs"]
 mod speech;
-mod voice_agent;
 mod voice_server;
 
 #[tokio::main]
@@ -40,12 +41,19 @@ async fn main() {
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut args = env::args().skip(1);
+async fn run() -> Result<(), AgentError> {
+    let mut args = env::args().skip(1).peekable();
+    let usage = "usage: voice [--conversation ID] [--agent-only TEXT]";
+    let conversation = if args.peek().is_some_and(|flag| flag == "--conversation") {
+        args.next();
+        args.next().ok_or(usage)?.parse()?
+    } else {
+        ConversationId::default()
+    };
     let text = match (args.next(), args.next(), args.next()) {
         (None, None, None) => None,
         (Some(flag), Some(text), None) if flag == "--agent-only" => Some(text),
-        _ => return Err("usage: voice [--agent-only TEXT]".into()),
+        _ => return Err(usage.into()),
     };
     let dotenv = fs::read_to_string(".env").unwrap_or_default();
     let env_value = |name: &str| {
@@ -68,8 +76,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         env_value("URSA_HTTP_TIMEOUT_SECS").as_deref(),
         config::DEFAULT_HTTP_TIMEOUT_SECS,
     )?;
+    let recall = config::voice_recall_endpoint(&model, &env_value)?;
+    let data_dir = config::parse_data_dir(env_value("URSA_DATA_DIR").as_deref());
     let agent = rig_agent(
         model,
+        recall,
+        &data_dir,
         timeout,
         config::optional_trimmed(env_value("URSA_MCP_URL")),
         config::optional_trimmed(env_value("URSA_MCP_TOKEN")),
@@ -78,12 +90,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let speech_routes = match (text, speech_routes) {
         (Some(text), None) => {
             let mut reply = agent
-                .ask(text, Vec::new(), CancellationToken::new())
+                .ask(conversation, text, Vec::new(), CancellationToken::new())
                 .await?;
             while let Some(event) = reply.recv().await {
                 match event {
-                    voice_agent::Reply::Segment(text) => println!("{text}"),
-                    voice_agent::Reply::Failed => return Err("Agent turn failed".into()),
+                    Reply::Segment(text) => println!("{text}"),
+                    Reply::Failed => return Err("Agent turn failed".into()),
                 }
             }
             return Ok(());
@@ -106,7 +118,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .await?;
     println!("ws://{}", listener.local_addr()?);
     tokio::select! {
-        result = voice_server::serve(listener, agent, transcribe, synthesize) => result?,
+        result = voice_server::serve(listener, agent, conversation, transcribe, synthesize) => result?,
         signal = tokio::signal::ctrl_c() => signal?,
     }
     Ok(())
@@ -114,10 +126,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 async fn rig_agent(
     endpoint: config::Endpoint,
+    recall: config::Endpoint,
+    data_dir: &Path,
     timeout: std::time::Duration,
     mcp_url: Option<String>,
     mcp_token: Option<String>,
-) -> Result<voice_agent::Agent, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Agent, AgentError> {
     let http = ReqwestClient::from(
         rig::rig_reqwest::reqwest::Client::builder()
             .timeout(timeout)
@@ -125,8 +139,14 @@ async fn rig_agent(
     );
     let model = OpenAIConfig::new(endpoint.api_key)
         .with_base_url(endpoint.base_url)
+        .connect(http.clone())
+        .chat(endpoint.model)
+        .erase();
+    let embeddings = OpenAIConfig::new(recall.api_key)
+        .with_base_url(recall.base_url)
         .connect(http)
-        .chat(endpoint.model);
+        .embedding(recall.model, None)
+        .erase();
     let tools = ToolServer::new().run();
     let mut mcp = None;
     if let Some(url) = mcp_url {
@@ -147,8 +167,8 @@ async fn rig_agent(
             .await??,
         );
     }
-    let rig = AgentBuilder::new(model.erase())
+    let rig = AgentBuilder::new(model.clone())
         .tool_server_handle(tools)
         .build();
-    Ok(voice_agent::Agent::start(rig, mcp))
+    Agent::start(rig, model, embeddings, data_dir, mcp)
 }
