@@ -18,7 +18,7 @@ use rig::{
     message::{CallId, ToolCall, ToolResultContent, UserContent},
     operation,
     streaming::{Item, StreamEvent},
-    tool::{Tool, ToolContext, ToolResult, rmcp::McpConnection},
+    tool::{Tool, ToolResult, rmcp::McpConnection},
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -26,20 +26,23 @@ use tokio_util::sync::CancellationToken;
 mod deletion;
 mod memory;
 mod observations;
+mod profile;
 mod recall;
 
 pub use memory::{ConversationId, Original, SourceRef};
 pub use observations::Observation;
+pub use profile::Persona;
 pub use recall::RecallResult;
 
 use deletion::Deletion;
 use memory::Sessions;
 use observations::Observations;
+use profile::{UpdateWorkingMemory, WorkingMemory};
 use recall::{Recall, RecallRequestSource};
 
 pub type AgentError = Box<dyn Error + Send + Sync>;
 
-const PREAMBLE: &str = "You are Pipi, a voice assistant. Speak in short segments. End each spoken \
+const PREAMBLE: &str = "You are a voice assistant. Speak in short segments. End each spoken \
     segment with a newline so it can be delivered immediately. Use tools when needed and keep \
     the reply grounded in their results. Use recall to look up relevant original messages \
     when the available conversation context lacks a detail.";
@@ -79,9 +82,30 @@ impl Agent {
         data_dir: &Path,
         mcp: Option<McpConnection>,
     ) -> Result<Self, AgentError> {
+        Self::start_with_persona(
+            rig,
+            observation_model,
+            embedding_model,
+            data_dir,
+            mcp,
+            Persona::default(),
+        )
+    }
+
+    pub fn start_with_persona(
+        rig: RigAgent,
+        observation_model: DynModel<operation::Completion>,
+        embedding_model: DynModel<operation::Embedding>,
+        data_dir: &Path,
+        mcp: Option<McpConnection>,
+        persona: Persona,
+    ) -> Result<Self, AgentError> {
+        persona.validate()?;
         let sessions = Sessions::open(data_dir)?;
         let recall = Recall::new(sessions.clone(), embedding_model);
+        let working_memory = WorkingMemory::new(data_dir, observation_model.clone());
         rig.tool_server_handle().add_tool(recall.clone());
+        rig.tool_server_handle().add_tool(UpdateWorkingMemory);
         let observer = AgentBuilder::new(observation_model).build();
         let turn_observer = observer.clone();
         let (turns, mut receive) = mpsc::channel::<Turn>(8);
@@ -89,7 +113,16 @@ impl Agent {
         tokio::spawn(async move {
             let _mcp = mcp;
             while let Some(turn) = receive.recv().await {
-                if let Err(error) = run_turn(&rig, &turn_observer, &writer, &turn).await {
+                if let Err(error) = run_turn(
+                    &rig,
+                    &turn_observer,
+                    &writer,
+                    &persona,
+                    &working_memory,
+                    &turn,
+                )
+                .await
+                {
                     tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
                     let _ = turn.reply.send(Reply::Failed);
                 }
@@ -185,6 +218,8 @@ async fn run_turn(
     rig: &RigAgent,
     observer: &RigAgent,
     sessions: &Sessions,
+    persona: &Persona,
+    working_memory: &WorkingMemory,
     turn: &Turn,
 ) -> Result<(), AgentError> {
     let id = &turn.conversation;
@@ -210,6 +245,7 @@ async fn run_turn(
         observations = Observations::load(sessions, id, &history)?;
     }
     let mut preamble = PREAMBLE.to_owned();
+    working_memory.add_prompt_context(&mut preamble, persona)?;
     let context = observations.apply(&mut preamble, &history, previous_len);
     if !turn.delivery.is_empty() {
         preamble.push_str("\nDelivery of the previous spoken segments, in order:\n");
@@ -222,7 +258,9 @@ async fn run_turn(
             preamble.push_str(&format!("Segment {segment}: playback {status}\n"));
         }
     }
-    let mut tool_context = ToolContext::default();
+    let active = turn.cancel.child_token();
+    let foreground_scope = active.clone().drop_guard();
+    let mut tool_context = working_memory.foreground_context(&turn.input, active);
     tool_context.insert(RecallRequestSource(SourceRef::new(id, input_id)))?;
     let tools = ToolObservations::default();
     let mut run = rig
@@ -280,6 +318,7 @@ async fn run_turn(
         }
     };
     // The stream drives Rig directly. Drop it before retaining interrupted facts.
+    drop(foreground_scope);
     drop(run);
     let messages = messages.unwrap_or_else(|| {
         partial.finish_message(&tools);

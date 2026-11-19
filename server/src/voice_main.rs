@@ -17,7 +17,7 @@ use rmcp::{
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use server::voice_agent::{Agent, AgentError, ConversationId, Reply};
+use server::voice_agent::{Agent, AgentError, ConversationId, Persona, Reply};
 
 // Reuse the legacy route validation and provider adapters without starting its session.
 #[allow(dead_code)]
@@ -78,10 +78,16 @@ async fn run() -> Result<(), AgentError> {
     )?;
     let recall = config::voice_recall_endpoint(&model, &env_value)?;
     let data_dir = config::parse_data_dir(env_value("URSA_DATA_DIR").as_deref());
+    let persona = match config::optional_trimmed(env_value("URSA_PERSONA_FILE")) {
+        Some(path) => Persona::load(Path::new(&path))
+            .map_err(|error| format!("URSA_PERSONA_FILE: {error}"))?,
+        None => Persona::default(),
+    };
     let agent = rig_agent(
         model,
         recall,
         &data_dir,
+        persona,
         timeout,
         config::optional_trimmed(env_value("URSA_MCP_URL")),
         config::optional_trimmed(env_value("URSA_MCP_TOKEN")),
@@ -128,6 +134,7 @@ async fn rig_agent(
     endpoint: config::Endpoint,
     recall: config::Endpoint,
     data_dir: &Path,
+    persona: Persona,
     timeout: std::time::Duration,
     mcp_url: Option<String>,
     mcp_token: Option<String>,
@@ -170,5 +177,5 @@ async fn rig_agent(
     let rig = AgentBuilder::new(model.clone())
         .tool_server_handle(tools)
         .build();
-    Agent::start(rig, model, embeddings, data_dir, mcp)
+    Agent::start_with_persona(rig, model, embeddings, data_dir, mcp, persona)
 }
