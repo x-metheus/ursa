@@ -283,7 +283,7 @@ async fn sample(group: &str, number: usize, events: &Measurements) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "calls configured model/TTS with synthetic tools; run tools/voice-eval.py"]
+#[ignore = "calls configured model and TTS routes with synthetic tools"]
 async fn live_voice_response_comparison() {
     let events = Measurements::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(events.clone()))

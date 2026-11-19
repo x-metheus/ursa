@@ -1,6 +1,6 @@
 # 隔离真实模型记忆评估（M26）
 
-本目录的样本与 [tools/memory-live-eval.py](../../tools/memory-live-eval.py) 一起，构成 M26 的隔离在线评估入口。它复用生产 `complete` / `summarize` 适配器、真实会话管线、真实工具分发和临时 SQLite，只把听写、播放确认和外部工具效果换成合成输入。默认模式完全离线；只有显式 `--run` 才会联系 provider。
+隔离在线评估复用生产 `complete` / `summarize` 适配器、会话管线和工具分发。测试使用临时 SQLite，以合成输入模拟听写、播放确认和外部工具效果。在线用例需要显式运行。
 
 评估显式选择当前 **text observation** 路径（`SessionOptions.text_observation = true`），断言 `observation_text_blocks` / `observation_text_ranges` / `observation_text_queue` / `observation_text_reflection` 的真实行与范围，不使用 legacy JSON `observations` 表做空集合断言。主线若把文本观察变成唯一路径并删除开关，只需删掉 `session_options()` 里的 `text_observation` 一行。
 
@@ -9,41 +9,30 @@
 | 文件 | 作用 |
 | --- | --- |
 | `server/tests/fixtures/mastra-memory-live.json` | 8 个固定样本：步骤、可断言的存储/执行效果、3×8 条待验语义项 |
-| `tools/memory-live-eval.py` | 离线校验器、`--run` 驱动、`--self-check`、`--self-test` |
 | `server/src/cloud/tests/memory_live.rs` | Rust harness：真实适配器 + 合成听写/合成/工具 + 临时存储断言 + 逐 attempt 预算 |
 | 本文件 | 口径、命令、失败保留和不能证明的事 |
 
-## 离线验证（默认，无网络）
+## 离线验证
 
-```text
-python3 tools/memory-live-eval.py --validate-only --cases server/tests/fixtures/mastra-memory-live.json
-python3 tools/memory-live-eval.py --self-check
-python3 tools/memory-live-eval.py --self-test
+```sh
 cargo test -p server --bin server cloud::tests::memory_live -- --test-threads=1
 ```
 
-`--validate-only` 只读取样本并检查结构、跨步骤引用（含 `wait_maintenance` 快照标签）、生产 `MemoryBudget::validate` 约束和安全边界；它不导入网络模块、不启动子进程、不读 `.env` 或 `data/`。`--self-check` 用 AST 列出脚本导入（只允许 `urllib.parse` 这类纯解析器）；`--self-test` 用变异样本和桩 `cargo` 验证校验器、驱动、cap 边界、输出守卫和错误路径，不编译、不联网。
+`validate_cases` 校验固定样本。其余离线回归覆盖调用预算、归因、临时目录生命周期、场景时钟、就绪状态和脱敏。
 
-Rust 模块有 17 个单元回归（预算归因、CAS/cap、拒绝先于 inner transport、label 归因、临时目录生命周期、场景时钟与 prompt 副本、maintenance 错误与密钥脱敏、prepared/active 就绪、consumer 输入长度、wm_field 多行值、脱敏、丢失通知的 100 ms 重检）+ `validate_cases`，共 18 个非 ignored 测试；`run_cases` 保持 `#[ignore]`，只由显式 `--run` 驱动。共享 `target/` 的 server 测试产物可能来自其他 lane；本 lane 的一次性验证在必要时只清理 server package 产物（`cargo clean -p server`），驱动不触碰源码或 target。
+## 在线运行
 
-离线通过只证明样本形状、驱动逻辑、预算/归因/守卫单元和存储断言代码，不证明模型理解，也不证明真实存储效果。样本声明的 `static_plan` 是按请求数乘适配器重试上限的**估算**（当前 189，含 5 个 consumer 轮和 1 个重启后状态轮），不是运行时上界，也不等于强制上限：强制上限始终是 120。因此默认的 `--validate-only`（cap 120）会以退出码 1 拒绝本样本，这是预期且正确的严格结果；`--run` 只把它当警告，逐次发送前仍按 120 拒绝超限尝试。
+在仓库根目录运行。先将隔离测试 provider 的配置导出为 `URSA_MEMORY_EVAL_BASE_URL`、`URSA_MEMORY_EVAL_MODEL` 和 `URSA_MEMORY_EVAL_API_KEY`。
 
-## 在线运行（显式、隔离）
-
-```text
-export URSA_MEMORY_EVAL_BASE_URL=...      # 隔离测试 provider
-export URSA_MEMORY_EVAL_MODEL=...
-export URSA_MEMORY_EVAL_API_KEY=...
-# 可选：URSA_MEMORY_EVAL_PROVIDER（默认 openai）、_HTTP_TIMEOUT_SECS、_MAX_RETRIES、_CASE
-python3 tools/memory-live-eval.py --run --cases server/tests/fixtures/mastra-memory-live.json \
-    --max-model-calls 120 --out /tmp/ursa-mastra-memory-eval
+```sh
+memory_eval_dir="$(mktemp -d)"
+URSA_MEMORY_EVAL_CASES="$PWD/server/tests/fixtures/mastra-memory-live.json" \
+    URSA_MEMORY_EVAL_OUTPUT="$memory_eval_dir/records.jsonl" \
+    cargo test -p server --bin server cloud::tests::memory_live::run_cases \
+    -- --ignored --exact --nocapture --test-threads=1
 ```
 
-- 只从 `URSA_MEMORY_EVAL_*` 读取 provider，值先 trim；纯空白视为缺失。普通 `URSA_TEXT_*` / `URSA_PROVIDER_*`、`.env`、`data/`、agent 会话凭据都不会被转发或当作回退；缺少隔离配置时 `--run` 以退出码 3 拒绝。
-- 子进程环境按允许列表构造（基础系统变量、`CARGO_TARGET_DIR`、清洗后的 `URSA_MEMORY_EVAL_*`），不继承其他 `URSA_*` 或供应商密钥变量。
-- `--out` 必须是**本 WT 与主 worktree 之外的新目录**；`data/`、`.env` 路径分量、仓库源码树、已有证据目录和普通文件都会被拒绝，`resolve()` 后的 symlink 目标同样检查。`--validate-only --out` 复用同一守卫，只允许写仓库外的报告文件。记录写入 `records.jsonl`，汇总写入 `summary.json`，子进程输出写入 `execution.log`；已存在的证据不会被覆盖。
-- 单 case 上限取 `min(fixture.case_max_provider_attempts, --max-model-calls)`，因此 `--max-model-calls 1..29` 仍是合法运行，Rust 端也会显式校验 `case_max <= max_attempts`。
-- 共享 Cargo 目标目录默认由 `git rev-parse --git-common-dir` 推出（主工作区 `target/`）。该缓存由主写入 lane 独占时不要并行编译；运行前取得内部时隙。
+测试从 `URSA_MEMORY_EVAL_*` 读取 provider 配置。可选设置包括 `URSA_MEMORY_EVAL_PROVIDER`（默认 `openai`）、`URSA_MEMORY_EVAL_HTTP_TIMEOUT_SECS`、`URSA_MEMORY_EVAL_MAX_RETRIES` 和 `URSA_MEMORY_EVAL_CASE`。测试将每个用例写入新建的 JSONL 文件。用 `protocol_ok`、`errors` 和 `checks` 判读协议结果。
 
 ## 调用上限与归因口径
 
@@ -53,7 +42,7 @@ python3 tools/memory-live-eval.py --run --cases server/tests/fixtures/mastra-mem
 - 维护模型的每次 `summarize` 请求，包括 Observer、Reflector 和反射压缩阶梯的每一级；
 - provider 重试（同一 dispatch 的再次发送）。
 
-全局上限固定 120（`--max-model-calls`，最大 120），单 case 上限默认 30。超限的尝试被拒绝、不会到达 provider；`summary.json` 的 `calls.cap_exceeded` 和 `records.jsonl` 的 `calls.refused` / `refused_main` / `refused_unclassified` / `refused_by_phase` 记录实际结果。驱动边读 `records.jsonl` 边累加，超限立即终止子进程并保留已完成项。每条记录同时给出本 case 增量 `total_provider_attempts` 和全局预算的累计快照 `cumulative_provider_attempts`（`Budget.used`，不重置），便于跨 case 边界核对实际总量。估算 189 高于强制 120 时：`--run` 打印警告并继续（按 120 逐次拒绝），`--validate-only` 严格拒绝（退出码 1）；两者都不改变 120 这个上限。
+全局上限由 `URSA_MEMORY_EVAL_MAX_MODEL_CALLS` 设置，默认和最大值均为 120。单用例上限由 `URSA_MEMORY_EVAL_CASE_CAP` 设置，默认 30，须在全局上限以内。样本里的 `static_plan` 估算请求量，超过预算时测试会打印警告。传输层在发送前强制执行上限。每条 JSONL 记录包含拒绝计数 `calls.refused`、本用例的 `total_provider_attempts` 和累计值 `cumulative_provider_attempts`。
 
 每次 attempt 的 label 由宿主传输层决定（主模型固定 `main`，维护模型固定 `maintenance`），phase 与压缩级只从维护请求自己的宿主信封（`previous_and_sources.phase` / `compression_level`）解析；用户原话、助手文本或工具结果里出现类似 JSON 不会把 main 改归 maintenance。
 

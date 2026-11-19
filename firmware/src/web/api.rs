@@ -2,14 +2,14 @@
 //!
 //! 现有的接口（01 离线管理页与首次配网）：
 //!
-//! - `GET  /api/status`  —— 结构化设备状态，字段见 `ursa_provision::Status`；
+//! - `GET  /api/status`  —— 结构化设备状态；
 //! - `POST /api/connect` —— 表单 `ssid`、`password`、`security`、`hidden`，
 //!   开放网络留空密码。
 //!
 //! 扫描与隐藏网络（03）：
 //!
 //! - `GET  /api/networks` —— 合并后的附近网络与扫描状态，字段见
-//!   `ursa_provision::networks_json`；
+//!   `settings::network::networks_json`；
 //! - `POST /api/scan`     —— 手动刷新。`202` 表示已排队；扫描不在这条请求里
 //!   执行，结果从 `GET /api/networks` 读；
 //! - `POST /api/presence` —— 表单 `presence`（`visible` / `background` /
@@ -27,7 +27,7 @@
 //! 两个写接口（`POST /api/connect`、`POST /api/server`）的请求体契约相同：
 //! 必须有合法的 `Content-Length`（缺了 411），不超过 [`FORM_BUDGET`]（超了 413），
 //! 按长度读满（读不够 400），百分号编码必须完整（否则 400）。凭据和地址的
-//! 有效性在 `provision` 里校验：`ssid-too-long` / `password-too-long`、
+//! 有效性在 `settings` 里校验：`ssid-too-long` / `password-too-long`、
 //! `security-unsupported` / `password`，`host`（主机为空）/ `address`
 //! （拼不成地址）/ `address-too-long`（超过存放上限）/ `store`（写不进 NVS）。
 //!
@@ -37,7 +37,12 @@
 use esp_idf_svc::http::server::{EspHttpConnection, EspHttpServer, Method, Request};
 use esp_idf_svc::io::{EspIOError, Write};
 use esp_idf_svc::sys::EspError;
-use ursa_provision::{Credentials, InvalidCredentials, NetworkId, Presence, Security};
+
+use crate::settings::{
+    self,
+    network::{Credentials, InvalidCredentials, NetworkId, Presence, Security},
+};
+use crate::wifi;
 
 /// 表单体最多读这么多。SSID 32 字节、密码 64 字节，编码之后留足余量；
 /// 超过它的请求直接 413，不按对端给的长度开缓冲。
@@ -56,19 +61,19 @@ pub fn register(server: &mut EspHttpServer) -> Result<(), EspError> {
     server.fn_handler("/api/saved/password", Method::Post, saved_password)?;
     server.fn_handler("/api/saved/autojoin", Method::Post, saved_autojoin)?;
     server.fn_handler("/api/saved/forget", Method::Post, saved_forget)?;
-    // 服务端设置独立于配网：读和写都只碰 `provision` 里那一份服务端地址。
+    // 服务端设置独立于配网：读和写都通过 `settings`。
     server.fn_handler("/api/server", Method::Get, read_server)?;
     server.fn_handler("/api/server", Method::Post, save_server)?;
     Ok(())
 }
 
 fn read_server(request: Request<&mut EspHttpConnection>) -> Result<(), EspIOError> {
-    let body = crate::provision::server_settings_json();
+    let body = settings::server_settings_json();
     respond_json(request, 200, &body)
 }
 
 /// 保存服务端地址。请求体契约和 `POST /api/connect` 一样；主机、端口和可选
-/// 路径都按原文交给 `provision`：主机为空不是地址，端口留空用默认端口，
+/// 路径都按原文交给 `settings`：主机为空不是地址，端口留空用默认端口，
 /// 路径由回显读到的值原样带回。
 fn save_server(mut request: Request<&mut EspHttpConnection>) -> Result<(), EspIOError> {
     let mut buf = [0u8; FORM_BUDGET];
@@ -90,9 +95,9 @@ fn save_server(mut request: Request<&mut EspHttpConnection>) -> Result<(), EspIO
     let host = form.host.unwrap_or_default();
     let port = form.port.unwrap_or_default();
     let path = form.path.unwrap_or_default();
-    match crate::provision::save_server(&host, &port, &path) {
+    match settings::save_server(&host, &port, &path) {
         Ok(()) => {
-            let body = crate::provision::server_settings_json();
+            let body = settings::server_settings_json();
             respond_json(request, 200, &body)
         }
         Err(error) => respond_json(
@@ -104,7 +109,7 @@ fn save_server(mut request: Request<&mut EspHttpConnection>) -> Result<(), EspIO
 }
 
 fn status(request: Request<&mut EspHttpConnection>) -> Result<(), EspIOError> {
-    let body = crate::provision::management_status_json();
+    let body = wifi::management_status_json();
     respond_json(request, 200, &body)
 }
 
@@ -141,21 +146,19 @@ fn connect(mut request: Request<&mut EspHttpConnection>) -> Result<(), EspIOErro
         None => Security::Wpa2Personal,
     };
     let credentials = Credentials::with_security(&ssid, &form.password, security, form.hidden);
-    match crate::provision::request_connect(credentials) {
+    match wifi::request_connect(credentials) {
         Ok(()) => {
-            let body = crate::provision::management_status_json();
+            let body = wifi::management_status_json();
             respond_json(request, 202, &body)
         }
-        Err(crate::provision::SavedRequestError::Invalid(invalid)) => {
-            respond_error(request, 400, invalid)
-        }
+        Err(wifi::SavedRequestError::Invalid(invalid)) => respond_error(request, 400, invalid),
         Err(error) => respond_saved_error(request, 400, error),
     }
 }
 
 /// `GET /api/saved`：全部已保存网络，按最近成功连接排序。没有密码。
 fn saved(request: Request<&mut EspHttpConnection>) -> Result<(), EspIOError> {
-    let body = crate::provision::saved_networks_json();
+    let body = wifi::saved_networks_json();
     respond_json(request, 200, &body)
 }
 
@@ -164,7 +167,7 @@ fn saved_detail(request: Request<&mut EspHttpConnection>) -> Result<(), EspIOErr
     let Some(id) = saved_id(request.uri()) else {
         return respond_json(request, 400, r#"{"error":"ssid"}"#);
     };
-    match crate::provision::saved_detail_json(&id) {
+    match wifi::saved_detail_json(&id) {
         Some(body) => respond_json(request, 200, &body),
         None => respond_json(request, 404, r#"{"error":"missing"}"#),
     }
@@ -178,9 +181,9 @@ fn saved_connect(mut request: Request<&mut EspHttpConnection>) -> Result<(), Esp
         Ok(None) => return respond_json(request, 400, r#"{"error":"ssid"}"#),
         Err((status, error)) => return respond_json(request, status, error),
     };
-    match crate::provision::request_saved(id) {
+    match wifi::request_saved(id) {
         Ok(()) => {
-            let body = crate::provision::management_status_json();
+            let body = wifi::management_status_json();
             respond_json(request, 202, &body)
         }
         Err(error) => respond_saved_error(request, 400, error),
@@ -198,9 +201,9 @@ fn saved_password(mut request: Request<&mut EspHttpConnection>) -> Result<(), Es
     let Some(id) = form.saved_id() else {
         return respond_json(request, 400, r#"{"error":"ssid"}"#);
     };
-    match crate::provision::request_password(id, form.password) {
+    match wifi::request_password(id, form.password) {
         Ok(()) => {
-            let body = crate::provision::management_status_json();
+            let body = wifi::management_status_json();
             respond_json(request, 202, &body)
         }
         Err(error) => respond_saved_error(request, 400, error),
@@ -225,9 +228,9 @@ fn saved_autojoin(mut request: Request<&mut EspHttpConnection>) -> Result<(), Es
         return respond_json(request, 400, r#"{"error":"autojoin"}"#);
     };
     // 自动加入在请求里就写完：接口回的是真实结果，不是「已排队」。
-    match crate::provision::request_autojoin(id, autojoin) {
+    match wifi::request_autojoin(id, autojoin) {
         Ok(()) => {
-            let body = crate::provision::saved_networks_json();
+            let body = wifi::saved_networks_json();
             respond_json(request, 200, &body)
         }
         Err(error) => respond_saved_error(request, 400, error),
@@ -245,9 +248,9 @@ fn saved_forget(mut request: Request<&mut EspHttpConnection>) -> Result<(), EspI
     let Some(id) = form.saved_id() else {
         return respond_json(request, 400, r#"{"error":"ssid"}"#);
     };
-    match crate::provision::request_forget(id) {
+    match wifi::request_forget(id) {
         Ok(()) => {
-            let body = crate::provision::saved_networks_json();
+            let body = wifi::saved_networks_json();
             respond_json(request, 200, &body)
         }
         Err(error) => respond_saved_error(request, 409, error),
@@ -300,7 +303,7 @@ fn saved_id(uri: &str) -> Option<NetworkId> {
 fn respond_saved_error(
     request: Request<&mut EspHttpConnection>,
     status: u16,
-    error: crate::provision::SavedRequestError,
+    error: wifi::SavedRequestError,
 ) -> Result<(), EspIOError> {
     respond_json(
         request,
@@ -311,17 +314,17 @@ fn respond_saved_error(
 
 /// 附近网络和扫描状态。读的是后台扫描线程留下的快照，不碰 Wi-Fi。
 fn networks(request: Request<&mut EspHttpConnection>) -> Result<(), EspIOError> {
-    let body = crate::provision::networks_json();
+    let body = wifi::networks_json();
     respond_json(request, 200, &body)
 }
 
 /// 手动刷新。只排队一次扫描，不在这条请求里扫，也不等结果。
 fn scan(request: Request<&mut EspHttpConnection>) -> Result<(), EspIOError> {
-    if !crate::provision::request_scan() {
+    if !wifi::request_scan() {
         // 页面还没报告可见，或者正在连接：扫描现在不开始。
         return respond_json(request, 409, r#"{"error":"paused"}"#);
     }
-    let body = crate::provision::networks_json();
+    let body = wifi::networks_json();
     respond_json(request, 202, &body)
 }
 
@@ -343,8 +346,8 @@ fn presence(mut request: Request<&mut EspHttpConnection>) -> Result<(), EspIOErr
     let Some(presence) = form.presence.as_deref().and_then(Presence::parse) else {
         return respond_json(request, 400, r#"{"error":"presence"}"#);
     };
-    crate::provision::set_presence(presence);
-    let body = crate::provision::networks_json();
+    wifi::set_presence(presence);
+    let body = wifi::networks_json();
     respond_json(request, 200, &body)
 }
 

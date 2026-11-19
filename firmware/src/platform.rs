@@ -11,7 +11,7 @@ const PIXEL_BYTES: usize =
 const BAND_BYTES: usize = WIDTH * BAND_ROWS * PIXEL_BYTES;
 
 extern "C" {
-    fn ursa_display_new() -> esp_lcd_panel_handle_t;
+    fn ursa_display_new(brightness: i32) -> esp_lcd_panel_handle_t;
     fn ursa_touch_new() -> *mut core::ffi::c_void;
     fn ursa_display_wait_idle() -> esp_idf_svc::sys::esp_err_t;
     fn ursa_touch_read(touch: *mut core::ffi::c_void, x: *mut u16, y: *mut u16) -> bool;
@@ -25,8 +25,8 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn new() -> Box<Self> {
-        let handle = unsafe { ursa_display_new() };
+    pub fn new(brightness: i32) -> Box<Self> {
+        let handle = unsafe { ursa_display_new(brightness) };
         if handle.is_null() {
             panic!("屏幕没有点亮");
         }
@@ -196,7 +196,7 @@ impl slint::platform::Platform for Panel {
                     crate::face_debug::drawn(debug_started, debug_rendered);
                 }
             });
-            ursa_ui::face_ui::report_performance();
+            crate::ui::face_ui::report_performance();
             if drain_error != ESP_OK {
                 return Err(slint::PlatformError::Other(
                     format!("等待刷屏完成失败 {drain_error}").into(),

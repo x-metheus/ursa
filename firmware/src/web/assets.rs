@@ -55,9 +55,9 @@ pub fn register(server: &mut EspHttpServer) -> Result<(), EspError> {
     // 手机探测地址（/generate_204、/hotspot-detect.html 等）：设备热点下没有
     // 互联网，回到管理页，手机才会弹出登录提示。
     server.fn_handler("*", Method::Get, |request| {
-        match crate::provision::portal_address() {
+        match crate::wifi::portal_address() {
             Some(ip) => {
-                let location = ursa_provision::redirect_location(ip);
+                let location = crate::settings::network::redirect_location(ip);
                 let mut response =
                     request.into_response(302, Some("Found"), &[("Location", &location)])?;
                 response.write_all(location.as_bytes())?;

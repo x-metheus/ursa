@@ -2,9 +2,23 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "ui/face_skin_build.rs"]
+mod face_skin_build;
+
 fn main() {
-    embuild::espidf::sysenv::output();
-    web_assets();
+    slint_build::compile_with_config(
+        "ui/app.slint",
+        slint_build::CompilerConfiguration::new()
+            .with_library_paths(face_skin_build::library_paths())
+            .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer),
+    )
+    .expect("compile ui/app.slint");
+    println!("cargo:rerun-if-changed=ui");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("espidf") {
+        embuild::espidf::sysenv::output();
+        web_assets();
+    }
 }
 
 /// 前端构建产物在 `../web/dist`。这里把它编成一张资源表，运行期按固定大小缓冲

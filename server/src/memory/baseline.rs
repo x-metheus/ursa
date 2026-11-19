@@ -6,10 +6,9 @@
 //!
 //! `cargo test -p server --lib memory::baseline::reports -- --ignored --nocapture --test-threads=1`
 //!
-//! `URSA_MEMORY_BASELINE_TEXT_OUT` writes the metrics JSON outside this
-//! repository. The short test keeps the same samples and assertions in the
-//! normal suite. The T0/T8/T10 document numbers in `docs/memory-baseline.md`
-//! are historical artifacts, not measurements of this harness.
+//! Set `URSA_MEMORY_BASELINE_TEXT_OUT` to write the metrics JSON to a file.
+//! The short regression test runs the same samples and assertions in the
+//! default suite.
 
 use std::fs;
 use std::path::{Path, PathBuf};

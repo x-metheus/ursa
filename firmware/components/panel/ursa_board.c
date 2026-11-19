@@ -119,7 +119,7 @@ esp_err_t ursa_battery_read(uint16_t *percent, int16_t *current_ma, uint16_t *vo
     return ESP_OK;
 }
 
-esp_lcd_panel_handle_t ursa_display_new(void)
+esp_lcd_panel_handle_t ursa_display_new(int brightness_percent)
 {
     bsp_display_config_t cfg = {
         .max_transfer_sz = BSP_LCD_H_RES * BSP_LCD_V_RES * (BSP_LCD_BITS_PER_PIXEL / 8),
@@ -131,7 +131,7 @@ esp_lcd_panel_handle_t ursa_display_new(void)
     }
     ursa_display_io = io;
     bsp_display_brightness_init();
-    bsp_display_brightness_set(80);
+    bsp_display_brightness_set(brightness_percent);
     return panel;
 }
 

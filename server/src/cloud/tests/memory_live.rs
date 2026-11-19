@@ -12,8 +12,8 @@
 //! retries and every maintenance/reflection request. The fixture's declared
 //! plan is an estimate and is never used as enforcement.
 //!
-//! `validate_cases` is offline and always runs. `run_cases` is `#[ignore]` and
-//! only runs under `tools/memory-live-eval.py --run`.
+//! `validate_cases` runs offline in the default suite. `run_cases` requires
+//! explicit execution with isolated provider settings.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -3097,7 +3097,7 @@ fn validate_cases() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "calls the isolated evaluation provider; run tools/memory-live-eval.py --run"]
+#[ignore = "calls the provider configured through URSA_MEMORY_EVAL_* settings"]
 async fn run_cases() {
     let eval = EvalConfig::from_env().expect("isolated URSA_MEMORY_EVAL_* configuration");
     let document = load_fixture(&eval.cases).expect("fixture");

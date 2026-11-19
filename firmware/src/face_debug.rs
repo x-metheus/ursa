@@ -7,7 +7,7 @@ static STATE: std::sync::Mutex<Option<(BusinessState, BusinessState, bool)>> =
     std::sync::Mutex::new(None);
 
 pub fn observe(raw: BusinessState, output: BusinessState, visible: bool) {
-    ursa_ui::face_ui::set_visible(visible);
+    crate::ui::face_ui::set_visible(visible);
     #[cfg(feature = "face-debug")]
     {
         let mut previous = STATE.lock().expect("face diagnostics");
@@ -23,5 +23,5 @@ pub fn observe(raw: BusinessState, output: BusinessState, visible: bool) {
 }
 
 pub fn drawn(started: Instant, rendered: Instant) {
-    ursa_ui::face_ui::drawn(started, rendered, Instant::now());
+    crate::ui::face_ui::drawn(started, rendered, Instant::now());
 }

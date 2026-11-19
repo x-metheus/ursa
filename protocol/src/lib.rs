@@ -7,8 +7,6 @@
 //! only after all preceding samples have left the output. `clear` invalidates
 //! pending markers. IDs increase within one connection and never cross it.
 
-use std::sync::atomic::{AtomicU8, Ordering};
-
 /// Capture and playback rate on the socket.
 pub const SAMPLE_RATE_HZ: u32 = 16_000;
 
@@ -116,69 +114,6 @@ fn split_field(field: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
-/// 对讲模式: 按键 (按住 BOOT 键上行) or 实时 (continuous 上行).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[repr(u8)]
-pub enum IntercomMode {
-    /// 按键: 按住 BOOT 键时上行, 松手发送 finish.
-    #[default]
-    Button = 0,
-    /// 实时: 持续上行, 靠 停说/打断 结束.
-    Realtime = 1,
-}
-
-impl IntercomMode {
-    /// 界面行上的 detail 文本.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Button => "按键",
-            Self::Realtime => "实时",
-        }
-    }
-
-    /// 点击设置行后在两种模式之间循环.
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Button => Self::Realtime,
-            Self::Realtime => Self::Button,
-        }
-    }
-
-    /// 从界面 detail 文本解析, 未知值为 None.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(text: &str) -> Option<Self> {
-        match text {
-            "按键" => Some(Self::Button),
-            "实时" => Some(Self::Realtime),
-            _ => None,
-        }
-    }
-}
-
-/// 进程内的对讲模式. 界面线程写, 采集与连接线程读.
-static INTERCOM_MODE: AtomicU8 = AtomicU8::new(IntercomMode::Button as u8);
-
-/// 当前对讲模式, 默认 按键.
-pub fn intercom_mode() -> IntercomMode {
-    if INTERCOM_MODE.load(Ordering::Relaxed) == IntercomMode::Realtime as u8 {
-        IntercomMode::Realtime
-    } else {
-        IntercomMode::Button
-    }
-}
-
-/// 设置对讲模式. 供固件按键逻辑与外部平台使用.
-pub fn set_intercom_mode(mode: IntercomMode) {
-    INTERCOM_MODE.store(mode as u8, Ordering::Relaxed);
-}
-
-/// 设置里的「对讲模式」被点一下: 在 按键 与 实时 之间循环, 返回新模式.
-pub fn toggle_intercom_mode() -> IntercomMode {
-    let mode = intercom_mode().toggle();
-    set_intercom_mode(mode);
-    mode
-}
-
 /// Little-endian PCM bytes for one or more samples.
 pub fn encode_pcm(samples: &[i16]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(samples.len() * 2);
@@ -200,52 +135,6 @@ pub fn decode_pcm(bytes: &[u8]) -> Option<Vec<i16>> {
             .map(|chunk| i16::from_le_bytes(*chunk))
             .collect(),
     )
-}
-
-/// `ws://` URL for the 连接, from a settings address.
-///
-/// Accepts `host:port`, `ws://host:port`, and an optional path. Anything else,
-/// including an empty value or the placeholder 未接上, is not an address.
-pub fn session_url(address: &str) -> Option<String> {
-    let address = address.trim();
-    if address.is_empty() || address == "未接上" {
-        return None;
-    }
-    // `get(..5)` 只在第 5 个字节是字符边界时返回值：多字节主机名（如 `你好:8080`）
-    // 不能按字节切片，否则会 panic。
-    let rest = match address.get(..5) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("ws://") => &address[5..],
-        _ if address.contains("://") => return None,
-        _ => address,
-    };
-    let (host, after_host) = if let Some(rest) = rest.strip_prefix('[') {
-        let (inner, after) = rest.split_once(']')?;
-        if inner.is_empty() {
-            return None;
-        }
-        (format!("[{inner}]"), after.strip_prefix(':')?)
-    } else {
-        let (host, after) = rest.split_once(':')?;
-        if host.is_empty() || host.contains('/') {
-            return None;
-        }
-        (host.to_string(), after)
-    };
-    if host.contains(char::is_whitespace) {
-        return None;
-    }
-    let port: String = after_host
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if port.is_empty() || port.len() > 5 {
-        return None;
-    }
-    let suffix = &after_host[port.len()..];
-    if !(suffix.is_empty() || suffix.starts_with('/')) {
-        return None;
-    }
-    Some(format!("ws://{host}:{port}{suffix}"))
 }
 
 pub mod debounce;
@@ -520,48 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn session_url_accepts_host_port_or_ws_url() {
-        assert_eq!(
-            session_url("192.168.10.25:8080").as_deref(),
-            Some("ws://192.168.10.25:8080")
-        );
-        assert_eq!(
-            session_url("  ws://192.168.10.25:8080/ ").as_deref(),
-            Some("ws://192.168.10.25:8080/")
-        );
-        assert_eq!(
-            session_url("WS://192.168.10.25:8080").as_deref(),
-            Some("ws://192.168.10.25:8080")
-        );
-        assert_eq!(
-            session_url("[::1]:8080").as_deref(),
-            Some("ws://[::1]:8080")
-        );
-    }
-
-    // 主机名不是 ASCII 时，`ws://` 前缀判断不能按字节切片。
-    #[test]
-    fn session_url_handles_a_multibyte_host_without_panicking() {
-        assert_eq!(session_url("你好:8080").as_deref(), Some("ws://你好:8080"));
-        assert_eq!(
-            session_url("ws://你好:8080/session").as_deref(),
-            Some("ws://你好:8080/session")
-        );
-        assert_eq!(session_url("你好"), None);
-        assert_eq!(session_url("é"), None);
-        assert_eq!(session_url("未接上"), None);
-    }
-
-    #[test]
-    fn session_url_rejects_a_missing_or_non_ws_address() {
-        assert_eq!(session_url(""), None);
-        assert_eq!(session_url("未接上"), None);
-        assert_eq!(session_url("http://192.168.10.25:8080"), None);
-        assert_eq!(session_url("192.168.10.25"), None);
-        assert_eq!(session_url("ws://192.168.10.25"), None);
-    }
-
-    #[test]
     fn connected_idle_is_listening() {
         let mut talk = TalkPhase::new();
         talk.set_link(true);
@@ -670,35 +517,5 @@ mod tests {
         assert_eq!(parse_audio_end(r#"{"type":"played","id":1}"#), None);
         assert_eq!(parse_audio_end(CLEAR_TEXT), None);
         assert_eq!(parse_played(""), None);
-    }
-
-    #[test]
-    fn intercom_mode_defaults_to_button() {
-        assert_eq!(IntercomMode::default(), IntercomMode::Button);
-        assert_eq!(IntercomMode::Button.as_str(), "按键");
-        assert_eq!(IntercomMode::Realtime.as_str(), "实时");
-    }
-
-    #[test]
-    fn intercom_mode_toggles_between_button_and_realtime() {
-        assert_eq!(IntercomMode::Button.toggle(), IntercomMode::Realtime);
-        assert_eq!(IntercomMode::Realtime.toggle(), IntercomMode::Button);
-    }
-
-    #[test]
-    fn intercom_mode_round_trips_through_detail_text() {
-        assert_eq!(IntercomMode::from_str("按键"), Some(IntercomMode::Button));
-        assert_eq!(IntercomMode::from_str("实时"), Some(IntercomMode::Realtime));
-        assert_eq!(IntercomMode::from_str("未接上"), None);
-    }
-
-    #[test]
-    fn shared_intercom_mode_cycles_and_reads_back() {
-        set_intercom_mode(IntercomMode::Button);
-        assert_eq!(intercom_mode(), IntercomMode::Button);
-        assert_eq!(toggle_intercom_mode(), IntercomMode::Realtime);
-        assert_eq!(intercom_mode(), IntercomMode::Realtime);
-        assert_eq!(toggle_intercom_mode(), IntercomMode::Button);
-        assert_eq!(intercom_mode(), IntercomMode::Button);
     }
 }

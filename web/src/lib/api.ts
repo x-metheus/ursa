@@ -2,7 +2,7 @@
 //
 // 新增接口的落点：扫描与网络列表放连接相关的调用旁边，服务端设置放文件末尾。
 
-/** 当前链路。字段名与固件 `ursa_provision::Link` 一致。 */
+/** 当前链路。字段名与固件的 `Link` 一致。 */
 export type Link = "offline" | "connecting" | "online";
 
 /**
@@ -16,7 +16,7 @@ export interface LastAttempt {
   outcome: Outcome;
 }
 
-/** 自动选择现在处在哪一步。键与固件 `ursa_provision::AutoPhase` 一致。 */
+/** 自动选择现在所处的阶段。键与固件的 `AutoPhase` 一致。 */
 export type AutoPhase = "online" | "scanning" | "connecting" | "waiting";
 
 /** 自动选择的当前状态。`retryIn` 只在 `waiting` 时有值，单位秒。 */
@@ -101,7 +101,7 @@ export const PASSWORD_MAX_BYTES = 64;
 /** 等连接结论时读 `/api/status` 的间隔。 */
 export const ATTEMPT_POLL_MS = 1000;
 
-/** 扫描结果里的安全类型。键与固件 `ursa_provision::Security` 一致，不是文案。 */
+/** 扫描结果的安全类型，使用固件 `Security` 的键。 */
 export type Security =
   | "open"
   | "wep"

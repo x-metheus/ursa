@@ -4,9 +4,8 @@ The device captures and plays speech, displays the face, and provides the local 
 
 ## Language
 
-**Loopback**
-
-A device audio test that plays captured microphone samples back unchanged after a delay.
+**Device settings**:
+The values a user can change to control how the device connects and behaves. They include saved Wi-Fi networks, the voice server address, intercom mode, speaker volume, screen brightness, and clock format.
 
 **Provisioning hotspot**
 

@@ -8,13 +8,8 @@ publish = false
 
 [features]
 default = []
-face-debug = ["ursa-ui/face-debug"]
-face-30fps = ["ursa-ui/face-30fps"]
-
-[[bin]]
-name = "ursa-firmware"
-path = "src/main.rs"
-harness = false
+face-debug = []
+face-30fps = []
 
 [profile.release]
 opt-level = "s"
@@ -34,18 +29,24 @@ opt-level = 3
 opt-level = 3
 
 [dependencies]
-esp-idf-svc = { version = "0.53", features = ["critical-section"] }
-heapless = "0.9"
 log = "0.4"
 protocol = { path = "../protocol" }
+
+[target.'cfg(target_os = "espidf")'.dependencies]
+esp-idf-svc = { version = "0.53", features = ["critical-section"] }
+heapless = "0.9"
 qrcode = "0.14"
-ursa-loopback = { path = "../loopback" }
-ursa-provision = { path = "../provision" }
-ursa-ui = { path = "../ui" }
 slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software", "software-renderer-path"] }
 
+[target.'cfg(not(target_os = "espidf"))'.dependencies]
+slint = { version = "1.18", default-features = false, features = ["compat-1-18", "renderer-software", "std"] }
+
+[target.'cfg(not(target_os = "espidf"))'.dev-dependencies]
+i-slint-backend-testing = { version = "1.18", default-features = false, features = ["renderer-software"] }
+
 [build-dependencies]
-embuild = "0.33"
+embuild = { version = "0.33", features = ["espidf"] }
+slint-build = { version = "1.18", default-features = false, features = ["compat-1-18", "renderer-software"] }
 
 [[package.metadata.esp-idf-sys.extra_components]]
 component_dirs = ["components/panel", "components/afe"]

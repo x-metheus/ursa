@@ -22,6 +22,7 @@
 | 构建 workspace | `cargo build` |
 | 测试 workspace | `cargo test` |
 | 测试单个包 | `cargo test -p server`，按需替换包名 |
+| 测试板端界面 | `cargo +stable test --manifest-path firmware/Cargo.toml --bin ursa-firmware` |
 | Rust lint | `cargo clippy` |
 | 检查 Rust 格式 | `cargo fmt --all -- --check` |
 | 运行服务端 | `cargo run -p server` |
@@ -29,7 +30,7 @@
 | 检查管理页类型与组件 | `npm --prefix web run check` |
 | 构建管理页 | `npm --prefix web run build` |
 
-根目录的 Cargo 命令覆盖 `protocol`、`server`、`ui`、`provision`、`loopback`，不构建 `firmware/` 或 `web/`。固件构建见 [firmware/AGENTS.md](firmware/AGENTS.md)。
+根目录的 Cargo 命令覆盖 `protocol` 和 `server`。固件的独立构建见 [firmware/AGENTS.md](firmware/AGENTS.md)。
 
 ## 架构
 
@@ -37,12 +38,8 @@
 | --- | --- |
 | `protocol/` | 客户端与服务端共用的消息、语音交互和界面状态定义 |
 | `server/` | 云端模型接入、应答、会话、记忆、定时任务和独立任务 |
-| `ui/` | 设备界面：Slint 布局、熊脸动画驱动和设置档位规则 |
-| `provision/` | 不依赖板子的配网、网络管理、扫描、自动加入与服务端地址逻辑 |
-| `loopback/` | 不依赖板子的环回、音量档和四路峰值逻辑 |
-| `firmware/` | ESP32-S3 客户端、板级组件和设备 HTTP 服务 |
+| `firmware/` | ESP32-S3 客户端、Slint 屏幕界面、音频、配网、设备设置和管理接口 |
 | `web/` | 手机管理页；Svelte、TypeScript、Vite、daisyUI |
-| `tools/speaker_eval/` | 独立的本地声纹离线评估工具 |
 
 云端模型与工具接入由服务端负责；板级采集、播放和回声处理由客户端负责。协议变更应同时检查服务端和固件的收发路径，共用定义放在 `protocol/`。
 

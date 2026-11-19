@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "server", "ui", "provision", "loopback"]
+members = ["protocol", "server"]
 exclude = ["firmware"]
 
 # Development keeps full debug info; release artifacts must not include it.

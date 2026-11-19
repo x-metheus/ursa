@@ -4,7 +4,7 @@
 //!
 //! - `talk-playback` 每 20 ms 从 `OUTPUT` 取一帧 320 采样写进喇叭 I2S。
 //!   写满一整帧是必须的：I2S 驱动在 DMA 满时阻塞，循环因此按硬件时间推进。
-//!   [`ursa_loopback::JitterBuffer`] 在缺包时补软静音，底层 FIFO 永不断水。
+//!   [`crate::audio::JitterBuffer`] 在缺包时补软静音，底层 FIFO 永不断水。
 //!   开播与断流的淡入淡出也全部由它完成，这里不再自己削波形。
 //! - `talk-capture` 读麦克风、喂板级 AEC、取消掉回声的单路上行。
 //!   它读 `PLAYING` 做声学保护门禁，不会被喇叭写入拖住。
@@ -24,6 +24,9 @@ use esp_idf_svc::ws::client::{
 };
 use esp_idf_svc::ws::FrameType;
 use protocol::BusinessState;
+
+use crate::audio::{channel_peaks, pcm_from_bytes_into, JitterBuffer};
+use crate::settings::{self, IntercomMode};
 
 /// 上行队列上限（帧数）。积压时丢最旧的。
 const UPLINK_CAP: usize = 25;
@@ -60,7 +63,7 @@ enum UplinkItem {
 /// 上行还带连接代数：服务端每个连接从 1 重新编号，旧连接留下的确认不能落到新
 /// 连接上（那个编号可能正好是新连接正在等的应答）。代数只由连接线程改。
 struct Output {
-    playback: ursa_loopback::JitterBuffer,
+    playback: JitterBuffer,
     epoch: u64,
     items: VecDeque<(u64, UplinkItem)>,
     /// 喇叭写失败过：这条连接不再回播完确认，因为音频没有真正放出来。
@@ -69,7 +72,7 @@ struct Output {
 }
 
 static OUTPUT: Mutex<Output> = Mutex::new(Output {
-    playback: ursa_loopback::JitterBuffer::new(),
+    playback: JitterBuffer::new(),
     epoch: 0,
     items: VecDeque::new(),
     faulted: false,
@@ -126,7 +129,7 @@ unsafe extern "C" {
 pub fn start() {
     reset_presentation();
     // 编解码器走 I2C。先在界面循环之前打开，避免和触摸抢总线。
-    let volume = ursa_loopback::DEFAULT_VOLUME;
+    let volume = settings::volume();
     let btn_inited = unsafe { ursa_button_init() };
     if btn_inited != 0 {
         log::error!("BOOT 按键初始化失败 {btn_inited}");
@@ -137,7 +140,7 @@ pub fn start() {
     if started != 0 {
         log::error!("音频没有打开 {started}");
     } else {
-        crate::volume::note_ready(volume);
+        settings::note_audio_ready();
         log::info!("麦克风已打开");
         log::info!("喇叭已打开 音量{volume}");
     }
@@ -361,7 +364,7 @@ fn capture() {
     let mut playing_since: Option<Instant> = None;
 
     loop {
-        let mode = protocol::intercom_mode();
+        let mode = settings::intercom_mode();
         let linked = LINK.load(Ordering::SeqCst);
 
         // 按键去抖：连续两次采样一致才认。
@@ -379,7 +382,7 @@ fn capture() {
                 button_hold_frames = 0;
                 crate::screen::note_activity();
                 PRESENTATION.lock().expect("presentation").capturing = true;
-                if mode == protocol::IntercomMode::Button && linked {
+                if mode == IntercomMode::Button && linked {
                     // 按键就是打断：丢音频、作废待确认的播完、排 interrupt，一次做完。
                     interrupt_playback();
                     log::info!("BOOT 按键按下：即时打断");
@@ -391,7 +394,7 @@ fn capture() {
                     state.capturing = false;
                     state.pending_input = linked && button_hold_frames >= 10;
                 }
-                if mode == protocol::IntercomMode::Button && linked {
+                if mode == IntercomMode::Button && linked {
                     if button_hold_frames >= 10 {
                         push_uplink_text(protocol::finish_text().to_string());
                         log::info!("BOOT 按键松开：发送完成信令 ({} 帧)", button_hold_frames);
@@ -412,7 +415,7 @@ fn capture() {
             continue;
         }
         // 读回来的就是小端交织 PCM，就地展开，不再每帧分配一个 Vec。
-        if !ursa_loopback::pcm_from_bytes_into(&captured_bytes, &mut captured) {
+        if !pcm_from_bytes_into(&captured_bytes, &mut captured) {
             continue;
         }
 
@@ -440,7 +443,7 @@ fn capture() {
             &cleaned[..taken],
         );
 
-        if mode == protocol::IntercomMode::Button {
+        if mode == IntercomMode::Button {
             if allowed {
                 uplink.extend_from_slice(&cleaned[..taken]);
                 while uplink.len() >= frame_samples {
@@ -477,7 +480,7 @@ fn capture() {
         }
 
         if level_at.elapsed() >= Duration::from_secs(2) {
-            let peaks = ursa_loopback::channel_peaks(&captured);
+            let peaks = channel_peaks(&captured);
             log::info!(
                 "麦克风电平 参考{} 左{} 右{} 消回声后{}",
                 peaks[0],
@@ -492,7 +495,7 @@ fn capture() {
             button_hold_frames = 0;
         }
 
-        if mode == protocol::IntercomMode::Realtime {
+        if mode == IntercomMode::Realtime {
             let speaking = linked && allowed && unsafe { ursa_afe_speaking() } != 0;
             let mut state = PRESENTATION.lock().expect("presentation");
             state.capturing = speaking;
@@ -509,7 +512,7 @@ fn capture() {
 
 /// 声学保护门禁：这一轮 AFE 输出能不能上行。
 fn uplink_allowed(
-    mode: protocol::IntercomMode,
+    mode: IntercomMode,
     playing: bool,
     playing_since: Option<Instant>,
     button_pressed: bool,
@@ -517,8 +520,8 @@ fn uplink_allowed(
 ) -> bool {
     match mode {
         // 按键未按下时严格屏蔽上行。
-        protocol::IntercomMode::Button => button_pressed,
-        protocol::IntercomMode::Realtime => {
+        IntercomMode::Button => button_pressed,
+        IntercomMode::Realtime => {
             if !playing {
                 return true;
             }
@@ -611,12 +614,8 @@ fn enqueue_uplink(out: &mut Output, item: UplinkItem) {
 fn link() {
     let mut live: Option<Live> = None;
     loop {
-        let ready = crate::provision::station_ready();
-        let url = if ready {
-            crate::provision::saved_server()
-        } else {
-            None
-        };
+        let ready = crate::wifi::station_ready();
+        let url = if ready { settings::server_url() } else { None };
         if url.is_none() {
             if ready {
                 note_wait("服务端地址未设置");

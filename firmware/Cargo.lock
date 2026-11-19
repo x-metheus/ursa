@@ -4700,35 +4700,10 @@ dependencies = [
  "embuild",
  "esp-idf-svc",
  "heapless",
+ "i-slint-backend-testing",
  "log",
  "protocol",
  "qrcode",
- "slint",
- "ursa-loopback",
- "ursa-provision",
- "ursa-ui",
-]
-
-[[package]]
-name = "ursa-loopback"
-version = "0.1.0"
-dependencies = [
- "protocol",
-]
-
-[[package]]
-name = "ursa-provision"
-version = "0.1.0"
-dependencies = [
- "protocol",
-]
-
-[[package]]
-name = "ursa-ui"
-version = "0.1.0"
-dependencies = [
- "log",
- "protocol",
  "slint",
  "slint-build",
 ]

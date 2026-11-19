@@ -230,7 +230,7 @@ async fn sample(group: &str, number: usize) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "calls configured real TTS with fixed synthetic text; run isolated TTS runner"]
+#[ignore = "calls configured real TTS with fixed synthetic text"]
 async fn live_tts_stream_comparison() {
     let count: usize = std::env::var("URSA_TTS_EVAL_COUNT")
         .unwrap_or_else(|_| "20".into())

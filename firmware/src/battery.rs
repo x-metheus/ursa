@@ -1,6 +1,6 @@
 //! 设置页电量来自 BQ27220；正电流表示正在充电，不把 USB 连接当作充电。
 
-use ursa_ui::AppWindow;
+use crate::ui::AppWindow;
 
 unsafe extern "C" {
     fn ursa_battery_read(percent: *mut u16, current_ma: *mut i16, voltage_mv: *mut u16) -> i32;
