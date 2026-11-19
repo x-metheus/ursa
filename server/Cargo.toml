@@ -15,7 +15,8 @@ test = false
 async-trait = "0.1"
 base64 = "0.22"
 blake3 = "1.8"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 # crates.io publishes 0.1.0 only; 0.1.1 is the git tag.
 flowcat-core = { git = "https://github.com/AreevAI/flowcat", tag = "v0.1.1", default-features = false }
 futures = "0.3"
