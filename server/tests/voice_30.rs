@@ -238,6 +238,7 @@ async fn ask(agent: &Agent, conversation: &ConversationId, text: &str) {
     while let Some(reply) = replies.recv().await {
         match reply {
             Reply::Segment(_) => spoke = true,
+            Reply::Background(_) => panic!("Standalone Agent emitted an automatic result"),
             Reply::Failed => panic!("Agent turn failed for {text}"),
         }
     }

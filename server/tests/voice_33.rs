@@ -299,11 +299,16 @@ async fn job_finishes_after_button_interrupt_and_is_available_to_the_next_voice_
 
         // The completion occurred while recording. Continue the existing voice request.
         device.record_sample(2).await;
+        let policy = fixture.models.recv().await.unwrap();
+        assert_ne!(policy.body["stream"], true);
+        policy.answer(json!({"content":"[\"related\"]"}));
         fixture.models.recv().await.unwrap().answer(json!({"tool_calls":[job_tool("job_lookup")]}));
         let lookup = fixture.models.recv().await.unwrap();
         assert_eq!(lookup.tool_reply("insufficient_information")["result"]["outcome"]["summary"], "Which year should I check?");
-        lookup.answer(json!({"content":"Which year should I check?\n"}));
-        assert_eq!(fixture.speech.recv().await.unwrap(), "Which year should I check?");
+        lookup.answer(json!({"content":"I can continue once you tell me the year.\n"}));
+        assert_eq!(fixture.speech.recv().await.unwrap(), "The Job needs more information. Which year should I check?");
+        device.finish_segment().await;
+        assert_eq!(fixture.speech.recv().await.unwrap(), "I can continue once you tell me the year.");
         let next = device.finish_segment().await;
         assert!(next > old);
         evidence("button_interrupt", json!({"interrupted_segment":old,"late_ack_ignored":old,"lookup_segment_confirmed":next}));

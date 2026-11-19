@@ -216,6 +216,7 @@ async fn ask(agent: &Agent, conversation: &ConversationId, input: &str) -> Strin
     while let Some(event) = receiver.recv().await {
         match event {
             Reply::Segment(text) => reply.push(text),
+            Reply::Background(_) => panic!("Standalone Agent emitted an automatic result"),
             Reply::Failed => panic!("Agent failed on {input}"),
         }
     }

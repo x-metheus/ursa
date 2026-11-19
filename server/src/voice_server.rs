@@ -12,7 +12,10 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use server::voice_agent::{Agent, ConnectionId, ConversationId, Delivery, Reply};
+use server::voice_agent::{
+    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, Reply, ResultDelivery,
+    ResultSegment,
+};
 
 const MAX_RECORDING_SAMPLES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,6 +86,7 @@ struct Playback {
     _cancel_on_drop: DropGuard,
     heard: String,
     facts: Vec<Delivery>,
+    active_result: Option<BackgroundResultId>,
     segment: SegmentPlayback,
 }
 
@@ -96,6 +100,21 @@ enum SegmentPlayback {
 }
 
 impl Playback {
+    fn new(
+        replies: tokio::sync::mpsc::UnboundedReceiver<Reply>,
+        cancel: CancellationToken,
+        heard: String,
+    ) -> Self {
+        Self {
+            replies,
+            _cancel_on_drop: cancel.drop_guard(),
+            heard,
+            facts: Vec::new(),
+            active_result: None,
+            segment: SegmentPlayback::Idle,
+        }
+    }
+
     fn acknowledge(&mut self, segment: u64) -> bool {
         if let Some(fact) = self.facts.last_mut()
             && matches!(self.segment, SegmentPlayback::AwaitingAcknowledgment)
@@ -111,7 +130,11 @@ impl Playback {
 
 enum Work {
     Transcript(Result<String, String>),
-    Segment(String),
+    Segment {
+        text: String,
+        result: Option<BackgroundResultId>,
+    },
+    Announce(ResultSegment),
     Audio(Vec<i16>),
     AudioEnded,
     Done,
@@ -119,15 +142,23 @@ enum Work {
 }
 
 impl Phase {
-    async fn next(&mut self) -> Work {
+    async fn next(&mut self, results: &ResultDelivery) -> Work {
         match self {
-            Phase::Idle | Phase::Recording(_) => pending().await,
+            Phase::Idle => match results.next_idle() {
+                Some(segment) => Work::Announce(segment),
+                None => pending().await,
+            },
+            Phase::Recording(_) => pending().await,
             Phase::Transcribing(task) => Work::Transcript(task.await),
             Phase::Reply(playback) => match &mut playback.segment {
                 SegmentPlayback::Idle => match playback.replies.recv().await {
-                    Some(Reply::Segment(text)) => Work::Segment(text),
+                    Some(Reply::Segment(text)) => Work::Segment { text, result: None },
+                    Some(Reply::Background(ResultSegment { id, text })) => Work::Segment {
+                        text,
+                        result: Some(id),
+                    },
                     Some(Reply::Failed) => Work::Failed,
-                    None => Work::Done,
+                    None => results.next_related().map_or(Work::Done, Work::Announce),
                 },
                 SegmentPlayback::Streaming { audio, sent_audio } => match audio.next().await {
                     Some(Ok(samples)) => {
@@ -156,6 +187,9 @@ async fn session(
     next_segment: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let connection = ConnectionId(uuid::Uuid::new_v4());
+    let results = agent.result_delivery(conversation.clone(), connection);
+    let completions = agent.background_results().fuse();
+    futures::pin_mut!(completions);
     let mut phase = Phase::Idle;
     let mut previous_delivery = Vec::new();
     let mut utterance = 0;
@@ -166,6 +200,9 @@ async fn session(
                 Some(Message::Text(text)) => match serde_json::from_str(&text) {
                     Ok(DeviceEvent::ButtonDown) if !matches!(phase, Phase::Recording(_)) => {
                         if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
+                            if let Some(result) = &playback.active_result {
+                                results.abandon(result);
+                            }
                             previous_delivery = std::mem::take(&mut playback.facts);
                             drop(playback);
                             let unconfirmed = previous_delivery.iter()
@@ -180,13 +217,19 @@ async fn session(
                             unreachable!();
                         };
                         if !samples.is_empty() {
+                            results.await_input();
                             phase = Phase::Transcribing(transcribe(samples.into()));
                         }
                     }
                     Ok(DeviceEvent::PlaybackAck { segment }) => {
-                        let confirmed = match &mut phase {
-                            Phase::Reply(playback) => playback.acknowledge(segment),
-                            _ => false,
+                        let confirmed = if let Phase::Reply(playback) = &mut phase {
+                            let confirmed = playback.acknowledge(segment);
+                            if confirmed && let Some(result) = playback.active_result.take() {
+                                results.confirm(&result);
+                            }
+                            confirmed
+                        } else {
+                            false
                         };
                         let event = if confirmed { VoiceEvent::PlaybackConfirmed { segment } }
                             else { VoiceEvent::PlaybackAckIgnored { segment } };
@@ -199,6 +242,7 @@ async fn session(
                         && let Some(audio) = protocol::decode_pcm(&bytes)
                     {
                         if audio.len() > MAX_RECORDING_SAMPLES - samples.len() {
+                            results.await_input();
                             phase = Phase::Idle;
                             send(&mut socket, VoiceEvent::TurnFailed).await?;
                         } else {
@@ -207,20 +251,22 @@ async fn session(
                     }
                 }
                 Some(Message::Ping(_)) => tokio::time::timeout(SOCKET_TIMEOUT, socket.flush()).await??,
-                Some(Message::Close(_)) | None => return Ok(()),
+                Some(Message::Close(_)) => {
+                    tokio::time::timeout(SOCKET_TIMEOUT, socket.flush()).await??;
+                    return Ok(());
+                }
+                None => return Ok(()),
                 _ => {}
             },
-            work = phase.next() => match work {
+            Some(result) = completions.next() => results.offer(result),
+            work = phase.next(&results) => match work {
                 Work::Transcript(Ok(text)) if !text.trim().is_empty() => {
                     utterance += 1;
                     let cancel = CancellationToken::new();
-                    let replies = agent.ask_with_connection(
-                        conversation.clone(), text.clone(), previous_delivery.clone(), cancel.clone(), Some(connection),
+                    let replies = agent.ask_with_result_delivery(
+                        &results, text.clone(), previous_delivery.clone(), cancel.clone(),
                     ).await?;
-                    phase = Phase::Reply(Playback {
-                        replies, _cancel_on_drop: cancel.drop_guard(), heard: text, facts: Vec::new(),
-                        segment: SegmentPlayback::Idle,
-                    });
+                    phase = Phase::Reply(Playback::new(replies, cancel, text));
                 }
                 Work::Transcript(Ok(_)) => phase = Phase::Idle,
                 Work::Transcript(Err(error)) => {
@@ -228,8 +274,23 @@ async fn session(
                     phase = Phase::Idle;
                     send(&mut socket, VoiceEvent::TurnFailed).await?;
                 }
-                Work::Segment(text) => {
+                Work::Announce(segment) => {
+                    let cancel = CancellationToken::new();
+                    let replies = agent.announce_background_result(&results, segment, cancel.clone()).await?;
+                    if let Phase::Reply(playback) = &mut phase {
+                        playback.replies = replies;
+                        playback._cancel_on_drop = cancel.drop_guard();
+                    } else {
+                        utterance += 1;
+                        phase = Phase::Reply(Playback::new(replies, cancel, String::new()));
+                    }
+                }
+                Work::Segment { text, result } => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
+                    if let Some(result) = &result && !results.begin(result) {
+                        continue;
+                    }
+                    playback.active_result = result;
                     playback.facts.push(Delivery { segment: *next_segment, confirmed: false });
                     *next_segment += 1;
                     let audio = synthesize(text, playback.heard.clone(), utterance)
@@ -255,6 +316,9 @@ async fn session(
                 }
                 Work::Done | Work::Failed => {
                     if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
+                        if let Some(result) = &playback.active_result {
+                            results.abandon(result);
+                        }
                         previous_delivery = std::mem::take(&mut playback.facts);
                     }
                     if matches!(work, Work::Failed) {

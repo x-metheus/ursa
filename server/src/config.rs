@@ -94,6 +94,7 @@ pub struct Correction {
     pub terms: Vec<String>,
 }
 
+#[path = "config/reasoning.rs"]
 pub mod reasoning;
 
 /// Everything the server binary needs before it can open a 会话.

@@ -101,6 +101,7 @@ async fn run() -> Result<(), AgentError> {
             while let Some(event) = reply.recv().await {
                 match event {
                     Reply::Segment(text) => println!("{text}"),
+                    Reply::Background(segment) => println!("{}", segment.text),
                     Reply::Failed => return Err("Agent turn failed".into()),
                 }
             }

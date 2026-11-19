@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::SourceRef;
+use super::{ConversationId, SourceRef};
 use crate::durable::DurableFile;
 
 pub(super) use rig_run::{ForegroundHandoff, JobToolOrigin, VOICE_JOB_INSTRUCTIONS};
@@ -25,6 +25,12 @@ pub(super) use rig_run::{ForegroundHandoff, JobToolOrigin, VOICE_JOB_INSTRUCTION
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct JobId(pub String);
+
+impl JobId {
+    pub(super) fn result_id(&self) -> JobResultId {
+        JobResultId(format!("{self}-result"))
+    }
+}
 
 impl std::fmt::Display for JobId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -135,7 +141,7 @@ impl Record {
             };
         }
         let result = JobResult {
-            id: JobResultId(format!("{}-result", self.job.id)),
+            id: self.job.id.result_id(),
             finished_at_ms: now_ms(),
             outcome,
             unknown_operations,
@@ -254,6 +260,38 @@ impl Jobs {
             .iter()
             .find(|record| &record.job.id == id)
             .map(|record| record.job.clone())
+    }
+
+    /// Include ongoing Jobs so a changed goal can retire their eventual result.
+    pub(super) fn goals_for_connection(
+        &self,
+        conversation: &ConversationId,
+        connection: ConnectionId,
+    ) -> Vec<(JobResultId, String)> {
+        self.0
+            .state
+            .lock()
+            .expect("Job state")
+            .records
+            .iter()
+            .map(|record| &record.job)
+            .filter(|job| {
+                job.origin.connection == Some(connection)
+                    && &job.origin.turn.conversation == conversation
+            })
+            .filter_map(|job| {
+                let id = match &job.state {
+                    JobState::Finished { result } => {
+                        if matches!(result.outcome, JobOutcome::Cancelled { .. }) {
+                            return None;
+                        }
+                        result.id.clone()
+                    }
+                    _ => job.id.result_id(),
+                };
+                Some((id, job.handoff.goal.clone()))
+            })
+            .collect()
     }
 
     fn recent(&self) -> Vec<Job> {

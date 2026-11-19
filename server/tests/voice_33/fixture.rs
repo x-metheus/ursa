@@ -82,6 +82,11 @@ impl Fixture {
         self.directory.path()
     }
 
+    #[allow(dead_code)] // Also shared with the in-process Voice Server tests in #34.
+    pub fn provider_url(&self) -> &str {
+        &self.address
+    }
+
     pub async fn agent(&self) -> Agent {
         let tools = ToolServer::new().run();
         tools.add_dynamic_tool(DynamicTool::new(
@@ -286,6 +291,11 @@ async fn transcribe(body: Bytes) -> Json<Value> {
         1 => HANDOFF,
         2 => LOOKUP,
         3 => CANCEL,
+        4 => "I'm still waiting for that archived station reading.",
+        5 => "For that same archive, also check the timestamp of the reading.",
+        6 => "Forget the archive. I only want tomorrow's station forecast now.",
+        7 => "What is two plus two?",
+        8 => "What is the result of job two?",
         _ => panic!("unexpected PCM"),
     };
     Json(json!({"text":text}))
@@ -317,6 +327,7 @@ pub async fn ask(
 pub async fn segment(replies: &mut mpsc::UnboundedReceiver<Reply>) -> String {
     match replies.recv().await {
         Some(Reply::Segment(text)) => text,
+        Some(Reply::Background(_)) => panic!("Standalone Agent emitted an automatic result"),
         Some(Reply::Failed) => panic!("Agent reply failed"),
         None => panic!("Agent closed before emitting segment"),
     }
@@ -380,5 +391,11 @@ impl Device {
 
     pub async fn disconnect(mut self) {
         self.0.close(None).await.unwrap();
+    }
+
+    #[allow(dead_code)] // #34 uses this to fence the connection's close handshake.
+    pub async fn disconnect_confirmed(mut self) {
+        self.0.close(None).await.unwrap();
+        assert!(matches!(self.0.next().await, Some(Ok(Message::Close(_)))));
     }
 }
