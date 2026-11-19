@@ -1,4 +1,4 @@
-use std::{path::Path, process::Stdio};
+use std::{path::Path, process::Stdio, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -17,7 +17,10 @@ use rig::{
 };
 use rmcp::{model::ClientConfig, transport::StreamableHttpClientTransport};
 use serde_json::{Value, json};
-use server::voice_agent::{Agent, ConversationId, Reply};
+use server::{
+    scheduled_tasks::ScheduleClock,
+    voice_agent::{Agent, ConversationId, Reply},
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -31,6 +34,13 @@ use tokio_util::sync::CancellationToken;
 pub const HANDOFF: &str = "Investigate the station's historical readings in the background.";
 pub const LOOKUP: &str = "What is the result of job one?";
 pub const CANCEL: &str = "Cancel job one now.";
+pub const ANNOUNCE: &str = "In ten seconds, remind me of the archived station reading.";
+pub const ANNOUNCE_SECOND: &str = "In twenty seconds, announce tomorrow's station forecast.";
+pub const RECORD: &str = "In five seconds, save the current station reading quietly.";
+pub const ANNOUNCE_INTERVAL: &str = "Every ten seconds, announce the current station reading.";
+pub const EDIT_SCHEDULE: &str = "For scheduled task one, check the north station instead.";
+pub const SCHEDULE_RESULTS: &str = "Look up the recent executions of scheduled task one.";
+pub const ANNOUNCE_THIRD: &str = "In thirty seconds, announce the current station reading.";
 
 pub struct Fixture {
     directory: tempfile::TempDir,
@@ -88,6 +98,10 @@ impl Fixture {
     }
 
     pub async fn agent(&self) -> Agent {
+        self.start_agent(None).await
+    }
+
+    pub async fn start_agent(&self, clock: Option<Arc<dyn ScheduleClock>>) -> Agent {
         let tools = ToolServer::new().run();
         tools.add_dynamic_tool(DynamicTool::new(
             "fixture_profile_update".try_into().unwrap(),
@@ -106,15 +120,21 @@ impl Fixture {
             .with_base_url(&self.address)
             .connect(ReqwestClient::default());
         let model = client.chat("fixture").erase();
-        Agent::start(
-            AgentBuilder::new(model.clone())
-                .tool_server_handle(tools)
-                .build(),
-            model,
-            client.embedding("fixture", None).erase(),
-            self.data(),
-            Some(mcp),
-        )
+        let rig = AgentBuilder::new(model.clone())
+            .tool_server_handle(tools)
+            .build();
+        let embedding = client.embedding("fixture", None).erase();
+        match clock {
+            Some(clock) => Agent::start_with_schedule_clock(
+                rig,
+                model,
+                embedding,
+                self.data(),
+                Some(mcp),
+                clock,
+            ),
+            None => Agent::start(rig, model, embedding, self.data(), Some(mcp)),
+        }
         .unwrap()
     }
 
@@ -296,6 +316,15 @@ async fn transcribe(body: Bytes) -> Json<Value> {
         6 => "Forget the archive. I only want tomorrow's station forecast now.",
         7 => "What is two plus two?",
         8 => "What is the result of job two?",
+        9 => ANNOUNCE,
+        10 => ANNOUNCE_SECOND,
+        11 => RECORD,
+        12 => ANNOUNCE_INTERVAL,
+        13 => EDIT_SCHEDULE,
+        14 => SCHEDULE_RESULTS,
+        15 => "Look up the recent executions of scheduled task two.",
+        16 => "Drop tomorrow's forecast. For that same archive, also check the timestamp.",
+        17 => ANNOUNCE_THIRD,
         _ => panic!("unexpected PCM"),
     };
     Json(json!({"text":text}))

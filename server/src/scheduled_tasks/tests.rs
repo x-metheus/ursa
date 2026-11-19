@@ -9,7 +9,7 @@ fn time(value: &str) -> DateTime<Utc> {
 
 fn request(store: &mut Store, now: DateTime<Utc>, request: serde_json::Value) -> serde_json::Value {
     store
-        .manage(serde_json::from_value(request).unwrap(), now)
+        .manage(serde_json::from_value(request).unwrap(), now, None)
         .unwrap()
 }
 
@@ -133,6 +133,44 @@ fn a_failed_write_cannot_advance_or_publish_an_occurrence() {
 }
 
 #[test]
+fn legacy_record_only_tasks_and_executions_survive_schema_upgrade() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = time("2026-01-01T00:00:00Z");
+    let mut store = Store::open(directory.path(), now).unwrap();
+    request(
+        &mut store,
+        now,
+        json!({"action":"create","instruction":"record","rule":{"kind":"interval","seconds":10}}),
+    );
+    let due = store.next().unwrap().unwrap();
+    let claim = store.claim(due, due.at).unwrap().unwrap();
+    let event = store
+        .finish(
+            &claim,
+            &Outcome::Succeeded {
+                summary: "saved".into(),
+            },
+            due.at,
+        )
+        .unwrap()
+        .unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(directory.path().join("scheduled-tasks.sqlite3")).unwrap();
+    db.execute("ALTER TABLE execution DROP COLUMN announcement", [])
+        .unwrap();
+    drop(db);
+
+    let mut store = Store::open(directory.path(), due.at).unwrap();
+    assert_eq!(
+        request(&mut store, due.at, json!({"action":"results","id":1})),
+        json!([event])
+    );
+    let next = store.next().unwrap().unwrap();
+    let claim = store.claim(next, next.at).unwrap().unwrap();
+    assert_eq!(claim.task_type, TaskType::RecordOnly);
+}
+
+#[test]
 fn local_daily_skips_gap_and_uses_first_fall_back_instant_once() {
     use super::Rule;
     let rule = |hour, minute| Rule::LocalDaily {
@@ -172,7 +210,7 @@ fn invalid_changes_leave_the_original_due_in_place() {
     ] {
         let change: Request =
             serde_json::from_value(json!({"action":"edit","id":1,"rule":rule})).unwrap();
-        assert!(store.manage(change, now).is_err());
+        assert!(store.manage(change, now, None).is_err());
         assert_eq!(store.next().unwrap(), Some(original));
     }
 }

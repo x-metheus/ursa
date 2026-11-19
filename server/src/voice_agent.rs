@@ -23,7 +23,10 @@ use rig::{
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::scheduled_tasks::{CompletedOccurrence, ScheduleClock, ScheduleRuntime, SystemClock};
+use crate::scheduled_tasks::{
+    AnnouncementOrigin, AnnouncementRequest, CompletedOccurrence, ScheduleClock, ScheduleRuntime,
+    SystemClock,
+};
 
 mod background_results;
 mod deletion;
@@ -326,11 +329,10 @@ impl Agent {
         ResultDelivery::new(conversation, connection)
     }
 
-    /// Open a live completion feed. Scheduled announcements can supply the same
-    /// BackgroundResult type after their occurrence has committed.
+    /// Open a live completion feed for Jobs and committed Scheduled Task announcements.
     pub fn background_results(&self) -> impl Stream<Item = BackgroundResult> + use<> {
         let jobs = self.jobs.clone();
-        stream::unfold(
+        let job_results = stream::unfold(
             (self.job_completions(), jobs),
             |(mut completions, jobs)| async move {
                 loop {
@@ -353,7 +355,29 @@ impl Agent {
                     }
                 }
             },
-        )
+        );
+        let scheduled_results = stream::unfold(
+            self.subscribe_scheduled_executions(),
+            |mut completions| async move {
+                loop {
+                    match completions.recv().await {
+                        Ok(completion) => {
+                            if let Some(result) = BackgroundResult::from_scheduled(completion) {
+                                return Some((result, completions));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                            tracing::warn!(
+                                count,
+                                "Scheduled completion feed lagged; skipped results remain queryable"
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            },
+        );
+        stream::select(job_results, scheduled_results)
     }
 
     pub async fn ask_with_result_delivery(
@@ -512,7 +536,17 @@ async fn run_turn(
     }
     let active = turn.cancel.child_token();
     let foreground_scope = active.clone().drop_guard();
-    let mut tool_context = working_memory.foreground_context(&turn.input, active);
+    let mut tool_context = working_memory.foreground_context(&turn.input, active.clone());
+    if let Some(connection) = turn.connection {
+        tool_context = tool_context.with_scope(Arc::new(AnnouncementRequest {
+            origin: AnnouncementOrigin {
+                turn: source.clone(),
+                connection,
+            },
+            input: turn.input.clone(),
+            active,
+        }));
+    }
     tool_context.insert(RecallRequestSource(source.clone()))?;
     let tools = ToolObservations::default();
     let handoff = ForegroundHandoff::default();

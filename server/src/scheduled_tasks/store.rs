@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
 use super::{
-    CompletedOccurrence, Outcome, TaskType,
+    Announcement, AnnouncementOrigin, CompletedOccurrence, Outcome, TaskType,
     rule::{Rule, invalid},
     tools::Request,
 };
@@ -31,6 +31,7 @@ pub(super) struct Claim {
     due: Trigger,
     pub(super) instruction: String,
     pub(super) task_type: TaskType,
+    announcement: Option<Announcement>,
 }
 
 #[derive(Serialize)]
@@ -48,6 +49,8 @@ struct Spec {
     instruction: String,
     rule: Rule,
     task_type: TaskType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    announcement_origin: Option<AnnouncementOrigin>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -104,10 +107,22 @@ impl Store {
                  task_type TEXT NOT NULL,
                  completed_at INTEGER,
                  outcome TEXT,
+                 announcement TEXT,
                  UNIQUE(task_id, revision, scheduled_at)
              );
              CREATE INDEX IF NOT EXISTS execution_recent ON execution(task_id, scheduled_at DESC, id DESC);",
         ).map_err(io::Error::other)?;
+        let has_announcement = store.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('execution') WHERE name = 'announcement')",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).map_err(io::Error::other)?;
+        if !has_announcement {
+            store
+                .db
+                .execute("ALTER TABLE execution ADD COLUMN announcement TEXT", [])
+                .map_err(io::Error::other)?;
+        }
         store.recover(now)?;
         Ok(store)
     }
@@ -191,10 +206,22 @@ impl Store {
             params![stamp(next), state, task.id],
         )
         .map_err(io::Error::other)?;
+        let announcement = task.spec.announcement_origin.map(|origin| Announcement {
+            origin,
+            goal: task.spec.instruction.clone(),
+        });
         tx.execute(
-            "INSERT INTO execution (task_id, revision, scheduled_at, task_type) VALUES (?1, ?2, ?3, ?4)",
-            params![task.id, due.revision, due.at.timestamp_millis(), encode(&task.spec.task_type)?],
-        ).map_err(io::Error::other)?;
+            "INSERT INTO execution (task_id, revision, scheduled_at, task_type, announcement)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                task.id,
+                due.revision,
+                due.at.timestamp_millis(),
+                encode(&task.spec.task_type)?,
+                announcement.as_ref().map(encode).transpose()?,
+            ],
+        )
+        .map_err(io::Error::other)?;
         let id = tx.last_insert_rowid();
         tx.commit().map_err(io::Error::other)?;
         Ok(Some(Claim {
@@ -202,6 +229,7 @@ impl Store {
             due,
             instruction: task.spec.instruction,
             task_type: task.spec.task_type,
+            announcement,
         }))
     }
 
@@ -235,10 +263,16 @@ impl Store {
             scheduled_at: claim.due.at,
             completed_at: instant(now.timestamp_millis())?,
             outcome: outcome.clone(),
+            announcement: claim.announcement.clone(),
         }))
     }
 
-    pub(super) fn manage(&mut self, request: Request, now: DateTime<Utc>) -> io::Result<Value> {
+    pub(super) fn manage(
+        &mut self,
+        request: Request,
+        now: DateTime<Utc>,
+        announcement_origin: Option<AnnouncementOrigin>,
+    ) -> io::Result<Value> {
         let now = instant(now.timestamp_millis())?;
         match request {
             Request::List => value(tasks(
@@ -255,11 +289,15 @@ impl Store {
                 rule,
                 task_type,
             } => {
+                if (task_type == TaskType::Announce) != announcement_origin.is_some() {
+                    return Err(invalid("announce type requires a verified delivery origin"));
+                }
                 let due = rule.first_after(now)?;
                 let spec = Spec {
                     instruction: checked_instruction(instruction)?,
                     rule,
                     task_type,
+                    announcement_origin,
                 };
                 self.db
                     .execute(
@@ -328,7 +366,7 @@ impl Store {
 
     fn results(&self, id: i64) -> io::Result<Vec<CompletedOccurrence>> {
         let mut query = self.db.prepare(
-            "SELECT id, task_type, scheduled_at, completed_at, outcome FROM execution
+            "SELECT id, task_type, scheduled_at, completed_at, outcome, announcement FROM execution
              WHERE task_id = ?1 AND completed_at IS NOT NULL ORDER BY scheduled_at DESC, id DESC LIMIT ?2",
         ).map_err(io::Error::other)?;
         let mut rows = query
@@ -343,6 +381,10 @@ impl Store {
                 scheduled_at: instant(field(row, 2)?)?,
                 completed_at: instant(field(row, 3)?)?,
                 outcome: serde_json::from_str(&field::<String>(row, 4)?)?,
+                announcement: field::<Option<String>>(row, 5)?
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
             });
         }
         Ok(results)

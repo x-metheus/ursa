@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::scheduled_tasks::{CompletedOccurrence, Outcome, TaskType};
+
 use super::{
     AgentError, ConnectionId, ConversationId, JobCompletion, JobOutcome, JobResultId, Jobs,
     SourceRef,
@@ -61,6 +63,27 @@ impl BackgroundResult {
             connection,
             speech: summary,
             goal,
+        })
+    }
+
+    pub(super) fn from_scheduled(completion: CompletedOccurrence) -> Option<Self> {
+        if completion.task_type != TaskType::Announce {
+            return None;
+        }
+        let announcement = completion.announcement?;
+        let speech = match completion.outcome {
+            Outcome::Succeeded { summary } => summary,
+            Outcome::Failed { summary } => format!("Scheduled Task failed. {summary}"),
+            Outcome::Unknown { summary } => {
+                format!("A Scheduled Task outcome is unknown. {summary}")
+            }
+        };
+        Some(Self {
+            id: BackgroundResultId::ScheduledExecution(completion.id),
+            turn: announcement.origin.turn,
+            connection: announcement.origin.connection,
+            goal: announcement.goal,
+            speech,
         })
     }
 }
@@ -133,6 +156,7 @@ impl ResultDelivery {
         }
         let mut state = self.state.lock().expect("background results");
         if state.entry(&result.id).is_none() && !state.obsolete(&result.id) {
+            tracing::trace!(result = ?result.id, "Offered background result delivery");
             state.entries.push(Entry {
                 result,
                 status: Status::Pending,
@@ -212,51 +236,44 @@ impl ResultDelivery {
         observer: &RigAgent,
         cancel: &CancellationToken,
     ) -> Result<Vec<ResultSegment>, AgentError> {
-        let candidates = self.candidates(jobs);
-        let relations = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            let earlier: Vec<_> = previous
-                .iter()
-                .filter_map(|message| match message {
-                    Message::User { content } => Some(content.iter()),
-                    _ => None,
-                })
-                .flatten()
-                .filter_map(|part| match part {
-                    UserContent::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                })
-                .rev()
-                .take(4)
-                .collect();
-            let goals: Vec<_> = candidates
-                .iter()
-                .map(|(id, goal)| json!({"result_id": id, "goal": goal}))
-                .collect();
-            let data = json!({"current_request": input, "recent_requests_newest_first": earlier, "goals": goals});
-            let response = observer
-                .prompt(data.to_string())
-                .preamble(CLASSIFY)
-                .max_turns(1)
-                .max_tokens(256)
-                .run()
-                .await?;
-            let relations: Vec<Relation> = serde_json::from_str(response.output().trim())?;
-            if relations.len() != candidates.len() {
-                return Err(
-                    "Background result policy returned the wrong number of decisions".into(),
-                );
+        let earlier: Vec<_> = previous
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content } => Some(content.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                UserContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .rev()
+            .take(4)
+            .collect();
+        let mut decisions = classify(self.candidates(jobs), input, &earlier, observer).await?;
+        let late = {
+            let state = self.state.lock().expect("background results");
+            if state.input != input_version || cancel.is_cancelled() {
+                return Ok(Vec::new());
             }
-            relations
+            // Take one final snapshot under the same lock as offer(). Arrivals
+            // after this cutoff can wait for idle without delaying the reply.
+            state
+                .pending_goals()
+                .filter(|(id, _)| {
+                    matches!(id, BackgroundResultId::ScheduledExecution(_))
+                        && !decisions.contains_key(*id)
+                })
+                .map(|(id, goal)| (id.clone(), goal.to_owned()))
+                .collect()
         };
+        decisions.extend(classify(late, input, &earlier, observer).await?);
+
         let mut state = self.state.lock().expect("background results");
         if state.input != input_version || cancel.is_cancelled() {
             return Ok(Vec::new());
         }
-        for ((id, _), relation) in candidates.into_iter().zip(relations) {
-            state.decisions.insert(id, relation);
-        }
+        state.decisions.extend(decisions);
         state.turn = Some(source);
         state.understood = true;
         Ok(state.eligible(true).collect())
@@ -266,10 +283,8 @@ impl ResultDelivery {
         let goals = jobs.goals_for_connection(&self.conversation, self.connection);
         let state = self.state.lock().expect("background results");
         let mut candidates: Vec<_> = state
-            .entries
-            .iter()
-            .filter(|entry| entry.status == Status::Pending && !state.obsolete(&entry.result.id))
-            .map(|entry| (entry.result.id.clone(), entry.result.goal.clone()))
+            .pending_goals()
+            .map(|(id, goal)| (id.clone(), goal.to_owned()))
             .collect();
         for (id, goal) in goals {
             let id = BackgroundResultId::Job(id);
@@ -281,7 +296,47 @@ impl ResultDelivery {
     }
 }
 
+async fn classify(
+    candidates: Vec<(BackgroundResultId, String)>,
+    input: &str,
+    earlier: &[&str],
+    observer: &RigAgent,
+) -> Result<HashMap<BackgroundResultId, Relation>, AgentError> {
+    if candidates.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let goals: Vec<_> = candidates
+        .iter()
+        .map(|(id, goal)| json!({"result_id": id, "goal": goal}))
+        .collect();
+    let data =
+        json!({"current_request": input, "recent_requests_newest_first": earlier, "goals": goals});
+    let response = observer
+        .prompt(data.to_string())
+        .preamble(CLASSIFY)
+        .max_turns(1)
+        .max_tokens(256)
+        .run()
+        .await?;
+    let relations: Vec<Relation> = serde_json::from_str(response.output().trim())?;
+    if relations.len() != candidates.len() {
+        return Err("Background result policy returned the wrong number of decisions".into());
+    }
+    Ok(candidates
+        .into_iter()
+        .map(|(id, _)| id)
+        .zip(relations)
+        .collect())
+}
+
 impl State {
+    fn pending_goals(&self) -> impl Iterator<Item = (&BackgroundResultId, &str)> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.status == Status::Pending && !self.obsolete(&entry.result.id))
+            .map(|entry| (&entry.result.id, entry.result.goal.as_str()))
+    }
+
     fn entry(&self, id: &BackgroundResultId) -> Option<&Entry> {
         self.entries.iter().find(|entry| &entry.result.id == id)
     }

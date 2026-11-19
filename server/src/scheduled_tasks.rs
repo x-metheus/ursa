@@ -12,12 +12,14 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use rig::{DynModel, operation, tool::rmcp::McpConnection};
+use rig::{AgentBuilder, DynModel, operation, tool::rmcp::McpConnection};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Notify, broadcast},
     task::{JoinHandle, JoinSet},
 };
+
+use crate::voice_agent::{ConnectionId, SourceRef};
 
 mod execution;
 mod rule;
@@ -29,7 +31,8 @@ mod tests;
 
 use rule::Rule;
 use store::{Claim, Store};
-pub(super) use tools::Management;
+pub(crate) use tools::AnnouncementRequest;
+use tools::Management;
 
 /// Scheduler time and wakeup source. Waking early is safe; claims recheck the time.
 pub trait ScheduleClock: Send + Sync + 'static {
@@ -62,6 +65,20 @@ impl ScheduleClock for SystemClock {
 pub enum TaskType {
     #[default]
     RecordOnly,
+    Announce,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AnnouncementOrigin {
+    pub turn: SourceRef,
+    pub connection: ConnectionId,
+}
+
+/// The delivery identity and goal captured when an occurrence is claimed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Announcement {
+    pub origin: AnnouncementOrigin,
+    pub goal: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -83,6 +100,8 @@ pub struct CompletedOccurrence {
     pub scheduled_at: DateTime<Utc>,
     pub completed_at: DateTime<Utc>,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announcement: Option<Announcement>,
 }
 
 pub(crate) struct ScheduleRuntime {
@@ -135,7 +154,12 @@ impl ScheduleRuntime {
         let database = Arc::new(Mutex::new(Some(Store::open(&data_dir, clock.now())?)));
         let changed = Arc::new(Notify::new());
         let (completed, _) = broadcast::channel(32);
-        let management = Management::new(Arc::downgrade(&database), clock.clone(), changed.clone());
+        let management = Management::new(
+            Arc::downgrade(&database),
+            clock.clone(),
+            changed.clone(),
+            AgentBuilder::new(model.clone()).build(),
+        );
         let worker = tokio::spawn(run(
             database.clone(),
             changed,

@@ -6,7 +6,7 @@ When the user submits speech, the Agent uses the existing Rig observation model 
 
 The Voice Server polls device input before background and playback work. Each result’s stable ID is bound to its active Spoken segment. Only a matching `playback_ack` after its `segment_end` confirms delivery. ButtonDown abandons the active result segment and starts recording. A duplicate ACK, an old ACK during another segment, and an ACK from a new connection cannot change that result’s delivery state. Generated speech is saved in Message History independently of confirmation. Outcomes and their identities remain in the durable Job store. Automatic eligibility and delivery state live for the originating connection.
 
-For #36, a committed occurrence chosen for announcement can enter `Agent::background_results` as a `BackgroundResult` with `BackgroundResultId::ScheduledExecution(occurrence_id)` and its original delivery identity. `ResultDelivery::offer` applies the same eligibility and acknowledgment path. #34 tests this typed input in the Agent.
+The same feed carries committed `announce` occurrences as `BackgroundResultId::ScheduledExecution(occurrence_id)`. Their saved origin determines eligibility, and their Spoken segments use the same acknowledgment path. The [Scheduled Tasks documentation](issue-35-scheduled-tasks.md) describes the classification cutoff for these results.
 
 ## Reproduce the local checks
 
