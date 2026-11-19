@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, fs::File, io, sync::Arc};
 
 use rig::{
     DynModel,
@@ -59,7 +59,7 @@ impl Recall {
         &self,
         query: &str,
         exclude: Option<&SourceRef>,
-    ) -> Result<RecallResult, AgentError> {
+    ) -> Result<(File, RecallResult), AgentError> {
         let query = query.trim();
         if query.is_empty() || query.len() > CHUNK_BYTES {
             return Err(io::Error::new(
@@ -70,12 +70,15 @@ impl Recall {
         }
         let mut vectors = self.vectors.lock().await;
         let sessions = self.sessions.clone();
-        let snapshot = tokio::task::spawn_blocking(move || {
+        let (visibility, snapshot) = tokio::task::spawn_blocking(move || {
+            let visibility = sessions.lock_visibility(true)?;
             let mut originals = Vec::new();
             for conversation in sessions.conversations()? {
-                originals.extend(sessions.history(&conversation)?);
+                if sessions.pending_deletion(&conversation)?.is_none() {
+                    originals.extend(sessions.history(&conversation)?);
+                }
             }
-            Ok::<_, AgentError>(originals)
+            Ok::<_, AgentError>((visibility, originals))
         })
         .await??;
         let mut originals = HashMap::new();
@@ -139,10 +142,13 @@ impl Recall {
         }
         vectors.extend(fresh);
         if vectors.is_empty() {
-            return Ok(RecallResult {
-                indexed_sources: 0,
-                hits: Vec::new(),
-            });
+            return Ok((
+                visibility,
+                RecallResult {
+                    indexed_sources: 0,
+                    hits: Vec::new(),
+                },
+            ));
         }
         let store = InMemoryVectorStore::from_documents_with_ids(vectors.iter().map(
             |(source, embedding)| {
@@ -167,10 +173,13 @@ impl Recall {
             .filter_map(|hit| originals.remove(&hit.document))
             .take(MAX_HITS)
             .collect();
-        Ok(RecallResult {
-            indexed_sources: index.len(),
-            hits,
-        })
+        Ok((
+            visibility,
+            RecallResult {
+                indexed_sources: index.len(),
+                hits,
+            },
+        ))
     }
 }
 
@@ -208,7 +217,7 @@ impl Tool for Recall {
         let source = context
             .get::<RecallRequestSource>()
             .map_err(io::Error::other)?;
-        let result = self
+        let (_visibility, result) = self
             .search(&args.query, source.as_ref().map(|source| &source.0))
             .await
             .map_err(|error| {

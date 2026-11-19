@@ -23,6 +23,7 @@ use rig::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod deletion;
 mod memory;
 mod observations;
 mod recall;
@@ -31,6 +32,7 @@ pub use memory::{ConversationId, Original, SourceRef};
 pub use observations::Observation;
 pub use recall::RecallResult;
 
+use deletion::Deletion;
 use memory::Sessions;
 use observations::Observations;
 use recall::{Recall, RecallRequestSource};
@@ -58,6 +60,7 @@ pub struct Agent {
     turns: mpsc::Sender<Turn>,
     sessions: Sessions,
     recall: Recall,
+    observer: RigAgent,
 }
 
 struct Turn {
@@ -80,12 +83,13 @@ impl Agent {
         let recall = Recall::new(sessions.clone(), embedding_model);
         rig.tool_server_handle().add_tool(recall.clone());
         let observer = AgentBuilder::new(observation_model).build();
+        let turn_observer = observer.clone();
         let (turns, mut receive) = mpsc::channel::<Turn>(8);
         let writer = sessions.clone();
         tokio::spawn(async move {
             let _mcp = mcp;
             while let Some(turn) = receive.recv().await {
-                if let Err(error) = run_turn(&rig, &observer, &writer, &turn).await {
+                if let Err(error) = run_turn(&rig, &turn_observer, &writer, &turn).await {
                     tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
                     let _ = turn.reply.send(Reply::Failed);
                 }
@@ -95,34 +99,64 @@ impl Agent {
             turns,
             sessions,
             recall,
+            observer,
         })
     }
 
     pub async fn history(&self, id: &ConversationId) -> Result<Vec<Original>, AgentError> {
         let sessions = self.sessions.clone();
         let id = id.clone();
-        Ok(tokio::task::spawn_blocking(move || sessions.history(&id)).await??)
+        tokio::task::spawn_blocking(move || {
+            let _visibility = sessions.lock_visibility(true)?;
+            sessions.check_available(&id)?;
+            Ok(sessions.history(&id)?)
+        })
+        .await?
     }
 
     /// Resolve a public source reference against the current Message History.
     pub async fn original(&self, source: &SourceRef) -> Result<Option<Original>, AgentError> {
         let sessions = self.sessions.clone();
         let source = source.clone();
-        Ok(tokio::task::spawn_blocking(move || sessions.original(&source)).await??)
+        tokio::task::spawn_blocking(move || {
+            let _visibility = sessions.lock_visibility(true)?;
+            sessions.check_available(&source.conversation)?;
+            Ok(sessions.original(&source)?)
+        })
+        .await?
     }
 
     pub async fn observations(&self, id: &ConversationId) -> Result<Vec<Observation>, AgentError> {
         let sessions = self.sessions.clone();
         let id = id.clone();
         tokio::task::spawn_blocking(move || {
+            let _visibility = sessions.lock_visibility(true)?;
+            sessions.check_available(&id)?;
             let history = sessions.load(&id)?;
             Ok(Observations::load(&sessions, &id, &history)?.into_public())
         })
         .await?
     }
 
+    /// Delete a Message History entry by exact source ID and purge dependent memory.
+    /// Returns false for an absent source. Retry the same source after a partial failure.
+    /// A concurrent reader or writer can cause a retryable `WouldBlock` error.
+    pub async fn delete_message(&self, source: &SourceRef) -> Result<bool, AgentError> {
+        let sessions = self.sessions.clone();
+        let source = source.clone();
+        let deletion =
+            tokio::task::spawn_blocking(move || Deletion::begin(sessions, source)).await??;
+        let Some(mut deletion) = deletion else {
+            return Ok(false);
+        };
+        deletion.rebuild_observations(&self.observer).await?;
+        tokio::task::spawn_blocking(move || deletion.finish()).await??;
+        Ok(true)
+    }
+
     pub async fn recall(&self, query: &str) -> Result<RecallResult, AgentError> {
-        self.recall.search(query, None).await
+        let (_visibility, result) = self.recall.search(query, None).await?;
+        Ok(result)
     }
 
     pub async fn ask(
@@ -155,6 +189,10 @@ async fn run_turn(
 ) -> Result<(), AgentError> {
     let id = &turn.conversation;
     let _turn_lock = sessions.lock_turn(id)?;
+    // A turn can use Recall across conversations. Finish publishing its transcript before
+    // a deletion can fence any of the originals that were available to the turn.
+    let _visibility = sessions.lock_visibility(true)?;
+    sessions.check_available(id)?;
     let input = Message::user(turn.input.clone());
     let mut history = sessions.load(id)?;
     let previous_len = history.messages().len();

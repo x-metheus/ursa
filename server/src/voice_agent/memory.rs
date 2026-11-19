@@ -67,7 +67,7 @@ impl fmt::Display for ConversationId {
 }
 
 impl ConversationId {
-    fn log_name(&self) -> String {
+    pub(super) fn log_name(&self) -> String {
         format!("{LOG_PREFIX}{self}")
     }
 }
@@ -94,39 +94,34 @@ pub struct Original {
     pub message: Message,
 }
 
-/// Message History lives solely in Rig's logs. Only the Agent turn loop appends to them.
+/// Message History lives solely in Rig's logs. The Agent owns its mutations.
 #[derive(Clone)]
 pub(super) struct Sessions {
     pub(super) store: DirStore,
-    turn_locks: PathBuf,
+    pub(super) root: PathBuf,
 }
 
 impl Sessions {
     pub(super) fn open(data_dir: &Path) -> Result<Self, SessionError> {
-        let dir = data_dir.join("voice-sessions");
+        let root = data_dir.join("voice-sessions");
         Ok(Self {
-            store: DirStore::open(&dir)?,
-            turn_locks: dir.join("turn-locks"),
+            store: DirStore::open(&root)?,
+            root,
         })
     }
 
-    // Rig guards each append. Hold ownership across both saves and any observation write.
+    pub(super) fn turn_locks(&self) -> PathBuf {
+        self.root.join("turn-locks")
+    }
+
+    // Rig guards individual writes. Hold ownership across the whole turn or deletion.
     pub(super) fn lock_turn(&self, id: &ConversationId) -> io::Result<File> {
-        fs::create_dir_all(&self.turn_locks)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.turn_locks.join(format!("{id}.lock")))?;
-        match lock.try_lock() {
-            Ok(()) => Ok(lock),
-            Err(TryLockError::WouldBlock) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "this conversation already has an active writer",
-            )),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
+        lock_file(&self.turn_locks().join(format!("{id}.lock")), false)
+    }
+
+    // Separate from writer ownership so a turn may call Recall while holding its turn lock.
+    pub(super) fn lock_visibility(&self, shared: bool) -> io::Result<File> {
+        lock_file(&self.root.join("visibility.lock"), shared)
     }
 
     pub(super) fn load(&self, id: &ConversationId) -> Result<Conversation, SessionError> {
@@ -170,6 +165,31 @@ impl Sessions {
             .filter_map(|name| name.strip_prefix(LOG_PREFIX))
             .map(str::parse)
             .collect()
+    }
+}
+
+fn lock_file(path: &Path, shared: bool) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let result = if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    match result {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Agent memory is busy",
+        )),
+        Err(TryLockError::Error(error)) => Err(error),
     }
 }
 

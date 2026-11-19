@@ -49,18 +49,57 @@ impl Observations {
         id: &ConversationId,
         history: &Conversation,
     ) -> Result<Self, AgentError> {
-        let bytes = match sessions.store.read_file(&file(id)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self(Vec::new())),
-            Err(error) => return Err(error.into()),
-        };
-        let mut records: Vec<StoredObservation> = serde_json::from_slice(&bytes)?;
+        let mut observations = Self::read(sessions, id)?;
         let entries = history.entries().map(|entry| (entry.id, entry)).collect();
-        records.retain(|record| {
-            source_digest(id, &entries, &record.observation.sources)
-                .is_some_and(|digest| digest == record.source_digest)
-        });
-        Ok(Self(records))
+        observations.0.retain(|record| record.matches(id, &entries));
+        Ok(observations)
+    }
+
+    pub(super) fn read(sessions: &Sessions, id: &ConversationId) -> Result<Self, AgentError> {
+        match sessions.store.read_file(&file(id)) {
+            Ok(bytes) => Ok(Self(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self(Vec::new())),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // Rebuild any affected note, including a reflection, exclusively from surviving originals.
+    pub(super) async fn rebuild(
+        &mut self,
+        observer: &RigAgent,
+        id: &ConversationId,
+        history: &Conversation,
+    ) -> Result<bool, AgentError> {
+        let entries = history.entries().map(|entry| (entry.id, entry)).collect();
+        let mut rebuilt = Vec::with_capacity(self.0.len());
+        let mut changed = false;
+        for record in self.0.drain(..) {
+            if record.matches(id, &entries) {
+                rebuilt.push(record);
+                continue;
+            }
+            changed = true;
+            let surviving: Vec<_> = record
+                .observation
+                .sources
+                .into_iter()
+                .filter(|source| source.conversation == *id)
+                .filter_map(|source| entries.get(&source.message_id).copied())
+                .collect();
+            if !surviving.is_empty() {
+                let observation = observe(observer, id, &surviving).await?;
+                rebuilt.push(StoredObservation::new(id, &entries, observation)?);
+            }
+        }
+        self.0 = rebuilt;
+        Ok(changed)
+    }
+
+    pub(super) fn save(&self, sessions: &Sessions, id: &ConversationId) -> Result<(), AgentError> {
+        sessions
+            .store
+            .write_file(&file(id), &serde_json::to_vec(&self.0)?)?;
+        Ok(())
     }
 
     pub(super) fn into_public(self) -> Vec<Observation> {
@@ -128,9 +167,7 @@ impl Observations {
             false
         };
         if added_observation || reflected {
-            sessions
-                .store
-                .write_file(&file(id), &serde_json::to_vec(&self.0)?)?;
+            self.save(sessions, id)?;
         }
         Ok(())
     }
@@ -177,6 +214,11 @@ impl Observations {
 }
 
 impl StoredObservation {
+    fn matches(&self, id: &ConversationId, entries: &HashMap<MessageId, EntryRef<'_>>) -> bool {
+        source_digest(id, entries, &self.observation.sources)
+            .is_some_and(|digest| digest == self.source_digest)
+    }
+
     fn new(
         id: &ConversationId,
         entries: &HashMap<MessageId, EntryRef<'_>>,
@@ -262,7 +304,7 @@ async fn reflect(
     })
 }
 
-fn file(id: &ConversationId) -> String {
+pub(super) fn file(id: &ConversationId) -> String {
     format!("observations/{id}.json")
 }
 

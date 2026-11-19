@@ -11,7 +11,10 @@ use rig::{AgentBuilder, http_client::ReqwestClient, providers::openai::wire::Ope
 use rig_memory::{DirStore, Store};
 use serde_json::{Value, json};
 use server::voice_agent::{Agent, ConversationId, Reply};
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, Notify},
+};
 use tokio_util::sync::CancellationToken;
 
 const TARGET: &str = "The peregrine falcon nests beneath the clock tower.";
@@ -20,6 +23,9 @@ const OTHER: &str = "The harbor pilot uses the eastern lighthouse.";
 const QUERY: &str = "Where did the raptor build its home?";
 const FOLLOW_UP: &str = "Continue from the recent and earlier context.";
 const TOOL_QUERY: &str = "Use recall to find the raptor's home.";
+
+#[path = "voice_30/deletion.rs"]
+mod deletion;
 
 #[tokio::test]
 async fn long_conversation_preserves_originals_and_recalls_sources_after_restart() {
@@ -238,10 +244,28 @@ async fn ask(agent: &Agent, conversation: &ConversationId, text: &str) {
     assert!(spoke, "Agent did not answer {text}");
 }
 
+#[derive(Default)]
+struct ProviderGate {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl ProviderGate {
+    async fn pause_once(&self) {
+        if self.armed.swap(false, Ordering::Relaxed) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
 struct Provider {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
     fail_next_observation: Arc<AtomicBool>,
+    observation_gate: Arc<ProviderGate>,
+    query_gate: Arc<ProviderGate>,
 }
 
 impl Provider {
@@ -250,18 +274,33 @@ impl Provider {
         let chat_requests = requests.clone();
         let fail_next_observation = Arc::new(AtomicBool::new(false));
         let fail = fail_next_observation.clone();
+        let observation_gate = Arc::new(ProviderGate::default());
+        let observer = observation_gate.clone();
+        let query_gate = Arc::new(ProviderGate::default());
+        let query = query_gate.clone();
         let app = Router::new()
             .route(
                 "/chat/completions",
                 post(move |Json(body): Json<Value>| async move {
                     chat_requests.lock().await.push(body.clone());
-                    if body["stream"] != true && fail.swap(false, Ordering::Relaxed) {
-                        return StatusCode::BAD_REQUEST.into_response();
+                    if body["stream"] != true {
+                        observer.pause_once().await;
+                        if fail.swap(false, Ordering::Relaxed) {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
                     }
                     chat(body)
                 }),
             )
-            .route("/embeddings", post(embeddings));
+            .route(
+                "/embeddings",
+                post(move |Json(body): Json<Value>| async move {
+                    if body["input"] == json!([QUERY]) {
+                        query.pause_once().await;
+                    }
+                    embeddings(Json(body)).await
+                }),
+            );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(axum::serve(listener, app).into_future());
@@ -269,6 +308,8 @@ impl Provider {
             url,
             requests,
             fail_next_observation,
+            observation_gate,
+            query_gate,
         }
     }
 
@@ -291,13 +332,26 @@ impl Provider {
 fn chat(request: Value) -> axum::response::Response {
     let messages = request["messages"].to_string();
     if request["stream"] != true {
-        let text = if messages.contains("Compress earlier observations")
-            && messages.contains("Falcon observation")
-        {
+        let reflects = messages.contains("Compress earlier observations");
+        let falcon = messages.contains(if reflects {
+            "Falcon observation"
+        } else {
+            TARGET
+        });
+        let jar = messages.contains(if reflects {
+            "Blue jar observation"
+        } else {
+            CONTROL
+        });
+        let text = if falcon && jar && reflects {
+            "Falcon observation: a raptor nests near a landmark. Blue jar observation: baking culture."
+        } else if falcon && jar {
+            "Falcon observation: the peregrine nested near the tall landmark in the field notes. The user supplied the location as an observation. Blue jar observation: the user keeps a baking culture in a ceramic jar."
+        } else if falcon && reflects {
             "Falcon observation: a raptor nests near a landmark."
-        } else if messages.contains(TARGET) {
+        } else if falcon {
             "Falcon observation: the peregrine nested near the tall landmark in the field notes. The user supplied the location as an observation."
-        } else if messages.contains(CONTROL) {
+        } else if jar {
             "Blue jar observation: the user keeps a baking culture in a ceramic jar."
         } else {
             "Observation: these entries cover ordinary weather alongside earlier field notes."
