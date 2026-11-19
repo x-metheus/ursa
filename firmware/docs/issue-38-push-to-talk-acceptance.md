@@ -34,10 +34,12 @@ target/issue-38/audio-output-test
 (cd firmware && cargo build --locked)
 ```
 
-在已有 ESP-IDF 构建目录增量验证 C 改动时，按固件指南先运行下面的 Ninja 命令，再重新链接固件。本次日志包含 `ursa_board.c.obj` 的重新编译。
+在已有 ESP-IDF 构建目录增量验证 C 改动时，先用 Cargo 初始化或刷新构建环境，再在 ESP-IDF 环境中运行 Ninja，最后重新链接固件。集成验证的 Ninja 日志包含 `ursa_board.c.obj` 的重新编译。
 
 ```sh
-(cd firmware && ESP_IDF_VERSION=v5.5.3 ninja -C target/xtensa-esp32s3-espidf/debug/build/esp-idf-sys-*/out/build)
+(cd firmware && cargo build --locked)
+(cd firmware && . .embuild/espressif/esp-idf/v5.5.3/export.sh && \
+  ESP_IDF_VERSION=v5.5.3 ninja -C target/xtensa-esp32s3-espidf/debug/build/esp-idf-sys-*/out/build)
 (cd firmware && cargo build --locked)
 ```
 
