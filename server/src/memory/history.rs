@@ -130,6 +130,7 @@ pub struct MessageHistory {
     handler: Option<HistoryCall>,
     selected_snapshot: Option<Arc<HistoryWindow>>,
     observation_selected: bool,
+    explicit_selection: bool,
 }
 
 type HistoryCall =
@@ -153,13 +154,20 @@ impl MessageHistory {
     pub(crate) fn with_selected_snapshot(mut self, snapshot: HistoryWindow) -> Self {
         self.selected_snapshot = Some(Arc::new(snapshot));
         self.observation_selected = true;
+        self.explicit_selection = false;
         self
     }
 
     pub(crate) fn with_selection_from(mut self, other: &Self) -> Self {
         self.selected_snapshot = other.selected_snapshot.clone();
         self.observation_selected = other.observation_selected;
+        self.explicit_selection = other.explicit_selection;
         self
+    }
+
+    /// Whether the host's default history selection is still in effect.
+    pub fn uses_default_window(&self) -> bool {
+        self.observation_selected && !self.explicit_selection
     }
 
     /// Whether this history was selected for the observation request.
@@ -182,6 +190,7 @@ impl MessageHistory {
             handler: Some(Arc::new(handler)),
             selected_snapshot: None,
             observation_selected: false,
+            explicit_selection: false,
         }
     }
 
@@ -335,6 +344,7 @@ impl crate::PromptView {
     pub async fn load_history(mut self, selection: HistorySelection) -> Result<Self, String> {
         let mut history = self.memory.history();
         history.selected_snapshot = Some(Arc::new(history.load_window(selection, true).await?));
+        history.explicit_selection = true;
         self.memory = self.memory.with_history(history);
         Ok(self)
     }

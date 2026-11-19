@@ -713,6 +713,7 @@ fn config(
         mcp_url: None,
         mcp_token: None,
         context_budget: server::context::ContextBudget::default(),
+        history_last_messages: crate::config::DEFAULT_HISTORY_LAST_MESSAGES,
         memory_budget,
         correction: None,
     }

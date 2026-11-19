@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 default-run = "server"
 
+[features]
+semantic-recall = ["dep:ursa-memory", "ursa-memory/semantic-recall"]
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
@@ -16,7 +19,7 @@ futures = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 protocol = { path = "../protocol" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
-rig = { version = "0.44", default-features = false, features = ["agent", "derive", "reqwest", "rmcp", "rustls"] }
+rig = { version = "0.44", default-features = false, features = ["agent", "derive", "memory", "reqwest", "rmcp", "rustls"] }
 rmcp = { version = "2", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }
 schemars = "1.2"
@@ -29,6 +32,7 @@ minimp3 = "0.5"
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ursa-memory = { path = "../memory", optional = true }
 
 [dev-dependencies]
 futures = "0.3"

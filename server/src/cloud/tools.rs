@@ -108,11 +108,17 @@ impl Tool for Memory {
     type Error = std::io::Error;
 
     fn description(&self) -> String {
-        "回忆有来源和时间的原文，或按用户本次明确要求立即永久忘记。先 recall 得到真实 source_ids，再用 working_memory 读取完整 Markdown 和版本；forget 提供 expected_markdown、replacement_markdown、working_memory_version、memory_epoch、working_memory_resource，删除相关内容并保留无关内容。offset/max_chars 支持分页回看长原文。".into()
+        let mut description = String::from(
+            "回忆有来源和时间的原文，或按用户本次明确要求立即永久忘记。先 recall 得到真实 source_ids，再用 working_memory 读取完整 Markdown 和版本；forget 提供 expected_markdown、replacement_markdown、working_memory_version、memory_epoch、working_memory_resource，删除相关内容并保留无关内容。offset/max_chars 支持分页回看长原文。",
+        );
+        if cfg!(feature = "semantic-recall") {
+            description.push_str(" 用户改述旧事时可设 semantic=true 检索相似原文。核对原文再回答。遗忘前查找全部来源时用字面查询。");
+        }
+        description
     }
 
     fn parameters(&self) -> Value {
-        serde_json::json!({"type":"object","properties":{
+        let mut schema = serde_json::json!({"type":"object","properties":{
             "action":{"type":"string","enum":["recall","working_memory","forget"]},
             "query":{"type":"string"},
             "source_ids":{"type":"array","items":{"type":"string"},"maxItems":10000},
@@ -125,7 +131,11 @@ impl Tool for Memory {
             "expected_markdown":{"type":"string"},"replacement_markdown":{"type":"string"},
             "working_memory_version":{"type":"integer","minimum":1},"memory_epoch":{"type":"integer","minimum":0},
             "working_memory_resource":{"type":"string"}
-        },"required":["action"],"additionalProperties":false})
+        },"required":["action"],"additionalProperties":false});
+        if cfg!(feature = "semantic-recall") {
+            schema["properties"]["semantic"] = serde_json::json!({"type":"boolean", "description":"按相似度找原文候选。只与 query 一起使用，不能与 source_ids 或 include_all_ids 一起使用。"});
+        }
+        schema
     }
 
     async fn call(&self, context: &mut ToolContext, args: Value) -> Result<Value, Self::Error> {

@@ -181,6 +181,7 @@ async fn completion_http_error_is_a_stream_item() {
             history: Vec::new(),
             preamble: "Developer rules".into(),
             base_preamble: "Developer rules".into(),
+            history_last_messages: None,
             writer: TextWriter::default(),
             tasks: TaskTools::default(),
             jobs: JobTools::default(),

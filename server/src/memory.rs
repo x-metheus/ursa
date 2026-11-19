@@ -205,7 +205,8 @@ impl Default for Document {
     }
 }
 
-type MemoryHandler = dyn Fn(Value) -> BoxFuture<Result<Value, String>> + Send + Sync;
+type MemoryHandler =
+    dyn Fn(Value, Option<String>) -> BoxFuture<Result<Value, String>> + Send + Sync;
 type WorkingMemoryUpdate = dyn Fn(String, String) -> BoxFuture<Result<Value, String>> + Send + Sync;
 
 /// Source recall and immediate explicit forgetting, available to completion tools.
@@ -232,7 +233,7 @@ impl MemoryTools {
         handler: impl Fn(Value) -> BoxFuture<Result<Value, String>> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            handler: Arc::new(handler),
+            handler: Arc::new(move |args, _| handler(args)),
             history: MessageHistory::default(),
             update: None,
         }
@@ -260,7 +261,7 @@ impl MemoryTools {
 
     /// Dispatches one memory tool call.
     pub async fn call(&self, args: Value) -> Result<Value, String> {
-        (self.handler)(args).await
+        (self.handler)(args, self.history.source_id().map(str::to_owned)).await
     }
 
     /// Immediate replacement scoped to the host's current source and run.
@@ -309,6 +310,8 @@ pub(crate) struct MemoryStore {
     store: Store,
     doc: Mutex<Document>,
     summarize: Summarize,
+    #[cfg(feature = "semantic-recall")]
+    semantic_recall: ursa_memory::semantic_recall::SemanticRecall,
     budget: MemoryBudget,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     epoch: AtomicU64,
@@ -401,6 +404,8 @@ impl MemoryStore {
             direct: forget::open_direct(&doc),
             doc: Mutex::new(doc),
             summarize,
+            #[cfg(feature = "semantic-recall")]
+            semantic_recall: Default::default(),
             budget,
             clock,
             maintenance: Mutex::new(()),
@@ -584,7 +589,7 @@ impl MemoryStore {
 
     pub(crate) async fn view_for(
         self: &Arc<Self>,
-        heard: &str,
+        _heard: &str,
         current_source_id: Option<&str>,
     ) -> PromptView {
         let mut error = self.store.retry().err().map(|error| error.to_string());
@@ -650,29 +655,12 @@ impl MemoryStore {
                 error = Some(message.to_string());
             }
         }
-        // While the intent is still unfinished, answer as if the old text were
-        // already gone. The stored document keeps the intent for the next try.
-        let readable = if doc.pending_forget.is_some() || doc.forget_recovery_marker {
-            let mut hidden = doc.clone();
-            hidden.sources.clear();
-            hidden.observed.clear();
-            hidden.coverage.clear();
-            hidden
-        } else {
-            doc.clone()
-        };
+        let epoch = doc.generation;
         // The current combination reads its turns from the selected formal
         // history snapshot, not from a document preview.
         let recent_sources: Vec<MemorySource> = Vec::new();
         let unobserved_source_ids = Vec::new();
         let truncated_source_ids: Vec<String> = Vec::new();
-        let mut excluded: HashSet<_> = HashSet::new();
-        excluded.extend(current_source_id);
-        let retrieved = search_sources(&readable, heard, &excluded, MAX_RECALLED)
-            .into_iter()
-            .map(|s| source_value(s, 0, 1000))
-            .map(|v| v.to_string())
-            .collect();
         let mut summary = None;
         let mut text = |target| match read_text(&self.text_path(target)) {
             Ok(value) => value,
@@ -707,7 +695,7 @@ impl MemoryStore {
         let working_memory =
             if error.is_none() && doc.pending_forget.is_none() && !doc.forget_recovery_marker {
                 match self.store.read_working_memory() {
-                    Ok(snapshot) if snapshot.epoch == readable.generation => {
+                    Ok(snapshot) if snapshot.epoch == epoch => {
                         working_memory_scope = Some(ProfileToken {
                             resource: snapshot.resource,
                             expected: working_memory::WorkingMemoryExpectation {
@@ -730,7 +718,6 @@ impl MemoryStore {
             } else {
                 None
             };
-        let epoch = readable.generation;
         let mut observation_continuation = None;
         let mut history = self.history_for(current_source_id.map(str::to_owned), epoch);
         if error.is_none() {
@@ -758,7 +745,6 @@ impl MemoryStore {
             truncated_source_ids,
             summary,
             observation_continuation,
-            retrieved,
             persona,
             profile,
             working_memory,
@@ -1857,7 +1843,7 @@ impl MemoryStore {
         let update_authority = authority.clone();
         let update_scope = Arc::new(Mutex::new(markdown_scope));
         let call_scope = Arc::clone(&update_scope);
-        let tools = MemoryTools::from_handler(move |args| {
+        let handler: Arc<MemoryHandler> = Arc::new(move |args, current_source| {
             let memory = Arc::clone(&memory);
             let authority = authority.clone();
             let profile_scope = profile_scope.clone();
@@ -1865,10 +1851,21 @@ impl MemoryStore {
             Box::pin(async move {
                 let markdown_scope = call_scope.lock().await.clone();
                 memory
-                    .call_scoped(args, authority, Some(profile_scope), Some(markdown_scope))
+                    .call_scoped(
+                        args,
+                        authority,
+                        Some(profile_scope),
+                        Some(markdown_scope),
+                        current_source,
+                    )
                     .await
             })
         });
+        let tools = MemoryTools {
+            handler,
+            history: MessageHistory::default(),
+            update: None,
+        };
         tools.with_update(move |markdown, source| {
             let memory = Arc::clone(&update_memory);
             let authority = update_authority.clone();
@@ -1910,7 +1907,7 @@ impl MemoryStore {
         args: Value,
         authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
     ) -> Result<Value, String> {
-        self.call_scoped(args, authority, None, None).await
+        self.call_scoped(args, authority, None, None, None).await
     }
 
     async fn call_scoped(
@@ -1919,10 +1916,11 @@ impl MemoryStore {
         authority: Option<(Arc<crate::turn::TurnGate>, u64)>,
         profile_scope: Option<Result<working_memory::CheckedProfileSnapshot, String>>,
         markdown_scope: Option<Result<ProfileToken, String>>,
+        current_source: Option<String>,
     ) -> Result<Value, String> {
         self.store.retry().map_err(|error| error.to_string())?;
         match args.get("action").and_then(Value::as_str) {
-            Some("recall") => self.recall(&args).await,
+            Some("recall") => self.recall(&args, current_source).await,
             Some("history") => self.history_page(&args, None).await,
             Some("working_memory") => {
                 let snapshot = self
@@ -2163,7 +2161,7 @@ impl MemoryStore {
             json!({"summary":(!state.text.is_empty()).then_some(state.text),"recent_sources":[],"unobserved_source_ids":[],"truncated_source_ids":[],"memory_epoch":doc.generation,"profile":profile}),
         )
     }
-    async fn recall(&self, args: &Value) -> Result<Value, String> {
+    async fn recall(&self, args: &Value, current_source: Option<String>) -> Result<Value, String> {
         let limit = number(args, "limit", MAX_RECALLED, 1, MAX_RECALLED)?;
         let offset = number(args, "offset", 0, 0, usize::MAX)?;
         let page_offset = number(args, "page_offset", 0, 0, usize::MAX)?;
@@ -2176,46 +2174,74 @@ impl MemoryStore {
         if ids.is_empty() && query.trim().is_empty() {
             return Err("recall requires query or source_ids".into());
         }
-        let mut doc = self.doc.lock().await;
-        {
-            let _guard = self.text_commit.lock().expect("memory text");
-            forget::recover(self, &mut doc).map_err(|error| {
-                format!(
-                    "memory recovery could not be finished: {error}; the old text is not available"
+        let include_all_ids = recall_flag(args, "include_all_ids")?;
+        let semantic = recall_flag(args, "semantic")?;
+        if semantic && (include_all_ids || !ids.is_empty() || query.trim().is_empty()) {
+            return Err(
+                "semantic recall requires a query and cannot enumerate exact source IDs".into(),
+            );
+        }
+        #[cfg(not(feature = "semantic-recall"))]
+        if semantic {
+            return Err("semantic recall is unavailable; use a literal query or source_ids".into());
+        }
+        let doc = self.recall_document().await?;
+        #[cfg(feature = "semantic-recall")]
+        let (doc, candidates) = if semantic {
+            let epoch = doc.generation;
+            let sources = doc
+                .sources
+                .iter()
+                .map(|source| ursa_memory::semantic_recall::Source {
+                    id: source.id.clone(),
+                    revision: source.revision,
+                    text: format!("{}\n{}", source.heard, source.reply),
+                })
+                .collect();
+            drop(doc);
+            let candidates = self
+                .semantic_recall
+                .search(
+                    epoch,
+                    sources,
+                    query.to_owned(),
+                    current_source,
+                    MAX_RECALLED as u64,
                 )
-            })?;
-        }
-        if doc.forget_recovery_marker
-            && !self
-                .store
-                .profile_uses_working_memory_for_recovery()
-                .map_err(|error| error.to_string())?
-        {
-            return Err("memory is unavailable while forget recovery is incomplete".into());
-        }
-        let sources = if ids.is_empty() {
-            search_sources(&doc, query, &HashSet::new(), usize::MAX)
-        } else {
-            for id in &ids {
-                if !doc.sources.iter().any(|s| &s.id == id) {
-                    return Err(format!("unknown source ID {id}"));
-                }
+                .await?;
+            let doc = self.recall_document().await?;
+            if doc.generation != epoch {
+                return Err("memory changed during semantic recall; retry the query".into());
             }
-            doc.sources.iter().filter(|s| ids.contains(&s.id)).collect()
+            (doc, candidates)
+        } else {
+            (doc, Vec::new())
+        };
+        #[cfg(not(feature = "semantic-recall"))]
+        let _ = current_source;
+        let sources = match (ids.is_empty(), semantic) {
+            #[cfg(feature = "semantic-recall")]
+            (true, true) => resolve_semantic_candidates(&doc, &candidates),
+            (true, _) => search_sources(&doc, query, &HashSet::new(), usize::MAX),
+            (false, _) => {
+                for id in &ids {
+                    if !doc.sources.iter().any(|s| &s.id == id) {
+                        return Err(format!("unknown source ID {id}"));
+                    }
+                }
+                doc.sources.iter().filter(|s| ids.contains(&s.id)).collect()
+            }
         };
         let total_matches = sources.len();
         let mut values = Vec::new();
         let token_budget = self.budget.app_input_tokens / 6;
-        if let Some(flag) = args.get("include_all_ids") {
-            let include = flag.as_bool().ok_or("include_all_ids must be boolean")?;
-            if include {
-                let matching_source_ids: Vec<_> = sources.iter().map(|s| s.id.as_str()).collect();
-                let result = json!({"matching_source_ids":matching_source_ids,"total_matches":total_matches,"next_page_offset":null,"sources":[],"observations":[]});
-                if estimate_tokens(&result.to_string()) > token_budget {
-                    return Err("complete matching IDs exceed recall budget; narrow query and collect all pages before claiming complete deletion".into());
-                }
-                return Ok(result);
+        if include_all_ids {
+            let matching_source_ids: Vec<_> = sources.iter().map(|s| s.id.as_str()).collect();
+            let result = json!({"matching_source_ids":matching_source_ids,"total_matches":total_matches,"next_page_offset":null,"sources":[],"observations":[]});
+            if estimate_tokens(&result.to_string()) > token_budget {
+                return Err("complete matching IDs exceed recall budget; narrow query and collect all pages before claiming complete deletion".into());
             }
+            return Ok(result);
         }
         'page: for source in sources.into_iter().skip(page_offset).take(limit) {
             let mut size = chars;
@@ -2261,6 +2287,27 @@ impl MemoryStore {
             json!({"sources":values,"observations":observations,"total_matches":total_matches,"next_page_offset":next_page_offset}),
         )
     }
+    async fn recall_document(&self) -> Result<tokio::sync::MutexGuard<'_, Document>, String> {
+        let mut doc = self.doc.lock().await;
+        {
+            let _guard = self.text_commit.lock().expect("memory text");
+            forget::recover(self, &mut doc).map_err(|error| {
+                format!(
+                    "memory recovery could not be finished: {error}; the old text is not available"
+                )
+            })?;
+        }
+        if doc.forget_recovery_marker
+            && !self
+                .store
+                .profile_uses_working_memory_for_recovery()
+                .map_err(|error| error.to_string())?
+        {
+            return Err("memory is unavailable while forget recovery is incomplete".into());
+        }
+        Ok(doc)
+    }
+
     /// Test-only convenience wrapper; production forget goes through
     /// [`Self::call_scoped`] with the checked scopes.
     #[cfg(test)]
@@ -2378,6 +2425,29 @@ fn source_value(source: &MemorySource, offset: usize, limit: usize) -> Value {
     }
     value
 }
+fn recall_flag(args: &Value, name: &str) -> Result<bool, String> {
+    args.get(name).map_or(Ok(false), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| format!("{name} must be boolean"))
+    })
+}
+
+#[cfg(feature = "semantic-recall")]
+fn resolve_semantic_candidates<'a>(
+    doc: &'a Document,
+    candidates: &[ursa_memory::semantic_recall::Candidate],
+) -> Vec<&'a MemorySource> {
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            doc.sources
+                .iter()
+                .find(|source| source.id == candidate.id && source.revision == candidate.revision)
+        })
+        .collect()
+}
+
 fn search_sources<'a>(
     doc: &'a Document,
     query: &str,

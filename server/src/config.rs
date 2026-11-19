@@ -121,6 +121,7 @@ pub struct Config {
     /// Bearer token for the MCP gateway. Unset means no auth header.
     pub mcp_token: Option<String>,
     pub context_budget: server::context::ContextBudget,
+    pub history_last_messages: usize,
     /// 记忆 thresholds resolved against `context_budget.app_input_tokens`.
     pub memory_budget: server::MemoryBudget,
     pub correction: Option<Correction>,
@@ -199,6 +200,8 @@ pub fn load() -> Result<Config, String> {
     let mcp_token = optional_trimmed(env::var("URSA_MCP_TOKEN").ok());
     let correction = load_correction(&text, get)?;
     let context_budget = server::context::ContextBudget::resolve(&get)?;
+    let history_last_messages =
+        parse_history_last_messages(get("URSA_MEMORY_HISTORY_LAST_MESSAGES").as_deref())?;
     let memory_budget = server::MemoryBudget::resolve(&get, context_budget.app_input_tokens)?;
     memory_budget.validate_maintenance_reserve(context_budget.maintenance_output_tokens)?;
     Ok(Config {
@@ -216,6 +219,7 @@ pub fn load() -> Result<Config, String> {
         mcp_url,
         mcp_token,
         context_budget,
+        history_last_messages,
         memory_budget,
         correction,
     })
@@ -331,6 +335,16 @@ pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
 pub const DEFAULT_DATA_DIR: &str = "data";
 /// HTTP timeout used when `URSA_HTTP_TIMEOUT_SECS` is unset or blank.
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_HISTORY_LAST_MESSAGES: usize = 10;
+
+fn parse_history_last_messages(value: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = value.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(DEFAULT_HISTORY_LAST_MESSAGES);
+    };
+    raw.parse::<std::num::NonZeroUsize>()
+        .map(std::num::NonZeroUsize::get)
+        .map_err(|_| "URSA_MEMORY_HISTORY_LAST_MESSAGES must be a positive integer".into())
+}
 
 /// Resolve `URSA_DATA_DIR`.
 ///
@@ -473,7 +487,7 @@ fn load_correction(
 mod tests {
     use super::{
         DEFAULT_BIND_ADDR, DEFAULT_DATA_DIR, DEFAULT_HTTP_TIMEOUT_SECS, parse_bind_addr,
-        parse_data_dir, parse_positive_seconds, parse_retries,
+        parse_data_dir, parse_history_last_messages, parse_positive_seconds, parse_retries,
     };
 
     #[test]
@@ -511,6 +525,16 @@ mod tests {
             let error =
                 parse_positive_seconds("URSA_HTTP_TIMEOUT_SECS", Some(value), 60).expect_err(value);
             assert!(error.contains("URSA_HTTP_TIMEOUT_SECS"), "{error}");
+        }
+    }
+
+    #[test]
+    fn history_window_requires_a_positive_message_count() {
+        assert_eq!(parse_history_last_messages(None).unwrap(), 10);
+        assert_eq!(parse_history_last_messages(Some(" 24 ")).unwrap(), 24);
+        for value in ["0", "-1", "1.5", "abc"] {
+            let error = parse_history_last_messages(Some(value)).expect_err(value);
+            assert!(error.contains("URSA_MEMORY_HISTORY_LAST_MESSAGES"));
         }
     }
 

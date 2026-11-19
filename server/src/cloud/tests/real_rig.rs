@@ -289,6 +289,7 @@ impl Fixture {
             mcp_url: None,
             mcp_token: None,
             context_budget: Default::default(),
+            history_last_messages: crate::config::DEFAULT_HISTORY_LAST_MESSAGES,
             // These fixtures drive one short turn at a time and check the
             // adapter, not the 观察 cadence: scale the 记忆 thresholds down so
             // one acknowledged turn is observed without crossing 6k tokens.
@@ -330,7 +331,7 @@ fn formal_metadata_excludes_payload_copies_and_legacy_generated_prefixes() {
         "pairing": []
     }))
     .unwrap();
-    let history = crate::cloud::text::formal_history(&snapshot).unwrap();
+    let history = crate::cloud::text::formal_history(&snapshot, None).unwrap();
     let serialized = serde_json::to_string(&history).unwrap();
     for marker in [
         "CONFIRMED_BODY_ONLY",
@@ -645,7 +646,8 @@ async fn formal_tool_pairs_keep_scope_and_typed_results_in_provider_request() {
     .tool(ArchivedLookup(effects.clone()))
     .build();
     let history =
-        super::super::text::formal_history(captured.lock().unwrap().as_ref().unwrap()).unwrap();
+        super::super::text::formal_history(captured.lock().unwrap().as_ref().unwrap(), None)
+            .unwrap();
     let typed: Vec<_> = history
         .iter()
         .flat_map(|message| match message {
@@ -677,6 +679,7 @@ async fn formal_tool_pairs_keep_scope_and_typed_results_in_provider_request() {
                 history,
                 preamble: "rules".into(),
                 base_preamble: "rules".into(),
+                history_last_messages: None,
                 writer: Default::default(),
                 tasks: Default::default(),
                 jobs: Default::default(),
@@ -2862,7 +2865,7 @@ async fn text_observation_active_partial_tool_result_reaches_provider() {
 }
 
 #[tokio::test]
-async fn text_observation_active_store_reaches_serialized_provider_request() {
+async fn active_observation_reaches_provider_after_restart() {
     let first = "source fact ".repeat(250);
     let mut fixture = Fixture::new(&[&first, "second current words"]).await;
     let raw = format!(
@@ -2888,17 +2891,13 @@ async fn text_observation_active_store_reaches_serialized_provider_request() {
         observation_block_after_tokens: 300,
         ..server::MemoryBudget::default()
     };
-    let bound = server::bind_with_options(
-        doubles,
-        &dir.0,
-        "127.0.0.1:0",
-        server::SessionOptions {
-            memory_budget: Some(budget),
-            ..server::SessionOptions::default()
-        },
-    )
-    .await
-    .unwrap();
+    let options = server::SessionOptions {
+        memory_budget: Some(budget),
+        ..server::SessionOptions::default()
+    };
+    let bound = server::bind_with_options(doubles.clone(), &dir.0, "127.0.0.1:0", options.clone())
+        .await
+        .unwrap();
     let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     let request = fixture.next().await;
@@ -2952,6 +2951,12 @@ async fn text_observation_active_store_reaches_serialized_provider_request() {
     })
     .await
     .unwrap();
+    drop(socket);
+    bound.shutdown().await;
+    let bound = server::bind_with_options(doubles, &dir.0, "127.0.0.1:0", options)
+        .await
+        .unwrap();
+    let mut socket = open(bound.local_addr).await;
     say(&mut socket).await;
     socket
         .send(Message::Text(protocol::finish_text().into()))
@@ -2990,6 +2995,7 @@ async fn text_observation_active_store_reaches_serialized_provider_request() {
     assert!(second_body.contains("apples"));
     assert_eq!(second_body.matches("second current words").count(), 1);
     assert!(!second_body.contains("UNCONFIRMED_SPEECH_MARKER"));
+    assert!(!second_body.contains(first.trim_end()));
     let events = real_complete("oversized current input ".repeat(100_000), selected)
         .collect::<Vec<_>>()
         .await;
@@ -3065,7 +3071,7 @@ async fn text_observation_log_is_stable_system_data_not_current_speech() {
 }
 
 #[tokio::test]
-async fn text_observation_request_uses_all_uncovered_formal_history() {
+async fn text_observation_request_uses_recent_formal_history() {
     let inputs = [
         "first unique utterance",
         "second utterance",
@@ -3104,10 +3110,10 @@ async fn text_observation_request_uses_all_uncovered_formal_history() {
     say(&mut socket).await;
     let request = fixture.next().await;
     let body = request.body.to_string();
-    assert!(
-        body.contains("first unique utterance"),
-        "all uncovered history must reach the provider: {body}"
-    );
+    assert!(!body.contains("first unique utterance"), "{body}");
+    assert!(!body.contains("sixth utterance"), "{body}");
+    assert!(body.contains("seventh utterance"), "{body}");
+    assert!(body.contains("eleventh utterance"), "{body}");
     assert_eq!(body.matches("twelfth current utterance").count(), 1);
     assert!(
         body.contains("Message history metadata"),
@@ -4151,6 +4157,7 @@ async fn real_rig_read_retry_recovers_and_is_bounded() {
                     history: Vec::new(),
                     preamble: "Developer rules".into(),
                     base_preamble: "Developer rules".into(),
+                    history_last_messages: None,
                     writer: Default::default(),
                     tasks: Default::default(),
                     jobs: Default::default(),
@@ -4238,6 +4245,7 @@ async fn real_rig_unsafe_tool_error_never_repeats_external_effect() {
                 history: Vec::new(),
                 preamble: "Developer rules".into(),
                 base_preamble: "Developer rules".into(),
+                history_last_messages: None,
                 writer: Default::default(),
                 tasks: Default::default(),
                 jobs: Default::default(),
@@ -4617,7 +4625,7 @@ fn formal_partial_native_ranges_preserve_exact_calls_and_outcome() {
         ],
         "pairing":[{"id":"c","role":"assistant","parts":[{"type":"tool_call","pair_id":"pair","call_id":"old","tool":"lookup","arguments":{"q":"EXACT_OLD_ARGUMENTS"}}]}],"boundary":null
     })).unwrap();
-    let history = super::super::text::formal_history(&snapshot).unwrap();
+    let history = super::super::text::formal_history(&snapshot, None).unwrap();
     let serialized = serde_json::to_string(&history).unwrap();
     assert_eq!(serialized.matches("USER_TAIL").count(), 1);
     assert_eq!(serialized.matches("ASSISTANT_TAIL").count(), 1);
@@ -4625,6 +4633,19 @@ fn formal_partial_native_ranges_preserve_exact_calls_and_outcome() {
     assert!(!serialized.contains("LEGACY_PREFIX"));
     assert_eq!(serialized.matches("EXACT_OLD_ARGUMENTS").count(), 1);
     assert!(!serialized.contains("OLD_BASE64"));
+    let recent = super::super::text::formal_history(&snapshot, Some(2)).unwrap();
+    let recent_json = serde_json::to_string(&recent).unwrap();
+    assert_eq!(recent.len(), 3, "metadata plus a complete tool pair");
+    assert!(!recent_json.contains("USER_TAIL"));
+    assert!(recent_json.contains("EXACT_OLD_ARGUMENTS"));
+    let recent = super::super::text::formal_history(&snapshot, Some(1)).unwrap();
+    let recent_json = serde_json::to_string(&recent).unwrap();
+    assert_eq!(
+        recent.len(),
+        1,
+        "the orphan result is removed with its metadata"
+    );
+    assert!(!recent_json.contains("call_id"));
     let result = history
         .iter()
         .flat_map(|message| match message {
@@ -4651,7 +4672,7 @@ fn formal_partial_arguments_keep_full_call_and_invalid_offsets_fail() {
         {"id":"c","role":"assistant","part_start":0,"char_start":7,"parts":[{"type":"tool_call","pair_id":"p","call_id":"wire","tool":"lookup","arguments":{"q":"OLD_ARGUMENTS"}}]},
         {"id":"r","role":"tool","parts":[{"type":"tool_result","pair_id":"p","call_id":"wire","tool":"lookup","outcome":{"status":"succeeded","result":[{"type":"text","text":"done"}]}}]}
     ],"pairing":[],"boundary":null})).unwrap();
-    let history = super::super::text::formal_history(&snapshot).unwrap();
+    let history = super::super::text::formal_history(&snapshot, None).unwrap();
     assert!(
         serde_json::to_string(&history)
             .unwrap()
@@ -4659,7 +4680,7 @@ fn formal_partial_arguments_keep_full_call_and_invalid_offsets_fail() {
     );
     let mut invalid = snapshot.clone();
     invalid.messages[0]["char_start"] = json!(9999);
-    assert!(super::super::text::formal_history(&invalid).is_err());
+    assert!(super::super::text::formal_history(&invalid, None).is_err());
 }
 
 #[tokio::test]
@@ -4943,7 +4964,7 @@ async fn formal_partial_text_reaches_serialized_provider_once() {
         {"id":"user","role":"user","part_start":2,"char_start":2,"parts":[{"text":"旧🙂USER_ONLY_TAIL"},{"text":"USER_NEXT"}]},
         {"id":"assistant","role":"assistant","part_start":4,"char_start":2,"parts":[{"text":"旧🙂ASSISTANT_ONLY_TAIL"}]}
     ],"pairing":[],"boundary":null})).unwrap();
-    let history = super::super::text::formal_history(&snapshot).unwrap();
+    let history = super::super::text::formal_history(&snapshot, None).unwrap();
     let (tx, _rx) = mpsc::unbounded_channel();
     let response = tokio::spawn(async move {
         super::super::text::push_completion(
@@ -4954,6 +4975,7 @@ async fn formal_partial_text_reaches_serialized_provider_once() {
                 history,
                 preamble: "rules".into(),
                 base_preamble: "rules".into(),
+                history_last_messages: None,
                 writer: Default::default(),
                 tasks: Default::default(),
                 jobs: Default::default(),

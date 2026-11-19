@@ -5290,6 +5290,87 @@ async fn restart_after_persisted_job_invalidation_does_not_recall_undeleted_text
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn semantic_recall_cannot_enumerate_sources_for_forgetting() {
+    let (dir, memory, _jobs) = open_pair("semantic-recall-exact-ids");
+    let id = memory
+        .record_input(
+            "我家养了一只猫，名字叫豆包。",
+            &crate::turn::TurnGate::new(),
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let error = memory
+        .call(
+            json!({"action":"recall","semantic":true,"query":"宠物","include_all_ids":true}),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("cannot enumerate exact source IDs"));
+    let exact = memory
+        .call(
+            json!({"action":"recall","query":"豆包","include_all_ids":true}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact["matching_source_ids"], json!([id]));
+    memory.quiesce().await;
+    drop((memory, _jobs));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "semantic-recall")]
+#[tokio::test]
+async fn semantic_candidates_resolve_only_current_source_revisions() {
+    use ursa_memory::semantic_recall::Candidate;
+
+    let (dir, memory, jobs) = open_pair("semantic-recall-current-sources");
+    let id = memory
+        .record_input(
+            "我家养了一只猫，名字叫豆包。",
+            &crate::turn::TurnGate::new(),
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let candidate = {
+        let doc = memory.doc.lock().await;
+        let live = &doc.sources[0];
+        let candidates = [
+            Candidate {
+                id: "missing-source".into(),
+                revision: live.revision,
+            },
+            Candidate {
+                id: id.clone(),
+                revision: live.revision + 1,
+            },
+            Candidate {
+                id: id.clone(),
+                revision: live.revision,
+            },
+        ];
+        assert_eq!(resolve_semantic_candidates(&doc, &candidates), vec![live]);
+        Candidate {
+            id: id.clone(),
+            revision: live.revision,
+        }
+    };
+    let wm = memory.store.read_working_memory().unwrap();
+    memory.forget(&json!({"source_ids":[id], "expected_markdown":wm.row.markdown, "replacement_markdown":wm.row.markdown, "working_memory_version":wm.row.version, "memory_epoch":wm.epoch, "working_memory_resource":wm.resource}), None).await.unwrap();
+    let doc = memory.doc.lock().await;
+    assert!(resolve_semantic_candidates(&doc, &[candidate]).is_empty());
+    drop(doc);
+    memory.quiesce().await;
+    drop((memory, jobs));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Retrieval is highest relevance first. Fitting the prompt trims the weakest
 /// entry, and the source text stays recallable because the store is untouched.
 #[tokio::test]

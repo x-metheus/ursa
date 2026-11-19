@@ -1,0 +1,12 @@
+[package]
+name = "ursa-memory"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+semantic-recall = ["dep:rig", "dep:tokio"]
+
+[dependencies]
+rig = { version = "0.44", default-features = false, features = ["fastembed", "rustls"], optional = true }
+tokio = { version = "1", features = ["rt", "sync"], optional = true }

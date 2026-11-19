@@ -43,6 +43,7 @@ pub(super) struct AgentSession {
     _mcp: Option<RunningService<rmcp::service::RoleClient, McpClientHandler<OwnedTools>>>,
     pub(super) prompt_file: std::path::PathBuf,
     pub(super) budget: ContextBudget,
+    pub(super) history_last_messages: usize,
     pub(super) token_counter: RequestTokenCounter,
     pub(super) tools: rig::tool::server::ToolServerHandle,
     /// Live MCP groups and their bounded discovery records.
@@ -193,6 +194,7 @@ async fn assemble(
         _mcp: None,
         prompt_file: config.system_prompt_file.clone(),
         budget: config.context_budget,
+        history_last_messages: config.history_last_messages,
         token_counter: RequestTokenCounter::default(),
         tools,
         catalog,

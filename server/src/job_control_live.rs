@@ -102,6 +102,7 @@ pub(super) fn config() -> crate::config::Config {
         mcp_url: None,
         mcp_token: None,
         context_budget,
+        history_last_messages: crate::config::DEFAULT_HISTORY_LAST_MESSAGES,
         memory_budget,
         correction: None,
     }
