@@ -12,7 +12,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use server::voice_agent::{Agent, ConversationId, Delivery, Reply};
+use server::voice_agent::{Agent, ConnectionId, ConversationId, Delivery, Reply};
 
 const MAX_RECORDING_SAMPLES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,6 +155,7 @@ async fn session(
     synthesize: &StreamingSynthesize,
     next_segment: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let connection = ConnectionId(uuid::Uuid::new_v4());
     let mut phase = Phase::Idle;
     let mut previous_delivery = Vec::new();
     let mut utterance = 0;
@@ -213,7 +214,9 @@ async fn session(
                 Work::Transcript(Ok(text)) if !text.trim().is_empty() => {
                     utterance += 1;
                     let cancel = CancellationToken::new();
-                    let replies = agent.ask(conversation.clone(), text.clone(), previous_delivery.clone(), cancel.clone()).await?;
+                    let replies = agent.ask_with_connection(
+                        conversation.clone(), text.clone(), previous_delivery.clone(), cancel.clone(), Some(connection),
+                    ).await?;
                     phase = Phase::Reply(Playback {
                         replies, _cancel_on_drop: cancel.drop_guard(), heard: text, facts: Vec::new(),
                         segment: SegmentPlayback::Idle,
