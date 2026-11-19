@@ -29,7 +29,7 @@
 
 ## 协议交接给 #38
 
-[`protocol::voice`](../../protocol/src/voice.rs) 定义双向带类型的 JSON 消息。上行录音使用 16 kHz、16 位小端单声道 PCM 二进制帧。下行 PCM 位于 `Audio { segment, samples }` JSON 消息中；`SegmentEnd` 与 `PlaybackAck` 使用同一个段标识。固件应在音频实际播完后确认，按下或断线时撤销旧待确认段。当前固件仍使用 `protocol` 根模块里的旧帧、状态及播放接口，固件迁移在 #38 进行。
+[`protocol::voice`](../../protocol/src/voice.rs) 定义双向带类型的 JSON 消息。上行录音使用 16 kHz、16 位小端单声道 PCM 二进制帧。下行 PCM 位于 `Audio { segment, samples }` JSON 消息中；`SegmentEnd` 与 `PlaybackAck` 使用同一个段标识。固件应在音频实际播完后确认，按下或断线时撤销旧待确认段。固件通过 `protocol::voice` 使用相同的消息类型。板级播放确认、打断和重连的验收见 [#38 固件按键语音验收](../../firmware/docs/issue-38-push-to-talk-acceptance.md)。
 
 ## 验证记录
 
