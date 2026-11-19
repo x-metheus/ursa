@@ -7,10 +7,14 @@ mod correction;
 
 use cloud::prompts;
 
-#[tokio::main]
-async fn main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+fn main() {
     load_dotenv();
+    run_server();
+}
+
+#[tokio::main]
+async fn run_server() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     init_tracing();
     let config = match config::load() {
         Ok(config) => config,
@@ -35,18 +39,10 @@ fn init_tracing() {
 }
 fn load_dotenv() {
     if let Ok(content) = std::fs::read_to_string(".env") {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let k = k.trim();
-                let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
-                if std::env::var_os(k).is_none() {
-                    // SAFETY: single-threaded startup before worker threads spawn.
-                    unsafe { std::env::set_var(k, v) };
-                }
+        for (key, value) in config::dotenv_entries(&content) {
+            if std::env::var_os(key).is_none() {
+                // SAFETY: this runs before starting the async runtime or any application threads.
+                unsafe { std::env::set_var(key, value) };
             }
         }
     }

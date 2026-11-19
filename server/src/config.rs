@@ -157,6 +157,21 @@ pub(super) const ROUTES: [Route; 3] = [
 /// Read configuration from the environment.
 ///
 /// Missing or blank variables are an error that names each one.
+pub(super) fn dotenv_entries(content: &str) -> impl Iterator<Item = (&str, &str)> {
+    content.lines().filter_map(|line| {
+        let line = line.trim();
+        if line.starts_with('#') {
+            return None;
+        }
+        let (key, value) = line.split_once('=')?;
+        let key = key.trim();
+        if key.is_empty() || key.contains('\0') || value.contains('\0') {
+            return None;
+        }
+        Some((key, value.trim().trim_matches(['\'', '"'])))
+    })
+}
+
 pub fn load() -> Result<Config, String> {
     let get = |name: &str| env::var(name).ok();
     let (transcribe, text, synthesize) = resolve_routes(&get)?;
@@ -221,7 +236,7 @@ pub fn load() -> Result<Config, String> {
     })
 }
 
-fn resolve_routes(
+pub(super) fn resolve_routes(
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<(Endpoint, Endpoint, Endpoint), String> {
     let mut missing = Vec::new();

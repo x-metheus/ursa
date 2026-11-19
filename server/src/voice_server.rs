@@ -75,19 +75,26 @@ struct Playback {
     _cancel_on_drop: DropGuard,
     heard: String,
     facts: Vec<Delivery>,
-    audio: Option<SynthesisStream>,
-    sent_audio: bool,
-    awaiting_ack: bool,
+    segment: SegmentPlayback,
+}
+
+enum SegmentPlayback {
+    Idle,
+    Streaming {
+        audio: SynthesisStream,
+        sent_audio: bool,
+    },
+    AwaitingAcknowledgment,
 }
 
 impl Playback {
     fn acknowledge(&mut self, segment: u64) -> bool {
         if let Some(fact) = self.facts.last_mut()
-            && self.awaiting_ack
+            && matches!(self.segment, SegmentPlayback::AwaitingAcknowledgment)
             && fact.segment == segment
         {
             fact.confirmed = true;
-            self.awaiting_ack = false;
+            self.segment = SegmentPlayback::Idle;
             return true;
         }
         false
@@ -108,27 +115,26 @@ impl Phase {
         match self {
             Phase::Idle | Phase::Recording(_) => pending().await,
             Phase::Transcribing(task) => Work::Transcript(task.await),
-            Phase::Reply(playback) => {
-                if let Some(audio) = &mut playback.audio {
-                    return match audio.next().await {
-                        Some(Ok(samples)) => Work::Audio(samples),
-                        Some(Err(error)) => {
-                            tracing::warn!(%error, "speech synthesis failed");
-                            Work::Failed
-                        }
-                        None if playback.sent_audio => Work::AudioEnded,
-                        None => Work::Failed,
-                    };
-                }
-                if playback.awaiting_ack {
-                    return pending().await;
-                }
-                match playback.replies.recv().await {
+            Phase::Reply(playback) => match &mut playback.segment {
+                SegmentPlayback::Idle => match playback.replies.recv().await {
                     Some(Reply::Segment(text)) => Work::Segment(text),
                     Some(Reply::Failed) => Work::Failed,
                     None => Work::Done,
-                }
-            }
+                },
+                SegmentPlayback::Streaming { audio, sent_audio } => match audio.next().await {
+                    Some(Ok(samples)) => {
+                        *sent_audio = true;
+                        Work::Audio(samples)
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "speech synthesis failed");
+                        Work::Failed
+                    }
+                    None if *sent_audio => Work::AudioEnded,
+                    None => Work::Failed,
+                },
+                SegmentPlayback::AwaitingAcknowledgment => pending().await,
+            },
         }
     }
 }
@@ -201,7 +207,7 @@ async fn session(
                     let replies = agent.ask(text.clone(), previous_delivery.clone(), cancel.clone()).await?;
                     phase = Phase::Reply(Playback {
                         replies, _cancel_on_drop: cancel.drop_guard(), heard: text, facts: Vec::new(),
-                        audio: None, sent_audio: false, awaiting_ack: false,
+                        segment: SegmentPlayback::Idle,
                     });
                 }
                 Work::Transcript(Ok(_)) => phase = Phase::Idle,
@@ -214,24 +220,24 @@ async fn session(
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
                     playback.facts.push(Delivery { segment: *next_segment, confirmed: false });
                     *next_segment += 1;
-                    playback.sent_audio = false;
-                    playback.audio = Some(Box::pin(synthesize(text, playback.heard.clone(), utterance)
+                    let audio = synthesize(text, playback.heard.clone(), utterance)
                         .flat_map(|block| stream::iter(match block {
                             Ok(pcm) => pcm.chunks(protocol::SAMPLES_PER_FRAME)
                                 .map(|samples| Ok(samples.to_vec())).collect(),
                             Err(error) => vec![Err(error)],
-                        }))));
+                        }));
+                    playback.segment = SegmentPlayback::Streaming {
+                        audio: Box::pin(audio), sent_audio: false,
+                    };
                 }
                 Work::Audio(samples) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    playback.sent_audio = true;
                     let segment = playback.facts.last().expect("active segment").segment;
                     send(&mut socket, VoiceEvent::Audio { segment, samples }).await?;
                 }
                 Work::AudioEnded => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    playback.audio = None;
-                    playback.awaiting_ack = true;
+                    playback.segment = SegmentPlayback::AwaitingAcknowledgment;
                     let segment = playback.facts.last().expect("active segment").segment;
                     send(&mut socket, VoiceEvent::SegmentEnd { segment }).await?;
                 }

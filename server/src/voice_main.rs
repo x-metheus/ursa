@@ -50,14 +50,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let dotenv = fs::read_to_string(".env").unwrap_or_default();
     let env_value = |name: &str| {
         env::var(name).ok().or_else(|| {
-            dotenv.lines().find_map(|line| {
-                let (key, value) = line.trim().split_once('=')?;
-                (key.trim() == name).then(|| value.trim().trim_matches(['\'', '"']).to_owned())
-            })
+            config::dotenv_entries(&dotenv)
+                .find_map(|(key, value)| (key == name).then(|| value.to_owned()))
         })
     };
-    let [transcribe, model, synthesize] = &config::ROUTES;
-    let model = config::route_endpoint(model, &env_value)?;
+    let (model, speech_routes) = if text.is_some() {
+        (
+            config::route_endpoint(&config::ROUTES[1], &env_value)?,
+            None,
+        )
+    } else {
+        let (transcribe, model, synthesize) = config::resolve_routes(&env_value)?;
+        (model, Some((transcribe, synthesize)))
+    };
     let timeout = config::parse_positive_seconds(
         "URSA_HTTP_TIMEOUT_SECS",
         env_value("URSA_HTTP_TIMEOUT_SECS").as_deref(),
@@ -70,27 +75,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config::optional_trimmed(env_value("URSA_MCP_TOKEN")),
     )
     .await?;
-    if let Some(text) = text {
-        let mut reply = agent
-            .ask(text, Vec::new(), CancellationToken::new())
-            .await?;
-        while let Some(event) = reply.recv().await {
-            match event {
-                voice_agent::Reply::Segment(text) => println!("{text}"),
-                voice_agent::Reply::Failed => return Err("Agent turn failed".into()),
+    let speech_routes = match (text, speech_routes) {
+        (Some(text), None) => {
+            let mut reply = agent
+                .ask(text, Vec::new(), CancellationToken::new())
+                .await?;
+            while let Some(event) = reply.recv().await {
+                match event {
+                    voice_agent::Reply::Segment(text) => println!("{text}"),
+                    voice_agent::Reply::Failed => return Err("Agent turn failed".into()),
+                }
             }
+            return Ok(());
         }
-        return Ok(());
-    }
+        (None, Some(routes)) => routes,
+        _ => unreachable!("Agent-only mode is selected before resolving speech routes"),
+    };
 
     let http = reqwest::Client::builder().timeout(timeout).build()?;
-    let transcribe = speech::transcribe(
-        http.clone(),
-        config::route_endpoint(transcribe, &env_value)?,
-    );
+    let (transcribe, synthesize) = speech_routes;
+    let transcribe = speech::transcribe(http.clone(), transcribe);
     let synthesize = speech::synthesize_streaming(
         http,
-        config::route_endpoint(synthesize, &env_value)?,
+        synthesize,
         config::optional_trimmed(env_value("URSA_SYNTHESIZE_VOICE")),
     );
     let listener = TcpListener::bind(config::parse_bind_addr(
