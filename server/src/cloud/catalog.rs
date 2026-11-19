@@ -16,8 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rig::completion::{Message, ToolDefinition};
-use rig::core::tool::{ManagedToolSink, ManagedToolToken};
-use rig::tool::server::ToolServerHandle;
+use rig::tool::server::{ManagedToolSink, ManagedToolToken, ToolServerHandle};
 use rig::tool::{DynamicTool, RegisteredTool, Tool, ToolContext, ToolExecutionError};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -173,7 +172,7 @@ impl McpCatalog {
         let definitions: BTreeMap<&str, &ToolDefinition> = snapshot
             .definitions()
             .iter()
-            .map(|definition| (definition.name.as_str(), definition))
+            .map(|definition| (definition.name.as_str(), definition.as_ref()))
             .collect();
         let mut records = self.records.lock().expect("tool catalog records");
         records.managed.extend(installed.iter().cloned());
@@ -683,6 +682,7 @@ mod tests {
             name: ToolName::new(name).expect("tool name"),
             description: description.to_owned(),
             parameters: json!({"type":"object"}),
+            annotations: Default::default(),
         }
     }
 

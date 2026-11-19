@@ -126,14 +126,14 @@ pub struct Config {
     pub correction: Option<Correction>,
 }
 
-struct Route {
+pub(super) struct Route {
     provider: &'static str,
     base_url: &'static str,
     model: &'static str,
     capability: Capability,
 }
 
-const ROUTES: [Route; 3] = [
+pub(super) const ROUTES: [Route; 3] = [
     Route {
         provider: "URSA_TRANSCRIBE_PROVIDER",
         base_url: "URSA_TRANSCRIBE_BASE_URL",
@@ -209,7 +209,7 @@ pub fn load() -> Result<Config, String> {
         disable_thinking,
         reasoning,
         bind_addr,
-        system_prompt_file: crate::cloud::prompts::configured_path()?,
+        system_prompt_file: crate::prompts::configured_path()?,
         data_dir,
         http_timeout,
         max_retries,
@@ -269,7 +269,7 @@ fn collect_provider_missing(
     Ok(())
 }
 
-fn route_endpoint(
+pub(super) fn route_endpoint(
     route: &Route,
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<Endpoint, String> {
@@ -277,6 +277,13 @@ fn route_endpoint(
         .ok_or_else(|| format!("missing configuration: {}", route.provider))?;
     let suffix = provider_suffix(&provider, route.capability)?;
     let kind = provider_kind(&suffix, get)?;
+    if !kind.serves(route.capability) {
+        return Err(format!(
+            "provider {provider} ({}) cannot serve {}",
+            kind.label(),
+            route.capability.label()
+        ));
+    }
     let api_key = value(get, &format!("URSA_PROVIDER_{suffix}_API_KEY"))
         .ok_or_else(|| format!("missing configuration: URSA_PROVIDER_{suffix}_API_KEY"))?;
     let base_url = value(get, route.base_url)
@@ -374,7 +381,7 @@ pub fn parse_retries(value: Option<&str>, default: usize) -> Result<usize, Strin
         .map_err(|_| "URSA_MAX_RETRIES must be a non-negative integer".to_string())
 }
 
-fn optional_trimmed(value: Option<String>) -> Option<String> {
+pub(super) fn optional_trimmed(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())

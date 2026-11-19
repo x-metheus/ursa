@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
-use rig::core::tool::{DynamicTool, ManagedToolSink, ManagedToolToken};
 use rig::message::ToolName;
+use rig::tool::DynamicTool;
+use rig::tool::server::{ManagedToolSink, ManagedToolToken};
 use rig::tool::{ToolContext, ToolOutput};
 use serde_json::{Value, json};
 use tokio::time::{Duration, timeout};
@@ -172,7 +173,15 @@ async fn a_large_group_is_hidden_until_discovered_then_executes() {
         names.len(),
         session
             .catalog
-            .initial_definitions(session.tools.static_tool_defs())
+            .initial_definitions(
+                session
+                    .tools
+                    .snapshot()
+                    .definitions()
+                    .iter()
+                    .map(|def| (**def).clone())
+                    .collect()
+            )
             .len(),
         "the admitted first request advertises exactly the initial filtered catalog"
     );
@@ -606,7 +615,10 @@ async fn a_stale_managed_refresh_preserves_a_newer_same_name_registration() {
     sink.reconcile_managed_tools(stale, Vec::new());
     let result = session
         .tools
-        .execute("time-lookup", "{}", &mut ToolContext::new())
+        .snapshot()
+        .get("time-lookup")
+        .unwrap()
+        .execute("{}".to_owned(), &mut ToolContext::new())
         .await;
     assert!(result.error().is_none(), "{result:?}");
     assert_eq!(
@@ -644,7 +656,10 @@ async fn a_stale_managed_refresh_preserves_a_newer_same_name_registration() {
     );
     let result = session
         .tools
-        .execute("time-refresh", "{}", &mut ToolContext::new())
+        .snapshot()
+        .get("time-refresh")
+        .unwrap()
+        .execute("{}".to_owned(), &mut ToolContext::new())
         .await;
     assert!(result.error().is_none(), "{result:?}");
     assert_eq!(

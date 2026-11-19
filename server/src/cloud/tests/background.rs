@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use rig::core::tool::ManagedToolSink;
 use rig::message::ToolName;
+use rig::tool::server::ManagedToolSink;
 use rig::tool::{DynamicTool, Tool, ToolExecutionError, ToolOutput};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;

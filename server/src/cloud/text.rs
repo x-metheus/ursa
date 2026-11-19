@@ -72,10 +72,16 @@ async fn prepare_completion(
     // Catalog labels are untrusted gateway data: they travel in their own user
     // data message, never in the developer instructions above.
     let catalog_message = session.catalog.data_message();
-    let mut tool_schema = session
-        .catalog
-        .initial_definitions(session.tools.static_tool_defs());
-    scope_write_text_schema(&mut tool_schema, view.background.is_some());
+    let mut tool_schema = session.catalog.initial_definitions(
+        session
+            .tools
+            .snapshot()
+            .definitions()
+            .iter()
+            .map(|def| (**def).clone())
+            .collect(),
+    );
+    scope_write_text_schema(tool_schema.iter_mut(), view.background.is_some());
     let current = match view.background {
         Some(BackgroundRun::Scheduled) => {
             format!("Saved background command (not current user speech):\n{transcript}")
@@ -402,11 +408,8 @@ pub(super) fn formal_history(snapshot: &server::HistoryWindow) -> Result<Vec<Mes
                 serde_json::from_value::<ToolOutput>(value.clone())
                     .unwrap_or_else(|_| ToolOutput::json(value))
             };
-            let result = if failed {
-                call.error_result(output.into_content())
-            } else {
-                call.result(output.into_content())
-            };
+            let mut result = call.result(output.into_content());
+            result.is_error = failed;
             history.push(Message::Assistant(AssistantMessage::new(vec![
                 AssistantContent::ToolCall(call),
             ])));
@@ -525,14 +528,14 @@ impl Rebuild {
         }
         let mut own = request.chat_history.split_off(self.prefix);
         let input = own.remove(0);
-        if input != self.current_input {
+        if *input != self.current_input {
             return Err("completion request changed its current input".into());
         }
         // A provider may reuse a call id across turns, so a result is dropped
         // only when its own assistant turn carried a removed call.
         let mut removed_in_turn = std::collections::HashSet::new();
         for message in own {
-            match message {
+            match Arc::unwrap_or_clone(message) {
                 Message::Assistant(mut assistant) => {
                     removed_in_turn.clear();
                     assistant.content.retain(|content| {
@@ -577,7 +580,7 @@ impl Rebuild {
                 serde_json::json!(fact.result)
             )));
         }
-        let prompt = match prompt {
+        let prompt = match Arc::unwrap_or_clone(prompt) {
             Message::User { content } => {
                 let content: Vec<_> = content
                     .into_iter()
@@ -593,7 +596,7 @@ impl Rebuild {
         if let Some(prompt) = prompt {
             rebuilt.push(prompt);
         }
-        request.chat_history = rebuilt;
+        request.chat_history = rebuilt.into_iter().map(Arc::new).collect();
         Ok(())
     }
 
@@ -886,6 +889,7 @@ impl Serve for RecoverModel {
             .remove(&dispatch.id())
             .and_then(|tx| tx.upgrade());
         let observation = dispatch.adapter_context();
+        let request = Arc::unwrap_or_clone(request);
         let max_retries = self.max_retries;
         if let Some(delay) = self.maintenance_delay.clone() {
             return Reply::Stream(maintenance_stream(

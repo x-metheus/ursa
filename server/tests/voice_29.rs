@@ -1,0 +1,557 @@
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use base64::Engine;
+use futures::{SinkExt, StreamExt, stream};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    sync::{Notify, mpsc},
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+
+const INPUT: &str = "What is the test station reading?";
+const FIRST: &str = "The test station reports 17 degrees.";
+const SECOND: &str = "The instrument was calibrated this morning.";
+const FOLLOW_UP: &str = "What did you just find?";
+const FOLLOW_REPLY: &str = "It read 17 degrees.";
+const RESULT: &str = "17 degrees; calibrated this morning";
+const BATCH_INPUT: &str = "Read both test stations.";
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[tokio::test]
+async fn button_voice_retains_generated_facts_after_interrupt() {
+    tokio::time::timeout(TIMEOUT, scenario(false))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn button_preserves_completed_tool_while_its_batch_is_pending() {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut fixture = Fixture::start().await;
+        let (mut server, url) = fixture.voice().await;
+        let (mut device, _) = connect_async(url).await.unwrap();
+        send(&mut device, json!({"type":"button_down"})).await;
+        expect(&mut device, json!({"type":"recording"}), false).await;
+        record(&mut device, 23).await;
+        assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":23}));
+        assert!(has_message(
+            &fixture.events.recv().await.unwrap()["model"],
+            "user",
+            BATCH_INPUT
+        ));
+        for station in ["test", "blocked"] {
+            assert_eq!(
+                fixture.events.recv().await.unwrap()["mcp"]["arguments"]["station"],
+                station
+            );
+        }
+
+        send(&mut device, json!({"type":"button_down"})).await;
+        expect(
+            &mut device,
+            json!({"type":"interrupted","unconfirmed":[]}),
+            false,
+        )
+        .await;
+        expect(&mut device, json!({"type":"recording"}), false).await;
+        record(&mut device, 22).await;
+        assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
+        let request = fixture.events.recv().await.unwrap();
+        assert_tool_exchange(&request["model"]);
+        assert!(has_message(&request["model"], "user", BATCH_INPUT));
+        let messages = request["model"].as_array().unwrap();
+        assert!(messages.iter().any(|message| message["role"] == "tool"
+            && message["tool_call_id"] == "call_blocked"
+            && message["content"].to_string().contains("outcome unknown")));
+        fixture.gates.mcp_tail.notify_one();
+        server.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn agent_starts_without_voice_configuration() {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut fixture = Fixture::start().await;
+        let mut agent = fixture.command();
+        for route in ["TRANSCRIBE", "SYNTHESIZE"] {
+            for setting in ["PROVIDER", "BASE_URL", "MODEL"] {
+                agent.env_remove(format!("URSA_{route}_{setting}"));
+            }
+        }
+        let output = agent
+            .args(["--agent-only", FOLLOW_UP])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            FOLLOW_REPLY
+        );
+        let request = fixture.events.recv().await.unwrap();
+        assert!(has_message(&request["model"], "user", FOLLOW_UP));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "formal #29 acceptance run by the maintainer"]
+async fn maintainer_acceptance_29() {
+    tokio::time::timeout(TIMEOUT, scenario(true)).await.unwrap();
+}
+
+async fn scenario(report: bool) {
+    let mut fixture = Fixture::start().await;
+    let (mut server, url) = fixture.voice().await;
+    let (mut device, _) = connect_async(url).await.unwrap();
+
+    device
+        .send(Message::Binary(vec![99, 0].into()))
+        .await
+        .unwrap();
+    send(&mut device, json!({"type":"button_up"})).await;
+    send(&mut device, json!({"type":"button_down"})).await;
+    expect(&mut device, json!({"type":"recording"}), report).await;
+    record(&mut device, 21).await;
+
+    let first_recording = fixture.events.recv().await.unwrap();
+    assert_eq!(first_recording, json!({"asr":21}));
+    if report {
+        println!("{first_recording}");
+    }
+    let first_request = fixture.events.recv().await.unwrap();
+    assert!(has_message(&first_request["model"], "user", INPUT));
+    assert_eq!(
+        first_request["tools"][0]["function"]["name"],
+        "station_reading"
+    );
+    let tool = fixture.events.recv().await.unwrap();
+    assert_eq!(tool["mcp"]["name"], "station_reading");
+    assert_eq!(tool["mcp"]["arguments"], json!({"station":"test"}));
+    let tool_context = fixture.events.recv().await.unwrap();
+    let result = assert_tool_exchange(&tool_context["model"]);
+    if report {
+        println!(
+            "{}",
+            json!({"wire_tool_call":tool["mcp"], "tool_result":result})
+        );
+    }
+
+    let first = audio(&mut device, report).await;
+    expect(
+        &mut device,
+        json!({"type":"segment_end","segment":first}),
+        report,
+    )
+    .await;
+    ack(&mut device, first).await;
+    expect(
+        &mut device,
+        json!({"type":"playback_confirmed","segment":first}),
+        report,
+    )
+    .await;
+    let second = audio(&mut device, report).await;
+    assert_ne!(first, second);
+
+    send(&mut device, json!({"type":"button_down"})).await;
+    expect(
+        &mut device,
+        json!({"type":"interrupted","unconfirmed":[second]}),
+        report,
+    )
+    .await;
+    expect(&mut device, json!({"type":"recording"}), report).await;
+    // Deliver the old ack after interruption, while the earlier audio and model tails are gated.
+    ack(&mut device, second).await;
+    expect(
+        &mut device,
+        json!({"type":"playback_ack_ignored","segment":second}),
+        report,
+    )
+    .await;
+    fixture.gates.tts_tail.notify_one();
+    if report {
+        println!("{}", json!({"released_obsolete_audio_tail":second}));
+    }
+    record(&mut device, 22).await;
+
+    let next_recording = fixture.events.recv().await.unwrap();
+    assert_eq!(next_recording, json!({"asr":22}));
+    if report {
+        println!("{next_recording}");
+    }
+    // The previous Rig SSE response is still open and gated when this request arrives.
+    let follow_request = fixture.events.recv().await.unwrap();
+    let context = &follow_request["model"];
+    assert!(has_message(context, "user", INPUT));
+    assert!(has_message(context, "assistant", FIRST));
+    assert!(has_message(context, "assistant", SECOND));
+    assert_tool_exchange(context);
+    assert!(has_message(context, "user", FOLLOW_UP));
+    let request_text = context.to_string();
+    assert!(
+        request_text.contains(&format!("Segment {first}: playback confirmed")),
+        "{context}"
+    );
+    assert!(
+        request_text.contains(&format!("Segment {second}: playback unconfirmed")),
+        "{context}"
+    );
+    assert!(!request_text.contains("obsolete model tail"));
+    if report {
+        println!(
+            "{}",
+            json!({"follow_up_model_messages":context,"old_model_tail_still_gated":true})
+        );
+    }
+    fixture.gates.model_tail.notify_one();
+
+    let next = audio(&mut device, report).await;
+    assert_ne!(first, next);
+    assert_ne!(second, next);
+    expect(
+        &mut device,
+        json!({"type":"segment_end","segment":next}),
+        report,
+    )
+    .await;
+    // Replay the old ack again while a new segment is eligible for acknowledgment.
+    ack(&mut device, second).await;
+    expect(
+        &mut device,
+        json!({"type":"playback_ack_ignored","segment":second}),
+        report,
+    )
+    .await;
+    ack(&mut device, next).await;
+    expect(
+        &mut device,
+        json!({"type":"playback_confirmed","segment":next}),
+        report,
+    )
+    .await;
+    server.kill().await.unwrap();
+    if report {
+        println!("{}", json!({"issue":29,"result":"passed"}));
+    }
+}
+
+fn has_message(messages: &Value, role: &str, text: &str) -> bool {
+    messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["role"] == role && message["content"].to_string().contains(text))
+}
+
+fn assert_tool_exchange(messages: &Value) -> &Value {
+    let messages = messages.as_array().unwrap();
+    let call = messages
+        .iter()
+        .flat_map(|msg| msg["tool_calls"].as_array().into_iter().flatten())
+        .find(|call| call["id"] == "call_station")
+        .unwrap();
+    assert_eq!(call["function"]["name"], "station_reading");
+    assert_eq!(
+        serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+        json!({"station":"test"})
+    );
+    let result = messages
+        .iter()
+        .find(|msg| msg["role"] == "tool" && msg["tool_call_id"] == "call_station")
+        .expect("model context carries the MCP result");
+    assert!(result["content"].to_string().contains(RESULT));
+    result
+}
+
+async fn record(device: &mut Device, sample: u8) {
+    device
+        .send(Message::Binary(vec![sample, 0].into()))
+        .await
+        .unwrap();
+    send(device, json!({"type":"button_up"})).await;
+}
+
+async fn send(device: &mut Device, event: Value) {
+    device
+        .send(Message::Text(event.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn ack(device: &mut Device, segment: u64) {
+    send(device, json!({"type":"playback_ack","segment":segment})).await;
+}
+
+async fn receive(device: &mut Device, report: bool) -> Value {
+    let wire = device.next().await.unwrap().unwrap();
+    let event: Value = serde_json::from_str(wire.to_text().unwrap()).unwrap();
+    if report {
+        println!(
+            "{}",
+            if event["type"] == "audio" {
+                json!({"type":"audio","segment":event["segment"],"sample_count":event["samples"].as_array().unwrap().len()})
+            } else {
+                event.clone()
+            }
+        );
+    }
+    event
+}
+
+async fn expect(device: &mut Device, expected: Value, report: bool) {
+    assert_eq!(receive(device, report).await, expected);
+}
+
+async fn audio(device: &mut Device, report: bool) -> u64 {
+    let event = receive(device, report).await;
+    assert_eq!(event["type"], "audio", "{event}");
+    assert!(!event["samples"].as_array().unwrap().is_empty());
+    event["segment"].as_u64().unwrap()
+}
+
+#[derive(Default)]
+struct Gates {
+    model_tail: Notify,
+    tts_tail: Notify,
+    mcp_tail: Notify,
+}
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    address: String,
+    gates: Arc<Gates>,
+    events: mpsc::UnboundedReceiver<Value>,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let gates = Arc::new(Gates::default());
+        let (tx, events) = mpsc::unbounded_channel();
+        let asr_events = tx.clone();
+        let mcp_events = tx.clone();
+        let model_gates = gates.clone();
+        let tts_gates = gates.clone();
+        let mcp_gates = gates.clone();
+        let app = Router::new()
+            .route(
+                "/audio/transcriptions",
+                post(move |body| transcribe(asr_events.clone(), body)),
+            )
+            .route(
+                "/tts",
+                post(move |body| synthesize(tts_gates.clone(), body)),
+            )
+            .route(
+                "/chat/completions",
+                post(move |body| model(tx.clone(), model_gates.clone(), body)),
+            )
+            .route(
+                "/mcp",
+                post(move |body| mcp(mcp_events.clone(), mcp_gates.clone(), body)),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            directory: tempfile::tempdir().unwrap(),
+            address,
+            gates,
+            events,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_voice")));
+        cmd.current_dir(self.directory.path())
+            .env_clear()
+            .env("URSA_PROVIDER_TEST_API_KEY", "fixture")
+            .env("URSA_PROVIDER_TEST_TTS_API_KEY", "fixture")
+            .env("URSA_PROVIDER_TEST_TTS_KIND", "volc_agent_plan")
+            .env("URSA_TEXT_PROVIDER", "test")
+            .env("URSA_TEXT_BASE_URL", &self.address)
+            .env("URSA_TEXT_MODEL", "fixture")
+            .env("URSA_TRANSCRIBE_PROVIDER", "test")
+            .env("URSA_TRANSCRIBE_BASE_URL", &self.address)
+            .env("URSA_TRANSCRIBE_MODEL", "fixture")
+            .env("URSA_SYNTHESIZE_PROVIDER", "test_tts")
+            .env("URSA_SYNTHESIZE_BASE_URL", format!("{}/tts", self.address))
+            .env("URSA_SYNTHESIZE_MODEL", "fixture")
+            .env("URSA_MCP_URL", format!("{}/mcp", self.address))
+            .env("URSA_BIND_ADDR", "127.0.0.1:0")
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    async fn voice(&self) -> (Child, String) {
+        let mut child = self.command().spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        let address = stdout
+            .next_line()
+            .await
+            .unwrap()
+            .expect("voice listening address");
+        (child, address)
+    }
+}
+
+async fn transcribe(events: mpsc::UnboundedSender<Value>, body: Bytes) -> Json<Value> {
+    let wav = body
+        .windows(4)
+        .position(|window| window == b"RIFF")
+        .unwrap();
+    let data = body[wav..]
+        .windows(4)
+        .position(|window| window == b"data")
+        .unwrap();
+    let offset = wav + data + 4;
+    assert_eq!(&body[offset..offset + 4], &2_u32.to_le_bytes());
+    let sample = body[offset + 4];
+    events.send(json!({"asr":sample})).unwrap();
+    Json(
+        json!({"text":match sample { 21 => INPUT, 22 => FOLLOW_UP, 23 => BATCH_INPUT, _ => panic!("unexpected PCM") }}),
+    )
+}
+
+async fn synthesize(gates: Arc<Gates>, Json(body): Json<Value>) -> Body {
+    let text = body["req_params"]["text"].as_str().unwrap();
+    assert!(
+        [FIRST, SECOND, FOLLOW_REPLY].contains(&text),
+        "unexpected synthesis {text}"
+    );
+    let data = base64::engine::general_purpose::STANDARD.encode([1, 0, 2, 0]);
+    let pcm = format!("{}\n", json!({"code":0,"data":data}));
+    let terminal = format!("{}\n", json!({"code":20000000}));
+    let interruptible = text == SECOND;
+    body_stream(vec![pcm.clone()], async move {
+        if interruptible {
+            gates.tts_tail.notified().await;
+            format!("{pcm}{terminal}")
+        } else {
+            terminal
+        }
+    })
+}
+
+async fn model(
+    events: mpsc::UnboundedSender<Value>,
+    gates: Arc<Gates>,
+    Json(body): Json<Value>,
+) -> Response {
+    assert_eq!(body["stream"], true);
+    let messages = &body["messages"];
+    events
+        .send(json!({"model":messages,"tools":body["tools"]}))
+        .unwrap();
+    let chunk = |delta: Value, finish_reason: Option<&str>| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "id":"fixture", "object":"chat.completion.chunk", "created":1, "model":"fixture",
+                "choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]
+            })
+        )
+    };
+    let done = "data: [DONE]\n\n";
+    let (head, tail, gate) = if has_message(messages, "user", FOLLOW_UP) {
+        (
+            vec![chunk(
+                json!({"role":"assistant","content":FOLLOW_REPLY}),
+                None,
+            )],
+            format!("{}{done}", chunk(json!({}), Some("stop"))),
+            false,
+        )
+    } else if has_message(messages, "tool", RESULT) {
+        (
+            vec![
+                chunk(
+                    json!({"role":"assistant","content":format!("{FIRST}\n")}),
+                    None,
+                ),
+                chunk(json!({"content":format!("{SECOND}\n")}), None),
+            ],
+            format!(
+                "{}{done}",
+                chunk(json!({"content":" obsolete model tail."}), Some("stop"))
+            ),
+            true,
+        )
+    } else {
+        let mut calls = vec![json!({"index":0,"id":"call_station","type":"function",
+            "function":{"name":"station_reading","arguments":"{\"station\":\"test\"}"}})];
+        if has_message(messages, "user", BATCH_INPUT) {
+            calls.push(json!({"index":1,"id":"call_blocked","type":"function",
+                "function":{"name":"station_reading","arguments":"{\"station\":\"blocked\"}"}}));
+        }
+        (
+            vec![chunk(json!({"role":"assistant","tool_calls":calls}), None)],
+            format!("{}{done}", chunk(json!({}), Some("tool_calls"))),
+            false,
+        )
+    };
+    (
+        [("content-type", "text/event-stream")],
+        body_stream(head, async move {
+            if gate {
+                gates.model_tail.notified().await;
+            }
+            tail
+        }),
+    )
+        .into_response()
+}
+
+async fn mcp(
+    events: mpsc::UnboundedSender<Value>,
+    gates: Arc<Gates>,
+    Json(request): Json<Value>,
+) -> Response {
+    let result = match request["method"].as_str().unwrap() {
+        "initialize" => json!({"protocolVersion":request["params"]["protocolVersion"],
+            "capabilities":{"tools":{}}, "serverInfo":{"name":"station-fixture","version":"1"}}),
+        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        "tools/list" => {
+            json!({"tools":[{"name":"station_reading","description":"Read the fixture station",
+            "inputSchema":{"type":"object","properties":{"station":{"type":"string"}},"required":["station"]}}]})
+        }
+        "tools/call" => {
+            events.send(json!({"mcp":request["params"]})).unwrap();
+            if request["params"]["arguments"]["station"] == "blocked" {
+                gates.mcp_tail.notified().await;
+            }
+            json!({"content":[{"type":"text","text":RESULT}],"isError":false})
+        }
+        other => panic!("unexpected MCP call {other}"),
+    };
+    Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+}
+
+fn body_stream(head: Vec<String>, tail: impl Future<Output = String> + Send + 'static) -> Body {
+    Body::from_stream(
+        stream::iter(head)
+            .chain(stream::once(tail))
+            .map(Ok::<_, std::io::Error>),
+    )
+}

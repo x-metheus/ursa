@@ -5,6 +5,8 @@ mod cloud;
 mod config;
 mod correction;
 
+use cloud::prompts;
+
 #[tokio::main]
 async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();

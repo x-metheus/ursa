@@ -23,10 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{FutureExt, SinkExt, StreamExt};
-use rig::core::tool::ManagedToolSink;
 use rig::driver::{Exchange, Model, Opening, Transport};
 use rig::providers::openai::wire::{Chat, OpenAIConfig};
 use rig::tool::RegisteredTool;
+use rig::tool::server::ManagedToolSink;
 use rig::wire::{Body, Encoded, WireFrame};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};

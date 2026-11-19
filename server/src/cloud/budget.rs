@@ -698,7 +698,10 @@ impl AgentHook for BudgetHook {
                 return DispatchAction::stop(error);
             }
         }
-        super::tools::scope_write_text_schema(&mut request.tools, self.background);
+        super::tools::scope_write_text_schema(
+            request.tools.iter_mut().map(Arc::make_mut),
+            self.background,
+        );
         let result = request_json(request.clone()).and_then(|json| {
             let (estimate, framing) = self.token_counter.estimate(&json)?;
             self.budget.check(estimate, framing).inspect_err(|_| {
@@ -748,7 +751,7 @@ impl AgentHook for BudgetHook {
                     unreachable!("completion request came from a completion effect");
                 };
                 DispatchAction::patch(EffectKind::Completion {
-                    request,
+                    request: Arc::new(request),
                     stream: *stream,
                 })
             }

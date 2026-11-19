@@ -23,14 +23,11 @@ pub(super) struct WriteText;
 
 /// The shared registry has one write tool; each channel advertises only its
 /// own target. Admission and dispatch apply this to the same definitions.
-pub(super) fn scope_write_text_schema(
-    tools: &mut [rig::completion::ToolDefinition],
+pub(super) fn scope_write_text_schema<'a>(
+    mut tools: impl Iterator<Item = &'a mut rig::completion::ToolDefinition>,
     background: bool,
 ) {
-    if let Some(tool) = tools
-        .iter_mut()
-        .find(|tool| tool.name.as_str() == "write_text")
-    {
+    if let Some(tool) = tools.find(|tool| tool.name.as_str() == "write_text") {
         tool.parameters["properties"]["target"]["enum"] =
             serde_json::json!([if background { "档案" } else { "人格" }]);
     }

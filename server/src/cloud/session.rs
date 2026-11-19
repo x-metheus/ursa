@@ -7,11 +7,10 @@ use rig::agent::{
     InvalidToolCallReason,
 };
 use rig::providers::openai::wire::OpenAIConfig;
-use rig::tool::rmcp::McpClientHandler;
+use rig::tool::rmcp::{McpClientHandler, McpConnection};
 use rig::tool::server::ToolServer;
 use rig::tool::{DynamicTool, RegisteredTool, Tool, ToolContext, ToolExecutionError};
-use rmcp::model::{ClientCapabilities, ClientInfo, Implementation};
-use rmcp::service::RunningService;
+use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::Value;
@@ -40,7 +39,7 @@ pub(super) struct AgentSession {
     /// size the same request the dispatch sends.
     pub(super) summary_params: Option<serde_json::Value>,
     pub(super) reasoning: crate::config::reasoning::Reasoning,
-    _mcp: Option<RunningService<rmcp::service::RoleClient, McpClientHandler<OwnedTools>>>,
+    _mcp: Option<McpConnection>,
     pub(super) prompt_file: std::path::PathBuf,
     pub(super) budget: ContextBudget,
     pub(super) token_counter: RequestTokenCounter,
@@ -260,7 +259,7 @@ pub(super) fn owned_tool(tool: RegisteredTool) -> DynamicTool {
         description,
         parameters,
         ..
-    } = tool.descriptor()
+    } = tool.handler().descriptor().family
     else {
         unreachable!("registered tools have tool descriptors")
     };
@@ -328,13 +327,9 @@ impl Tool for DirectCallsTool {
     }
 }
 
-async fn connect_mcp(
-    url: &str,
-    token: Option<&str>,
-    sink: OwnedTools,
-) -> Option<RunningService<rmcp::service::RoleClient, McpClientHandler<OwnedTools>>> {
+async fn connect_mcp(url: &str, token: Option<&str>, sink: OwnedTools) -> Option<McpConnection> {
     tracing::info!(url, "MCP");
-    let client_info = ClientInfo::new(
+    let client_info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("ursa", "0.1.0"),
     );
@@ -347,12 +342,8 @@ async fn connect_mcp(
         .await
     {
         Ok(mcp) => {
-            let names: Vec<_> = sink
-                .tools
-                .static_tool_defs()
-                .into_iter()
-                .map(|def| def.name.to_string())
-                .collect();
+            let snapshot = sink.tools.snapshot();
+            let names: Vec<_> = snapshot.names().collect();
             tracing::info!(tools = %names.join(", "), "MCP 工具");
             Some(mcp)
         }
