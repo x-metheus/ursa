@@ -95,7 +95,7 @@ enum Phase {
     Idle,
     Recording(Vec<i16>),
     Transcribing(BoxFuture<'static, Result<String, String>>),
-    Reply(Playback),
+    Reply(Box<Playback>),
 }
 
 struct Playback {
@@ -105,16 +105,98 @@ struct Playback {
     facts: Vec<Delivery>,
     active_result: Option<BackgroundResultId>,
     segment: SegmentPlayback,
+    queued: Option<QueuedReply>,
+}
+
+enum QueuedReply {
+    Prepared(SegmentAudio),
+    Unprepared(Reply),
+}
+
+impl QueuedReply {
+    fn into_work(self) -> Work {
+        match self {
+            Self::Unprepared(Reply::Failed) => Work::Failed("agent"),
+            reply => Work::StartSegment(reply),
+        }
+    }
+}
+
+struct SegmentAudio {
+    id: u64,
+    audio: stream::Peekable<SynthesisStream>,
+    started_at: Instant,
+    prefetched_at: Option<Duration>,
+}
+
+impl SegmentAudio {
+    fn new(
+        id: u64,
+        text: String,
+        heard: &str,
+        utterance: u64,
+        synthesize: &StreamingSynthesize,
+    ) -> Self {
+        let started_at = Instant::now();
+        let audio: SynthesisStream = Box::pin(
+            synthesize(text, heard.to_owned(), utterance).flat_map(|block| {
+                stream::iter(match block {
+                    Ok(pcm) => pcm
+                        .chunks(protocol::SAMPLES_PER_FRAME)
+                        .map(|samples| Ok(samples.to_vec()))
+                        .collect(),
+                    Err(error) => vec![Err(error)],
+                })
+            }),
+        );
+        Self {
+            id,
+            audio: audio.peekable(),
+            started_at,
+            prefetched_at: None,
+        }
+    }
 }
 
 enum SegmentPlayback {
     Idle,
     Streaming {
-        audio: SynthesisStream,
-        started_at: Instant,
+        segment: SegmentAudio,
         sent_audio: bool,
     },
     AwaitingAcknowledgment(Instant),
+}
+
+impl SegmentPlayback {
+    async fn next(&mut self) -> Work {
+        let Self::Streaming {
+            segment,
+            sent_audio,
+        } = self
+        else {
+            return pending().await;
+        };
+        match segment.audio.next().await {
+            Some(Ok(samples)) => {
+                let first_audio_after = (!*sent_audio).then(|| {
+                    segment
+                        .prefetched_at
+                        .unwrap_or_else(|| segment.started_at.elapsed())
+                });
+                *sent_audio = true;
+                Work::Audio {
+                    samples,
+                    first_audio_after,
+                }
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "speech synthesis failed");
+                Work::Failed("synthesis")
+            }
+            None if *sent_audio => Work::AudioEnded(segment.started_at.elapsed()),
+            None => Work::Failed("synthesis_empty"),
+        }
+    }
 }
 
 impl Playback {
@@ -130,7 +212,44 @@ impl Playback {
             facts: Vec::new(),
             active_result: None,
             segment: SegmentPlayback::Idle,
+            queued: None,
         }
+    }
+
+    async fn next(&mut self, results: &ResultDelivery) -> Work {
+        if matches!(self.segment, SegmentPlayback::Idle) {
+            if let Some(reply) = self.queued.take() {
+                return reply.into_work();
+            }
+            return match self.replies.recv().await {
+                Some(reply) => QueuedReply::Unprepared(reply).into_work(),
+                None => results.next_related().map_or(Work::Done, Work::Announce),
+            };
+        }
+        tokio::select! {
+            work = self.segment.next() => work,
+            Some(reply) = self.replies.recv(), if self.queued.is_none() => Work::QueueNext(reply),
+            work = Self::prefetch(&mut self.queued) => work,
+        }
+    }
+
+    async fn prefetch(queued: &mut Option<QueuedReply>) -> Work {
+        if let Some(QueuedReply::Prepared(segment)) = queued
+            && segment.prefetched_at.is_none()
+        {
+            let ready = Pin::new(&mut segment.audio)
+                .peek()
+                .await
+                .is_some_and(Result::is_ok);
+            let after = segment.started_at.elapsed();
+            segment.prefetched_at = Some(after);
+            return Work::Prefetched {
+                segment: segment.id,
+                after,
+                ready,
+            };
+        }
+        pending().await
     }
 
     fn acknowledge(&mut self, segment: u64) -> Option<Duration> {
@@ -148,9 +267,12 @@ impl Playback {
 
 enum Work {
     Transcript(Result<String, String>),
-    Segment {
-        text: String,
-        result: Option<BackgroundResultId>,
+    QueueNext(Reply),
+    StartSegment(QueuedReply),
+    Prefetched {
+        segment: u64,
+        after: Duration,
+        ready: bool,
     },
     Announce(ResultSegment),
     Audio {
@@ -171,38 +293,7 @@ impl Phase {
             },
             Phase::Recording(_) => pending().await,
             Phase::Transcribing(task) => Work::Transcript(task.await),
-            Phase::Reply(playback) => match &mut playback.segment {
-                SegmentPlayback::Idle => match playback.replies.recv().await {
-                    Some(Reply::Segment(text)) => Work::Segment { text, result: None },
-                    Some(Reply::Background(ResultSegment { id, text })) => Work::Segment {
-                        text,
-                        result: Some(id),
-                    },
-                    Some(Reply::Failed) => Work::Failed("agent"),
-                    None => results.next_related().map_or(Work::Done, Work::Announce),
-                },
-                SegmentPlayback::Streaming {
-                    audio,
-                    started_at,
-                    sent_audio,
-                } => match audio.next().await {
-                    Some(Ok(samples)) => {
-                        let first_audio_after = (!*sent_audio).then(|| started_at.elapsed());
-                        *sent_audio = true;
-                        Work::Audio {
-                            samples,
-                            first_audio_after,
-                        }
-                    }
-                    Some(Err(error)) => {
-                        tracing::warn!(%error, "speech synthesis failed");
-                        Work::Failed("synthesis")
-                    }
-                    None if *sent_audio => Work::AudioEnded(started_at.elapsed()),
-                    None => Work::Failed("synthesis_empty"),
-                },
-                SegmentPlayback::AwaitingAcknowledgment(_) => pending().await,
-            },
+            Phase::Reply(playback) => playback.next(results).await,
         }
     }
 }
@@ -344,7 +435,7 @@ async fn session(
                             let replies = agent.ask_with_result_delivery(
                                 &results, text.clone(), previous_delivery.clone(), cancel.clone(),
                             ).instrument(turn.span.clone()).await?;
-                            phase = Phase::Reply(Playback::new(replies, cancel, text));
+                            phase = Phase::Reply(Box::new(Playback::new(replies, cancel, text)));
                         }
                         Ok(_) => phase = Phase::Idle,
                         Err(error) => {
@@ -364,31 +455,52 @@ async fn session(
                         utterance += 1;
                         turn_number += 1;
                         timing = Some(TurnTiming::new(&connection_span, turn_number, Instant::now()));
-                        phase = Phase::Reply(Playback::new(replies, cancel, String::new()));
+                        phase = Phase::Reply(Box::new(Playback::new(replies, cancel, String::new())));
                     }
                 }
-                Work::Segment { text, result } => {
+                Work::QueueNext(reply) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    if let Some(result) = &result && !results.begin(result) {
-                        continue;
-                    }
-                    let turn = timing.as_ref().expect("playback has timing");
-                    let segment = *next_segment;
-                    playback.active_result = result;
-                    playback.facts.push(Delivery { segment, confirmed: false });
-                    *next_segment += 1;
-                    let started_at = Instant::now();
-                    tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
-                        background = playback.active_result.is_some(), since_button_up_ms = turn.since_submit_ms(), "synthesis started");
-                    let audio = synthesize(text, playback.heard.clone(), utterance)
-                        .flat_map(|block| stream::iter(match block {
-                            Ok(pcm) => pcm.chunks(protocol::SAMPLES_PER_FRAME)
-                                .map(|samples| Ok(samples.to_vec())).collect(),
-                            Err(error) => vec![Err(error)],
-                        }));
-                    playback.segment = SegmentPlayback::Streaming {
-                        audio: Box::pin(audio), started_at, sent_audio: false,
+                    let queued = match reply {
+                        Reply::Segment(text) => {
+                            let turn = timing.as_ref().expect("playback has timing");
+                            tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = *next_segment,
+                                since_button_up_ms = turn.since_submit_ms(), "synthesis started ahead of playback");
+                            let audio = SegmentAudio::new(*next_segment, text, &playback.heard, utterance, synthesize);
+                            *next_segment += 1;
+                            QueuedReply::Prepared(audio)
+                        }
+                        // A background result must still be claimed immediately before delivery.
+                        reply => QueuedReply::Unprepared(reply),
                     };
+                    playback.queued = Some(queued);
+                }
+                Work::Prefetched { segment, after, ready } => {
+                    let turn = timing.as_ref().expect("playback has timing");
+                    tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
+                        synthesis_ms = after.as_millis(), ready, "next segment synthesis reached first audio");
+                }
+                Work::StartSegment(queued) => {
+                    let Phase::Reply(playback) = &mut phase else { unreachable!() };
+                    let (segment, result) = match queued {
+                        QueuedReply::Prepared(audio) => (audio, None),
+                        QueuedReply::Unprepared(reply) => {
+                            let (text, result) = match reply {
+                                Reply::Segment(text) => (text, None),
+                                Reply::Background(ResultSegment { id, text }) if results.begin(&id) => (text, Some(id)),
+                                Reply::Background(_) => continue,
+                                Reply::Failed => unreachable!(),
+                            };
+                            let turn = timing.as_ref().expect("playback has timing");
+                            tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = *next_segment,
+                                background = result.is_some(), since_button_up_ms = turn.since_submit_ms(), "synthesis started");
+                            let audio = SegmentAudio::new(*next_segment, text, &playback.heard, utterance, synthesize);
+                            *next_segment += 1;
+                            (audio, result)
+                        }
+                    };
+                    playback.facts.push(Delivery { segment: segment.id, confirmed: false });
+                    playback.active_result = result;
+                    playback.segment = SegmentPlayback::Streaming { segment, sent_audio: false };
                 }
                 Work::Audio { samples, first_audio_after } => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
