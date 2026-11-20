@@ -9,7 +9,10 @@ use std::{
 
 use futures::{SinkExt, Stream, StreamExt, future::BoxFuture, stream};
 use protocol::voice::{DeviceEvent, VoiceEvent};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use tokio_tungstenite::{
     WebSocketStream, accept_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
@@ -23,12 +26,16 @@ use crate::agent::{
 };
 
 const MAX_RECORDING_SAMPLES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize;
+const RECORDING_QUEUE_FRAMES: usize = 256;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 type Socket = WebSocketStream<TcpStream>;
 
-/// Transcribe a captured utterance at the device sample rate.
-pub type Transcribe =
-    Arc<dyn Fn(Arc<[i16]>) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+/// Ordered PCM at the device sample rate. Dropping its sender finishes the recording.
+pub type RecordingAudio = mpsc::Receiver<Vec<i16>>;
+
+/// Start transcription for one recording and resolve only with its final text.
+pub type Transcribe = Arc<dyn Fn(RecordingAudio) -> Transcript + Send + Sync>;
+type Transcript = BoxFuture<'static, Result<String, String>>;
 
 /// Ordered 16 kHz mono PCM. The provider must report failures, including a
 /// truncated response, as `Err` so they cannot produce a segment end marker.
@@ -93,9 +100,42 @@ impl TurnTiming {
 
 enum Phase {
     Idle,
-    Recording(Vec<i16>),
-    Transcribing(BoxFuture<'static, Result<String, String>>),
+    Recording(Recording),
+    Transcribing(Transcript),
     Reply(Box<Playback>),
+}
+
+struct Recording {
+    audio: mpsc::Sender<Vec<i16>>,
+    transcript: Transcript,
+    samples: usize,
+}
+
+impl Recording {
+    fn start(transcribe: &Transcribe, span: &Span) -> Self {
+        let (audio, incoming) = mpsc::channel(RECORDING_QUEUE_FRAMES);
+        Self {
+            audio,
+            transcript: Box::pin(transcribe(incoming).instrument(span.clone())),
+            samples: 0,
+        }
+    }
+
+    fn push(&mut self, audio: Vec<i16>) -> Result<(), &'static str> {
+        if audio.len() > MAX_RECORDING_SAMPLES - self.samples {
+            return Err("recording limit reached");
+        }
+        self.samples += audio.len();
+        self.audio
+            .try_send(audio)
+            .map_err(|_| "recording audio queue unavailable")
+    }
+
+    fn finish(self) -> Transcript {
+        // Tell the running provider to send its terminal packet by closing its input.
+        drop(self.audio);
+        self.transcript
+    }
 }
 
 struct Playback {
@@ -291,7 +331,7 @@ impl Phase {
                 Some(segment) => Work::Announce(segment),
                 None => pending().await,
             },
-            Phase::Recording(_) => pending().await,
+            Phase::Recording(recording) => Work::Transcript(recording.transcript.as_mut().await),
             Phase::Transcribing(task) => Work::Transcript(task.await),
             Phase::Reply(playback) => playback.next(results).await,
         }
@@ -346,24 +386,24 @@ async fn session(
                         turn_number += 1;
                         let turn = TurnTiming::new(&connection_span, turn_number, pressed_at);
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, "button down");
-                        phase = Phase::Recording(Vec::new());
+                        phase = Phase::Recording(Recording::start(transcribe, &turn.span));
+                        tracing::debug!(target: "ursa::voice", parent: &turn.span, "transcription started");
                         send(&mut socket, VoiceEvent::Recording).await?;
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, elapsed_ms = pressed_at.elapsed().as_millis(), "recording signal sent");
                         timing = Some(turn);
                     }
                     Ok(DeviceEvent::ButtonUp) if matches!(phase, Phase::Recording(_)) => {
-                        let Phase::Recording(samples) = std::mem::replace(&mut phase, Phase::Idle) else {
+                        let Phase::Recording(recording) = std::mem::replace(&mut phase, Phase::Idle) else {
                             unreachable!();
                         };
                         let turn = timing.as_mut().expect("recording has timing");
                         let submitted_at = Instant::now();
                         tracing::debug!(target: "ursa::voice", parent: &turn.span,
-                            samples = samples.len(), recording_ms = turn.started_at.elapsed().as_millis(), "button up");
-                        if !samples.is_empty() {
+                            samples = recording.samples, recording_ms = turn.started_at.elapsed().as_millis(), "button up");
+                        if recording.samples != 0 {
                             turn.submitted_at = Some(submitted_at);
-                            tracing::debug!(target: "ursa::voice", parent: &turn.span, "transcription started");
                             results.await_input();
-                            phase = Phase::Transcribing(transcribe(samples.into()));
+                            phase = Phase::Transcribing(recording.finish());
                         }
                     }
                     Ok(DeviceEvent::PlaybackAck { segment }) => {
@@ -389,19 +429,17 @@ async fn session(
                     _ => {}
                 },
                 Some(Message::Binary(bytes)) => {
-                    if let Phase::Recording(samples) = &mut phase
+                    if let Phase::Recording(recording) = &mut phase
                         && let Some(audio) = protocol::decode_pcm(&bytes)
+                        && !audio.is_empty()
+                        && let Err(reason) = recording.push(audio)
                     {
-                        if audio.len() > MAX_RECORDING_SAMPLES - samples.len() {
-                            if let Some(turn) = &timing {
-                                tracing::debug!(target: "ursa::voice", parent: &turn.span, "recording limit reached");
-                            }
-                            results.await_input();
-                            phase = Phase::Idle;
-                            send(&mut socket, VoiceEvent::TurnFailed).await?;
-                        } else {
-                            samples.extend(audio);
+                        if let Some(turn) = &timing {
+                            tracing::debug!(target: "ursa::voice", parent: &turn.span, reason, "recording failed");
                         }
+                        results.await_input();
+                        phase = Phase::Idle;
+                        send(&mut socket, VoiceEvent::TurnFailed).await?;
                     }
                 }
                 Some(Message::Ping(_)) => tokio::time::timeout(SOCKET_TIMEOUT, socket.flush()).await??,
@@ -420,6 +458,12 @@ async fn session(
             work = phase.next(&results) => match work {
                 Work::Transcript(result) => {
                     let turn = timing.as_ref().expect("transcription has timing");
+                    let result = if matches!(phase, Phase::Recording(_)) {
+                        results.await_input();
+                        result.and(Err("transcription completed before the recording ended".into()))
+                    } else {
+                        result
+                    };
                     let has_text = result.as_ref().is_ok_and(|text| !text.trim().is_empty());
                     let outcome = match &result {
                         Ok(_) if has_text => "ok",

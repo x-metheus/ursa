@@ -1,4 +1,4 @@
-//! 听写 and 合成 over HTTP: the provider calls behind the speech seams and the
+//! 听写 and 合成 provider calls behind the speech seams, and the
 //! WAV and resample helpers they use.
 
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::config::Endpoint;
-use crate::voice_server::{StreamingSynthesize, SynthesisStream, Transcribe};
+use crate::voice_server::{RecordingAudio, StreamingSynthesize, SynthesisStream, Transcribe};
 
 mod audio;
 mod errors;
@@ -16,25 +16,34 @@ use audio::{decode_wav, resample, wav_bytes};
 use volcengine::{asr, tts};
 
 pub fn transcribe(http: reqwest::Client, endpoint: Endpoint) -> Transcribe {
-    Arc::new(move |pcm| {
+    Arc::new(move |audio| {
         let http = http.clone();
         let endpoint = endpoint.clone();
         Box::pin(async move {
-            if pcm.is_empty() {
-                return Ok(String::new());
-            }
             if endpoint.is_volc_agent_plan() {
                 let volc_ep = asr::VolcAsrEndpoint {
                     url: endpoint.base_url.clone(),
                     api_key: endpoint.api_key.clone(),
                     resource_id: endpoint.model.clone(),
                 };
-                asr::transcribe_volc(&http, &volc_ep, &pcm).await
+                asr::transcribe(&http, &volc_ep, audio).await
             } else {
+                let pcm = collect_recording(audio).await;
+                if pcm.is_empty() {
+                    return Ok(String::new());
+                }
                 transcribe_http(&http, &endpoint, &pcm).await
             }
         })
     })
+}
+
+async fn collect_recording(mut audio: RecordingAudio) -> Vec<i16> {
+    let mut pcm = Vec::new();
+    while let Some(chunk) = audio.recv().await {
+        pcm.extend(chunk);
+    }
+    pcm
 }
 
 /// The Volcengine HTTP route yields PCM as it arrives. OpenAI-compatible WAV

@@ -6,14 +6,17 @@
 //! Supplier text is preserved apart from surrounding whitespace; no vendor
 //! hotword table is configured.
 
-use futures::{SinkExt, StreamExt};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 
-use super::super::{audio, errors};
+use crate::voice_server::RecordingAudio;
+
+use super::super::{audio, collect_recording, errors};
 use super::protocol::{
     VolcInboundFrame, build_client_audio_request, build_client_full_request, parse_asr_server_frame,
 };
@@ -114,23 +117,26 @@ pub struct VolcAsrEndpoint {
 
 /// Request Volcengine ASR transcription.
 /// Uses WebSocket streaming if URL starts with `ws://` or `wss://`, otherwise uses HTTP.
-pub async fn transcribe_volc(
+pub(in crate::providers::speech) async fn transcribe(
     http: &reqwest::Client,
     endpoint: &VolcAsrEndpoint,
-    pcm: &[i16],
+    recording: RecordingAudio,
 ) -> Result<String, String> {
     if endpoint.url.starts_with("ws://")
         || endpoint.url.starts_with("wss://")
         || endpoint.url.contains("/sauc/")
     {
-        transcribe_volc_ws(endpoint, pcm).await
+        transcribe_websocket(endpoint, recording).await
     } else {
-        transcribe_volc_http(http, endpoint, pcm).await
+        let pcm = collect_recording(recording).await;
+        transcribe_volc_http(http, endpoint, &pcm).await
     }
 }
 
-/// Transcribe speech audio via Volcengine WebSocket API.
-pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Result<String, String> {
+async fn transcribe_websocket(
+    endpoint: &VolcAsrEndpoint,
+    recording: RecordingAudio,
+) -> Result<String, String> {
     let ws_url = if endpoint.url.starts_with("https://") {
         endpoint.url.replacen("https://", "wss://", 1)
     } else if endpoint.url.starts_with("http://") {
@@ -156,7 +162,8 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
         .await
         .map_err(|e| websocket_error("火山 ASR WebSocket 连接失败", e))?;
 
-    let (mut write, mut read) = ws_stream.split();
+    tracing::debug!(target: "ursa::voice", "ASR websocket connected");
+    let (mut write, read) = ws_stream.split();
 
     // 1. Initial config JSON frame (Strictly following official documentation).
     // No hotword table: keep the empty corpus envelope the vendor request used before.
@@ -182,26 +189,64 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
         .await
         .map_err(|e| websocket_error("发送火山 ASR 起始帧失败", e))?;
 
-    // 2. Stream audio chunks (PCM bytes, send in chunks of ~1600 samples = 100ms)
-    let pcm_raw = protocol::encode_pcm(pcm);
-    let chunk_size = 3200; // 100ms at 16kHz 16-bit mono
-    let mut offset = 0;
+    let finishing = AtomicBool::new(false);
+    let ((), text) = tokio::try_join!(
+        upload_audio(write, recording, &finishing),
+        read_transcript(read, &finishing),
+    )?;
+    Ok(text)
+}
 
-    while offset < pcm_raw.len() {
-        let end = (offset + chunk_size).min(pcm_raw.len());
-        let is_last = end == pcm_raw.len();
-        let chunk = &pcm_raw[offset..end];
-        let audio_packet = build_client_audio_request(chunk, is_last);
+const ASR_CHUNK_BYTES: usize = protocol::SAMPLE_RATE_HZ as usize / 10 * size_of::<i16>();
 
-        write
-            .send(Message::Binary(audio_packet.into()))
-            .await
-            .map_err(|e| websocket_error("发送火山 ASR 音频帧失败", e))?;
-
-        offset = end;
+async fn upload_audio(
+    mut write: impl Sink<Message, Error = tungstenite::Error> + Unpin,
+    mut recording: RecordingAudio,
+    finishing: &AtomicBool,
+) -> Result<(), String> {
+    let mut chunk = Vec::with_capacity(ASR_CHUNK_BYTES);
+    let mut first = true;
+    while let Some(samples) = recording.recv().await {
+        for sample in samples {
+            // Keep the last chunk so the terminal packet carries audio even on exact boundaries.
+            if chunk.len() == ASR_CHUNK_BYTES {
+                send_audio(&mut write, &chunk, false).await?;
+                chunk.clear();
+                if std::mem::take(&mut first) {
+                    tracing::debug!(target: "ursa::voice", "first ASR audio packet sent");
+                }
+            }
+            chunk.extend_from_slice(&sample.to_le_bytes());
+        }
     }
+    finishing.store(true, Ordering::Relaxed);
+    if !chunk.is_empty() {
+        send_audio(&mut write, &chunk, true).await?;
+        if first {
+            tracing::debug!(target: "ursa::voice", "first ASR audio packet sent");
+        }
+        tracing::debug!(target: "ursa::voice", "terminal ASR audio packet sent");
+    }
+    Ok(())
+}
 
-    // 3. Receive recognized text
+async fn send_audio(
+    write: &mut (impl Sink<Message, Error = tungstenite::Error> + Unpin),
+    chunk: &[u8],
+    last: bool,
+) -> Result<(), String> {
+    write
+        .send(Message::Binary(
+            build_client_audio_request(chunk, last).into(),
+        ))
+        .await
+        .map_err(|e| websocket_error("发送火山 ASR 音频帧失败", e))
+}
+
+async fn read_transcript(
+    mut read: impl Stream<Item = Result<Message, tungstenite::Error>> + Unpin,
+    finishing: &AtomicBool,
+) -> Result<String, String> {
     let mut final_text = String::new();
     let mut completed = false;
 
@@ -235,16 +280,26 @@ pub async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Resu
                         if let Some(t) = extracted_text
                             && !t.trim().is_empty()
                         {
+                            if final_text.is_empty() {
+                                tracing::debug!(target: "ursa::voice", "first ASR text received");
+                            }
                             final_text = t.trim().to_string();
                         }
 
                         // The terminal bit is independent of the optional sequence bit.
-                        if flags & 0x02 != 0
-                            || val.pointer("/result/is_final").and_then(Value::as_bool)
-                                == Some(true)
-                            || val.pointer("/result/end").and_then(Value::as_bool) == Some(true)
-                            || val.pointer("/result/0/is_final").and_then(Value::as_bool)
-                                == Some(true)
+                        let terminal_packet = flags & 0x02 != 0;
+                        let finishing = finishing.load(Ordering::Relaxed);
+                        if terminal_packet && !finishing {
+                            return Err(errors::transient("火山 ASR 在录音结束前关闭识别"));
+                        }
+                        if finishing
+                            && (terminal_packet
+                                || val.pointer("/result/is_final").and_then(Value::as_bool)
+                                    == Some(true)
+                                || val.pointer("/result/end").and_then(Value::as_bool)
+                                    == Some(true)
+                                || val.pointer("/result/0/is_final").and_then(Value::as_bool)
+                                    == Some(true))
                         {
                             completed = true;
                             break;
@@ -348,6 +403,26 @@ mod tests {
     use super::super::tts::{VolcTtsEndpoint, synthesize};
 
     const DEFAULT_VOLC_ASR_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
+
+    fn buffered_recording(pcm: &[i16]) -> RecordingAudio {
+        let (send, recording) = tokio::sync::mpsc::channel(1);
+        if !pcm.is_empty() {
+            send.try_send(pcm.to_vec()).unwrap();
+        }
+        recording
+    }
+
+    async fn transcribe_volc(
+        http: &reqwest::Client,
+        endpoint: &VolcAsrEndpoint,
+        pcm: &[i16],
+    ) -> Result<String, String> {
+        transcribe(http, endpoint, buffered_recording(pcm)).await
+    }
+
+    async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Result<String, String> {
+        transcribe_websocket(endpoint, buffered_recording(pcm)).await
+    }
 
     async fn synthesize_fixture(
         http: &reqwest::Client,

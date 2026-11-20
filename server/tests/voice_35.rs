@@ -343,9 +343,11 @@ impl Fixture {
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let device_url = format!("ws://{}", listener.local_addr().unwrap());
-        let transcribe: Transcribe = Arc::new(|pcm| {
+        let transcribe: Transcribe = Arc::new(|mut recording| {
             Box::pin(async move {
-                let [sample] = &*pcm else {
+                let pcm = recording.recv().await.unwrap();
+                assert!(recording.recv().await.is_none());
+                let [sample] = pcm.as_slice() else {
                     panic!("expected one PCM sample")
                 };
                 Ok([

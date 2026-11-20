@@ -32,6 +32,9 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[path = "voice_29/asr.rs"]
+mod asr;
+
 #[tokio::test]
 async fn button_voice_retains_generated_facts_after_interrupt() {
     tokio::time::timeout(TIMEOUT, async {
@@ -580,7 +583,11 @@ impl Fixture {
     }
 
     async fn voice(&self) -> (Child, String) {
-        let mut child = self.command().spawn().unwrap();
+        Self::start_voice(self.command()).await
+    }
+
+    async fn start_voice(mut command: Command) -> (Child, String) {
+        let mut child = command.spawn().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
         let address = stdout
             .next_line()
