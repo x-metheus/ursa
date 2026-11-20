@@ -72,7 +72,16 @@ async fn scenario(run: &str) {
     let before = agent.history(&id).await.unwrap();
     let target = find(&before, TARGET);
     let control = find(&before, CONTROL);
-    let observations = agent.observations(&id).await.unwrap();
+    let observations = wait_for_observations(&agent, &id, |notes| {
+        notes.iter().any(|item| {
+            item.reflection
+                && item.sources.contains(&target.source)
+                && item.sources.contains(&control.source)
+        }) && notes
+            .iter()
+            .any(|item| !item.sources.contains(&target.source))
+    })
+    .await;
     let mixed = observations
         .iter()
         .find(|item| {
@@ -407,6 +416,12 @@ async fn failed_cleanup_fences_reads_and_writers_across_restart_until_same_sourc
         let history = agent.history(&id).await.unwrap();
         let target = &find(&history, TARGET).source;
         let control = &find(&history, CONTROL).source;
+        wait_for_observations(&agent, &id, |notes| {
+            notes
+                .iter()
+                .any(|note| note.sources.contains(target) && note.sources.contains(control))
+        })
+        .await;
         assert_eq!(agent.recall(QUERY).await.unwrap().hits[0].source, *target);
         provider
             .fail_next_observation
@@ -467,18 +482,13 @@ async fn failed_cleanup_fences_reads_and_writers_across_restart_until_same_sourc
 }
 
 #[tokio::test]
-async fn deletion_cannot_overtake_async_recall_or_an_observer_in_another_agent_handle() {
+async fn deletion_cannot_overtake_an_async_recall_in_another_agent_handle() {
     tokio::time::timeout(TIMEOUT, async {
         let provider = Provider::start().await;
         let data = tempfile::tempdir().unwrap();
         let id = ConversationId::default();
-        let other: ConversationId = "harbor".parse().unwrap();
         let turn_agent = provider.agent(data.path());
         let management = provider.agent(data.path());
-        ask(&turn_agent, &other, OTHER).await;
-        let other_source = find(&management.history(&other).await.unwrap(), OTHER)
-            .source
-            .clone();
         ask(&turn_agent, &id, TARGET).await;
         for turn in 1..8 {
             ask(&turn_agent, &id, &format!("Note {turn}")).await;
@@ -486,32 +496,10 @@ async fn deletion_cannot_overtake_async_recall_or_an_observer_in_another_agent_h
         let target = find(&management.history(&id).await.unwrap(), TARGET)
             .source
             .clone();
-        provider
-            .observation_gate
-            .armed
-            .store(true, Ordering::Relaxed);
-        let mut reply = turn_agent
-            .ask(
-                id.clone(),
-                FOLLOW_UP.into(),
-                Vec::new(),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        provider.observation_gate.entered.notified().await;
-        assert!(management.delete_message(&target).await.is_err());
-        let cross_conversation = management.delete_message(&other_source).await.unwrap_err();
-        assert_eq!(
-            cross_conversation
-                .downcast_ref::<std::io::Error>()
-                .unwrap()
-                .kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        provider.observation_gate.release.notify_one();
-        assert!(matches!(reply.recv().await, Some(Reply::Segment(_))));
-        assert!(reply.recv().await.is_none());
+        wait_for_observations(&management, &id, |notes| {
+            notes.iter().any(|note| note.sources.contains(&target))
+        })
+        .await;
 
         provider.query_gate.armed.store(true, Ordering::Relaxed);
         let in_flight = tokio::spawn(async move { turn_agent.recall(QUERY).await.unwrap() });
@@ -556,6 +544,40 @@ async fn deletion_cannot_overtake_async_recall_or_an_observer_in_another_agent_h
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn background_observer_does_not_publish_notes_from_before_deletion() {
+    tokio::time::timeout(TIMEOUT, async {
+        let provider = Provider::start().await;
+        let data = tempfile::tempdir().unwrap();
+        let id = ConversationId::default();
+        let agent = provider.agent(data.path());
+        let management = provider.agent(data.path());
+        ask(&agent, &id, TARGET).await;
+        ask(&agent, &id, CONTROL).await;
+        for turn in 2..7 {
+            ask(&agent, &id, &format!("Note {turn}")).await;
+        }
+        provider.observation_gate.armed.store(true, Ordering::Relaxed);
+        ask(&agent, &id, "Trigger a background update.").await;
+        provider.observation_gate.entered.notified().await;
+        let target = find(&management.history(&id).await.unwrap(), TARGET).source.clone();
+        assert!(management.delete_message(&target).await.unwrap());
+        assert!(management.original(&target).await.unwrap().is_none());
+
+        // Stop the next snapshot at the provider so it cannot hide an old write.
+        provider.observation_gate.armed.store(true, Ordering::Relaxed);
+        ask(&agent, &id, FOLLOW_UP).await;
+        provider.observation_gate.release.notify_one();
+        provider.observation_gate.entered.notified().await;
+        let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
+        assert!(matches!(store.read_file("observations/default.json"), Err(error) if error.kind() == std::io::ErrorKind::NotFound));
+        provider.observation_gate.release.notify_one();
+        let notes = wait_for_observations(&management, &id, |notes| !notes.is_empty()).await;
+        assert!(notes.iter().all(|note| !note.sources.contains(&target) && !note.text.contains("Falcon observation")));
+        assert!(notes.iter().any(|note| note.text.contains("Blue jar observation")));
+    }).await.unwrap();
 }
 
 fn seed_tool_exchange(store: &DirStore) {

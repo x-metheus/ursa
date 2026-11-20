@@ -10,7 +10,7 @@ use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post
 use rig::{AgentBuilder, http_client::ReqwestClient, providers::openai::wire::OpenAIConfig};
 use rig_memory::{DirStore, Store};
 use serde_json::{Value, json};
-use server::agent::{Agent, ConversationId, Reply};
+use server::agent::{Agent, ConversationId, Observation, Reply};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify},
@@ -55,7 +55,10 @@ async fn long_conversation_preserves_originals_and_recalls_sources_after_restart
             .find(|entry| contains(&entry.message, CONTROL))
             .unwrap();
         assert_ne!(target.source, control.source);
-        let observations = agent.observations(&main).await.unwrap();
+        let observations = wait_for_observations(&agent, &main, |notes| {
+            notes.iter().any(|item| item.reflection && item.sources.contains(&target.source))
+                && notes.iter().any(|item| item.sources.contains(&control.source))
+        }).await;
         assert!(observations.iter().any(|observation| observation.reflection
             && observation.text.contains("Falcon observation")
             && observation.sources.contains(&target.source)));
@@ -171,18 +174,28 @@ async fn failed_observation_keeps_original_context_until_retry() {
         let agent = provider.agent(directory.path());
         let conversation = ConversationId::default();
         ask(&agent, &conversation, TARGET).await;
-        for turn in 1..8 {
+        for turn in 1..7 {
             ask(&agent, &conversation, &format!("Note {turn}")).await;
         }
         provider
             .fail_next_observation
             .store(true, Ordering::Relaxed);
+        provider
+            .observation_gate
+            .armed
+            .store(true, Ordering::Relaxed);
         ask(&agent, &conversation, "trigger failing observation").await;
-        let first = provider.requests.lock().await.last().unwrap().clone();
+        provider.observation_gate.entered.notified().await;
+
+        // The observer cannot return before the next foreground reply finishes.
+        ask(&agent, &conversation, "answer while observation is pending").await;
+        let first = streamed_request(&provider, "answer while observation is pending").await;
         assert!(first["messages"].to_string().contains(TARGET));
         assert!(agent.observations(&conversation).await.unwrap().is_empty());
-        ask(&agent, &conversation, "retry observation").await;
-        let second = provider.requests.lock().await.last().unwrap().clone();
+        provider.observation_gate.release.notify_one();
+        wait_for_observations(&agent, &conversation, |notes| !notes.is_empty()).await;
+        ask(&agent, &conversation, "use saved observation").await;
+        let second = streamed_request(&provider, "use saved observation").await;
         assert!(!second["messages"].to_string().contains(TARGET));
         assert!(
             second["messages"]
@@ -218,6 +231,31 @@ async fn failed_input_save_stops_before_calling_the_provider() {
     std::fs::remove_dir(path).unwrap();
     assert!(agent.history(&conversation).await.unwrap().is_empty());
     ask(&agent, &conversation, CONTROL).await;
+}
+
+async fn wait_for_observations(
+    agent: &Agent,
+    conversation: &ConversationId,
+    ready: impl Fn(&[Observation]) -> bool,
+) -> Vec<Observation> {
+    loop {
+        let observations = agent.observations(conversation).await.unwrap();
+        if ready(&observations) {
+            return observations;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn streamed_request(provider: &Provider, text: &str) -> Value {
+    provider
+        .requests
+        .lock()
+        .await
+        .iter()
+        .find(|request| request["stream"] == true && request["messages"].to_string().contains(text))
+        .expect("fixture got the requested foreground turn")
+        .clone()
 }
 
 fn contains(message: &rig::completion::Message, text: &str) -> bool {

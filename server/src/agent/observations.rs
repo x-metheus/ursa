@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use rig::{
@@ -11,6 +13,7 @@ use rig::{
 use rig_memory::Files;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use super::{
     AgentError,
@@ -39,6 +42,73 @@ struct StoredObservation {
     #[serde(flatten)]
     observation: Observation,
     source_digest: String,
+}
+
+pub(super) struct ObservationMaintenance {
+    queue: mpsc::UnboundedSender<ConversationId>,
+    pending: Arc<Mutex<HashSet<ConversationId>>>,
+}
+
+impl ObservationMaintenance {
+    pub(super) fn start(sessions: Sessions, observer: RigAgent) -> Self {
+        let (queue, mut receiver) = mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let scheduled = Arc::clone(&pending);
+        tokio::spawn(async move {
+            while let Some(id) = receiver.recv().await {
+                scheduled.lock().expect("observation queue").remove(&id);
+                if let Err(error) = refresh(&sessions, &observer, &id).await {
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                    {
+                        tracing::debug!(%id, "Observation update deferred");
+                    } else {
+                        tracing::warn!(%id, %error, "Observation update failed");
+                    }
+                }
+            }
+        });
+        Self { queue, pending }
+    }
+
+    pub(super) fn schedule(&self, id: &ConversationId) {
+        let mut scheduled = self.pending.lock().expect("observation queue");
+        if scheduled.insert(id.clone()) && self.queue.send(id.clone()).is_err() {
+            scheduled.remove(id);
+        }
+    }
+}
+
+async fn refresh(
+    sessions: &Sessions,
+    observer: &RigAgent,
+    id: &ConversationId,
+) -> Result<(), AgentError> {
+    // This lock is only used by maintenance, including workers in other Agent instances.
+    let _maintenance = sessions.lock_observations(id)?;
+    let (history, mut notes) = {
+        let _visibility = sessions.lock_visibility(true)?;
+        if sessions.pending_deletion(id)?.is_some() {
+            return Ok(());
+        }
+        let history = sessions.load(id)?;
+        let notes = Observations::load(sessions, id, &history)?;
+        (history, notes)
+    };
+    let started_at = Instant::now();
+    while notes.update(observer, id, &history).await? {
+        let _visibility = sessions.lock_visibility(true)?;
+        if sessions.pending_deletion(id)?.is_some()
+            || sessions.load(id)?.lineage() != history.lineage()
+        {
+            tracing::debug!(target: "ursa::voice", conversation = %id, "discarded observations from superseded history");
+            return Ok(());
+        }
+        notes.save(sessions, id)?;
+        tracing::debug!(target: "ursa::voice", conversation = %id, elapsed_ms = started_at.elapsed().as_millis(), "background observations saved");
+    }
+    Ok(())
 }
 
 pub(super) struct Observations(Vec<StoredObservation>);
@@ -109,15 +179,13 @@ impl Observations {
             .collect()
     }
 
-    pub(super) async fn update(
+    async fn update(
         &mut self,
         observer: &RigAgent,
-        sessions: &Sessions,
         id: &ConversationId,
         history: &Conversation,
-        previous_len: usize,
-    ) -> Result<(), AgentError> {
-        let turns = turns(history, previous_len);
+    ) -> Result<bool, AgentError> {
+        let turns = turns(history, history.messages().len());
         let eligible = &turns[..turns.len().saturating_sub(RECENT_TURNS)];
         let covered = self.covered();
         let pending: Vec<_> = eligible
@@ -166,10 +234,7 @@ impl Observations {
         } else {
             false
         };
-        if added_observation || reflected {
-            self.save(sessions, id)?;
-        }
-        Ok(())
+        Ok(added_observation || reflected)
     }
 
     fn covered(&self) -> HashSet<MessageId> {

@@ -119,6 +119,16 @@ impl Sessions {
         lock_file(&self.turn_locks().join(format!("{id}.lock")), false)
     }
 
+    pub(super) fn lock_observations(&self, id: &ConversationId) -> io::Result<File> {
+        lock_file(
+            &self
+                .root
+                .join("observation-locks")
+                .join(format!("{id}.lock")),
+            false,
+        )
+    }
+
     // Separate from writer ownership so a turn may call Recall while holding its turn lock.
     pub(super) fn lock_visibility(&self, shared: bool) -> io::Result<File> {
         lock_file(&self.root.join("visibility.lock"), shared)

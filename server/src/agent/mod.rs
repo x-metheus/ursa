@@ -54,7 +54,7 @@ pub use working_memory::Persona;
 use conversations::Sessions;
 use deletion::Deletion;
 use jobs::{ForegroundHandoff, JobToolOrigin, Jobs, VOICE_JOB_INSTRUCTIONS};
-use observations::Observations;
+use observations::{ObservationMaintenance, Observations};
 use recall::{Recall, RecallRequestSource};
 use timing::EffectTiming;
 use working_memory::{UpdateWorkingMemory, WorkingMemory};
@@ -204,6 +204,8 @@ impl Agent {
         tools.add_tool(schedules.management());
         let observer = AgentBuilder::new(observation_model).build();
         let turn_observer = observer.clone();
+        let observation_maintenance =
+            ObservationMaintenance::start(sessions.clone(), observer.clone());
         let (turns, mut receive) = mpsc::channel(8);
         let writer = sessions.clone();
         let turn_jobs = jobs.clone();
@@ -213,7 +215,7 @@ impl Agent {
                 match request {
                     Request::Turn(turn) => {
                         async {
-                            if let Err(error) = run_turn(
+                            match run_turn(
                                 &rig,
                                 &turn_observer,
                                 &writer,
@@ -221,11 +223,12 @@ impl Agent {
                                 &working_memory,
                                 &turn_jobs,
                                 &turn,
-                            )
-                            .await
-                            {
-                                tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
-                                let _ = turn.reply.send(Reply::Failed);
+                            ).await {
+                                Ok(()) => observation_maintenance.schedule(&turn.conversation),
+                                Err(error) => {
+                                    tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
+                                    let _ = turn.reply.send(Reply::Failed);
+                                }
                             }
                         }
                         .instrument(turn.span.clone())
@@ -513,21 +516,8 @@ async fn run_turn(
     tracing::debug!(target: "ursa::voice", elapsed_ms = started_at.elapsed().as_millis(), "input saved to history");
 
     let observation_started = Instant::now();
-    let mut observations = Observations::load(sessions, id, &history)?;
-    let prepared = tokio::select! {
-        biased;
-        _ = turn.cancel.cancelled() => {
-            tracing::debug!(target: "ursa::voice", stage = "observations", "Agent turn interrupted during preparation");
-            return Ok(());
-        }
-        result = observations.update(observer, sessions, id, &history, previous_len) => result,
-    };
-    tracing::debug!(target: "ursa::voice", elapsed_ms = observation_started.elapsed().as_millis(),
-        ok = prepared.is_ok(), "observations prepared");
-    if let Err(error) = prepared {
-        tracing::warn!(%id, %error, "Observation update failed");
-        observations = Observations::load(sessions, id, &history)?;
-    }
+    let observations = Observations::load(sessions, id, &history)?;
+    tracing::debug!(target: "ursa::voice", elapsed_ms = observation_started.elapsed().as_millis(), "saved observations loaded");
     let mut preamble = PREAMBLE.to_owned();
     working_memory.add_prompt_context(&mut preamble, persona)?;
     let context = observations.apply(&mut preamble, &history, previous_len);

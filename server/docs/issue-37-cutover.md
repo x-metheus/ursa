@@ -11,14 +11,14 @@
 [Voice Server `serve` 与 `session`](../src/voice_server/mod.rs) 接收 WebSocket 连接。`ButtonDown` 进入录音，录音中的二进制帧提供 PCM，`ButtonUp` 提交样本给已配置的听写适配器。转写文本、Conversation ID、前一轮播放事实及取消令牌经 `Agent::ask_with_result_delivery` 进入 `run_turn`。Agent 回复提供文本和可选的后台结果标识。Voice Server 逐段合成、发送音频和 `SegmentEnd`，再等当前段的 `PlaybackAck`。
 
 - **设备状态与播放**由 `session` 的 `Phase` 和 `Playback` 持有。需要多步查询时，Agent 可以先流式说一句具体要查什么，再通过同一次模型响应发起工具调用。Voice Server 一收到完整片段就合成，Agent 继续执行工具。简单查询可以直接回答。上一段播完前，Voice Server 可提前为下一段普通回复准备首块 PCM，等有效播放确认后按顺序发送。后台结果在获得交付权时再合成。新按键丢弃旧播放和预合成的片段、取消旧轮前台读取并废弃正在交付的结果。旧确认通过 `PlaybackAckIgnored` 返回。连接关闭丢弃该连接的播放事实。录音超限、听写和合成失败走 `TurnFailed`，WebSocket 读写或超时错误结束该连接。火山 HTTP 合成在收到终止行前遇到 EOF 会报错，Voice Server 不发该段的 `SegmentEnd`。[设备会话](../src/voice_server/mod.rs) · [火山流式合成](../src/providers/speech/volcengine/tts.rs)
-- **Conversation 与 Message History**由 Agent 的 `Sessions` 持有。`run_turn` 在模型调用前写入用户输入。打断或模型失败时，已生成的文本、已知的工具结果及不明的工具结果由 `PartialHistory` 和工具观察记录写回同一个 Rig 日志。输入保存失败会在调用模型前终止。删除经同一个 Conversation 写锁执行，未完成的删除用持久标记约束读取和写入，可用相同消息标识重试。Observational Memory 保存派生上下文，Recall 用原文标识回到该日志。[Conversation 存储](../src/agent/conversations.rs) · [前台轮次](../src/agent/mod.rs) · [删除事务](../src/agent/deletion.rs)
+- **Conversation 与 Message History**由 Agent 的 `Sessions` 持有。`run_turn` 在模型调用前写入用户输入。打断或模型失败时，已生成的文本、已知的工具结果及不明的工具结果由 `PartialHistory` 和工具观察记录写回同一个 Rig 日志。输入保存失败会在调用模型前终止。删除经同一个 Conversation 写锁执行，未完成的删除用持久标记约束读取和写入，可用相同消息标识重试。Observational Memory 的前台路径只读取已经保存的观察。回复历史保存后，后台按 Conversation 合并更新请求，异步生成观察和反思。新一轮在更新完成前继续用已有观察和未压缩的原文。删除改变历史谱系时，正在运行的旧观察更新不会写回。Recall 用原文标识回到会话日志。[Conversation 存储](../src/agent/conversations.rs) · [前台轮次](../src/agent/mod.rs) · [删除事务](../src/agent/deletion.rs)
 - **Working Memory**由 `WorkingMemory` 管理。它持有用户级的文件写锁，根据本轮明确陈述更新 `working-memory.json`。取消令牌在文件替换前再次检查。资料不可读时，本轮上下文明确标记不可用。Agent Persona 来自启动配置，模型通过前台工具访问的可写对象是 Working Memory。[Working Memory 与 Persona](../src/agent/working_memory.rs)
 
 ## 语音链路耗时
 
 Voice Server 默认输出 `ursa::voice` 的 `tracing` 调试事件。可以用 `RUST_LOG=warn,ursa::voice=debug cargo run -p server` 单独查看这条链路及警告。按 `connection`、`turn` 和 `segment` 串起事件。事件记录时序、状态和样本数量。
 
-- `button up` 到 `transcription finished` 是听写，后续 `Agent turn started` 的 `queue_ms` 是排队时间。`input saved to history`、`observations prepared`、`background results checked` 和 `Rig run started` 可定位模型调用前的时间。
+- `button up` 到 `transcription finished` 是听写，后续 `Agent turn started` 的 `queue_ms` 是排队时间。`input saved to history`、`saved observations loaded`、`background results checked` 和 `Rig run started` 可定位模型调用前的时间。`background observations saved` 单独记录回复之后的后台观察更新。
 - `Agent effect started` 和 `Agent effect finished` 按 `effect` 配对，区分模型和工具。`first model text received` 与 `spoken segment queued` 分别标记首个文本增量流入和可供合成的回复片段。
 - `synthesis started ahead of playback` 和 `next segment synthesis reached first audio` 可用来核对下一段是否提前准备好。`first audio sent` 的 `synthesis_ms` 是启动合成到首块 PCM 可用，`send_ms` 是首块通过服务端 WebSocket 发送的耗时。第一段的 `since_button_up_ms` 是松开按键到服务端发出首块音频。`segment end sent` 后的 `ack_ms` 是结束标记发出到收到设备确认。设备的首个实际出声时刻需要通过设备侧观测测量。
 
