@@ -5,7 +5,7 @@ use std::{
     error::Error,
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use futures::{Stream, StreamExt, stream};
@@ -61,13 +61,18 @@ use working_memory::{UpdateWorkingMemory, WorkingMemory};
 
 pub type AgentError = Box<dyn Error + Send + Sync>;
 
-const VOICE_WAIT_FEEDBACK_DELAY: Duration = Duration::from_millis(1_200);
-
 const PREAMBLE: &str = "You are a voice assistant. Speak in short segments. End each spoken \
     segment with a newline so it can be delivered immediately. Use tools when needed and keep \
-    the reply grounded in their results. Start with useful information and skip generic waiting \
-    phrases. Use recall to look up relevant original messages when the available conversation \
-    context lacks a detail.";
+    the reply grounded in their results. Use recall to look up relevant original messages when \
+    the available conversation context lacks a detail.";
+
+const SPOKEN_TOOL_INTRO: &str = "When an immediate answer or a quick lookup is enough, answer directly. \
+    When a foreground request needs several lookups or a longer check, you may first say one short \
+    sentence in the user's language about what you are checking, using the specifics of this request. \
+    Put that sentence and its newline before the tool calls in the same streamed response, then make \
+    those calls without waiting for the user or playback. Give the result when ready. Avoid generic \
+    waiting phrases, repeated progress updates, and claims about results you do not have yet. Use this \
+    opening only for foreground work.";
 
 /// Identifies the live connection that originated an Agent request.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -526,7 +531,6 @@ async fn run_turn(
     let mut preamble = PREAMBLE.to_owned();
     working_memory.add_prompt_context(&mut preamble, persona)?;
     let context = observations.apply(&mut preamble, &history, previous_len);
-    let mut give_wait_feedback = turn.results.is_some();
     let source = SourceRef::new(id, input_id);
     if let Some((results, version)) = &turn.results {
         let related_started = Instant::now();
@@ -551,7 +555,6 @@ async fn run_turn(
                     looking up only missing facts. Avoid repeating the update or claiming the user heard it.\n");
                 let facts: Vec<_> = segments.iter().map(|segment| &segment.text).collect();
                 preamble.push_str(&serde_json::to_string(&facts)?);
-                give_wait_feedback = false;
                 for segment in segments {
                     let _ = turn.reply.send(Reply::Background(segment));
                 }
@@ -595,6 +598,10 @@ async fn run_turn(
     }))?;
     preamble.push('\n');
     preamble.push_str(VOICE_JOB_INSTRUCTIONS);
+    if turn.results.is_some() {
+        preamble.push('\n');
+        preamble.push_str(SPOKEN_TOOL_INTRO);
+    }
     let model_started = Instant::now();
     tracing::debug!(target: "ursa::voice", preparation_ms = started_at.elapsed().as_millis(), "Rig run started");
     let mut run = rig
@@ -613,23 +620,11 @@ async fn run_turn(
     let mut model_turn_finished = false;
     let mut has_model_text = false;
     let mut failed = false;
-    let wait_feedback =
-        tokio::time::sleep_until((turn.queued_at + VOICE_WAIT_FEEDBACK_DELAY).into());
-    tokio::pin!(wait_feedback);
     let messages = loop {
         let item = tokio::select! {
             biased;
             _ = turn.cancel.cancelled() => break None,
             item = run.next() => item,
-            _ = &mut wait_feedback, if give_wait_feedback => {
-                give_wait_feedback = false;
-                let chinese = turn.input.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-                let text = if chinese { "我查一下。" } else { "Let me check." };
-                if turn.reply.send(Reply::Segment(text.to_owned())).is_ok() {
-                    tracing::debug!(target: "ursa::voice", elapsed_ms = turn.queued_at.elapsed().as_millis(), "voice wait feedback queued");
-                }
-                continue;
-            }
         };
         if handoff.accepted().is_some() {
             break None;
@@ -648,17 +643,13 @@ async fn run_turn(
                     spoken.push_str(&text);
                     while let Some(end) = spoken.find('\n') {
                         let line: String = spoken.drain(..=end).collect();
-                        if emit_segment(&turn.reply, &line) {
-                            give_wait_feedback = false;
-                        }
+                        emit_segment(&turn.reply, &line);
                     }
                 }
             }
             Some(Ok(MultiTurnStreamItem::CompletionCall(_))) => {
                 model_turn_finished = true;
-                if emit_segment(&turn.reply, &std::mem::take(&mut spoken)) {
-                    give_wait_feedback = false;
-                }
+                emit_segment(&turn.reply, &std::mem::take(&mut spoken));
             }
             Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
                 emit_segment(&turn.reply, &spoken);
@@ -770,13 +761,11 @@ fn without_recall(messages: Vec<Message>) -> Vec<Message> {
     }).collect()
 }
 
-fn emit_segment(reply: &mpsc::UnboundedSender<Reply>, text: &str) -> bool {
+fn emit_segment(reply: &mpsc::UnboundedSender<Reply>, text: &str) {
     let text = text.trim();
-    if text.is_empty() || reply.send(Reply::Segment(text.to_owned())).is_err() {
-        return false;
+    if !text.is_empty() && reply.send(Reply::Segment(text.to_owned())).is_ok() {
+        tracing::debug!(target: "ursa::voice", "spoken segment queued");
     }
-    tracing::debug!(target: "ursa::voice", "spoken segment queued");
-    true
 }
 
 #[derive(Default)]

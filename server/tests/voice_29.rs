@@ -27,7 +27,7 @@ const RESULT: &str = "17 degrees; calibrated this morning";
 const BATCH_INPUT: &str = "Read both test stations.";
 const SLOW_INPUT: &str = "Read the slow station.";
 const SLOW_REPLY: &str = "The slow station reports 17 degrees.";
-const WAIT_FEEDBACK: &str = "Let me check.";
+const SLOW_OPENING: &str = "I'll look up the reading from the slow station.";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -92,7 +92,7 @@ async fn button_preserves_completed_tool_while_its_batch_is_pending() {
 }
 
 #[tokio::test]
-async fn wait_feedback_overlaps_tool_and_result_synthesis_without_reordering_audio() {
+async fn model_opens_before_tool_and_result_synthesis_overlaps_playback() {
     tokio::time::timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut server, url) = fixture.voice().await;
@@ -103,22 +103,27 @@ async fn wait_feedback_overlaps_tool_and_result_synthesis_without_reordering_aud
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":24}));
         let first_request = fixture.events.recv().await.unwrap();
         assert!(has_message(&first_request["model"], "user", SLOW_INPUT));
-        let tool = fixture.events.recv().await.unwrap();
-        assert_eq!(tool["mcp"]["arguments"]["station"], "slow");
-
         assert_eq!(
             fixture.synthesis.recv().await.as_deref(),
-            Some(WAIT_FEEDBACK)
+            Some(SLOW_OPENING)
         );
-        let feedback = audio(&mut device, false).await;
+        let opening = audio(&mut device, false).await;
+        fixture.gates.slow_opening.notify_one();
+        let tool = fixture.events.recv().await.unwrap();
+        assert_eq!(tool["mcp"]["arguments"]["station"], "slow");
         expect(
             &mut device,
-            json!({"type":"segment_end","segment":feedback}),
+            json!({"type":"segment_end","segment":opening}),
             false,
         )
         .await;
         fixture.gates.mcp_tail.notify_one();
         let completed_tool_context = fixture.events.recv().await.unwrap();
+        assert!(has_message(
+            &completed_tool_context["model"],
+            "assistant",
+            SLOW_OPENING
+        ));
         assert!(has_message(
             &completed_tool_context["model"],
             "tool",
@@ -127,15 +132,15 @@ async fn wait_feedback_overlaps_tool_and_result_synthesis_without_reordering_aud
         assert_eq!(fixture.synthesis.recv().await.as_deref(), Some(SLOW_REPLY));
 
         // Both the tool and the next synthesis advanced while playback was unconfirmed.
-        ack(&mut device, feedback).await;
+        ack(&mut device, opening).await;
         expect(
             &mut device,
-            json!({"type":"playback_confirmed","segment":feedback}),
+            json!({"type":"playback_confirmed","segment":opening}),
             false,
         )
         .await;
         let result = audio(&mut device, false).await;
-        assert_ne!(result, feedback);
+        assert_ne!(result, opening);
         expect(
             &mut device,
             json!({"type":"segment_end","segment":result}),
@@ -499,6 +504,7 @@ async fn audio(device: &mut Device, report: bool) -> u64 {
 #[derive(Default)]
 struct Gates {
     model_tail: Notify,
+    slow_opening: Notify,
     tts_tail: Notify,
     mcp_tail: Notify,
 }
@@ -610,7 +616,7 @@ async fn synthesize(
 ) -> Body {
     let text = body["req_params"]["text"].as_str().unwrap();
     assert!(
-        [FIRST, SECOND, FOLLOW_REPLY, WAIT_FEEDBACK, SLOW_REPLY].contains(&text),
+        [FIRST, SECOND, FOLLOW_REPLY, SLOW_OPENING, SLOW_REPLY].contains(&text),
         "unexpected synthesis {text}"
     );
     events.send(text.to_owned()).unwrap();
@@ -653,6 +659,26 @@ async fn model(
         )
     };
     let done = "data: [DONE]\n\n";
+    if has_message(messages, "user", SLOW_INPUT) && !has_message(messages, "tool", RESULT) {
+        let opening = chunk(
+            json!({"role":"assistant","content":format!("{SLOW_OPENING}\n")}),
+            None,
+        );
+        let call = chunk(
+            json!({"tool_calls":[{"index":0,"id":"call_station","type":"function",
+            "function":{"name":"station_reading","arguments":"{\"station\":\"slow\"}"}}]}),
+            None,
+        );
+        let finish = chunk(json!({}), Some("tool_calls"));
+        return (
+            [("content-type", "text/event-stream")],
+            body_stream(vec![opening], async move {
+                gates.slow_opening.notified().await;
+                format!("{call}{finish}{done}")
+            }),
+        )
+            .into_response();
+    }
     let (head, tail, gate) = if has_message(messages, "user", FOLLOW_UP) {
         (
             vec![chunk(
@@ -687,13 +713,8 @@ async fn model(
             true,
         )
     } else {
-        let station = if has_message(messages, "user", SLOW_INPUT) {
-            "slow"
-        } else {
-            "test"
-        };
         let mut calls = vec![json!({"index":0,"id":"call_station","type":"function",
-            "function":{"name":"station_reading","arguments":json!({"station":station}).to_string()}})];
+            "function":{"name":"station_reading","arguments":"{\"station\":\"test\"}"}})];
         if has_message(messages, "user", BATCH_INPUT) {
             calls.push(json!({"index":1,"id":"call_blocked","type":"function",
                 "function":{"name":"station_reading","arguments":"{\"station\":\"blocked\"}"}}));
