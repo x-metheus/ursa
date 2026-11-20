@@ -1,6 +1,11 @@
 //! Voice Server owns push-to-talk, speech I/O and playback acknowledgment.
 
-use std::{future::pending, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use futures::{SinkExt, Stream, StreamExt, future::BoxFuture, stream};
 use protocol::voice::{DeviceEvent, VoiceEvent};
@@ -10,6 +15,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
+use tracing::{Instrument, Span};
 
 use crate::agent::{
     Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, Reply, ResultDelivery,
@@ -65,6 +71,26 @@ pub async fn serve(
     }
 }
 
+struct TurnTiming {
+    span: Span,
+    started_at: Instant,
+    submitted_at: Option<Instant>,
+}
+
+impl TurnTiming {
+    fn new(connection: &Span, turn: u64, started_at: Instant) -> Self {
+        Self {
+            span: tracing::debug_span!(target: "ursa::voice", parent: connection, "voice_turn", turn),
+            started_at,
+            submitted_at: None,
+        }
+    }
+
+    fn since_submit_ms(&self) -> Option<u64> {
+        self.submitted_at.map(|at| at.elapsed().as_millis() as u64)
+    }
+}
+
 enum Phase {
     Idle,
     Recording(Vec<i16>),
@@ -85,9 +111,10 @@ enum SegmentPlayback {
     Idle,
     Streaming {
         audio: SynthesisStream,
+        started_at: Instant,
         sent_audio: bool,
     },
-    AwaitingAcknowledgment,
+    AwaitingAcknowledgment(Instant),
 }
 
 impl Playback {
@@ -106,16 +133,16 @@ impl Playback {
         }
     }
 
-    fn acknowledge(&mut self, segment: u64) -> bool {
+    fn acknowledge(&mut self, segment: u64) -> Option<Duration> {
         if let Some(fact) = self.facts.last_mut()
-            && matches!(self.segment, SegmentPlayback::AwaitingAcknowledgment)
+            && let SegmentPlayback::AwaitingAcknowledgment(sent_at) = self.segment
             && fact.segment == segment
         {
             fact.confirmed = true;
             self.segment = SegmentPlayback::Idle;
-            return true;
+            return Some(sent_at.elapsed());
         }
-        false
+        None
     }
 }
 
@@ -126,10 +153,13 @@ enum Work {
         result: Option<BackgroundResultId>,
     },
     Announce(ResultSegment),
-    Audio(Vec<i16>),
-    AudioEnded,
+    Audio {
+        samples: Vec<i16>,
+        first_audio_after: Option<Duration>,
+    },
+    AudioEnded(Duration),
     Done,
-    Failed,
+    Failed(&'static str),
 }
 
 impl Phase {
@@ -148,22 +178,30 @@ impl Phase {
                         text,
                         result: Some(id),
                     },
-                    Some(Reply::Failed) => Work::Failed,
+                    Some(Reply::Failed) => Work::Failed("agent"),
                     None => results.next_related().map_or(Work::Done, Work::Announce),
                 },
-                SegmentPlayback::Streaming { audio, sent_audio } => match audio.next().await {
+                SegmentPlayback::Streaming {
+                    audio,
+                    started_at,
+                    sent_audio,
+                } => match audio.next().await {
                     Some(Ok(samples)) => {
+                        let first_audio_after = (!*sent_audio).then(|| started_at.elapsed());
                         *sent_audio = true;
-                        Work::Audio(samples)
+                        Work::Audio {
+                            samples,
+                            first_audio_after,
+                        }
                     }
                     Some(Err(error)) => {
                         tracing::warn!(%error, "speech synthesis failed");
-                        Work::Failed
+                        Work::Failed("synthesis")
                     }
-                    None if *sent_audio => Work::AudioEnded,
-                    None => Work::Failed,
+                    None if *sent_audio => Work::AudioEnded(started_at.elapsed()),
+                    None => Work::Failed("synthesis_empty"),
                 },
-                SegmentPlayback::AwaitingAcknowledgment => pending().await,
+                SegmentPlayback::AwaitingAcknowledgment(_) => pending().await,
             },
         }
     }
@@ -178,52 +216,83 @@ async fn session(
     next_segment: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let connection = ConnectionId(uuid::Uuid::new_v4());
+    let connection_span =
+        tracing::debug_span!(target: "ursa::voice", "voice_connection", connection = %connection.0);
+    tracing::debug!(target: "ursa::voice", parent: &connection_span, "device connected");
     let results = agent.result_delivery(conversation.clone(), connection);
     let completions = agent.background_results().fuse();
     futures::pin_mut!(completions);
     let mut phase = Phase::Idle;
     let mut previous_delivery = Vec::new();
     let mut utterance = 0;
+    let mut turn_number = 0;
+    let mut timing: Option<TurnTiming> = None;
     loop {
         tokio::select! {
             biased;
             wire = socket.next() => match wire.transpose()? {
                 Some(Message::Text(text)) => match serde_json::from_str(&text) {
                     Ok(DeviceEvent::ButtonDown) if !matches!(phase, Phase::Recording(_)) => {
+                        let pressed_at = Instant::now();
+                        if matches!(phase, Phase::Transcribing(_)) && let Some(turn) = &timing {
+                            tracing::debug!(target: "ursa::voice", parent: &turn.span, since_button_up_ms = turn.since_submit_ms(), "transcription interrupted");
+                        }
                         if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
                             if let Some(result) = &playback.active_result {
                                 results.abandon(result);
                             }
                             previous_delivery = std::mem::take(&mut playback.facts);
                             drop(playback);
-                            let unconfirmed = previous_delivery.iter()
+                            let unconfirmed: Vec<_> = previous_delivery.iter()
                                 .filter(|fact| !fact.confirmed).map(|fact| fact.segment).collect();
+                            let unconfirmed_count = unconfirmed.len();
                             send(&mut socket, VoiceEvent::Interrupted { unconfirmed }).await?;
+                            if let Some(turn) = &timing {
+                                tracing::debug!(target: "ursa::voice", parent: &turn.span, unconfirmed_count,
+                                    signal_ms = pressed_at.elapsed().as_millis(), "playback interrupted");
+                            }
                         }
+                        turn_number += 1;
+                        let turn = TurnTiming::new(&connection_span, turn_number, pressed_at);
+                        tracing::debug!(target: "ursa::voice", parent: &turn.span, "button down");
                         phase = Phase::Recording(Vec::new());
                         send(&mut socket, VoiceEvent::Recording).await?;
+                        tracing::debug!(target: "ursa::voice", parent: &turn.span, elapsed_ms = pressed_at.elapsed().as_millis(), "recording signal sent");
+                        timing = Some(turn);
                     }
                     Ok(DeviceEvent::ButtonUp) if matches!(phase, Phase::Recording(_)) => {
                         let Phase::Recording(samples) = std::mem::replace(&mut phase, Phase::Idle) else {
                             unreachable!();
                         };
+                        let turn = timing.as_mut().expect("recording has timing");
+                        let submitted_at = Instant::now();
+                        tracing::debug!(target: "ursa::voice", parent: &turn.span,
+                            samples = samples.len(), recording_ms = turn.started_at.elapsed().as_millis(), "button up");
                         if !samples.is_empty() {
+                            turn.submitted_at = Some(submitted_at);
+                            tracing::debug!(target: "ursa::voice", parent: &turn.span, "transcription started");
                             results.await_input();
                             phase = Phase::Transcribing(transcribe(samples.into()));
                         }
                     }
                     Ok(DeviceEvent::PlaybackAck { segment }) => {
-                        let confirmed = if let Phase::Reply(playback) = &mut phase {
-                            let confirmed = playback.acknowledge(segment);
-                            if confirmed && let Some(result) = playback.active_result.take() {
+                        let acknowledged_after = if let Phase::Reply(playback) = &mut phase {
+                            let after = playback.acknowledge(segment);
+                            if after.is_some() && let Some(result) = playback.active_result.take() {
                                 results.confirm(&result);
                             }
-                            confirmed
+                            after
                         } else {
-                            false
+                            None
                         };
-                        let event = if confirmed { VoiceEvent::PlaybackConfirmed { segment } }
-                            else { VoiceEvent::PlaybackAckIgnored { segment } };
+                        let span = timing.as_ref().map_or(&connection_span, |turn| &turn.span);
+                        let event = if let Some(after) = acknowledged_after {
+                            tracing::debug!(target: "ursa::voice", parent: span, segment, ack_ms = after.as_millis(), "playback acknowledged");
+                            VoiceEvent::PlaybackConfirmed { segment }
+                        } else {
+                            tracing::debug!(target: "ursa::voice", parent: span, segment, "playback acknowledgment ignored");
+                            VoiceEvent::PlaybackAckIgnored { segment }
+                        };
                         send(&mut socket, event).await?;
                     }
                     _ => {}
@@ -233,6 +302,9 @@ async fn session(
                         && let Some(audio) = protocol::decode_pcm(&bytes)
                     {
                         if audio.len() > MAX_RECORDING_SAMPLES - samples.len() {
+                            if let Some(turn) = &timing {
+                                tracing::debug!(target: "ursa::voice", parent: &turn.span, "recording limit reached");
+                            }
                             results.await_input();
                             phase = Phase::Idle;
                             send(&mut socket, VoiceEvent::TurnFailed).await?;
@@ -243,27 +315,44 @@ async fn session(
                 }
                 Some(Message::Ping(_)) => tokio::time::timeout(SOCKET_TIMEOUT, socket.flush()).await??,
                 Some(Message::Close(_)) => {
+                    tracing::debug!(target: "ursa::voice", parent: &connection_span, "device closed connection");
                     tokio::time::timeout(SOCKET_TIMEOUT, socket.flush()).await??;
                     return Ok(());
                 }
-                None => return Ok(()),
+                None => {
+                    tracing::debug!(target: "ursa::voice", parent: &connection_span, "device connection ended");
+                    return Ok(());
+                }
                 _ => {}
             },
             Some(result) = completions.next() => results.offer(result),
             work = phase.next(&results) => match work {
-                Work::Transcript(Ok(text)) if !text.trim().is_empty() => {
-                    utterance += 1;
-                    let cancel = CancellationToken::new();
-                    let replies = agent.ask_with_result_delivery(
-                        &results, text.clone(), previous_delivery.clone(), cancel.clone(),
-                    ).await?;
-                    phase = Phase::Reply(Playback::new(replies, cancel, text));
-                }
-                Work::Transcript(Ok(_)) => phase = Phase::Idle,
-                Work::Transcript(Err(error)) => {
-                    tracing::warn!(%error, "speech transcription failed");
-                    phase = Phase::Idle;
-                    send(&mut socket, VoiceEvent::TurnFailed).await?;
+                Work::Transcript(result) => {
+                    let turn = timing.as_ref().expect("transcription has timing");
+                    let has_text = result.as_ref().is_ok_and(|text| !text.trim().is_empty());
+                    let outcome = match &result {
+                        Ok(_) if has_text => "ok",
+                        Ok(_) => "empty",
+                        Err(_) => "failed",
+                    };
+                    tracing::debug!(target: "ursa::voice", parent: &turn.span, outcome,
+                        elapsed_ms = turn.since_submit_ms(), "transcription finished");
+                    match result {
+                        Ok(text) if has_text => {
+                            utterance += 1;
+                            let cancel = CancellationToken::new();
+                            let replies = agent.ask_with_result_delivery(
+                                &results, text.clone(), previous_delivery.clone(), cancel.clone(),
+                            ).instrument(turn.span.clone()).await?;
+                            phase = Phase::Reply(Playback::new(replies, cancel, text));
+                        }
+                        Ok(_) => phase = Phase::Idle,
+                        Err(error) => {
+                            tracing::warn!(parent: &turn.span, %error, "speech transcription failed");
+                            phase = Phase::Idle;
+                            send(&mut socket, VoiceEvent::TurnFailed).await?;
+                        }
+                    }
                 }
                 Work::Announce(segment) => {
                     let cancel = CancellationToken::new();
@@ -273,6 +362,8 @@ async fn session(
                         playback._cancel_on_drop = cancel.drop_guard();
                     } else {
                         utterance += 1;
+                        turn_number += 1;
+                        timing = Some(TurnTiming::new(&connection_span, turn_number, Instant::now()));
                         phase = Phase::Reply(Playback::new(replies, cancel, String::new()));
                     }
                 }
@@ -281,9 +372,14 @@ async fn session(
                     if let Some(result) = &result && !results.begin(result) {
                         continue;
                     }
+                    let turn = timing.as_ref().expect("playback has timing");
+                    let segment = *next_segment;
                     playback.active_result = result;
-                    playback.facts.push(Delivery { segment: *next_segment, confirmed: false });
+                    playback.facts.push(Delivery { segment, confirmed: false });
                     *next_segment += 1;
+                    let started_at = Instant::now();
+                    tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
+                        background = playback.active_result.is_some(), since_button_up_ms = turn.since_submit_ms(), "synthesis started");
                     let audio = synthesize(text, playback.heard.clone(), utterance)
                         .flat_map(|block| stream::iter(match block {
                             Ok(pcm) => pcm.chunks(protocol::SAMPLES_PER_FRAME)
@@ -291,28 +387,46 @@ async fn session(
                             Err(error) => vec![Err(error)],
                         }));
                     playback.segment = SegmentPlayback::Streaming {
-                        audio: Box::pin(audio), sent_audio: false,
+                        audio: Box::pin(audio), started_at, sent_audio: false,
                     };
                 }
-                Work::Audio(samples) => {
+                Work::Audio { samples, first_audio_after } => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
                     let segment = playback.facts.last().expect("active segment").segment;
+                    let first_audio = first_audio_after.map(|after| (after, Instant::now()));
                     send(&mut socket, VoiceEvent::Audio { segment, samples }).await?;
+                    if let Some((after, sending)) = first_audio {
+                        let turn = timing.as_ref().expect("playback has timing");
+                        tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
+                            first_segment = playback.facts.len() == 1,
+                            synthesis_ms = after.as_millis(), send_ms = sending.elapsed().as_millis(),
+                            since_button_up_ms = turn.since_submit_ms(), "first audio sent");
+                    }
                 }
-                Work::AudioEnded => {
+                Work::AudioEnded(after) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    playback.segment = SegmentPlayback::AwaitingAcknowledgment;
                     let segment = playback.facts.last().expect("active segment").segment;
                     send(&mut socket, VoiceEvent::SegmentEnd { segment }).await?;
+                    playback.segment = SegmentPlayback::AwaitingAcknowledgment(Instant::now());
+                    let turn = timing.as_ref().expect("playback has timing");
+                    tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
+                        stream_ms = after.as_millis(), "segment end sent");
                 }
-                Work::Done | Work::Failed => {
+                Work::Done | Work::Failed(_) => {
                     if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
                         if let Some(result) = &playback.active_result {
                             results.abandon(result);
                         }
                         previous_delivery = std::mem::take(&mut playback.facts);
                     }
-                    if matches!(work, Work::Failed) {
+                    let turn = timing.as_ref().expect("playback has timing");
+                    let outcome = match work {
+                        Work::Failed(stage) => stage,
+                        _ => "ok",
+                    };
+                    tracing::debug!(target: "ursa::voice", parent: &turn.span, outcome,
+                        since_button_up_ms = turn.since_submit_ms(), "voice turn finished");
+                    if matches!(work, Work::Failed(_)) {
                         send(&mut socket, VoiceEvent::TurnFailed).await?;
                     }
                 }

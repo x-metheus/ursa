@@ -5,6 +5,7 @@ use std::{
     error::Error,
     path::Path,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use futures::{Stream, StreamExt, stream};
@@ -23,6 +24,7 @@ use rig::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, Span};
 
 use scheduled_tasks::{
     AnnouncementOrigin, AnnouncementRequest, CompletedOccurrence, ScheduleClock, ScheduleRuntime,
@@ -36,6 +38,7 @@ mod jobs;
 mod observations;
 mod recall;
 pub mod scheduled_tasks;
+mod timing;
 mod working_memory;
 
 pub use background_results::{BackgroundResult, BackgroundResultId, ResultDelivery, ResultSegment};
@@ -53,6 +56,7 @@ use deletion::Deletion;
 use jobs::{ForegroundHandoff, JobToolOrigin, Jobs, VOICE_JOB_INSTRUCTIONS};
 use observations::Observations;
 use recall::{Recall, RecallRequestSource};
+use timing::EffectTiming;
 use working_memory::{UpdateWorkingMemory, WorkingMemory};
 
 pub type AgentError = Box<dyn Error + Send + Sync>;
@@ -100,6 +104,8 @@ enum Request {
 }
 
 struct Turn {
+    span: Span,
+    queued_at: Instant,
     conversation: ConversationId,
     connection: Option<ConnectionId>,
     results: Option<(ResultDelivery, u64)>,
@@ -198,20 +204,24 @@ impl Agent {
             while let Some(request) = receive.recv().await {
                 match request {
                     Request::Turn(turn) => {
-                        if let Err(error) = run_turn(
-                            &rig,
-                            &turn_observer,
-                            &writer,
-                            &persona,
-                            &working_memory,
-                            &turn_jobs,
-                            &turn,
-                        )
-                        .await
-                        {
-                            tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
-                            let _ = turn.reply.send(Reply::Failed);
+                        async {
+                            if let Err(error) = run_turn(
+                                &rig,
+                                &turn_observer,
+                                &writer,
+                                &persona,
+                                &working_memory,
+                                &turn_jobs,
+                                &turn,
+                            )
+                            .await
+                            {
+                                tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
+                                let _ = turn.reply.send(Reply::Failed);
+                            }
                         }
+                        .instrument(turn.span.clone())
+                        .await;
                     }
                     Request::Background {
                         results,
@@ -417,6 +427,8 @@ impl Agent {
         let (reply, receive) = mpsc::unbounded_channel();
         self.turns
             .send(Request::Turn(Turn {
+                span: Span::current(),
+                queued_at: Instant::now(),
                 conversation,
                 connection,
                 results,
@@ -477,6 +489,8 @@ async fn run_turn(
     jobs: &Jobs,
     turn: &Turn,
 ) -> Result<(), AgentError> {
+    let started_at = Instant::now();
+    tracing::debug!(target: "ursa::voice", queue_ms = turn.queued_at.elapsed().as_millis(), "Agent turn started");
     let id = &turn.conversation;
     let _turn_lock = sessions.lock_turn(id)?;
     // A turn can use Recall across conversations. Finish publishing its transcript before
@@ -488,13 +502,20 @@ async fn run_turn(
     let previous_len = history.messages().len();
     let input_id = history.push(input.clone());
     sessions.save(id, &mut history)?;
+    tracing::debug!(target: "ursa::voice", elapsed_ms = started_at.elapsed().as_millis(), "input saved to history");
 
+    let observation_started = Instant::now();
     let mut observations = Observations::load(sessions, id, &history)?;
     let prepared = tokio::select! {
         biased;
-        _ = turn.cancel.cancelled() => return Ok(()),
+        _ = turn.cancel.cancelled() => {
+            tracing::debug!(target: "ursa::voice", stage = "observations", "Agent turn interrupted during preparation");
+            return Ok(());
+        }
         result = observations.update(observer, sessions, id, &history, previous_len) => result,
     };
+    tracing::debug!(target: "ursa::voice", elapsed_ms = observation_started.elapsed().as_millis(),
+        ok = prepared.is_ok(), "observations prepared");
     if let Err(error) = prepared {
         tracing::warn!(%id, %error, "Observation update failed");
         observations = Observations::load(sessions, id, &history)?;
@@ -504,11 +525,17 @@ async fn run_turn(
     let context = observations.apply(&mut preamble, &history, previous_len);
     let source = SourceRef::new(id, input_id);
     if let Some((results, version)) = &turn.results {
+        let related_started = Instant::now();
         let segments = tokio::select! {
             biased;
-            _ = turn.cancel.cancelled() => return Ok(()),
+            _ = turn.cancel.cancelled() => {
+                tracing::debug!(target: "ursa::voice", stage = "background_results", "Agent turn interrupted during preparation");
+                return Ok(());
+            }
             result = results.for_reply((*version, source.clone()), &turn.input, &context, jobs, observer, &turn.cancel) => result,
         };
+        tracing::debug!(target: "ursa::voice", elapsed_ms = related_started.elapsed().as_millis(),
+            matched = segments.as_ref().map_or(0, Vec::len), ok = segments.is_ok(), "background results checked");
         match segments {
             Ok(segments) if !segments.is_empty() => {
                 for segment in &segments {
@@ -563,6 +590,8 @@ async fn run_turn(
     }))?;
     preamble.push('\n');
     preamble.push_str(VOICE_JOB_INSTRUCTIONS);
+    let model_started = Instant::now();
+    tracing::debug!(target: "ursa::voice", preparation_ms = started_at.elapsed().as_millis(), "Rig run started");
     let mut run = rig
         .prompt(input)
         .preamble(preamble)
@@ -570,12 +599,14 @@ async fn run_turn(
         .history(context)
         .max_turns(8)
         .max_tokens(1024)
+        .add_hook(EffectTiming::new())
         .add_hook(handoff.clone())
         .add_hook(tools.clone())
         .stream();
     let mut partial = PartialHistory::default();
     let mut spoken = String::new();
     let mut model_turn_finished = false;
+    let mut has_model_text = false;
     let mut failed = false;
     let messages = loop {
         let item = tokio::select! {
@@ -592,6 +623,10 @@ async fn run_turn(
                     partial.finish_message(&tools);
                 }
                 if let StreamEvent::Text { text, .. } = event {
+                    if !has_model_text && !text.is_empty() {
+                        has_model_text = true;
+                        tracing::debug!(target: "ursa::voice", elapsed_ms = model_started.elapsed().as_millis(), "first model text received");
+                    }
                     partial.text.push_str(&text);
                     spoken.push_str(&text);
                     while let Some(end) = spoken.find('\n') {
@@ -624,6 +659,16 @@ async fn run_turn(
     // The stream drives Rig directly. Drop it before retaining interrupted facts.
     drop(foreground_scope);
     drop(run);
+    let outcome = if messages.is_some() {
+        "ok"
+    } else if handoff.accepted().is_some() {
+        "job_handoff"
+    } else if failed {
+        "failed"
+    } else {
+        "interrupted"
+    };
+    tracing::debug!(target: "ursa::voice", outcome, elapsed_ms = model_started.elapsed().as_millis(), "Rig run finished");
     let messages = messages.unwrap_or_else(|| {
         partial.finish_message(&tools);
         partial.messages
@@ -635,7 +680,10 @@ async fn run_turn(
     if let Some(text) = &acknowledgment {
         history.push(Message::assistant(text.clone()));
     }
+    let save_started = Instant::now();
     let saved = sessions.save(id, &mut history);
+    tracing::debug!(target: "ursa::voice", elapsed_ms = save_started.elapsed().as_millis(),
+        ok = saved.is_ok(), turn_ms = started_at.elapsed().as_millis(), "reply history saved");
     if let Some(text) = acknowledgment {
         if !turn.cancel.is_cancelled() {
             emit_segment(&turn.reply, &text);
@@ -703,8 +751,8 @@ fn without_recall(messages: Vec<Message>) -> Vec<Message> {
 
 fn emit_segment(reply: &mpsc::UnboundedSender<Reply>, text: &str) {
     let text = text.trim();
-    if !text.is_empty() {
-        let _ = reply.send(Reply::Segment(text.to_owned()));
+    if !text.is_empty() && reply.send(Reply::Segment(text.to_owned())).is_ok() {
+        tracing::debug!(target: "ursa::voice", "spoken segment queued");
     }
 }
 

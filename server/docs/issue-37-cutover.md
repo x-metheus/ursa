@@ -14,6 +14,14 @@
 - **Conversation 与 Message History**由 Agent 的 `Sessions` 持有。`run_turn` 在模型调用前写入用户输入。打断或模型失败时，已生成的文本、已知的工具结果及不明的工具结果由 `PartialHistory` 和工具观察记录写回同一个 Rig 日志。输入保存失败会在调用模型前终止。删除经同一个 Conversation 写锁执行，未完成的删除用持久标记约束读取和写入，可用相同消息标识重试。Observational Memory 保存派生上下文，Recall 用原文标识回到该日志。[Conversation 存储](../src/agent/conversations.rs) · [前台轮次](../src/agent/mod.rs) · [删除事务](../src/agent/deletion.rs)
 - **Working Memory**由 `WorkingMemory` 管理。它持有用户级的文件写锁，根据本轮明确陈述更新 `working-memory.json`。取消令牌在文件替换前再次检查。资料不可读时，本轮上下文明确标记不可用。Agent Persona 来自启动配置，模型通过前台工具访问的可写对象是 Working Memory。[Working Memory 与 Persona](../src/agent/working_memory.rs)
 
+## 语音链路耗时
+
+Voice Server 默认输出 `ursa::voice` 的 `tracing` 调试事件。可以用 `RUST_LOG=warn,ursa::voice=debug cargo run -p server` 单独查看这条链路及警告。按 `connection`、`turn` 和 `segment` 串起事件。事件记录时序、状态和样本数量。
+
+- `button up` 到 `transcription finished` 是听写，后续 `Agent turn started` 的 `queue_ms` 是排队时间。`input saved to history`、`observations prepared`、`background results checked` 和 `Rig run started` 可定位模型调用前的时间。
+- `Agent effect started` 和 `Agent effect finished` 按 `effect` 配对，区分模型和工具。`first model text received` 与 `spoken segment queued` 分别标记首个文本增量流入和可供合成的回复片段。
+- `first audio sent` 的 `synthesis_ms` 是启动合成到首块 PCM 可用，`send_ms` 是首块通过服务端 WebSocket 发送的耗时。第一段的 `since_button_up_ms` 是松开按键到服务端发出首块音频。`segment end sent` 后的 `ack_ms` 是结束标记发出到收到设备确认。设备的首个实际出声时刻需要通过设备侧观测测量。
+
 ## 前台转 Job 与结果交付
 
 [Rig Job 工具和执行器](../src/agent/jobs/rig_run.rs) 接收目标、已核实事实、剩余工作及未知操作。`Jobs::accept` 持久化后才启动独立 Job 并允许 Agent 回复接纳确认。保存失败由前台工具返回拒绝。前台的 handoff hook 封住同一工作之后的分派。已经接纳的 Job 有自己的取消令牌，设备按键与断线只终止前台 Voice turn。
