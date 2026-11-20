@@ -93,6 +93,7 @@ async fn run_agent_only(
             Reply::Failed => return Err("Agent turn failed".into()),
         }
     }
+    agent.wait_for_profile_updates().await?;
     agent.wait_for_jobs().await;
     Ok(())
 }

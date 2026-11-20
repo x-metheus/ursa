@@ -229,7 +229,13 @@ async fn exchange(events: mpsc::UnboundedSender<Request>, body: Value) -> Option
     reply.await.ok()
 }
 
+#[path = "../support/profile.rs"]
+mod profile;
+
 async fn model(events: mpsc::UnboundedSender<Request>, request: Value) -> Response {
+    if let Some(response) = profile::no_profile_edits(&request) {
+        return response;
+    }
     let stream = request["stream"] == true;
     let Some(mut response) = exchange(events, request).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();

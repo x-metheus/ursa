@@ -34,6 +34,8 @@ type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "voice_29/asr.rs"]
 mod asr;
+#[path = "support/profile.rs"]
+mod profile;
 
 #[tokio::test]
 async fn button_voice_retains_generated_facts_after_interrupt() {
@@ -651,6 +653,9 @@ async fn model(
     gates: Arc<Gates>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Some(response) = profile::no_profile_edits(&body) {
+        return response;
+    }
     assert_eq!(body["stream"], true);
     let messages = &body["messages"];
     events

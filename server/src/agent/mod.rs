@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Instant,
 };
 
@@ -22,7 +22,7 @@ use rig::{
     tool::{Tool, ToolResult, rmcp::McpConnection},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span};
 
@@ -57,7 +57,7 @@ use jobs::{ForegroundHandoff, JobToolOrigin, Jobs, VOICE_JOB_INSTRUCTIONS};
 use observations::{ObservationMaintenance, Observations};
 use recall::{Recall, RecallRequestSource};
 use timing::EffectTiming;
-use working_memory::{UpdateWorkingMemory, WorkingMemory};
+use working_memory::{ProfileRequest, ProfileSource, UpdateWorkingMemory, WorkingMemory};
 
 pub type AgentError = Box<dyn Error + Send + Sync>;
 
@@ -99,6 +99,7 @@ pub struct Agent {
     recall: Recall,
     observer: RigAgent,
     schedules: Arc<ScheduleRuntime>,
+    profile_maintenance: mpsc::Sender<ProfileRequest>,
 }
 
 enum Request {
@@ -206,6 +207,8 @@ impl Agent {
         let turn_observer = observer.clone();
         let observation_maintenance =
             ObservationMaintenance::start(sessions.clone(), observer.clone());
+        let profile_maintenance = working_memory.start_background(sessions.clone());
+        let profile_queue = profile_maintenance.clone();
         let (turns, mut receive) = mpsc::channel(8);
         let writer = sessions.clone();
         let turn_jobs = jobs.clone();
@@ -224,7 +227,14 @@ impl Agent {
                                 &turn_jobs,
                                 &turn,
                             ).await {
-                                Ok(()) => observation_maintenance.schedule(&turn.conversation),
+                                Ok(profile_source) => {
+                                    observation_maintenance.schedule(&turn.conversation);
+                                    if let Some(source) = profile_source
+                                        && profile_queue.try_send(ProfileRequest::Remember(source)).is_err()
+                                    {
+                                        tracing::warn!("Automatic Working Memory queue unavailable");
+                                    }
+                                }
                                 Err(error) => {
                                     tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
                                     let _ = turn.reply.send(Reply::Failed);
@@ -262,6 +272,7 @@ impl Agent {
             recall,
             observer,
             schedules,
+            profile_maintenance,
         })
     }
 
@@ -486,6 +497,17 @@ impl Agent {
     }
 
     /// Wait until all currently active Jobs have a durable terminal state.
+    /// Drain automatic profile updates accepted before this call, after streaming the reply.
+    pub async fn wait_for_profile_updates(&self) -> Result<(), AgentError> {
+        let (done, wait) = oneshot::channel();
+        self.profile_maintenance
+            .send(ProfileRequest::Flush(done))
+            .await
+            .map_err(|_| "Working Memory maintenance stopped")?;
+        wait.await?;
+        Ok(())
+    }
+
     pub async fn wait_for_jobs(&self) {
         self.jobs.wait_for_idle().await;
     }
@@ -499,7 +521,7 @@ async fn run_turn(
     working_memory: &WorkingMemory,
     jobs: &Jobs,
     turn: &Turn,
-) -> Result<(), AgentError> {
+) -> Result<Option<ProfileSource>, AgentError> {
     let started_at = Instant::now();
     tracing::debug!(target: "ursa::voice", queue_ms = turn.queued_at.elapsed().as_millis(), "Agent turn started");
     let id = &turn.conversation;
@@ -519,7 +541,7 @@ async fn run_turn(
     let observations = Observations::load(sessions, id, &history)?;
     tracing::debug!(target: "ursa::voice", elapsed_ms = observation_started.elapsed().as_millis(), "saved observations loaded");
     let mut preamble = PREAMBLE.to_owned();
-    working_memory.add_prompt_context(&mut preamble, persona)?;
+    let profile_revision = working_memory.add_prompt_context(&mut preamble, persona)?;
     let context = observations.apply(&mut preamble, &history, previous_len);
     let source = SourceRef::new(id, input_id);
     if let Some((results, version)) = &turn.results {
@@ -528,7 +550,7 @@ async fn run_turn(
             biased;
             _ = turn.cancel.cancelled() => {
                 tracing::debug!(target: "ursa::voice", stage = "background_results", "Agent turn interrupted during preparation");
-                return Ok(());
+                return Ok(None);
             }
             result = results.for_reply((*version, source.clone()), &turn.input, &context, jobs, observer, &turn.cancel) => result,
         };
@@ -568,7 +590,8 @@ async fn run_turn(
     }
     let active = turn.cancel.child_token();
     let foreground_scope = active.clone().drop_guard();
-    let mut tool_context = working_memory.foreground_context(&turn.input, active.clone());
+    let (mut tool_context, profile_checked) =
+        working_memory.foreground_context(&turn.input, active.clone());
     if let Some(connection) = turn.connection {
         tool_context = tool_context.with_scope(Arc::new(AnnouncementRequest {
             origin: AnnouncementOrigin {
@@ -583,7 +606,7 @@ async fn run_turn(
     let tools = ToolObservations::default();
     let handoff = ForegroundHandoff::default();
     tool_context.insert(JobToolOrigin(JobOrigin {
-        turn: source,
+        turn: source.clone(),
         connection: turn.connection,
     }))?;
     preamble.push('\n');
@@ -661,6 +684,7 @@ async fn run_turn(
     // The stream drives Rig directly. Drop it before retaining interrupted facts.
     drop(foreground_scope);
     drop(run);
+    let completed = messages.is_some() || handoff.accepted().is_some();
     let outcome = if messages.is_some() {
         "ok"
     } else if handoff.accepted().is_some() {
@@ -700,7 +724,15 @@ async fn run_turn(
             let _ = turn.reply.send(Reply::Failed);
         }
     }
-    Ok(())
+    Ok(profile_revision
+        .filter(|_| {
+            completed && !turn.cancel.is_cancelled() && !profile_checked.load(Ordering::Relaxed)
+        })
+        .map(|explicit_revision| ProfileSource {
+            source,
+            explicit_revision,
+            span: turn.span.clone(),
+        }))
 }
 
 fn save_background_segment(

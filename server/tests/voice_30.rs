@@ -26,6 +26,8 @@ const TOOL_QUERY: &str = "Use recall to find the raptor's home.";
 
 #[path = "voice_30/deletion.rs"]
 mod deletion;
+#[path = "support/profile.rs"]
+mod profile;
 
 #[tokio::test]
 async fn long_conversation_preserves_originals_and_recalls_sources_after_restart() {
@@ -322,6 +324,9 @@ impl Provider {
                 "/chat/completions",
                 post(move |Json(body): Json<Value>| async move {
                     chat_requests.lock().await.push(body.clone());
+                    if let Some(response) = profile::no_profile_edits(&body) {
+                        return response;
+                    }
                     if body["stream"] != true {
                         observer.pause_once().await;
                         if fail.swap(false, Ordering::Relaxed) {
