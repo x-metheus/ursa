@@ -143,7 +143,6 @@ struct Playback {
     _cancel_on_drop: DropGuard,
     heard: String,
     facts: Vec<Delivery>,
-    active_result: Option<BackgroundResultId>,
     segment: SegmentPlayback,
     queued: Option<QueuedReply>,
 }
@@ -202,9 +201,14 @@ enum SegmentPlayback {
     Idle,
     Streaming {
         segment: SegmentAudio,
+        result: Option<BackgroundResultId>,
         sent_audio: bool,
     },
-    AwaitingAcknowledgment(Instant),
+    AwaitingAcknowledgment {
+        segment: u64,
+        result: Option<BackgroundResultId>,
+        sent_at: Instant,
+    },
 }
 
 impl SegmentPlayback {
@@ -212,6 +216,7 @@ impl SegmentPlayback {
         let Self::Streaming {
             segment,
             sent_audio,
+            ..
         } = self
         else {
             return pending().await;
@@ -250,7 +255,6 @@ impl Playback {
             _cancel_on_drop: cancel.drop_guard(),
             heard,
             facts: Vec::new(),
-            active_result: None,
             segment: SegmentPlayback::Idle,
             queued: None,
         }
@@ -292,16 +296,38 @@ impl Playback {
         pending().await
     }
 
-    fn acknowledge(&mut self, segment: u64) -> Option<Duration> {
-        if let Some(fact) = self.facts.last_mut()
-            && let SegmentPlayback::AwaitingAcknowledgment(sent_at) = self.segment
-            && fact.segment == segment
+    fn acknowledge(&mut self, id: u64) -> Option<(Duration, Option<BackgroundResultId>)> {
+        if let SegmentPlayback::AwaitingAcknowledgment {
+            segment,
+            result,
+            sent_at,
+        } = &mut self.segment
+            && id == *segment
         {
-            fact.confirmed = true;
+            self.facts
+                .last_mut()
+                .expect("active segment has delivery facts")
+                .confirmed = true;
+            let delivery = (sent_at.elapsed(), result.take());
             self.segment = SegmentPlayback::Idle;
-            return Some(sent_at.elapsed());
+            return Some(delivery);
         }
         None
+    }
+
+    fn log_abandoned_result(&self, span: &Span) {
+        let (segment, result) = match &self.segment {
+            SegmentPlayback::Idle => return,
+            SegmentPlayback::Streaming {
+                segment, result, ..
+            } => (segment.id, result),
+            SegmentPlayback::AwaitingAcknowledgment {
+                segment, result, ..
+            } => (*segment, result),
+        };
+        if let Some(result) = result {
+            tracing::debug!(target: "ursa::voice", parent: span, segment, ?result, "Abandoned background result delivery");
+        }
     }
 }
 
@@ -351,7 +377,7 @@ async fn session(
         tracing::debug_span!(target: "ursa::voice", "voice_connection", connection = %connection.0);
     tracing::debug!(target: "ursa::voice", parent: &connection_span, "device connected");
     let results = agent.result_delivery(conversation.clone(), connection);
-    let completions = agent.background_results().fuse();
+    let completions = agent.background_results(&results).fuse();
     futures::pin_mut!(completions);
     let mut phase = Phase::Idle;
     let mut previous_delivery = Vec::new();
@@ -369,9 +395,8 @@ async fn session(
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, since_button_up_ms = turn.since_submit_ms(), "transcription interrupted");
                         }
                         if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
-                            if let Some(result) = &playback.active_result {
-                                results.abandon(result);
-                            }
+                            let span = timing.as_ref().map_or(&connection_span, |turn| &turn.span);
+                            playback.log_abandoned_result(span);
                             previous_delivery = std::mem::take(&mut playback.facts);
                             drop(playback);
                             let unconfirmed: Vec<_> = previous_delivery.iter()
@@ -408,16 +433,15 @@ async fn session(
                     }
                     Ok(DeviceEvent::PlaybackAck { segment }) => {
                         let acknowledged_after = if let Phase::Reply(playback) = &mut phase {
-                            let after = playback.acknowledge(segment);
-                            if after.is_some() && let Some(result) = playback.active_result.take() {
-                                results.confirm(&result);
-                            }
-                            after
+                            playback.acknowledge(segment)
                         } else {
                             None
                         };
                         let span = timing.as_ref().map_or(&connection_span, |turn| &turn.span);
-                        let event = if let Some(after) = acknowledged_after {
+                        let event = if let Some((after, result)) = acknowledged_after {
+                            if let Some(result) = result {
+                                tracing::debug!(target: "ursa::voice", parent: span, segment, ?result, "Confirmed background result delivery");
+                            }
                             tracing::debug!(target: "ursa::voice", parent: span, segment, ack_ms = after.as_millis(), "playback acknowledged");
                             VoiceEvent::PlaybackConfirmed { segment }
                         } else {
@@ -454,7 +478,7 @@ async fn session(
                 }
                 _ => {}
             },
-            Some(result) = completions.next() => results.offer(result),
+            Some(()) = completions.next() => {},
             work = phase.next(&results) => match work {
                 Work::Transcript(result) => {
                     let turn = timing.as_ref().expect("transcription has timing");
@@ -530,21 +554,22 @@ async fn session(
                         QueuedReply::Unprepared(reply) => {
                             let (text, result) = match reply {
                                 Reply::Segment(text) => (text, None),
-                                Reply::Background(ResultSegment { id, text }) if results.begin(&id) => (text, Some(id)),
-                                Reply::Background(_) => continue,
+                                Reply::Background(ResultSegment { id, text }) => {
+                                    let Some(result) = results.take_for_segment(&id) else { continue };
+                                    (text, Some(result))
+                                }
                                 Reply::Failed => unreachable!(),
                             };
                             let turn = timing.as_ref().expect("playback has timing");
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = *next_segment,
-                                background = result.is_some(), since_button_up_ms = turn.since_submit_ms(), "synthesis started");
+                                ?result, since_button_up_ms = turn.since_submit_ms(), "synthesis started");
                             let audio = SegmentAudio::new(*next_segment, text, &playback.heard, utterance, synthesize);
                             *next_segment += 1;
                             (audio, result)
                         }
                     };
                     playback.facts.push(Delivery { segment: segment.id, confirmed: false });
-                    playback.active_result = result;
-                    playback.segment = SegmentPlayback::Streaming { segment, sent_audio: false };
+                    playback.segment = SegmentPlayback::Streaming { segment, result, sent_audio: false };
                 }
                 Work::Audio { samples, first_audio_after } => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
@@ -561,21 +586,22 @@ async fn session(
                 }
                 Work::AudioEnded(after) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    let segment = playback.facts.last().expect("active segment").segment;
+                    let SegmentPlayback::Streaming { segment, result, .. } = &mut playback.segment else {
+                        unreachable!("audio ended for a segment that was not streaming");
+                    };
+                    let segment = segment.id;
                     send(&mut socket, VoiceEvent::SegmentEnd { segment }).await?;
-                    playback.segment = SegmentPlayback::AwaitingAcknowledgment(Instant::now());
+                    playback.segment = SegmentPlayback::AwaitingAcknowledgment { segment, result: result.take(), sent_at: Instant::now() };
                     let turn = timing.as_ref().expect("playback has timing");
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
                         stream_ms = after.as_millis(), "segment end sent");
                 }
                 Work::Done | Work::Failed(_) => {
+                    let turn = timing.as_ref().expect("playback has timing");
                     if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
-                        if let Some(result) = &playback.active_result {
-                            results.abandon(result);
-                        }
+                        playback.log_abandoned_result(&turn.span);
                         previous_delivery = std::mem::take(&mut playback.facts);
                     }
-                    let turn = timing.as_ref().expect("playback has timing");
                     let outcome = match work {
                         Work::Failed(stage) => stage,
                         _ => "ok",

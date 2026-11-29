@@ -17,7 +17,7 @@ use std::{
 use rig::{Agent as RigAgent, DynModel, operation, tool::rmcp::McpConnection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -93,6 +93,7 @@ pub struct SubagentReport {
 pub struct SubagentCompletion {
     pub subagent_id: SubagentId,
     pub origin: TaskOrigin,
+    pub goal: String,
     pub report: SubagentReport,
 }
 
@@ -157,6 +158,7 @@ impl Record {
         SubagentCompletion {
             subagent_id: self.subagent.id.clone(),
             origin: self.subagent.origin.clone(),
+            goal: self.subagent.request.goal.clone(),
             report,
         }
     }
@@ -166,6 +168,13 @@ impl Record {
 struct State {
     records: Vec<Record>,
     active: HashMap<SubagentId, CancellationToken>,
+    connection_reports: HashMap<ConnectionId, Weak<mpsc::UnboundedSender<SubagentCompletion>>>,
+}
+
+pub(super) struct ConnectionReports {
+    // Keep the registration alive only while the connection's delivery queue exists.
+    _sender: Arc<mpsc::UnboundedSender<SubagentCompletion>>,
+    pub(super) receiver: mpsc::UnboundedReceiver<SubagentCompletion>,
 }
 
 struct Owner {
@@ -174,6 +183,21 @@ struct Owner {
     state: Mutex<State>,
     completions: broadcast::Sender<SubagentCompletion>,
     active_count: watch::Sender<usize>,
+}
+
+impl Owner {
+    fn publish_completion(&self, state: &State, completion: SubagentCompletion) {
+        // A Report leaves the active snapshot and enters the inbox under the same lock.
+        if let Some(connection) = completion.origin.connection
+            && let Some(sender) = state
+                .connection_reports
+                .get(&connection)
+                .and_then(Weak::upgrade)
+        {
+            let _ = sender.send(completion.clone());
+        }
+        let _ = self.completions.send(completion);
+    }
 }
 
 #[derive(Clone)]
@@ -268,8 +292,8 @@ impl Subagents {
             .map(|record| record.subagent.clone())
     }
 
-    /// Include active subagents so a changed goal can retire their eventual report.
-    pub(super) fn goals_for_connection(
+    /// Include active subagents so a changed goal can retire their eventual Report.
+    pub(super) fn active_goals_for_connection(
         &self,
         conversation: &ConversationId,
         connection: ConnectionId,
@@ -284,20 +308,26 @@ impl Subagents {
             .filter(|subagent| {
                 subagent.origin.connection == Some(connection)
                     && &subagent.origin.turn.conversation == conversation
+                    && !matches!(subagent.state, SubagentState::Finished { .. })
             })
-            .filter_map(|subagent| {
-                let id = match &subagent.state {
-                    SubagentState::Finished { report } => {
-                        if matches!(report.outcome, SubagentOutcome::Cancelled { .. }) {
-                            return None;
-                        }
-                        report.id.clone()
-                    }
-                    _ => subagent.id.report_id(),
-                };
-                Some((id, subagent.request.goal.clone()))
-            })
+            .map(|subagent| (subagent.id.report_id(), subagent.request.goal.clone()))
             .collect()
+    }
+
+    pub(super) fn connection_reports(&self, connection: ConnectionId) -> ConnectionReports {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let sender = Arc::new(sender);
+        let mut state = self.0.state.lock().expect("Subagent state");
+        state
+            .connection_reports
+            .retain(|_, sender| sender.strong_count() != 0);
+        state
+            .connection_reports
+            .insert(connection, Arc::downgrade(&sender));
+        ConnectionReports {
+            _sender: sender,
+            receiver,
+        }
     }
 
     fn recent(&self) -> Vec<Subagent> {
@@ -464,7 +494,7 @@ impl Subagents {
             token.cancel();
         }
         tracing::info!(subagent = %id, report = %completion.report.id.0, "Subagent finished");
-        let _ = self.0.completions.send(completion);
+        self.0.publish_completion(&state, completion);
         self.0.active_count.send_replace(state.active.len());
         Ok(Some(state.records[index].subagent.clone()))
     }

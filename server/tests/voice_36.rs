@@ -710,7 +710,10 @@ impl io::Write for TraceWriter {
 
 impl Drop for TraceWriter {
     fn drop(&mut self) {
-        let _ = self.1.send(String::from_utf8_lossy(&self.0).into_owned());
+        let line = String::from_utf8_lossy(&self.0);
+        if line.contains("background result delivery") {
+            let _ = self.1.send(line.into_owned());
+        }
     }
 }
 
@@ -721,7 +724,7 @@ fn delivery_trace() -> (
     let (send, receive) = mpsc::unbounded_channel();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_env_filter("server::agent::background_results=trace")
+        .with_env_filter("server::agent::background_results=trace,ursa::voice=debug")
         .with_writer(move || TraceWriter(Vec::new(), send.clone()))
         .finish();
     (receive, tracing::subscriber::set_default(subscriber))

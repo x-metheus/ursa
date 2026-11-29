@@ -27,7 +27,8 @@ Voice Server 默认输出 `ursa::voice` 的 `tracing` 调试事件。可以用 `
 前台 agent 通过 `task` 发起委派，把目标、已核实事实、剩余工作及结果未知的外部操作交给 subagent。Ursa 保存任务请求，返回 `subagent_id`，并启动带独立取消令牌的 Rig run。保存失败时，提交工具返回拒绝。委派 hook 同批次只放行 `task`，接纳后停止前台 run。按键打断或断线时，subagent 继续执行已接纳的任务。 [Ursa 委派实现](../src/agent/subagents/rig_run.rs) · [Rig 委派术语与实现对照](rig-agent-audit.md)
 
 - **任务请求与 report** 由每个数据目录的 `Subagents` 持有。`fence_dispatch` 在外部工具调用前记下操作，`confirm_effect` 在收到 MCP 返回后撤销该标记。`finish` 保存报告，再发出 `SubagentCompletion`。重启将未完成任务的报告标为 `failed`，含有结果未知的外部操作时标为 `uncertain_external_outcome`。恢复与结果写入重试都只更新记录。`task_status` 查询进度和报告，`task_stop` 停止运行中的 subagent。 [存储与恢复](../src/agent/subagents.rs) · [持久替换](../src/durable.rs)
-- **后台结果交付**由每连接的 `ResultDelivery` 管理，Voice Server 持有当前播放器和唯一的段确认。Agent 将完成事件转换成带 Conversation、Connection 和结果标识的 `BackgroundResult`，`ResultDelivery` 按输入和结果相关性决定合并、等待空闲或退出自动交付。`begin` 认领结果，当前段确认后由 `confirm` 消除重复播报。打断或失败走 `abandon`。断线丢弃交付状态，重连可查询已保存结果，自动交付取自新连接的实时事件。[后台结果状态](../src/agent/background_results.rs) · [设备确认](../src/voice_server/mod.rs)
+- **后台结果交付**从保存后的完成事件读取稳定结果 ID、发起来源、目标和内容。Report 在存储锁内退出活跃集合并进入发起连接的事件队列。分类先读取活跃目标，再在待播队列的锁内处理已到达的 Report，因此保存完成后即可参与分类，开始播放后也会退出后续分类。`ResultDelivery` 按稳定 ID 合并相关事实、保留空闲播报或撤下旧目标。待分类的定时结果仍以 #36 的最终待播快照为截止点。 [待播队列与分类](../src/agent/background_results.rs) · [完成事件](../src/agent/subagents.rs)
+- **Spoken segment** 在实际开始时从待播队列取走结果 ID，持有该 ID 直到确认或结束本次播放。只有发出 `SegmentEnd` 后收到与当前段匹配的 `PlaybackAck` 才会确认。`synthesis started`、确认和打断事件用结果 ID 与段 ID 串联。按键打断后，尚未开始的合格结果仍待播。非空录音的转写为空或失败时，自动交付等下一次可解释的请求。断线释放连接的待播队列，重连后可主动查询已保存结果。 [设备会话](../src/voice_server/mod.rs) · [#42 按键与播放测试](../tests/voice_34/delivery.rs)
 
 ## 定时触发到完成
 

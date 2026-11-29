@@ -1,3 +1,5 @@
+#[path = "voice_34/delivery.rs"]
+mod delivery;
 #[allow(dead_code)]
 #[path = "voice_33/fixture.rs"]
 mod fixture;
@@ -259,6 +261,7 @@ struct System {
     agent: Agent,
     completions: broadcast::Receiver<SubagentCompletion>,
     delivery_events: mpsc::UnboundedReceiver<String>,
+    stages: mpsc::UnboundedReceiver<String>,
     address: String,
     server: JoinHandle<std::io::Result<()>>,
     _tracing: tracing::subscriber::DefaultGuard,
@@ -266,7 +269,8 @@ struct System {
 
 struct TraceWriter {
     output: Vec<u8>,
-    events: mpsc::UnboundedSender<String>,
+    delivery: mpsc::UnboundedSender<String>,
+    stages: mpsc::UnboundedSender<String>,
 }
 
 impl io::Write for TraceWriter {
@@ -282,10 +286,13 @@ impl io::Write for TraceWriter {
 
 impl Drop for TraceWriter {
     fn drop(&mut self) {
-        if !self.output.is_empty() {
-            let _ = self
-                .events
-                .send(String::from_utf8_lossy(&self.output).into_owned());
+        let line = String::from_utf8_lossy(&self.output);
+        if line.contains("transcription finished")
+            || line.contains("Offered background result delivery")
+        {
+            let _ = self.stages.send(line.into_owned());
+        } else if line.contains("background result delivery") {
+            let _ = self.delivery.send(line.into_owned());
         }
     }
 }
@@ -298,16 +305,25 @@ impl Drop for System {
 
 impl System {
     async fn start() -> Self {
+        Self::start_with_speech(None, |synthesize| synthesize).await
+    }
+
+    async fn start_with_speech(
+        transcribe: Option<voice_server::Transcribe>,
+        synthesize: impl FnOnce(voice_server::StreamingSynthesize) -> voice_server::StreamingSynthesize,
+    ) -> Self {
         // These tests use Tokio's current-thread runtime, so the per-test
         // subscriber also sees the spawned Voice Server and Agent tasks.
-        let (events, delivery_events) = mpsc::unbounded_channel();
+        let (delivery, delivery_events) = mpsc::unbounded_channel();
+        let (stage, stages) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
-            .with_env_filter("server::agent::background_results=debug")
+            .with_env_filter("server::agent::background_results=trace,ursa::voice=debug")
             .with_writer(move || TraceWriter {
                 output: Vec::new(),
-                events: events.clone(),
+                delivery: delivery.clone(),
+                stages: stage.clone(),
             })
             .finish();
         let tracing = tracing::subscriber::set_default(subscriber);
@@ -328,14 +344,21 @@ impl System {
             listener,
             agent.clone(),
             ConversationId::default(),
-            speech::transcribe(http.clone(), route(ProviderKind::OpenAi, "")),
-            speech::synthesize_streaming(http, route(ProviderKind::VolcAgentPlan, "/tts"), None),
+            transcribe.unwrap_or_else(|| {
+                speech::transcribe(http.clone(), route(ProviderKind::OpenAi, ""))
+            }),
+            synthesize(speech::synthesize_streaming(
+                http,
+                route(ProviderKind::VolcAgentPlan, "/tts"),
+                None,
+            )),
         ));
         Self {
             fixture,
             agent,
             completions,
             delivery_events,
+            stages,
             address,
             server,
             _tracing: tracing,
@@ -418,13 +441,13 @@ impl System {
         ));
         let event = self.completions.recv().await.unwrap();
         assert_eq!(event.subagent_id, SubagentId(format!("subagent-{id}")));
+        let saved = self.agent.lookup_subagent(&event.subagent_id).unwrap();
+        assert_eq!(event.goal, saved.request.goal);
+        assert_eq!(event.origin, saved.origin);
         assert_eq!(
-            self.agent
-                .lookup_subagent(&event.subagent_id)
-                .unwrap()
-                .state,
+            saved.state,
             SubagentState::Finished {
-                report: event.report.clone(),
+                report: event.report.clone()
             }
         );
         eprintln!(

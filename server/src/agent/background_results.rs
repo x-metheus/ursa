@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    future::poll_fn,
     sync::{Arc, Mutex},
 };
 
@@ -14,7 +15,9 @@ use super::{
     AgentError, ConnectionId,
     conversations::{ConversationId, SourceRef},
     scheduled_tasks::{CompletedOccurrence, Outcome, TaskType},
-    subagents::{SubagentCompletion, SubagentOutcome, SubagentReportId, Subagents},
+    subagents::{
+        ConnectionReports, SubagentCompletion, SubagentOutcome, SubagentReportId, Subagents,
+    },
 };
 
 const CLASSIFY: &str = "Classify each background goal for automatic delivery after the current spoken request. \
@@ -43,7 +46,7 @@ pub struct BackgroundResult {
 }
 
 impl BackgroundResult {
-    pub(super) fn from_subagent(completion: SubagentCompletion, goal: String) -> Option<Self> {
+    fn from_subagent(completion: SubagentCompletion) -> Option<Self> {
         let connection = completion.origin.connection?;
         let summary = match completion.report.outcome {
             SubagentOutcome::Success { summary } => summary,
@@ -62,7 +65,7 @@ impl BackgroundResult {
             turn: completion.origin.turn,
             connection,
             speech: summary,
-            goal,
+            goal: completion.goal,
         })
     }
 
@@ -94,8 +97,8 @@ pub struct ResultSegment {
     pub text: String,
 }
 
-/// Agent policy for one live connection. The transport decides when it has room
-/// to play a segment and reports only what it confirmed or interrupted.
+/// Pending result delivery and relatedness policy for one live connection.
+/// The transport takes ownership of each result when its Spoken segment starts.
 #[derive(Clone)]
 pub struct ResultDelivery {
     pub(super) conversation: ConversationId,
@@ -108,12 +111,8 @@ struct State {
     understood: bool,
     turn: Option<SourceRef>,
     decisions: HashMap<BackgroundResultId, Relation>,
-    entries: Vec<Entry>,
-}
-
-struct Entry {
-    result: BackgroundResult,
-    status: Status,
+    pending: Vec<BackgroundResult>,
+    reports: ConnectionReports,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -124,16 +123,12 @@ enum Relation {
     Obsolete,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Status {
-    Pending,
-    Playing,
-    Delivered,
-    Abandoned,
-}
-
 impl ResultDelivery {
-    pub(super) fn new(conversation: ConversationId, connection: ConnectionId) -> Self {
+    pub(super) fn new(
+        conversation: ConversationId,
+        connection: ConnectionId,
+        reports: ConnectionReports,
+    ) -> Self {
         Self {
             conversation,
             connection,
@@ -142,25 +137,45 @@ impl ResultDelivery {
                 understood: true,
                 turn: None,
                 decisions: HashMap::new(),
-                entries: Vec::new(),
+                pending: Vec::new(),
+                reports,
             })),
         }
     }
 
-    pub fn offer(&self, result: BackgroundResult) {
-        if result.turn.conversation != self.conversation
-            || result.connection != self.connection
-            || result.speech.trim().is_empty()
-        {
-            return;
+    pub(super) fn offer(&self, result: BackgroundResult) {
+        if self.matches_origin(&result) {
+            self.state.lock().expect("background results").offer(result);
         }
-        let mut state = self.state.lock().expect("background results");
-        if state.entry(&result.id).is_none() && !state.obsolete(&result.id) {
-            tracing::trace!(result = ?result.id, "Offered background result delivery");
-            state.entries.push(Entry {
-                result,
-                status: Status::Pending,
-            });
+    }
+
+    pub(super) async fn receive_report(&self) -> Option<()> {
+        poll_fn(|cx| {
+            let mut state = self.state.lock().expect("background results");
+            state.reports.receiver.poll_recv(cx).map(|completion| {
+                completion.map(|completion| self.offer_report(&mut state, completion))
+            })
+        })
+        .await
+    }
+
+    fn matches_origin(&self, result: &BackgroundResult) -> bool {
+        result.turn.conversation == self.conversation && result.connection == self.connection
+    }
+
+    fn offer_report(&self, state: &mut State, completion: SubagentCompletion) {
+        let id = BackgroundResultId::SubagentReport(completion.report.id.clone());
+        match BackgroundResult::from_subagent(completion) {
+            Some(result) if self.matches_origin(&result) => state.offer(result),
+            _ => {
+                state.decisions.remove(&id);
+            }
+        }
+    }
+
+    fn drain_reports(&self, state: &mut State) {
+        while let Ok(completion) = state.reports.receiver.try_recv() {
+            self.offer_report(state, completion);
         }
     }
 
@@ -192,39 +207,20 @@ impl ResultDelivery {
             .next()
     }
 
-    pub fn begin(&self, result: &BackgroundResultId) -> bool {
+    /// Transfer a pending result ID to the Spoken segment that is starting.
+    pub fn take_for_segment(&self, id: &BackgroundResultId) -> Option<BackgroundResultId> {
         let mut state = self.state.lock().expect("background results");
-        if !state.understood || state.obsolete(result) {
-            return false;
+        if !state.understood {
+            return None;
         }
-        if let Some(entry) = state.entry_mut(result)
-            && entry.status == Status::Pending
-        {
-            entry.status = Status::Playing;
-            return true;
-        }
-        false
+        state.remove_pending(id).map(|result| result.id)
     }
 
-    /// Called after the transport validates the acknowledgment of the active segment.
-    pub fn confirm(&self, result: &BackgroundResultId) {
-        let mut state = self.state.lock().expect("background results");
-        if let Some(entry) = state.entry_mut(result)
-            && entry.status == Status::Playing
-        {
-            entry.status = Status::Delivered;
-            tracing::debug!(?result, "Confirmed background result delivery");
-        }
-    }
-
-    pub fn abandon(&self, result: &BackgroundResultId) {
-        let mut state = self.state.lock().expect("background results");
-        if let Some(entry) = state.entry_mut(result)
-            && matches!(entry.status, Status::Pending | Status::Playing)
-        {
-            entry.status = Status::Abandoned;
-            tracing::debug!(?result, "Abandoned background result delivery");
-        }
+    pub(super) fn discard(&self, id: &BackgroundResultId) {
+        self.state
+            .lock()
+            .expect("background results")
+            .remove_pending(id);
     }
 
     pub(super) async fn for_reply(
@@ -273,22 +269,32 @@ impl ResultDelivery {
         if state.input != input_version || cancel.is_cancelled() {
             return Ok(Vec::new());
         }
+        let active = subagents.active_goals_for_connection(&self.conversation, self.connection);
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         state.decisions.extend(decisions);
+        self.drain_reports(&mut state);
+        state.retain_pending_decisions(&active);
         state.turn = Some(source);
         state.understood = true;
         Ok(state.eligible(true).collect())
     }
 
     fn candidates(&self, subagents: &Subagents) -> Vec<(BackgroundResultId, String)> {
-        let goals = subagents.goals_for_connection(&self.conversation, self.connection);
-        let state = self.state.lock().expect("background results");
+        let mut state = self.state.lock().expect("background results");
+        // Snapshot active goals first: every earlier commit is already in the inbox
+        // or has been offered under this lock. Later commits are represented here.
+        let mut goals = subagents.active_goals_for_connection(&self.conversation, self.connection);
+        goals.retain(|(id, _)| !state.obsolete(&BackgroundResultId::SubagentReport(id.clone())));
+        self.drain_reports(&mut state);
         let mut candidates: Vec<_> = state
             .pending_goals()
             .map(|(id, goal)| (id.clone(), goal.to_owned()))
             .collect();
         for (id, goal) in goals {
             let id = BackgroundResultId::SubagentReport(id);
-            if state.entry(&id).is_none() && !state.obsolete(&id) {
+            if !state.pending.iter().any(|result| result.id == id) {
                 candidates.push((id, goal));
             }
         }
@@ -330,19 +336,35 @@ async fn classify(
 }
 
 impl State {
+    fn offer(&mut self, result: BackgroundResult) {
+        if self.obsolete(&result.id) || result.speech.trim().is_empty() {
+            self.decisions.remove(&result.id);
+        } else if !self.pending.iter().any(|pending| pending.id == result.id) {
+            tracing::trace!(result = ?result.id, "Offered background result delivery");
+            self.pending.push(result);
+        }
+    }
+
+    fn remove_pending(&mut self, id: &BackgroundResultId) -> Option<BackgroundResult> {
+        let index = self.pending.iter().position(|result| &result.id == id)?;
+        self.decisions.remove(id);
+        Some(self.pending.remove(index))
+    }
+
+    fn retain_pending_decisions(&mut self, active: &[(SubagentReportId, String)]) {
+        let pending = &mut self.pending;
+        let decisions = &mut self.decisions;
+        pending.retain(|result| decisions.get(&result.id) != Some(&Relation::Obsolete));
+        decisions.retain(|id, _| {
+            pending.iter().any(|result| &result.id == id)
+                || matches!(id, BackgroundResultId::SubagentReport(id) if active.iter().any(|(active, _)| active == id))
+        });
+    }
+
     fn pending_goals(&self) -> impl Iterator<Item = (&BackgroundResultId, &str)> {
-        self.entries
+        self.pending
             .iter()
-            .filter(|entry| entry.status == Status::Pending && !self.obsolete(&entry.result.id))
-            .map(|entry| (&entry.result.id, entry.result.goal.as_str()))
-    }
-
-    fn entry(&self, id: &BackgroundResultId) -> Option<&Entry> {
-        self.entries.iter().find(|entry| &entry.result.id == id)
-    }
-
-    fn entry_mut(&mut self, id: &BackgroundResultId) -> Option<&mut Entry> {
-        self.entries.iter_mut().find(|entry| &entry.result.id == id)
+            .map(|result| (&result.id, result.goal.as_str()))
     }
 
     fn obsolete(&self, id: &BackgroundResultId) -> bool {
@@ -350,59 +372,22 @@ impl State {
     }
 
     fn eligible(&self, related_only: bool) -> impl Iterator<Item = ResultSegment> + '_ {
-        self.entries
+        self.pending
             .iter()
-            .filter(move |entry| {
-                if !self.understood || entry.status != Status::Pending {
+            .filter(move |result| {
+                if !self.understood {
                     return false;
                 }
-                match self.decisions.get(&entry.result.id) {
+                match self.decisions.get(&result.id) {
                     Some(Relation::Related) => true,
                     Some(Relation::Obsolete) => false,
                     Some(Relation::Unrelated) => !related_only,
-                    None => !related_only || self.turn.as_ref() == Some(&entry.result.turn),
+                    None => !related_only || self.turn.as_ref() == Some(&result.turn),
                 }
             })
-            .map(|entry| ResultSegment {
-                id: entry.result.id.clone(),
-                text: entry.result.speech.clone(),
+            .map(|result| ResultSegment {
+                id: result.id.clone(),
+                text: result.speech.clone(),
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scheduled_result_uses_the_same_connection_and_acknowledgment_policy() {
-        let conversation = ConversationId::default();
-        let connection = ConnectionId(uuid::Uuid::new_v4());
-        let other = ConnectionId(uuid::Uuid::new_v4());
-        let delivery = ResultDelivery::new(conversation.clone(), connection);
-        let id = BackgroundResultId::ScheduledExecution(42);
-        let occurrence = |connection| BackgroundResult {
-            id: id.clone(),
-            turn: SourceRef::new(&conversation, "m0".parse().unwrap()),
-            connection,
-            goal: "Remind the user to check the station".into(),
-            speech: "It’s time to check the station.".into(),
-        };
-
-        delivery.offer(occurrence(other));
-        assert!(delivery.next_idle().is_none());
-        delivery.offer(occurrence(connection));
-        delivery.confirm(&id);
-        assert_eq!(delivery.next_idle().unwrap().id, id);
-        assert!(delivery.begin(&id));
-        assert!(!delivery.begin(&id));
-        delivery.confirm(&id);
-        delivery.offer(occurrence(connection));
-        assert!(delivery.next_idle().is_none());
-        let state = delivery.state.lock().unwrap();
-        assert!(matches!(
-            state.entry(&id).unwrap().status,
-            Status::Delivered
-        ));
     }
 }

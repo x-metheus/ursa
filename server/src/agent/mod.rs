@@ -256,7 +256,7 @@ impl Agent {
                                 save_background_segment(&writer, &results.conversation, &segment)
                             {
                                 tracing::warn!(%error, result = ?segment.id, "Could not save background result speech");
-                                results.abandon(&segment.id);
+                                results.discard(&segment.id);
                                 let _ = reply.send(Reply::Failed);
                             } else {
                                 let _ = reply.send(Reply::Background(segment));
@@ -366,46 +366,30 @@ impl Agent {
         conversation: ConversationId,
         connection: ConnectionId,
     ) -> ResultDelivery {
-        ResultDelivery::new(conversation, connection)
+        ResultDelivery::new(
+            conversation,
+            connection,
+            self.subagents.connection_reports(connection),
+        )
     }
 
-    /// Open a live feed for saved subagent reports and Scheduled Task announcements.
-    pub fn background_results(&self) -> impl Stream<Item = BackgroundResult> + use<> {
-        let subagents = self.subagents.clone();
-        let subagent_results = stream::unfold(
-            (self.subagent_reports(), subagents),
-            |(mut completions, subagents)| async move {
-                loop {
-                    match completions.recv().await {
-                        Ok(completion) => {
-                            if let Some(subagent) = subagents.lookup(&completion.subagent_id)
-                                && let Some(result) = BackgroundResult::from_subagent(
-                                    completion,
-                                    subagent.request.goal,
-                                )
-                            {
-                                return Some((result, (completions, subagents)));
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(count)) => {
-                            tracing::warn!(
-                                count,
-                                "Background completion feed lagged; skipped results remain queryable"
-                            );
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    }
-                }
-            },
-        );
+    /// Wake the connection after it receives a saved Report or Scheduled Execution.
+    pub(crate) fn background_results(
+        &self,
+        results: &ResultDelivery,
+    ) -> impl Stream<Item = ()> + use<> {
+        let reports = stream::unfold(results.clone(), |results| async move {
+            results.receive_report().await.map(|()| ((), results))
+        });
         let scheduled_results = stream::unfold(
-            self.subscribe_scheduled_executions(),
-            |mut completions| async move {
+            (self.subscribe_scheduled_executions(), results.clone()),
+            |(mut completions, results)| async move {
                 loop {
                     match completions.recv().await {
                         Ok(completion) => {
                             if let Some(result) = BackgroundResult::from_scheduled(completion) {
-                                return Some((result, completions));
+                                results.offer(result);
+                                return Some(((), (completions, results)));
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(count)) => {
@@ -419,7 +403,7 @@ impl Agent {
                 }
             },
         );
-        stream::select(subagent_results, scheduled_results)
+        stream::select(reports, scheduled_results)
     }
 
     pub async fn ask_with_result_delivery(
