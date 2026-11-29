@@ -1,4 +1,11 @@
-use std::{path::Path, process::Stdio, sync::Arc};
+use std::{
+    path::Path,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::{
     Json, Router,
@@ -48,6 +55,7 @@ pub struct Fixture {
     pub models: mpsc::UnboundedReceiver<Request>,
     pub calls: mpsc::UnboundedReceiver<Request>,
     pub speech: mpsc::UnboundedReceiver<String>,
+    mcp_call_count: Arc<AtomicUsize>,
     _server: AbortOnDrop,
 }
 
@@ -63,13 +71,18 @@ impl Fixture {
     pub async fn start() -> Self {
         let (model_tx, models) = mpsc::unbounded_channel();
         let (mcp_tx, calls) = mpsc::unbounded_channel();
+        let mcp_call_count = Arc::new(AtomicUsize::new(0));
+        let count = mcp_call_count.clone();
         let (speech_tx, speech) = mpsc::unbounded_channel();
         let app = Router::new()
             .route(
                 "/chat/completions",
                 post(move |Json(body)| model(model_tx.clone(), body)),
             )
-            .route("/mcp", post(move |Json(body)| mcp(mcp_tx.clone(), body)))
+            .route(
+                "/mcp",
+                post(move |Json(body)| mcp(mcp_tx.clone(), count.clone(), body)),
+            )
             .route("/audio/transcriptions", post(transcribe))
             .route(
                 "/tts",
@@ -84,8 +97,14 @@ impl Fixture {
             models,
             calls,
             speech,
+            mcp_call_count,
             _server: AbortOnDrop(server),
         }
+    }
+
+    #[allow(dead_code)] // Used by the MCP receipt restart tests.
+    pub fn mcp_call_count(&self) -> usize {
+        self.mcp_call_count.load(Ordering::Relaxed)
     }
 
     pub fn data(&self) -> &Path {
@@ -277,7 +296,11 @@ async fn model(events: mpsc::UnboundedSender<Request>, request: Value) -> Respon
         .into_response()
 }
 
-async fn mcp(events: mpsc::UnboundedSender<Request>, request: Value) -> Response {
+async fn mcp(
+    events: mpsc::UnboundedSender<Request>,
+    count: Arc<AtomicUsize>,
+    request: Value,
+) -> Response {
     let result = match request["method"].as_str().unwrap() {
         "initialize" => json!({"protocolVersion":request["params"]["protocolVersion"],
             "capabilities":{"tools":{}}, "serverInfo":{"name":"station-fixture","version":"1"}}),
@@ -289,13 +312,18 @@ async fn mcp(events: mpsc::UnboundedSender<Request>, request: Value) -> Response
             "inputSchema":{"type":"object","properties":{"station":{"type":"string"}},"required":["station"]}}]})
         }
         "tools/call" => {
+            count.fetch_add(1, Ordering::Relaxed);
             let Some(value) = exchange(events, request["params"].clone()).await else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
             if value.is_null() {
                 return StatusCode::BAD_GATEWAY.into_response();
             }
-            json!({"content":[{"type":"text","text":value}],"isError":false})
+            if value.is_object() {
+                value
+            } else {
+                json!({"content":[{"type":"text","text":value}],"isError":false})
+            }
         }
         other => panic!("unexpected MCP method {other}"),
     };

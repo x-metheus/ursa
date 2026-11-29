@@ -6,16 +6,19 @@ use std::{
 
 use rig::{
     AgentBuilder, DynModel,
-    agent::{AgentHook, DispatchAction, DispatchEvent, HookContext, OutcomeAction, OutcomeEvent},
-    completion::Message,
-    message::{CallId, UserContent},
+    agent::{
+        AgentHook, DispatchAction, DispatchEvent, HookContext, InvalidToolCallAction,
+        InvalidToolCallContext, OutcomeAction, OutcomeEvent,
+    },
+    effect::EffectId,
     operation,
-    tool::{DynamicTool, ToolErrorKind, rmcp::McpConnection},
+    tool::{DynamicTool, rmcp::McpConnection},
 };
 
 use serde::Deserialize;
 
 use super::Outcome;
+use crate::agent::mcp_receipt::McpReceipt;
 
 const PREAMBLE: &str = "Execute the saved Scheduled Task now. Use configured tools when the work \
     requires external information or an external effect. Do not retry a failed or unconfirmed \
@@ -78,6 +81,13 @@ pub(super) async fn execute(
     if state.uncertain || !state.in_flight.is_empty() {
         return Outcome::Unknown { summary: "A dispatched tool did not return a confirmed result. External effects may have occurred.".into() };
     }
+    let failure = if state.failed {
+        Some("An MCP tool reported a failure.")
+    } else if state.not_executed {
+        Some("A tool call was rejected before it ran.")
+    } else {
+        None
+    };
     match response {
         Ok(Ok(response)) => {
             let output = response.output();
@@ -93,17 +103,13 @@ pub(super) async fn execute(
                 };
             }
             let summary = summary[..summary.floor_char_boundary(8192)].to_owned();
-            // Rig can reject a model's tool call before dispatch, for example a name
-            // absent from this registry. Check its projected tool results as well.
-            let rejected = response.messages.iter().any(|message| match message {
-                Message::User { content } => content
-                    .iter()
-                    .any(|part| matches!(part, UserContent::ToolResult(result) if result.is_error)),
-                _ => false,
-            });
-            if state.failed || rejected {
+            if let Some(reason) = failure {
                 Outcome::Failed {
-                    summary: format!("A tool call failed. {summary}"),
+                    summary: if report.success {
+                        reason.into()
+                    } else {
+                        format!("{reason} {summary}")
+                    },
                 }
             } else if report.success {
                 Outcome::Succeeded { summary }
@@ -112,7 +118,9 @@ pub(super) async fn execute(
             }
         }
         Ok(Err(_)) => Outcome::Failed {
-            summary: "The Agent run failed before reporting a result.".into(),
+            summary: failure
+                .unwrap_or("The Agent run failed before reporting a result.")
+                .into(),
         },
         Err(_) => Outcome::Failed {
             summary: "The Agent run timed out before reporting a result.".into(),
@@ -125,42 +133,50 @@ struct Effects(Arc<Mutex<EffectState>>);
 
 #[derive(Default)]
 struct EffectState {
-    in_flight: HashSet<CallId>,
+    in_flight: HashSet<EffectId>,
     failed: bool,
+    not_executed: bool,
     uncertain: bool,
 }
 
 impl AgentHook for Effects {
+    async fn on_invalid_tool_call(
+        &self,
+        _: &HookContext,
+        _: &InvalidToolCallContext,
+    ) -> Option<InvalidToolCallAction> {
+        self.0
+            .lock()
+            .expect("scheduled tool observations")
+            .not_executed = true;
+        None
+    }
+
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if let Some(id) = event.call_id {
+        if event.tool_name().is_some() {
             self.0
                 .lock()
                 .expect("scheduled tool observations")
                 .in_flight
-                .insert(id.clone());
+                .insert(event.id);
         }
         DispatchAction::Proceed
     }
 
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        let Some(id) = event.call_id else {
-            return OutcomeAction::Proceed;
-        };
         let mut state = self.0.lock().expect("scheduled tool observations");
-        if state.in_flight.remove(id) {
-            if let Some(result) = event.tool_result() {
-                state.failed |= !result.is_success();
-                state.uncertain |= [
-                    ToolErrorKind::Timeout,
-                    ToolErrorKind::Network,
-                    ToolErrorKind::Provider,
-                    ToolErrorKind::Cancelled,
-                ]
-                .into_iter()
-                .any(|kind| result.is_error_kind(kind));
-            } else {
-                state.uncertain = true;
+        if state.in_flight.remove(&event.id) {
+            match McpReceipt::from_tool_outcome(&event) {
+                McpReceipt::Succeeded => {}
+                McpReceipt::Failed => state.failed = true,
+                McpReceipt::NotExecuted => state.not_executed = true,
+                McpReceipt::Unknown => state.uncertain = true,
             }
+        } else if event
+            .completion()
+            .is_some_and(|response| response.cut_off_calls().next().is_some())
+        {
+            state.not_executed = true;
         }
         if state.uncertain {
             OutcomeAction::stop("Scheduled tool outcome could not be confirmed")

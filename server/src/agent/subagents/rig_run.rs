@@ -9,18 +9,14 @@ use std::{
 use rig::{
     AgentBuilder, DynModel,
     agent::{
-        AgentHook, DispatchAction, DispatchEvent, HookContext, ModelTurnAction, ModelTurnFinished,
-        OutcomeAction, OutcomeEvent,
+        AgentHook, DispatchAction, DispatchEvent, HookContext, InvalidToolCallAction,
+        InvalidToolCallContext, ModelTurnAction, ModelTurnFinished, OutcomeAction, OutcomeEvent,
     },
     completion::AssistantContent,
     effect::EffectKind,
     message::CallId,
     operation,
-    tool::{
-        Tool, ToolContext, ToolErrorKind,
-        rmcp::{McpCallToolResult, McpConnection},
-        server::ToolServerHandle,
-    },
+    tool::{Tool, ToolContext, rmcp::McpConnection, server::ToolServerHandle},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -31,7 +27,7 @@ use super::{
     ExternalOperation, Owner, Subagent, SubagentId, SubagentOutcome, Subagents, TaskOrigin,
     TaskRequest,
 };
-use crate::agent::AgentError;
+use crate::agent::{AgentError, mcp_receipt::McpReceipt};
 
 pub(in crate::agent) const VOICE_TASK_INSTRUCTIONS: &str = "Finish short queries in the current turn, even when several quick tool calls are needed. \
     For lengthy or deep work, delegate to a subagent using task alone with the goal, verified facts, remaining work and any already-issued external operations with unknown outcomes (tool name and exact JSON arguments). \
@@ -299,16 +295,12 @@ impl AgentHook for ForegroundDelegation {
             .and_then(|context| context.result::<Accepted>().ok().flatten())
         {
             state.accepted = Some(id);
-        } else if let (Some(tool), Some(args), Some(result)) =
-            (event.tool_name(), event.tool_args(), event.tool_result())
-            && [
-                ToolErrorKind::Provider,
-                ToolErrorKind::Network,
-                ToolErrorKind::Timeout,
-            ]
-            .iter()
-            .any(|kind| result.is_error_kind(*kind))
-            && !has_mcp_reply(&event)
+        } else if let (Some(tool), Some(args)) = (event.tool_name(), event.tool_args())
+            && event
+                .tool_result()
+                .and_then(|result| result.error())
+                .is_some_and(|error| error.is::<rmcp::ServiceError>())
+            && McpReceipt::from_tool_outcome(&event) == McpReceipt::Unknown
             && let Ok(arguments) = serde_json::from_str(args)
         {
             // Retain uncertain provider effects observed in this turn even if the
@@ -380,10 +372,12 @@ async fn run_subagent(
             builder = builder.dynamic_tool(tool.try_into()?);
         }
     }
+    let failure = Arc::new(Mutex::new(None));
     let hook = ExternalEffects {
         subagents,
         id: subagent.id,
         external,
+        failure: failure.clone(),
     };
     let response = builder
         .build()
@@ -393,9 +387,31 @@ async fn run_subagent(
         .max_tokens(2048)
         .max_turns(16)
         .add_hook(hook)
-        .await?;
-    let conclusion = serde_json::from_str::<Conclusion>(&response.output())?;
-    Ok(conclusion.into())
+        .await;
+    let failure_summary = match *failure.lock().expect("subagent MCP failure") {
+        Some(McpReceipt::Failed) => Some("An MCP tool reported a failure."),
+        Some(McpReceipt::NotExecuted) => Some("A tool call was rejected before it ran."),
+        _ => None,
+    };
+    let response = match (response, failure_summary) {
+        (Err(error), Some(summary)) => {
+            tracing::warn!(%error, "Subagent run failed after a tool call failure");
+            return Ok(SubagentOutcome::Failed {
+                summary: summary.into(),
+            });
+        }
+        (response, _) => response?,
+    };
+    let outcome = serde_json::from_str::<Conclusion>(&response.output())?.into();
+    Ok(match (outcome, failure_summary) {
+        (SubagentOutcome::Success { .. }, Some(summary)) => SubagentOutcome::Failed {
+            summary: summary.into(),
+        },
+        (SubagentOutcome::Failed { summary }, Some(reason)) => SubagentOutcome::Failed {
+            summary: format!("{reason} {summary}"),
+        },
+        (outcome, _) => outcome,
+    })
 }
 
 #[derive(Deserialize)]
@@ -441,9 +457,28 @@ struct ExternalEffects {
     subagents: Subagents,
     id: SubagentId,
     external: HashSet<String>,
+    failure: Arc<Mutex<Option<McpReceipt>>>,
+}
+
+impl ExternalEffects {
+    fn observe_failure(&self, receipt: McpReceipt) {
+        let mut failure = self.failure.lock().expect("subagent MCP failure");
+        if failure.is_none() || receipt == McpReceipt::Failed {
+            *failure = Some(receipt);
+        }
+    }
 }
 
 impl AgentHook for ExternalEffects {
+    async fn on_invalid_tool_call(
+        &self,
+        _: &HookContext,
+        _: &InvalidToolCallContext,
+    ) -> Option<InvalidToolCallAction> {
+        self.observe_failure(McpReceipt::NotExecuted);
+        None
+    }
+
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let Some(tool) = event.tool_name() else {
             return DispatchAction::Proceed;
@@ -475,21 +510,20 @@ impl AgentHook for ExternalEffects {
     }
 
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        // Rig publishes the raw MCP reply even for an explicit remote error.
-        // A transport/provider error without that reply leaves the fence intact.
-        if has_mcp_reply(&event)
-            && let Err(error) = self.subagents.confirm_effect(&self.id, event.id.as_u64())
-        {
+        if event.tool_name().is_none() {
+            return OutcomeAction::Proceed;
+        }
+        let receipt = McpReceipt::from_tool_outcome(&event);
+        if receipt == McpReceipt::Unknown {
+            return OutcomeAction::Proceed;
+        }
+        if matches!(receipt, McpReceipt::Failed | McpReceipt::NotExecuted) {
+            self.observe_failure(receipt);
+        }
+        if let Err(error) = self.subagents.confirm_effect(&self.id, event.id.as_u64()) {
             tracing::warn!(subagent = %self.id, %error, "Subagent could not save confirmed external outcome");
             return OutcomeAction::stop("External outcome could not be saved");
         }
         OutcomeAction::Proceed
     }
-}
-
-fn has_mcp_reply(event: &OutcomeEvent<'_>) -> bool {
-    event
-        .tool_context()
-        .and_then(|context| context.result::<McpCallToolResult>().ok().flatten())
-        .is_some()
 }

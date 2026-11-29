@@ -34,6 +34,7 @@ use scheduled_tasks::{
 mod background_results;
 mod conversations;
 mod deletion;
+mod mcp_receipt;
 mod observations;
 mod recall;
 pub mod scheduled_tasks;
