@@ -1,6 +1,9 @@
 #[allow(dead_code)]
 #[path = "voice_33/fixture.rs"]
 mod fixture;
+#[path = "voice_34/history.rs"]
+mod history;
+
 use server::{
     config::{Endpoint, ProviderKind},
     providers::speech,

@@ -8,13 +8,20 @@ use std::{
 
 use rig::{
     completion::Message,
-    conversation::{Conversation, MessageId},
+    conversation::{Author, AuthorKind, Conversation, Entry, EntryRef, MessageId, RequestId},
     message::{AssistantContent, UserContent},
 };
 use rig_memory::{DirStore, SessionError, Store};
 use serde::{Deserialize, Serialize};
 
+use super::{
+    background_results::{BackgroundResultId, ResultSegment},
+    subagents::SubagentReportId,
+};
+
 const LOG_PREFIX: &str = "conversation-";
+const SUBAGENT_REPORT_AUTHOR: &str = "ursa-subagent-report";
+const SCHEDULED_EXECUTION_AUTHOR: &str = "ursa-scheduled-execution";
 
 /// Stable within the single user's data directory and independent of device connections.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -92,6 +99,45 @@ impl SourceRef {
 pub struct Original {
     pub source: SourceRef,
     pub message: Message,
+    /// The result whose automatic delivery generated this Message History entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_result: Option<BackgroundResultId>,
+}
+
+impl Original {
+    fn from_entry(conversation: &ConversationId, entry: EntryRef<'_>) -> Self {
+        Self {
+            source: SourceRef::new(conversation, entry.id),
+            message: entry.message.clone(),
+            background_result: entry.author.and_then(background_result_id),
+        }
+    }
+}
+
+// Separate author namespaces let each result kind keep its original ID verbatim.
+fn background_result_author(result: &BackgroundResultId) -> Author {
+    let (name, id) = match result {
+        BackgroundResultId::SubagentReport(id) => (SUBAGENT_REPORT_AUTHOR, id.0.clone()),
+        BackgroundResultId::ScheduledExecution(id) => (SCHEDULED_EXECUTION_AUTHOR, id.to_string()),
+    };
+    Author {
+        request: Some(RequestId(id)),
+        ..Author::plugin(name)
+    }
+}
+
+fn background_result_id(author: &Author) -> Option<BackgroundResultId> {
+    let AuthorKind::Plugin(name) = &author.kind else {
+        return None;
+    };
+    let RequestId(id) = author.request.as_ref()?;
+    match name.as_str() {
+        SUBAGENT_REPORT_AUTHOR => Some(BackgroundResultId::SubagentReport(SubagentReportId(
+            id.clone(),
+        ))),
+        SCHEDULED_EXECUTION_AUTHOR => id.parse().ok().map(BackgroundResultId::ScheduledExecution),
+        _ => None,
+    }
 }
 
 /// Message History lives solely in Rig's logs. The Agent owns its mutations.
@@ -146,26 +192,46 @@ impl Sessions {
         rig_memory::save(&self.store, &id.log_name(), history)
     }
 
+    /// Save each generated result once, under the caller's Conversation writer lock.
+    pub(super) fn append_background_segments(
+        &self,
+        id: &ConversationId,
+        history: &mut Conversation,
+        segments: &[ResultSegment],
+    ) -> Result<(), SessionError> {
+        let mut appended = false;
+        for segment in segments {
+            let author = background_result_author(&segment.id);
+            let already_saved = history.entries().any(|entry| {
+                entry.author.is_some_and(|saved| {
+                    saved.kind == author.kind && saved.request == author.request
+                })
+            });
+            if !already_saved {
+                history.push(Entry::new(Message::assistant(segment.text.clone())).by(author));
+                appended = true;
+            }
+        }
+        if appended {
+            self.save(id, history)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn history(&self, id: &ConversationId) -> Result<Vec<Original>, SessionError> {
         Ok(self
             .load(id)?
             .entries()
-            .map(|entry| Original {
-                source: SourceRef::new(id, entry.id),
-                message: entry.message.clone(),
-            })
+            .map(|entry| Original::from_entry(id, entry))
             .collect())
     }
 
     pub(super) fn original(&self, source: &SourceRef) -> Result<Option<Original>, SessionError> {
         let history = self.load(&source.conversation)?;
         Ok(history
-            .index_of(source.message_id)
-            .and_then(|index| history.messages().get(index))
-            .map(|message| Original {
-                source: source.clone(),
-                message: (**message).clone(),
-            }))
+            .entries()
+            .find(|entry| entry.id == source.message_id)
+            .map(|entry| Original::from_entry(&source.conversation, entry)))
     }
 
     pub(super) fn conversations(&self) -> io::Result<Vec<ConversationId>> {
