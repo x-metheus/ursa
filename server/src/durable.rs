@@ -2,7 +2,8 @@
 //!
 //! The caller holds its document lock. A verified visible replacement can
 //! retry directory sync. Guarded replacements can also recover pending bytes
-//! before writing. An unverified replacement stops all writes.
+//! before writing. A caller that rejects an uncommitted change can restore the
+//! previous document. An unverified replacement stops all writes.
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -44,6 +45,23 @@ impl RecoveryFailure {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct UncertainWrite(String);
+
+impl UncertainWrite {
+    pub(crate) fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for UncertainWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "write outcome is unknown: {}", self.0)
+    }
+}
+
+impl std::error::Error for UncertainWrite {}
+
 #[derive(Default)]
 struct State {
     pending: Option<Vec<u8>>,
@@ -83,6 +101,48 @@ impl DurableFile {
     /// Replace the document only when there is no earlier replacement to recover.
     pub(crate) fn replace(&self, bytes: &[u8]) -> Result<(), WriteFailure> {
         let mut state = self.state.lock().expect("durable file");
+        Self::check_idle(&state)?;
+        self.write_unguarded(&mut state, bytes)
+    }
+
+    /// Try an immediate sync retry, then restore the exact prior snapshot before
+    /// rejecting a verified replacement. Freeze writes if the outcome is uncertain.
+    pub(crate) fn replace_or_restore(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut state = self.state.lock().expect("durable file");
+        Self::check_idle(&state).map_err(WriteFailure::into_io)?;
+        let previous = match fs::read(&self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(WriteFailure::BeforeRename(error).into_io()),
+        };
+        match self.write_unguarded(&mut state, bytes) {
+            Ok(()) => return Ok(()),
+            Err(error @ WriteFailure::BeforeRename(_)) => return Err(error.into_io()),
+            Err(WriteFailure::Blocked(error)) => {
+                return Err(io::Error::other(UncertainWrite(error.to_string())));
+            }
+            Err(WriteFailure::DirectorySync(_)) => (),
+        }
+        let error = match self.recover(&mut state, &mut |_| Ok(())) {
+            Ok(()) => return Ok(()),
+            Err(RecoveryFailure::Frozen(error)) => {
+                return Err(io::Error::other(UncertainWrite(error.to_string())));
+            }
+            Err(RecoveryFailure::DirectorySync(error)) => error,
+        };
+        // From here on, only the restoration may be synced.
+        state.pending = None;
+        self.restore(previous.as_deref()).map_err(|restore| {
+            let reason = format!(
+                "could not confirm restoration after directory sync failed ({error}): {restore}; writes stopped until reopen"
+            );
+            state.frozen = Some(reason.clone());
+            io::Error::other(UncertainWrite(reason))
+        })?;
+        Err(error)
+    }
+
+    fn check_idle(state: &State) -> Result<(), WriteFailure> {
         if let Some(reason) = &state.frozen {
             return Err(WriteFailure::Blocked(io::Error::other(reason.clone())));
         }
@@ -91,13 +151,40 @@ impl DurableFile {
                 "a previous replacement still needs directory sync",
             )));
         }
+        Ok(())
+    }
+
+    fn write_unguarded(&self, state: &mut State, bytes: &[u8]) -> Result<(), WriteFailure> {
         self.write(
-            &mut state,
+            state,
             bytes,
             |tmp, path| fs::rename(tmp, path).map(|()| true),
             &mut |_| Ok(()),
         )
         .map(|_| ())
+    }
+
+    fn restore(&self, previous: Option<&[u8]>) -> io::Result<()> {
+        if let Some(bytes) = previous {
+            self.stage(bytes)?;
+            fs::rename(&self.temporary, &self.path)?;
+        } else {
+            fs::remove_file(&self.path)?;
+        }
+        if let Err(error) = self.sync(&mut |_| Ok(())) {
+            let verified = match previous {
+                Some(bytes) => fs::read(&self.path).ok().as_deref() == Some(bytes),
+                None => fs::symlink_metadata(&self.path)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+            };
+            if !verified {
+                return Err(io::Error::other(format!(
+                    "visible restoration could not be verified: {error}"
+                )));
+            }
+            self.sync(&mut |_| Ok(()))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn retry(&self) -> io::Result<()> {
@@ -157,9 +244,7 @@ impl DurableFile {
         before_sync: &mut impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<bool, WriteFailure> {
         let before = WriteFailure::BeforeRename;
-        let mut file = File::create(&self.temporary).map_err(before)?;
-        file.write_all(bytes).map_err(before)?;
-        file.sync_all().map_err(before)?;
+        self.stage(bytes).map_err(before)?;
         if !rename(&self.temporary, &self.path).map_err(before)? {
             fs::remove_file(&self.temporary).map_err(before)?;
             return Ok(false);
@@ -176,6 +261,12 @@ impl DurableFile {
             return Err(WriteFailure::Blocked(io::Error::other(reason)));
         }
         Ok(true)
+    }
+
+    fn stage(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut file = File::create(&self.temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()
     }
 
     fn sync(&self, before_sync: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
@@ -226,6 +317,62 @@ mod tests {
         file.retry().unwrap();
         file.replace(b"later").unwrap();
         assert_eq!(fs::read(file.path()).unwrap(), b"later");
+    }
+
+    #[test]
+    fn rollback_retries_sync_of_the_restored_absence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = document(dir.path());
+        let attempts = AtomicUsize::new(0);
+        file.set_before_sync(move |path| {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            match attempt {
+                0 | 1 => assert_eq!(fs::read(path)?, b"candidate"),
+                2 | 3 => assert_eq!(
+                    fs::symlink_metadata(path).unwrap_err().kind(),
+                    io::ErrorKind::NotFound
+                ),
+                _ => assert_eq!(fs::read(path)?, b"later"),
+            }
+            if attempt < 3 {
+                return Err(io::Error::other("test directory sync error"));
+            }
+            Ok(())
+        });
+
+        let rejection = file.replace_or_restore(b"candidate").unwrap_err();
+        assert_eq!(rejection.to_string(), "test directory sync error");
+        assert!(!file.path().exists());
+        file.replace_or_restore(b"later").unwrap();
+    }
+
+    #[test]
+    fn rollback_that_cannot_replace_the_candidate_blocks_further_syncs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = document(dir.path());
+        file.replace(b"old").unwrap();
+        let temporary = file.temporary.clone();
+        let attempts = AtomicUsize::new(0);
+        file.set_before_sync(move |path| {
+            assert_eq!(fs::read(path)?, b"candidate");
+            match attempts.fetch_add(1, Ordering::Relaxed) {
+                0 => (),
+                1 => fs::create_dir(&temporary)?,
+                _ => panic!("the candidate must never be synced after rollback fails"),
+            }
+            Err(io::Error::other("test directory sync error"))
+        });
+
+        let uncertainty = file.replace_or_restore(b"candidate").unwrap_err();
+        assert!(UncertainWrite::is(&uncertainty));
+        assert_eq!(fs::read(file.path()).unwrap(), b"candidate");
+        fs::remove_dir(&file.temporary).unwrap();
+        assert!(file.retry().is_err());
+        assert!(file.replace(b"later").is_err());
     }
 
     #[test]

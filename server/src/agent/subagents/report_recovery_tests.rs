@@ -1,6 +1,9 @@
 use std::{
     fs, io,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,7 +26,7 @@ const SUMMARY: &str = "Archived reading: 12";
 #[tokio::test]
 async fn verified_report_commits_after_two_failed_directory_syncs_without_replay() {
     timeout(TIMEOUT, async {
-        archive_without_sync_failure().await;
+        let normal_mcp_calls = archive_without_sync_failure().await;
         let mut fixture = Fixture::start().await;
         let agent = fixture.agent().await;
         let mut completions = agent.subagent_reports();
@@ -68,6 +71,7 @@ async fn verified_report_commits_after_two_failed_directory_syncs_without_replay
         assert!(completions.is_empty());
         assert!(fixture.models.try_recv().is_err());
         assert!(fixture.calls.try_recv().is_err());
+        assert_eq!(fixture.mcp_call_count(), normal_mcp_calls);
     })
     .await
     .unwrap();
@@ -156,36 +160,169 @@ async fn single_text_returns_a_report_verification_error() {
 }
 
 #[tokio::test]
-async fn report_retry_leaves_rejected_acceptance_bytes_alone() {
+async fn rejected_acceptance_and_stop_are_rolled_back_before_report_and_reopen() {
     timeout(TIMEOUT, async {
-        let rejected = rejected_write_blocks_later_report(
+        let normal_mcp_calls = archive_without_sync_failure().await;
+        let mut fixture = Fixture::start().await;
+        let agent = fixture.agent().await;
+        let mut completions = agent.subagent_reports();
+        let id = SubagentId("subagent-1".into());
+        let rejected_id = SubagentId("subagent-2".into());
+        start_archive(&mut fixture, &agent, &id).await;
+        let finish = archive_reading(&mut fixture).await;
+        let previous = agent.lookup_subagent(&id).unwrap();
+        let committed = fs::read(agent.subagents.0.file.path()).unwrap();
+        let (attempts, mut syncs) = mpsc::unbounded_channel();
+        let count = AtomicUsize::new(0);
+        agent.subagents.0.file.set_before_sync(move |path| {
+            attempts.send(fs::read(path)?).unwrap();
+            match count.fetch_add(1, Ordering::Relaxed) {
+                // The acceptance, stop, and natural Report each miss two syncs.
+                0 | 1 | 3 | 4 | 6 | 7 => Err(io::Error::other("test directory sync error")),
+                _ => Ok(()),
+            }
+        });
+
+        assert_rejected(
+            &mut fixture,
+            &agent,
             HANDOFF,
             handoff(),
             "Task acceptance could not be saved.",
         )
         .await;
+        assert_rejected(
+            &mut fixture,
+            &agent,
+            fixture::CANCEL,
+            stop_call(&id.0),
+            "The stop could not be saved.",
+        )
+        .await;
+        assert_eq!(agent.lookup_subagent(&id), Some(previous));
+        assert_eq!(agent.lookup_subagent(&rejected_id), None);
+        assert!(completions.is_empty());
+        assert!(fixture.models.try_recv().is_err());
+
+        finish.answer(conclusion());
+        agent
+            .wait_for_subagents()
+            .await
+            .expect("a rejected write must leave the Report owner able to commit");
+        let completion = completions.try_recv().unwrap();
+        assert_eq!(completion.report.id.0, "subagent-1-result");
         assert_eq!(
-            visible_subagent(&rejected, &SubagentId("subagent-2".into())).state,
+            completion.report.outcome,
+            SubagentOutcome::Success {
+                summary: SUMMARY.into()
+            }
+        );
+        let accepted = syncs.try_recv().unwrap();
+        assert_eq!(
+            visible_subagent(&accepted, &rejected_id).state,
             SubagentState::Accepted
         );
+        assert_eq!(syncs.try_recv().unwrap(), accepted);
+        assert_eq!(syncs.try_recv().unwrap(), committed);
+        let stopped = syncs.try_recv().unwrap();
+        assert!(matches!(
+            visible_report(&stopped, &id).outcome,
+            SubagentOutcome::Cancelled { .. }
+        ));
+        assert_eq!(syncs.try_recv().unwrap(), stopped);
+        assert_eq!(syncs.try_recv().unwrap(), committed);
+        let report = syncs.try_recv().unwrap();
+        assert_eq!(visible_report(&report, &id), completion.report);
+        assert_eq!(syncs.try_recv().unwrap(), report);
+        assert_eq!(syncs.try_recv().unwrap(), report);
+        assert!(syncs.try_recv().is_err());
+        assert_eq!(
+            agent.lookup_subagent(&id).unwrap().state,
+            SubagentState::Finished {
+                report: completion.report.clone()
+            }
+        );
+        assert_eq!(agent.lookup_subagent(&rejected_id), None);
+        assert!(completions.is_empty());
+        assert!(fixture.models.try_recv().is_err());
+        assert!(fixture.calls.try_recv().is_err());
+        assert_eq!(fixture.mcp_call_count(), normal_mcp_calls);
+
+        let owner = Arc::downgrade(&agent.subagents.0);
+        drop(agent);
+        while owner.strong_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+        let reopened = fixture.agent().await;
+        let reopened_completions = reopened.subagent_reports();
+        let saved = query_status(&mut fixture, &reopened, &id, "finished").await;
+        assert_eq!(
+            serde_json::from_value::<SubagentReport>(saved["report"].clone()).unwrap(),
+            completion.report
+        );
+        let missing = query_status(&mut fixture, &reopened, &rejected_id, "not_found").await;
+        assert_eq!(missing["subagent_id"], rejected_id.0);
+        assert!(reopened_completions.is_empty());
+        assert!(fixture.models.try_recv().is_err());
+        assert_eq!(fixture.mcp_call_count(), normal_mcp_calls);
     })
     .await
     .unwrap();
 }
 
 #[tokio::test]
-async fn report_retry_leaves_rejected_stop_bytes_alone() {
+async fn single_text_reports_an_unknown_stop_when_restoration_cannot_be_synced() {
     timeout(TIMEOUT, async {
-        let rejected = rejected_write_blocks_later_report(
-            fixture::CANCEL,
-            stop_call("subagent-1"),
-            "The stop could not be saved.",
-        )
-        .await;
+        let mut fixture = Fixture::start().await;
+        let agent = fixture.agent().await;
+        let completions = agent.subagent_reports();
+        let id = SubagentId("subagent-1".into());
+        start_archive(&mut fixture, &agent, &id).await;
+        let finish = archive_reading(&mut fixture).await;
+        let previous = agent.lookup_subagent(&id).unwrap();
+        let committed = fs::read(agent.subagents.0.file.path()).unwrap();
+        let (release, mut attempts) = pause_sync(&agent);
+
+        let run = tokio::spawn(run_agent_only(
+            agent.clone(),
+            ConversationId::default(),
+            Some(fixture::CANCEL.into()),
+        ));
+        fixture
+            .models
+            .recv()
+            .await
+            .unwrap()
+            .answer(json!({"tool_calls":[stop_call(&id.0)]}));
+        let response = fixture.models.recv().await.unwrap();
+        let unknown = response.tool_reply("unknown");
+        assert_eq!(unknown["status"], "unknown");
+        assert_eq!(unknown["subagent_id"], id.0);
+        response.answer(json!({"content":"I could not determine whether the stop was saved.\n"}));
+        let error = run.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("write outcome is unknown"), "{error}");
+        assert!(error.contains("could not confirm restoration"), "{error}");
+
+        let candidate = attempts.try_recv().unwrap();
         assert!(matches!(
-            visible_report(&rejected, &SubagentId("subagent-1".into())).outcome,
+            visible_report(&candidate, &id).outcome,
             SubagentOutcome::Cancelled { .. }
         ));
+        assert_eq!(attempts.try_recv().unwrap(), candidate);
+        assert_eq!(attempts.try_recv().unwrap(), committed);
+        assert_eq!(attempts.try_recv().unwrap(), committed);
+        assert_eq!(agent.lookup_subagent(&id), Some(previous));
+        release.cancel();
+        finish.answer(conclusion());
+        let owner = Arc::downgrade(&agent.subagents.0);
+        drop(agent);
+        while owner.strong_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(attempts.try_recv().is_err());
+        assert!(completions.is_empty());
+        assert!(fixture.models.try_recv().is_err());
+        assert_eq!(fixture.mcp_call_count(), 1);
     })
     .await
     .unwrap();
@@ -275,38 +412,31 @@ async fn pending_report_preserves_siblings_and_rejects_new_task_and_stop_writes(
     .unwrap();
 }
 
-async fn rejected_write_blocks_later_report(text: &str, call: Value, reason: &str) -> Vec<u8> {
-    let mut fixture = Fixture::start().await;
-    let agent = fixture.agent().await;
-    let completions = agent.subagent_reports();
-    let id = SubagentId("subagent-1".into());
-    let rejected_id = SubagentId("subagent-2".into());
-    start_archive(&mut fixture, &agent, &id).await;
-    let finish = archive_reading(&mut fixture).await;
-    let previous = agent.lookup_subagent(&id).unwrap();
-    let (release, mut attempts) = pause_sync(&agent);
-    assert_rejected(&mut fixture, &agent, text, call, reason).await;
-
-    let rejected = attempts.recv().await.unwrap();
-    assert_eq!(attempts.recv().await.unwrap(), rejected);
-    assert_eq!(agent.lookup_subagent(&id), Some(previous.clone()));
-    assert_eq!(agent.lookup_subagent(&rejected_id), None);
-    assert!(completions.is_empty());
-    release.cancel();
-    finish.answer(conclusion());
-
-    let error = agent.wait_for_subagents().await.unwrap_err().to_string();
-    assert!(
-        error.contains("a previous replacement still needs directory sync"),
-        "{error}"
-    );
-    assert_eq!(agent.lookup_subagent(&id), Some(previous));
-    assert_eq!(agent.lookup_subagent(&rejected_id), None);
-    assert!(attempts.try_recv().is_err(), "a rejected write was synced");
-    assert!(completions.is_empty());
-    assert!(fixture.models.try_recv().is_err());
-    assert!(fixture.calls.try_recv().is_err());
-    rejected
+async fn query_status(
+    fixture: &mut Fixture,
+    agent: &Agent,
+    id: &SubagentId,
+    status: &str,
+) -> Value {
+    let mut replies = ask(
+        agent,
+        &format!("What is the status of {id}?"),
+        CancellationToken::new(),
+    )
+    .await;
+    fixture
+        .models
+        .recv()
+        .await
+        .unwrap()
+        .answer(json!({"tool_calls":[tool("task_status", json!({"subagent_id":id}))]}));
+    let response = fixture.models.recv().await.unwrap();
+    let result = response.tool_reply(status);
+    assert_eq!(result["status"], status);
+    response.answer(json!({"content":"I checked the task status.\n"}));
+    assert_eq!(segment(&mut replies).await, "I checked the task status.");
+    assert!(replies.recv().await.is_none());
+    result
 }
 
 async fn assert_rejected(
@@ -339,7 +469,7 @@ fn stop_call(id: &str) -> Value {
     tool("task_stop", json!({"subagent_id":id}))
 }
 
-async fn archive_without_sync_failure() {
+async fn archive_without_sync_failure() -> usize {
     let mut fixture = Fixture::start().await;
     let agent = fixture.agent().await;
     let mut completions = agent.subagent_reports();
@@ -356,6 +486,8 @@ async fn archive_without_sync_failure() {
     assert!(completions.is_empty());
     assert!(fixture.models.try_recv().is_err());
     assert!(fixture.calls.try_recv().is_err());
+    assert_eq!(fixture.mcp_call_count(), 1);
+    fixture.mcp_call_count()
 }
 
 async fn start_archive(fixture: &mut Fixture, agent: &Agent, id: &SubagentId) {

@@ -108,9 +108,11 @@ impl Tool for Submit {
             Ok(id) => id,
             Err(error) => {
                 tracing::warn!(%error, "Task acceptance failed");
-                return Ok(
-                    json!({"status":"rejected","reason":"Task acceptance could not be saved."}),
-                );
+                return Ok(if super::UncertainWrite::is(&error) {
+                    json!({"status":"unknown","reason":"Could not determine whether task acceptance was saved."})
+                } else {
+                    json!({"status":"rejected","reason":"Task acceptance could not be saved."})
+                });
             }
         };
         context
@@ -185,9 +187,11 @@ impl Tool for Stop {
             Ok(subagent) => Ok(subagent_status(subagent, args.subagent_id)),
             Err(error) => {
                 tracing::warn!(subagent = %args.subagent_id, %error, "Could not stop subagent");
-                Ok(
-                    json!({"status":"rejected","subagent_id":args.subagent_id,"reason":"The stop could not be saved."}),
-                )
+                Ok(if super::UncertainWrite::is(&error) {
+                    json!({"status":"unknown","subagent_id":args.subagent_id,"reason":"Could not determine whether the stop was saved."})
+                } else {
+                    json!({"status":"rejected","subagent_id":args.subagent_id,"reason":"The stop could not be saved."})
+                })
             }
         }
     }
