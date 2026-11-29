@@ -105,8 +105,11 @@ impl Tool for Submit {
                 json!({"status":"rejected","reason":"Supply a goal, remaining work and tool names for any unknown operations."}),
             );
         }
-        let (subagent, cancel) = match subagents.accept(origin, request) {
-            Ok(accepted) => accepted,
+        let id = match subagents
+            .accept_and_start(origin, request, self.model.clone(), self.mcp.clone())
+            .await
+        {
+            Ok(id) => id,
             Err(error) => {
                 tracing::warn!(%error, "Task acceptance failed");
                 return Ok(
@@ -114,10 +117,6 @@ impl Tool for Submit {
                 );
             }
         };
-        let id = subagent.id.clone();
-        let model = self.model.clone();
-        let mcp = self.mcp.clone();
-        tokio::spawn(execute(subagents, subagent, cancel, model, mcp));
         context
             .insert_result(Accepted(id.clone()))
             .map_err(io::Error::other)?;
@@ -326,7 +325,7 @@ impl AgentHook for ForegroundDelegation {
     }
 }
 
-async fn execute(
+pub(super) async fn execute(
     subagents: Subagents,
     subagent: Subagent,
     cancel: CancellationToken,

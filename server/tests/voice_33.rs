@@ -13,6 +13,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const SERVER_BINARY: &str = env!("CARGO_BIN_EXE_server");
 const ACK: &str = "I’ve handed this task to subagent-1 to continue in the background.";
 
 #[tokio::test]
@@ -201,7 +202,7 @@ async fn durable_handoff_fences_the_foreground_batch_and_runs_in_isolation() {
 async fn device_hears_a_real_rejection_when_task_acceptance_cannot_be_written() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
-        let (_voice, address) = fixture.voice().await;
+        let (_voice, address) = fixture.voice(SERVER_BINARY).await;
         fs::create_dir(fixture.data().join("voice-jobs.json.tmp")).unwrap();
         let mut device = Device::connect(&address).await;
         device.ask(1).await;
@@ -220,6 +221,7 @@ async fn device_hears_a_real_rejection_when_task_acceptance_cannot_be_written() 
         assert_eq!(fixture.speech.recv().await.unwrap(), "The current station reads 17.");
         device.finish_segment().await;
         assert!(!fixture.data().join("voice-jobs.json").exists());
+        assert!(fixture.models.try_recv().is_err(), "rejection started a subagent model run");
         assert!(fixture.calls.try_recv().is_err());
         evidence("admission_rejected", json!({"spoken_rejection":true,"foreground_mcp":"current","subagent_record_exists":false}));
     })
@@ -231,7 +233,7 @@ async fn device_hears_a_real_rejection_when_task_acceptance_cannot_be_written() 
 async fn device_reconnects_can_look_up_and_stop_an_in_flight_subagent() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
-        let (_voice, address) = fixture.voice().await;
+        let (_voice, address) = fixture.voice(SERVER_BINARY).await;
         let mut first = Device::connect(&address).await;
         first.ask(1).await;
         let foreground = fixture.models.recv().await.unwrap();
@@ -325,7 +327,7 @@ async fn device_reconnects_can_look_up_and_stop_an_in_flight_subagent() {
 async fn subagent_finishes_after_button_interrupt_and_reports_to_the_next_voice_turn() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
-        let (mut voice, address) = fixture.voice().await;
+        let (mut voice, address) = fixture.voice(SERVER_BINARY).await;
         let mut process_events = BufReader::new(voice.stderr.take().unwrap()).lines();
         let mut device = Device::connect(&address).await;
         device.ask(1).await;
@@ -366,7 +368,7 @@ async fn subagent_finishes_after_button_interrupt_and_reports_to_the_next_voice_
 async fn subagent_can_complete_offline_and_be_queried_on_a_new_connection() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
-        let (mut voice, address) = fixture.voice().await;
+        let (mut voice, address) = fixture.voice(SERVER_BINARY).await;
         let mut process_events = BufReader::new(voice.stderr.take().unwrap()).lines();
         let mut device = Device::connect(&address).await;
         device.ask(1).await;
@@ -417,7 +419,7 @@ async fn subagent_can_complete_offline_and_be_queried_on_a_new_connection() {
 async fn restart_preserves_an_unknown_effect_and_never_redispatches_it() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
-        let (mut voice, address) = fixture.voice().await;
+        let (mut voice, address) = fixture.voice(SERVER_BINARY).await;
         let mut device = Device::connect(&address).await;
         device.ask(1).await;
         fixture

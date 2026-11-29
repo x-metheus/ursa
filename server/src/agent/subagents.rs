@@ -2,6 +2,9 @@
 
 mod rig_run;
 
+#[cfg(test)]
+mod acceptance_tests;
+
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
@@ -321,6 +324,26 @@ impl Subagents {
             .subscribe()
             .wait_for(|count| *count == 0)
             .await;
+    }
+
+    async fn accept_and_start(
+        self,
+        origin: TaskOrigin,
+        request: TaskRequest,
+        model: DynModel<operation::Completion>,
+        mcp: Option<McpConnection>,
+    ) -> io::Result<SubagentId> {
+        // Dropping the foreground wait detaches the whole admission and launch.
+        tokio::task::spawn_blocking(move || {
+            let (subagent, cancel) = self.accept(origin, request)?;
+            let id = subagent.id.clone();
+            // If an explicit stop wins after acceptance, mark_running in execute
+            // sees the retired task and exits before calling the model.
+            tokio::spawn(rig_run::execute(self, subagent, cancel, model, mcp));
+            Ok(id)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     fn accept(

@@ -138,8 +138,8 @@ impl Fixture {
         .unwrap()
     }
 
-    pub async fn voice(&self) -> (Child, String) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_server"));
+    pub async fn voice(&self, binary: &str) -> (Child, String) {
+        let mut cmd = Command::new(binary);
         cmd.current_dir(self.data())
             .env_clear()
             .env("URSA_PROVIDER_TEST_API_KEY", "fixture")
