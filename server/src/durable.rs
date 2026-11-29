@@ -197,13 +197,19 @@ impl DurableFile {
             return Err(RecoveryFailure::Frozen(io::Error::other(reason.clone())));
         }
         if let Some(pending) = &state.pending {
-            if fs::read(&self.path).ok().as_deref() != Some(pending.as_slice()) {
-                let reason = "visible document could not be verified; writes stopped until reopen";
-                state.frozen = Some(reason.into());
-                state.pending = None;
-                return Err(RecoveryFailure::Frozen(io::Error::other(reason)));
+            let verified = || fs::read(&self.path).ok().as_deref() == Some(pending.as_slice());
+            // A caller may restore the earlier snapshot after a failed retry.
+            // Verify the candidate again before it can be committed or overwritten.
+            match verified().then(|| self.sync()) {
+                Some(result) if verified() => result.map_err(RecoveryFailure::DirectorySync)?,
+                _ => {
+                    let reason =
+                        "visible document could not be verified; writes stopped until reopen";
+                    state.frozen = Some(reason.into());
+                    state.pending = None;
+                    return Err(RecoveryFailure::Frozen(io::Error::other(reason)));
+                }
             }
-            self.sync().map_err(RecoveryFailure::DirectorySync)?;
             state.pending = None;
         }
         Ok(())
@@ -355,6 +361,29 @@ mod tests {
         fs::remove_dir(&file.temporary).unwrap();
         assert!(file.retry().is_err());
         assert!(file.replace(b"later").is_err());
+    }
+
+    #[test]
+    fn a_candidate_changed_during_sync_retry_cannot_be_rolled_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = document(dir.path());
+        file.replace(b"old").unwrap();
+        let attempts = AtomicUsize::new(0);
+        file.set_before_sync(move |path| {
+            match attempts.fetch_add(1, Ordering::Relaxed) {
+                0 => (),
+                1 => fs::write(path, b"external change")?,
+                _ => panic!("the changed file must remain untouched"),
+            }
+            Err(io::Error::other("test directory sync error"))
+        });
+
+        let error = file.replace_or_restore(b"candidate").unwrap_err();
+        assert!(UncertainWrite::is(&error));
+        assert_eq!(fs::read(file.path()).unwrap(), b"external change");
+        assert!(file.retry().is_err());
     }
 
     #[test]
