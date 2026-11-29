@@ -10,56 +10,8 @@ const LOG: &str = "conversation-default";
 #[tokio::test]
 async fn interrupted_reports_keep_one_history_entry_per_result() {
     timeout(TIMEOUT, async {
-        let mut system = System::start().await;
-        let mut device = system.connect().await;
-        let archive = system.handoff(&mut device, 1, 1, ARCHIVE).await;
-        begin(&mut device, 1).await;
-        system.classify(&[ARCHIVE], &["unrelated"]).await;
-        system.model().await.answer(handoff(FORECAST));
-        let forecast = system.enter_subagent().await;
-        system.hear(&mut device, "subagent-2").await;
-
-        press(&mut device).await;
-        let archive = system.finish(archive, 1, REPORT).await;
-        let forecast = system.finish(forecast, 2, REPORT).await;
-        assert_ne!(archive.report.id, forecast.report.id);
-        device.record_sample(5).await;
-        system
-            .classify(&[ARCHIVE, FORECAST], &["related", "related"])
-            .await;
-        let foreground = system.model().await;
-        assert_eq!(
-            foreground.body["messages"]
-                .to_string()
-                .matches(REPORT)
-                .count(),
-            2,
-            "both Reports should be selected in the same reply"
-        );
-        let first = system.spoken(&mut device, REPORT).await;
-        device.send(json!({"type":"button_down"})).await;
-        assert_eq!(
-            device.receive().await,
-            json!({"type":"interrupted","unconfirmed":[first]})
-        );
-        assert_eq!(device.receive().await, json!({"type":"recording"}));
-        ack(&mut device, first, false).await;
-        drop(foreground);
-
-        device.record_sample(7).await;
-        system.classify(&[FORECAST], &["unrelated"]).await;
-        let reply = system.model().await;
-        assert!(
-            reply
-                .body
-                .to_string()
-                .contains(&format!("Segment {first}: playback unconfirmed"))
-        );
-        reply.answer(text("Four."));
-        system.hear(&mut device, "Four.").await;
-        let second = system.spoken(&mut device, REPORT).await;
-        assert_ne!(first, second);
-        ack(&mut device, second, true).await;
+        let (mut system, mut device, first, archive, forecast) = interrupt_selected_reports().await;
+        play_remaining_report(&mut system, &mut device, first).await;
 
         let conversation = ConversationId::default();
         let history = system.agent.history(&conversation).await.unwrap();
@@ -149,6 +101,103 @@ async fn interrupted_reports_keep_one_history_entry_per_result() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn queued_report_does_not_recreate_its_deleted_history_entry() {
+    timeout(TIMEOUT, async {
+        let (mut system, mut device, first, _, forecast) = interrupt_selected_reports().await;
+        let conversation = ConversationId::default();
+        let id = BackgroundResultId::SubagentReport(forecast.report.id);
+        let history = system.agent.history(&conversation).await.unwrap();
+        let source = &history
+            .iter()
+            .find(|entry| entry.background_result.as_ref() == Some(&id))
+            .expect("the selected Report already has a history entry")
+            .source;
+        loop {
+            match system.agent.delete_message(source).await {
+                Ok(deleted) => {
+                    assert!(deleted);
+                    break;
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock) =>
+                {
+                    tokio::task::yield_now().await
+                }
+                Err(error) => panic!("cannot delete Report history: {error}"),
+            }
+        }
+        play_remaining_report(&mut system, &mut device, first).await;
+        let history = system.agent.history(&conversation).await.unwrap();
+        assert!(
+            history
+                .iter()
+                .all(|entry| entry.background_result.as_ref() != Some(&id))
+        );
+    })
+    .await
+    .unwrap();
+}
+
+async fn interrupt_selected_reports()
+-> (System, Device, u64, SubagentCompletion, SubagentCompletion) {
+    let mut system = System::start().await;
+    let mut device = system.connect().await;
+    let archive = system.handoff(&mut device, 1, 1, ARCHIVE).await;
+    begin(&mut device, 1).await;
+    system.classify(&[ARCHIVE], &["unrelated"]).await;
+    system.model().await.answer(handoff(FORECAST));
+    let forecast = system.enter_subagent().await;
+    system.hear(&mut device, "subagent-2").await;
+
+    press(&mut device).await;
+    let archive = system.finish(archive, 1, REPORT).await;
+    let forecast = system.finish(forecast, 2, REPORT).await;
+    assert_ne!(archive.report.id, forecast.report.id);
+    device.record_sample(5).await;
+    system
+        .classify(&[ARCHIVE, FORECAST], &["related", "related"])
+        .await;
+    let foreground = system.model().await;
+    assert_eq!(
+        foreground.body["messages"]
+            .to_string()
+            .matches(REPORT)
+            .count(),
+        2,
+        "both Reports should be selected in the same reply"
+    );
+    let first = system.spoken(&mut device, REPORT).await;
+    device.send(json!({"type":"button_down"})).await;
+    assert_eq!(
+        device.receive().await,
+        json!({"type":"interrupted","unconfirmed":[first]})
+    );
+    assert_eq!(device.receive().await, json!({"type":"recording"}));
+    ack(&mut device, first, false).await;
+    drop(foreground);
+    (system, device, first, archive, forecast)
+}
+
+async fn play_remaining_report(system: &mut System, device: &mut Device, first: u64) {
+    device.record_sample(7).await;
+    system.classify(&[FORECAST], &["unrelated"]).await;
+    let reply = system.model().await;
+    assert!(
+        reply
+            .body
+            .to_string()
+            .contains(&format!("Segment {first}: playback unconfirmed"))
+    );
+    reply.answer(text("Four."));
+    system.hear(device, "Four.").await;
+    let second = system.spoken(device, REPORT).await;
+    assert_ne!(first, second);
+    ack(device, second, true).await;
 }
 
 fn report_entries(history: &[Original]) -> Vec<&Original> {

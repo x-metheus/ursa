@@ -43,6 +43,7 @@ pub struct BackgroundResult {
     pub connection: ConnectionId,
     pub goal: String,
     pub speech: String,
+    history_saved: bool,
 }
 
 impl BackgroundResult {
@@ -66,6 +67,7 @@ impl BackgroundResult {
             connection,
             speech: summary,
             goal: completion.goal,
+            history_saved: false,
         })
     }
 
@@ -87,6 +89,7 @@ impl BackgroundResult {
             connection: announcement.origin.connection,
             goal: announcement.goal,
             speech,
+            history_saved: false,
         })
     }
 }
@@ -95,6 +98,7 @@ impl BackgroundResult {
 pub struct ResultSegment {
     pub id: BackgroundResultId,
     pub text: String,
+    pub(super) history_saved: bool,
 }
 
 /// Pending result delivery and relatedness policy for one live connection.
@@ -216,6 +220,16 @@ impl ResultDelivery {
         state.remove_pending(id).map(|result| result.id)
     }
 
+    pub(super) fn mark_history_saved(&self, segments: &[ResultSegment]) {
+        let mut state = self.state.lock().expect("background results");
+        // A selected result can stay pending across interruption and Message History deletion.
+        for result in &mut state.pending {
+            if segments.iter().any(|segment| segment.id == result.id) {
+                result.history_saved = true;
+            }
+        }
+    }
+
     pub(super) fn discard(&self, id: &BackgroundResultId) {
         self.state
             .lock()
@@ -246,7 +260,10 @@ impl ResultDelivery {
             .rev()
             .take(4)
             .collect();
-        let mut decisions = classify(self.candidates(subagents), input, &earlier, observer).await?;
+        let Some(active) = self.active_goals(subagents, cancel).await? else {
+            return Ok(Vec::new());
+        };
+        let mut decisions = classify(self.candidates(active), input, &earlier, observer).await?;
         let late = {
             let state = self.state.lock().expect("background results");
             if state.input != input_version || cancel.is_cancelled() {
@@ -265,12 +282,11 @@ impl ResultDelivery {
         };
         decisions.extend(classify(late, input, &earlier, observer).await?);
 
+        let Some(active) = self.active_goals(subagents, cancel).await? else {
+            return Ok(Vec::new());
+        };
         let mut state = self.state.lock().expect("background results");
         if state.input != input_version || cancel.is_cancelled() {
-            return Ok(Vec::new());
-        }
-        let active = subagents.active_goals_for_connection(&self.conversation, self.connection);
-        if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
         state.decisions.extend(decisions);
@@ -281,11 +297,32 @@ impl ResultDelivery {
         Ok(state.eligible(true).collect())
     }
 
-    fn candidates(&self, subagents: &Subagents) -> Vec<(BackgroundResultId, String)> {
+    async fn active_goals(
+        &self,
+        subagents: &Subagents,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<(SubagentReportId, String)>>, AgentError> {
+        let subagents = subagents.clone();
+        let conversation = self.conversation.clone();
+        let connection = self.connection;
+        // Acceptance can hold the store lock during disk I/O. Keep the delivery
+        // mutex available to the socket loop while a Voice turn waits for a snapshot.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Ok(None),
+            snapshot = tokio::task::spawn_blocking(move || {
+                subagents.active_goals_for_connection(&conversation, connection)
+            }) => Ok(Some(snapshot?)),
+        }
+    }
+
+    fn candidates(
+        &self,
+        mut goals: Vec<(SubagentReportId, String)>,
+    ) -> Vec<(BackgroundResultId, String)> {
         let mut state = self.state.lock().expect("background results");
-        // Snapshot active goals first: every earlier commit is already in the inbox
-        // or has been offered under this lock. Later commits are represented here.
-        let mut goals = subagents.active_goals_for_connection(&self.conversation, self.connection);
+        // Earlier commits are already in the inbox or have been offered.
+        // The active snapshot accounts for Reports that finish after it was taken.
         goals.retain(|(id, _)| !state.obsolete(&BackgroundResultId::SubagentReport(id.clone())));
         self.drain_reports(&mut state);
         let mut candidates: Vec<_> = state
@@ -388,6 +425,7 @@ impl State {
             .map(|result| ResultSegment {
                 id: result.id.clone(),
                 text: result.speech.clone(),
+                history_saved: result.history_saved,
             })
     }
 }

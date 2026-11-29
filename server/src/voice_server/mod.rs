@@ -554,7 +554,7 @@ async fn session(
                         QueuedReply::Unprepared(reply) => {
                             let (text, result) = match reply {
                                 Reply::Segment(text) => (text, None),
-                                Reply::Background(ResultSegment { id, text }) => {
+                                Reply::Background(ResultSegment { id, text, .. }) => {
                                     let Some(result) = results.take_for_segment(&id) else { continue };
                                     (text, Some(result))
                                 }

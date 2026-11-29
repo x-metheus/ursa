@@ -200,7 +200,7 @@ impl Sessions {
         segments: &[ResultSegment],
     ) -> Result<(), SessionError> {
         let mut appended = false;
-        for segment in segments {
+        for segment in segments.iter().filter(|segment| !segment.history_saved) {
             let author = background_result_author(&segment.id);
             let already_saved = history.entries().any(|entry| {
                 entry.author.is_some_and(|saved| {
