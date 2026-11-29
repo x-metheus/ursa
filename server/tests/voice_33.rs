@@ -177,7 +177,7 @@ async fn durable_handoff_fences_the_foreground_batch_and_runs_in_isolation() {
             agent.stop_subagent(&accepted.id).unwrap(),
             Some(stored.clone())
         );
-        agent.wait_for_subagents().await;
+        agent.wait_for_subagents().await.unwrap();
         assert!(completions.try_recv().is_err());
         drop(peer);
         drop(agent);
@@ -463,7 +463,7 @@ async fn restart_preserves_an_unknown_effect_and_never_redispatches_it() {
             result.unknown_operations[0].arguments,
             json!({"station":"archive"})
         );
-        agent.wait_for_subagents().await;
+        agent.wait_for_subagents().await.unwrap();
         assert!(fixture.models.try_recv().is_err());
         assert!(fixture.calls.try_recv().is_err());
         evidence(

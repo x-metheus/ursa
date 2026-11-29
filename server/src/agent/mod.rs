@@ -495,8 +495,11 @@ impl Agent {
     }
 
     /// Wait until active subagents have saved their terminal state.
-    pub async fn wait_for_subagents(&self) {
-        self.subagents.wait_for_idle().await;
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot recover a Report commit.
+    pub async fn wait_for_subagents(&self) -> std::io::Result<()> {
+        self.subagents.wait_for_idle().await
     }
 }
 

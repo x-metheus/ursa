@@ -324,7 +324,7 @@ pub(super) async fn execute(
     model: DynModel<operation::Completion>,
     mcp: Option<McpConnection>,
 ) {
-    match subagents.mark_running(&subagent.id) {
+    match subagents.mark_running(&subagent.id).await {
         Ok(Some(())) => {}
         Ok(None) => return,
         Err(error) => {
@@ -497,6 +497,7 @@ impl AgentHook for ExternalEffects {
         match self
             .subagents
             .fence_dispatch(&self.id, event.id.as_u64(), operation)
+            .await
         {
             Ok(Some(())) => DispatchAction::Proceed,
             Ok(None) => DispatchAction::skip(
@@ -520,7 +521,11 @@ impl AgentHook for ExternalEffects {
         if matches!(receipt, McpReceipt::Failed | McpReceipt::NotExecuted) {
             self.observe_failure(receipt);
         }
-        if let Err(error) = self.subagents.confirm_effect(&self.id, event.id.as_u64()) {
+        if let Err(error) = self
+            .subagents
+            .confirm_effect(&self.id, event.id.as_u64())
+            .await
+        {
             tracing::warn!(subagent = %self.id, %error, "Subagent could not save confirmed external outcome");
             return OutcomeAction::stop("External outcome could not be saved");
         }

@@ -173,7 +173,7 @@ fn subagent_reports_distinguish_mcp_receipts_and_survive_restart_without_replay(
                 saved,
                 "{receipt:?}"
             );
-            agent.wait_for_subagents().await;
+            agent.wait_for_subagents().await.unwrap();
             assert!(agent.subagent_reports().try_recv().is_err(), "{receipt:?}");
             assert_eq!(
                 fixture.mcp_call_count(),

@@ -177,7 +177,7 @@ async fn accepts_task_after(end_turn: EndTurn) {
             summary: summary.into()
         }
     );
-    agent.wait_for_subagents().await;
+    agent.wait_for_subagents().await.unwrap();
     if let Some(device) = recording {
         device.disconnect_confirmed().await;
     }
