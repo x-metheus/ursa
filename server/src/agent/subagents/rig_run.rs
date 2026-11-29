@@ -379,7 +379,7 @@ async fn run_subagent(
         external,
         failure: failure.clone(),
     };
-    let response = builder
+    let conclusion = builder
         .build()
         .prompt(serde_json::to_string(&subagent.request)?)
         .preamble(BACKGROUND_INSTRUCTIONS)
@@ -387,31 +387,38 @@ async fn run_subagent(
         .max_tokens(2048)
         .max_turns(16)
         .add_hook(hook)
-        .await;
-    let failure_summary = match *failure.lock().expect("subagent MCP failure") {
-        Some(McpReceipt::Failed) => Some("An MCP tool reported a failure."),
-        Some(McpReceipt::NotExecuted) => Some("A tool call was rejected before it ran."),
-        _ => None,
-    };
-    let response = match (response, failure_summary) {
+        .await
+        .map_err(AgentError::from)
+        .and_then(|response| Ok(serde_json::from_str::<Conclusion>(&response.output())?));
+    let reason = failure
+        .lock()
+        .expect("subagent MCP failure")
+        .and_then(McpReceipt::failure_summary);
+    let mut outcome = match (conclusion, reason) {
         (Err(error), Some(summary)) => {
             tracing::warn!(%error, "Subagent run failed after a tool call failure");
             return Ok(SubagentOutcome::Failed {
                 summary: summary.into(),
             });
         }
-        (response, _) => response?,
+        (conclusion, _) => SubagentOutcome::from(conclusion?),
     };
-    let outcome = serde_json::from_str::<Conclusion>(&response.output())?.into();
-    Ok(match (outcome, failure_summary) {
-        (SubagentOutcome::Success { .. }, Some(summary)) => SubagentOutcome::Failed {
-            summary: summary.into(),
-        },
-        (SubagentOutcome::Failed { summary }, Some(reason)) => SubagentOutcome::Failed {
-            summary: format!("{reason} {summary}"),
-        },
-        (outcome, _) => outcome,
-    })
+    if let Some(reason) = reason {
+        match &mut outcome {
+            SubagentOutcome::Success { .. } => {
+                outcome = SubagentOutcome::Failed {
+                    summary: reason.into(),
+                };
+            }
+            SubagentOutcome::Failed { summary }
+            | SubagentOutcome::InsufficientInformation { summary }
+            | SubagentOutcome::UncertainExternalOutcome { summary } => {
+                *summary = format!("{reason} {summary}");
+            }
+            SubagentOutcome::Cancelled { .. } => {}
+        }
+    }
+    Ok(outcome)
 }
 
 #[derive(Deserialize)]
@@ -462,10 +469,7 @@ struct ExternalEffects {
 
 impl ExternalEffects {
     fn observe_failure(&self, receipt: McpReceipt) {
-        let mut failure = self.failure.lock().expect("subagent MCP failure");
-        if failure.is_none() || receipt == McpReceipt::Failed {
-            *failure = Some(receipt);
-        }
+        receipt.record_failure(&mut self.failure.lock().expect("subagent MCP failure"));
     }
 }
 
@@ -512,15 +516,16 @@ impl AgentHook for ExternalEffects {
 
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         if event.tool_name().is_none() {
+            if let Some(receipt) = McpReceipt::from_cut_off_calls(&event) {
+                self.observe_failure(receipt);
+            }
             return OutcomeAction::Proceed;
         }
         let receipt = McpReceipt::from_tool_outcome(&event);
         if receipt == McpReceipt::Unknown {
             return OutcomeAction::Proceed;
         }
-        if matches!(receipt, McpReceipt::Failed | McpReceipt::NotExecuted) {
-            self.observe_failure(receipt);
-        }
+        self.observe_failure(receipt);
         if let Err(error) = self
             .subagents
             .confirm_effect(&self.id, event.id.as_u64())

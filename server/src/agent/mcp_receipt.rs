@@ -42,4 +42,25 @@ impl McpReceipt {
 
         Self::Unknown
     }
+
+    pub(super) fn from_cut_off_calls(event: &OutcomeEvent<'_>) -> Option<Self> {
+        event
+            .completion()
+            .is_some_and(|response| response.cut_off_calls().next().is_some())
+            .then_some(Self::NotExecuted)
+    }
+
+    pub(super) fn record_failure(self, failure: &mut Option<Self>) {
+        if self == Self::Failed || (self == Self::NotExecuted && failure.is_none()) {
+            *failure = Some(self);
+        }
+    }
+
+    pub(super) fn failure_summary(self) -> Option<&'static str> {
+        match self {
+            Self::Failed => Some("An MCP tool reported a failure."),
+            Self::NotExecuted => Some("A tool call was rejected before it ran."),
+            Self::Succeeded | Self::Unknown => None,
+        }
+    }
 }

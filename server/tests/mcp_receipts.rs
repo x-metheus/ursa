@@ -16,13 +16,45 @@ use fixture::{Fixture, HANDOFF, LOOKUP, Request, ask, handoff, segment, tool};
 const TIMEOUT: Duration = Duration::from_secs(15);
 const STATION_TOOL: &str = "station_reading";
 const CLAIMED_SUCCESS: &str = "The archive was checked successfully.";
-const CASES: [Receipt; 5] = [
-    Receipt::Success,
-    Receipt::Failure,
-    Receipt::InvalidArguments,
-    Receipt::UnavailableTool,
-    Receipt::Missing,
+const CASES: [(Receipt, ModelReport); 7] = [
+    (Receipt::Success, ModelReport::Success),
+    (Receipt::Failure, ModelReport::Success),
+    (Receipt::Failure, ModelReport::Malformed),
+    (Receipt::Failure, ModelReport::InsufficientInformation),
+    (Receipt::InvalidArguments, ModelReport::Success),
+    (Receipt::UnavailableTool, ModelReport::Success),
+    (Receipt::Missing, ModelReport::Success),
 ];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModelReport {
+    Success,
+    Malformed,
+    InsufficientInformation,
+}
+
+impl ModelReport {
+    fn subagent(self) -> String {
+        match self {
+            Self::Success => json!({"kind":"success","summary":CLAIMED_SUCCESS}).to_string(),
+            Self::Malformed => "The report was not JSON.".into(),
+            Self::InsufficientInformation => json!({
+                "kind":"insufficient_information","summary":"The reading is unavailable."
+            })
+            .to_string(),
+        }
+    }
+
+    fn scheduled(self) -> String {
+        match self {
+            Self::Success => json!({"success":true,"summary":CLAIMED_SUCCESS}).to_string(),
+            Self::Malformed => "The report was not JSON.".into(),
+            Self::InsufficientInformation => {
+                json!({"success":false,"summary":"The reading is unavailable."}).to_string()
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Receipt {
@@ -107,7 +139,7 @@ fn subagent_reports_distinguish_mcp_receipts_and_survive_restart_without_replay(
         .enable_all()
         .build()
         .unwrap();
-    for receipt in CASES {
+    for (receipt, report) in CASES {
         let mut fixture = loopback.block_on(Fixture::start());
         let saved = standalone(async {
             let agent = fixture.agent().await;
@@ -138,19 +170,20 @@ fn subagent_reports_distinguish_mcp_receipts_and_survive_restart_without_replay(
                             .contains("unknown earlier outcome")
                     );
                 }
-                next.answer(json!({"content":json!({"kind":"success","summary":CLAIMED_SUCCESS}).to_string()}));
+                next.answer(json!({"content":report.subagent()}));
             }
             let completion = completed.recv().await.unwrap();
             let queried = subagent_report(&mut fixture, &agent).await;
             assert_eq!(queried, json!(completion.report));
             assert_eq!(
                 queried["outcome"]["kind"],
-                match receipt {
-                    Receipt::Success => "success",
-                    Receipt::Missing => "uncertain_external_outcome",
+                match (receipt, report) {
+                    (Receipt::Success, _) => "success",
+                    (Receipt::Missing, _) => "uncertain_external_outcome",
+                    (_, ModelReport::InsufficientInformation) => "insufficient_information",
                     _ => "failed",
                 },
-                "{receipt:?}: {queried}"
+                "{receipt:?}, {report:?}: {queried}"
             );
             receipt.check_summary(&queried["outcome"]);
             let unknown = if receipt == Receipt::Missing {
@@ -191,7 +224,7 @@ fn scheduled_executions_distinguish_mcp_receipts_and_survive_restart_without_rep
         .enable_all()
         .build()
         .unwrap();
-    for receipt in CASES {
+    for (receipt, report) in CASES {
         let mut fixture = loopback.block_on(Fixture::start());
         let saved = standalone(async {
             let clock = Arc::new(Clock(watch::channel(at(0)).0));
@@ -214,7 +247,7 @@ fn scheduled_executions_distinguish_mcp_receipts_and_survive_restart_without_rep
             if !matches!(receipt, Receipt::Missing | Receipt::UnavailableTool) {
                 let next = fixture.models.recv().await.unwrap();
                 receipt.check_projection(&next);
-                next.answer(json!({"content":json!({"success":true,"summary":CLAIMED_SUCCESS}).to_string()}));
+                next.answer(json!({"content":report.scheduled()}));
             }
             let completion = completed.recv().await.unwrap();
             assert_eq!(completion.scheduled_at, at(5));
