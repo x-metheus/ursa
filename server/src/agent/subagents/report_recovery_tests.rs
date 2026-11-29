@@ -8,16 +8,14 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
-use super::{Subagent, SubagentId, SubagentOutcome, SubagentReport, SubagentState};
+use super::{
+    Subagent, SubagentId, SubagentOutcome, SubagentReport, SubagentState,
+    fixture::{self, Fixture, HANDOFF, ask, handoff, segment, tool},
+};
 use crate::{
     agent::{Agent, ConversationId},
     agent_only::run_agent_only,
 };
-
-#[allow(dead_code)]
-#[path = "../../../tests/voice_33/fixture.rs"]
-mod fixture;
-use fixture::{Fixture, HANDOFF, ask, handoff, segment, tool};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const SUMMARY: &str = "Archived reading: 12";

@@ -5,6 +5,10 @@ mod rig_run;
 #[cfg(test)]
 mod acceptance_tests;
 #[cfg(test)]
+#[allow(dead_code)] // Shared with the voice integration tests.
+#[path = "../../tests/voice_33/fixture.rs"]
+mod fixture;
+#[cfg(test)]
 mod report_recovery_tests;
 
 use std::{

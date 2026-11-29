@@ -5,23 +5,16 @@ use serde_json::json;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;
 
-use super::{SubagentId, SubagentOutcome, Subagents};
+use super::{
+    SubagentId, SubagentOutcome, Subagents,
+    fixture::{Device, Fixture, HANDOFF, LOOKUP, ask, handoff, segment, tool},
+};
 use crate::{
     agent::ConversationId,
     config::{Endpoint, ProviderKind},
     providers::speech,
     voice_server,
 };
-
-#[allow(dead_code)]
-mod fixture {
-    use crate as server;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/voice_33/fixture.rs"
-    ));
-}
-use fixture::{Device, Fixture, HANDOFF, LOOKUP, ask, handoff, segment, tool};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_acceptance_survives_button_interrupt_during_write() {
