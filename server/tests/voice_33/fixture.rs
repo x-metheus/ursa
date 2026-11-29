@@ -32,8 +32,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 pub const HANDOFF: &str = "Investigate the station's historical readings in the background.";
-pub const LOOKUP: &str = "What is the result of job one?";
-pub const CANCEL: &str = "Cancel job one now.";
+pub const LOOKUP: &str = "What did subagent one report?";
+pub const CANCEL: &str = "Stop subagent one now.";
 pub const ANNOUNCE: &str = "In ten seconds, remind me of the archived station reading.";
 pub const ANNOUNCE_SECOND: &str = "In twenty seconds, announce tomorrow's station forecast.";
 pub const RECORD: &str = "In five seconds, save the current station reading quietly.";
@@ -213,7 +213,7 @@ pub fn handoff() -> Value {
 
 pub fn handoff_with_unknown(unknown_operations: Value) -> Value {
     tool(
-        "job_submit",
+        "task",
         json!({
             "goal":"Investigate the station history",
             "verified_facts":["The current reading is 17"],
@@ -321,7 +321,7 @@ async fn transcribe(body: Bytes) -> Json<Value> {
         5 => "For that same archive, also check the timestamp of the reading.",
         6 => "Forget the archive. I only want tomorrow's station forecast now.",
         7 => "What is two plus two?",
-        8 => "What is the result of job two?",
+        8 => "What did subagent two report?",
         9 => ANNOUNCE,
         10 => ANNOUNCE_SECOND,
         11 => RECORD,

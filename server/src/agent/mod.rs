@@ -34,28 +34,28 @@ use scheduled_tasks::{
 mod background_results;
 mod conversations;
 mod deletion;
-mod jobs;
 mod observations;
 mod recall;
 pub mod scheduled_tasks;
+mod subagents;
 mod timing;
 mod working_memory;
 
 pub use background_results::{BackgroundResult, BackgroundResultId, ResultDelivery, ResultSegment};
 pub use conversations::{ConversationId, Original, SourceRef};
-pub use jobs::{
-    ExternalOperation, Job, JobCompletion, JobHandoff, JobId, JobOrigin, JobOutcome, JobResult,
-    JobResultId, JobState,
-};
 pub use observations::Observation;
 pub use recall::RecallResult;
+pub use subagents::{
+    ExternalOperation, Subagent, SubagentCompletion, SubagentId, SubagentOutcome, SubagentReport,
+    SubagentReportId, SubagentState, TaskOrigin, TaskRequest,
+};
 pub use working_memory::Persona;
 
 use conversations::Sessions;
 use deletion::Deletion;
-use jobs::{ForegroundHandoff, JobToolOrigin, Jobs, VOICE_JOB_INSTRUCTIONS};
 use observations::{ObservationMaintenance, Observations};
 use recall::{Recall, RecallRequestSource};
+use subagents::{ForegroundDelegation, Subagents, TaskToolOrigin, VOICE_TASK_INSTRUCTIONS};
 use timing::EffectTiming;
 use working_memory::{ProfileRequest, ProfileSource, UpdateWorkingMemory, WorkingMemory};
 
@@ -93,7 +93,7 @@ pub enum Reply {
 
 #[derive(Clone)]
 pub struct Agent {
-    jobs: Jobs,
+    subagents: Subagents,
     turns: mpsc::Sender<Request>,
     sessions: Sessions,
     recall: Recall,
@@ -193,8 +193,8 @@ impl Agent {
     ) -> Result<Self, AgentError> {
         persona.validate()?;
         let sessions = Sessions::open(data_dir)?;
-        let jobs = Jobs::open(data_dir)?;
-        jobs.register_tools(&rig, observation_model.clone(), mcp.clone());
+        let subagents = Subagents::open(data_dir)?;
+        subagents.register_tools(&rig, observation_model.clone(), mcp.clone());
         let recall = Recall::new(sessions.clone(), embedding_model);
         let working_memory = WorkingMemory::new(data_dir, observation_model.clone());
         let schedules =
@@ -211,7 +211,7 @@ impl Agent {
         let profile_queue = profile_maintenance.clone();
         let (turns, mut receive) = mpsc::channel(8);
         let writer = sessions.clone();
-        let turn_jobs = jobs.clone();
+        let turn_subagents = subagents.clone();
         tokio::spawn(async move {
             let _mcp = mcp;
             while let Some(request) = receive.recv().await {
@@ -224,7 +224,7 @@ impl Agent {
                                 &writer,
                                 &persona,
                                 &working_memory,
-                                &turn_jobs,
+                                &turn_subagents,
                                 &turn,
                             ).await {
                                 Ok(profile_source) => {
@@ -266,7 +266,7 @@ impl Agent {
             }
         });
         Ok(Self {
-            jobs,
+            subagents,
             turns,
             sessions,
             recall,
@@ -368,20 +368,22 @@ impl Agent {
         ResultDelivery::new(conversation, connection)
     }
 
-    /// Open a live completion feed for Jobs and committed Scheduled Task announcements.
+    /// Open a live feed for saved subagent reports and Scheduled Task announcements.
     pub fn background_results(&self) -> impl Stream<Item = BackgroundResult> + use<> {
-        let jobs = self.jobs.clone();
-        let job_results = stream::unfold(
-            (self.job_completions(), jobs),
-            |(mut completions, jobs)| async move {
+        let subagents = self.subagents.clone();
+        let subagent_results = stream::unfold(
+            (self.subagent_reports(), subagents),
+            |(mut completions, subagents)| async move {
                 loop {
                     match completions.recv().await {
                         Ok(completion) => {
-                            if let Some(job) = jobs.lookup(&completion.job_id)
-                                && let Some(result) =
-                                    BackgroundResult::from_job(completion, job.handoff.goal)
+                            if let Some(subagent) = subagents.lookup(&completion.subagent_id)
+                                && let Some(result) = BackgroundResult::from_subagent(
+                                    completion,
+                                    subagent.request.goal,
+                                )
                             {
-                                return Some((result, (completions, jobs)));
+                                return Some((result, (completions, subagents)));
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(count)) => {
@@ -416,7 +418,7 @@ impl Agent {
                 }
             },
         );
-        stream::select(job_results, scheduled_results)
+        stream::select(subagent_results, scheduled_results)
     }
 
     pub async fn ask_with_result_delivery(
@@ -483,20 +485,19 @@ impl Agent {
         Ok(receive)
     }
 
-    /// Subscribe to newly persisted Job completions. Use lookup after lag or restart.
-    pub fn job_completions(&self) -> tokio::sync::broadcast::Receiver<JobCompletion> {
-        self.jobs.completions()
+    /// Subscribe to saved subagent reports. Use lookup after lag or restart.
+    pub fn subagent_reports(&self) -> tokio::sync::broadcast::Receiver<SubagentCompletion> {
+        self.subagents.reports()
     }
 
-    pub fn lookup_job(&self, id: &JobId) -> Option<Job> {
-        self.jobs.lookup(id)
+    pub fn lookup_subagent(&self, id: &SubagentId) -> Option<Subagent> {
+        self.subagents.lookup(id)
     }
 
-    pub fn cancel_job(&self, id: &JobId) -> std::io::Result<Option<Job>> {
-        self.jobs.cancel(id)
+    pub fn stop_subagent(&self, id: &SubagentId) -> std::io::Result<Option<Subagent>> {
+        self.subagents.stop(id)
     }
 
-    /// Wait until all currently active Jobs have a durable terminal state.
     /// Drain automatic profile updates accepted before this call, after streaming the reply.
     pub async fn wait_for_profile_updates(&self) -> Result<(), AgentError> {
         let (done, wait) = oneshot::channel();
@@ -508,8 +509,9 @@ impl Agent {
         Ok(())
     }
 
-    pub async fn wait_for_jobs(&self) {
-        self.jobs.wait_for_idle().await;
+    /// Wait until active subagents have saved their terminal state.
+    pub async fn wait_for_subagents(&self) {
+        self.subagents.wait_for_idle().await;
     }
 }
 
@@ -519,7 +521,7 @@ async fn run_turn(
     sessions: &Sessions,
     persona: &Persona,
     working_memory: &WorkingMemory,
-    jobs: &Jobs,
+    subagents: &Subagents,
     turn: &Turn,
 ) -> Result<Option<ProfileSource>, AgentError> {
     let started_at = Instant::now();
@@ -552,7 +554,7 @@ async fn run_turn(
                 tracing::debug!(target: "ursa::voice", stage = "background_results", "Agent turn interrupted during preparation");
                 return Ok(None);
             }
-            result = results.for_reply((*version, source.clone()), &turn.input, &context, jobs, observer, &turn.cancel) => result,
+            result = results.for_reply((*version, source.clone()), &turn.input, &context, subagents, observer, &turn.cancel) => result,
         };
         tracing::debug!(target: "ursa::voice", elapsed_ms = related_started.elapsed().as_millis(),
             matched = segments.as_ref().map_or(0, Vec::len), ok = segments.is_ok(), "background results checked");
@@ -604,13 +606,13 @@ async fn run_turn(
     }
     tool_context.insert(RecallRequestSource(source.clone()))?;
     let tools = ToolObservations::default();
-    let handoff = ForegroundHandoff::default();
-    tool_context.insert(JobToolOrigin(JobOrigin {
+    let handoff = ForegroundDelegation::default();
+    tool_context.insert(TaskToolOrigin(TaskOrigin {
         turn: source.clone(),
         connection: turn.connection,
     }))?;
     preamble.push('\n');
-    preamble.push_str(VOICE_JOB_INSTRUCTIONS);
+    preamble.push_str(VOICE_TASK_INSTRUCTIONS);
     if turn.results.is_some() {
         preamble.push('\n');
         preamble.push_str(SPOKEN_TOOL_INTRO);
@@ -688,7 +690,7 @@ async fn run_turn(
     let outcome = if messages.is_some() {
         "ok"
     } else if handoff.accepted().is_some() {
-        "job_handoff"
+        "task_delegated"
     } else if failed {
         "failed"
     } else {
@@ -702,7 +704,7 @@ async fn run_turn(
     history.extend(without_recall(messages));
     let acknowledgment = handoff
         .accepted()
-        .map(|job| ForegroundHandoff::acknowledgment(&job, &turn.input));
+        .map(|subagent| ForegroundDelegation::acknowledgment(&subagent, &turn.input));
     if let Some(text) = &acknowledgment {
         history.push(Message::assistant(text.clone()));
     }
@@ -714,9 +716,9 @@ async fn run_turn(
         if !turn.cancel.is_cancelled() {
             emit_segment(&turn.reply, &text);
         }
-        // Job acceptance has its own durable record, even if the transcript write fails.
+        // Task acceptance is already durable when writing the transcript.
         if let Err(error) = saved {
-            tracing::warn!(%error, conversation = %id, "Could not save Job handoff transcript");
+            tracing::warn!(%error, conversation = %id, "Could not save task delegation transcript");
         }
     } else {
         saved?;

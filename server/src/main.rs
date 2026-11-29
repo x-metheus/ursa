@@ -94,6 +94,6 @@ async fn run_agent_only(
         }
     }
     agent.wait_for_profile_updates().await?;
-    agent.wait_for_jobs().await;
+    agent.wait_for_subagents().await;
     Ok(())
 }

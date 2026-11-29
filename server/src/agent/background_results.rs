@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AgentError, ConnectionId,
     conversations::{ConversationId, SourceRef},
-    jobs::{JobCompletion, JobOutcome, JobResultId, Jobs},
     scheduled_tasks::{CompletedOccurrence, Outcome, TaskType},
+    subagents::{SubagentCompletion, SubagentOutcome, SubagentReportId, Subagents},
 };
 
 const CLASSIFY: &str = "Classify each background goal for automatic delivery after the current spoken request. \
@@ -27,7 +27,7 @@ const CLASSIFY: &str = "Classify each background goal for automatic delivery aft
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundResultId {
-    Job(JobResultId),
+    SubagentReport(SubagentReportId),
     ScheduledExecution(i64),
 }
 
@@ -43,22 +43,22 @@ pub struct BackgroundResult {
 }
 
 impl BackgroundResult {
-    pub(super) fn from_job(completion: JobCompletion, goal: String) -> Option<Self> {
+    pub(super) fn from_subagent(completion: SubagentCompletion, goal: String) -> Option<Self> {
         let connection = completion.origin.connection?;
-        let summary = match completion.result.outcome {
-            JobOutcome::Success { summary } => summary,
-            JobOutcome::Failed { summary } => format!("Job failed. {summary}"),
-            JobOutcome::InsufficientInformation { summary } => {
-                format!("The Job needs more information. {summary}")
+        let summary = match completion.report.outcome {
+            SubagentOutcome::Success { summary } => summary,
+            SubagentOutcome::Failed { summary } => format!("The task failed. {summary}"),
+            SubagentOutcome::InsufficientInformation { summary } => {
+                format!("The task needs more information. {summary}")
             }
-            JobOutcome::UncertainExternalOutcome { summary } => {
+            SubagentOutcome::UncertainExternalOutcome { summary } => {
                 format!("An external outcome is unknown. {summary}")
             }
             // An explicit cancellation is already answered by the foreground turn.
-            JobOutcome::Cancelled { .. } => return None,
+            SubagentOutcome::Cancelled { .. } => return None,
         };
         Some(Self {
-            id: BackgroundResultId::Job(completion.result.id),
+            id: BackgroundResultId::SubagentReport(completion.report.id),
             turn: completion.origin.turn,
             connection,
             speech: summary,
@@ -232,7 +232,7 @@ impl ResultDelivery {
         (input_version, source): (u64, SourceRef),
         input: &str,
         previous: &[Message],
-        jobs: &Jobs,
+        subagents: &Subagents,
         observer: &RigAgent,
         cancel: &CancellationToken,
     ) -> Result<Vec<ResultSegment>, AgentError> {
@@ -250,7 +250,7 @@ impl ResultDelivery {
             .rev()
             .take(4)
             .collect();
-        let mut decisions = classify(self.candidates(jobs), input, &earlier, observer).await?;
+        let mut decisions = classify(self.candidates(subagents), input, &earlier, observer).await?;
         let late = {
             let state = self.state.lock().expect("background results");
             if state.input != input_version || cancel.is_cancelled() {
@@ -279,15 +279,15 @@ impl ResultDelivery {
         Ok(state.eligible(true).collect())
     }
 
-    fn candidates(&self, jobs: &Jobs) -> Vec<(BackgroundResultId, String)> {
-        let goals = jobs.goals_for_connection(&self.conversation, self.connection);
+    fn candidates(&self, subagents: &Subagents) -> Vec<(BackgroundResultId, String)> {
+        let goals = subagents.goals_for_connection(&self.conversation, self.connection);
         let state = self.state.lock().expect("background results");
         let mut candidates: Vec<_> = state
             .pending_goals()
             .map(|(id, goal)| (id.clone(), goal.to_owned()))
             .collect();
         for (id, goal) in goals {
-            let id = BackgroundResultId::Job(id);
+            let id = BackgroundResultId::SubagentReport(id);
             if state.entry(&id).is_none() && !state.obsolete(&id) {
                 candidates.push((id, goal));
             }

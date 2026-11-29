@@ -1,4 +1,4 @@
-//! Rig tools and hooks for the foreground handoff and the isolated Job run.
+//! Rig tools and hooks for the foreground handoff and the isolated Subagent run.
 
 use std::{
     collections::HashSet,
@@ -26,28 +26,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{ExternalOperation, Job, JobHandoff, JobId, JobOrigin, JobOutcome, Jobs, Owner};
+use super::{
+    ExternalOperation, Owner, Subagent, SubagentId, SubagentOutcome, Subagents, TaskOrigin,
+    TaskRequest,
+};
 use crate::agent::AgentError;
 
-pub(in crate::agent) const VOICE_JOB_INSTRUCTIONS: &str = "Finish short queries in the current turn, even when several quick tool calls are needed. \
-    For lengthy or deep work, call job_submit alone with the goal, verified facts, remaining work and any already-issued external operations with unknown outcomes (tool name and exact JSON arguments). \
-    Never announce acceptance yourself. The server acknowledges a saved handoff and ends this turn. If job_submit rejects the handoff, tell the user accurately. \
-    Use job_lookup for status or results, and job_cancel only when the current user explicitly asks to cancel. \
-    If the target is unclear, ask the user to identify the Job. Interruption, disconnection and topic changes do not authorize cancellation. \
-    Use the stored outcome kind when explaining a result. Report unknown external outcomes as unknown, including after cancellation.";
+pub(in crate::agent) const VOICE_TASK_INSTRUCTIONS: &str = "Finish short queries in the current turn, even when several quick tool calls are needed. \
+    For lengthy or deep work, delegate to a subagent using task alone with the goal, verified facts, remaining work and any already-issued external operations with unknown outcomes (tool name and exact JSON arguments). \
+    The server acknowledges a saved task and ends this turn. Let the server announce acceptance. If task rejects the request, tell the user accurately. \
+    Use task_status to check progress or read a subagent's report. Use task_stop only when the current user explicitly asks to stop the delegated task. \
+    If the target is unclear, ask the user to identify the task. Subagents continue after an interruption, disconnection or topic change. \
+    Use the stored outcome kind when explaining a report. Report unknown external outcomes as unknown, including after stopping the subagent.";
 
-const BACKGROUND_INSTRUCTIONS: &str = "Complete the remaining work in this Job handoff, reusing the verified facts. \
+const BACKGROUND_INSTRUCTIONS: &str = "Complete the remaining work in this delegated task, reusing the verified facts. \
     Never retry an external operation whose outcome is unknown. Use only the listed tools and report verified information. \
     Reply with exactly one JSON object with keys kind and summary. The kind must be success, failed, \
     insufficient_information or uncertain_external_outcome. Use a concise summary in the language of the goal, including any missing information or unknown effects.";
 
 #[derive(Deserialize, Serialize, rig::ContextValue)]
-#[context(key = "ursa.job_origin")]
-pub(in crate::agent) struct JobToolOrigin(pub JobOrigin);
+#[context(key = "ursa.task_origin")]
+pub(in crate::agent) struct TaskToolOrigin(pub TaskOrigin);
 
 #[derive(Deserialize, Serialize, rig::ContextValue)]
-#[context(key = "ursa.job_accepted")]
-struct Accepted(JobId);
+#[context(key = "ursa.task_accepted")]
+struct Accepted(SubagentId);
 
 pub(super) fn register(
     tools: &ToolServerHandle,
@@ -60,8 +63,8 @@ pub(super) fn register(
         model,
         mcp,
     });
-    tools.add_tool(Lookup(owner.clone()));
-    tools.add_tool(Cancel(owner));
+    tools.add_tool(Status(owner.clone()));
+    tools.add_tool(Stop(owner));
 }
 
 struct Submit {
@@ -71,28 +74,28 @@ struct Submit {
 }
 
 impl Tool for Submit {
-    const NAME: &'static str = "job_submit";
-    type Args = JobHandoff;
+    const NAME: &'static str = "task";
+    type Args = TaskRequest;
     type Output = Value;
     type Error = io::Error;
 
     fn description(&self) -> String {
-        "Hand the remaining work of a lengthy query to a durable background Job. Call alone. Use an empty list for verified facts or unknown operations when there are none.".into()
+        "Delegate the remaining work of a lengthy query to a subagent and receive its ID. Call alone. Use an empty list for verified facts or unknown operations when there are none.".into()
     }
 
     fn parameters(&self) -> Value {
         schema::<Self::Args>()
     }
 
-    async fn call(&self, context: &mut ToolContext, handoff: JobHandoff) -> io::Result<Value> {
+    async fn call(&self, context: &mut ToolContext, request: TaskRequest) -> io::Result<Value> {
         let origin = context
-            .require::<JobToolOrigin>()
+            .require::<TaskToolOrigin>()
             .map_err(io::Error::other)?
             .0;
-        let jobs = owner(&self.owner)?;
-        if handoff.goal.trim().is_empty()
-            || handoff.remaining_work.trim().is_empty()
-            || handoff
+        let subagents = owner(&self.owner)?;
+        if request.goal.trim().is_empty()
+            || request.remaining_work.trim().is_empty()
+            || request
                 .unknown_operations
                 .iter()
                 .any(|operation| operation.tool.trim().is_empty())
@@ -101,103 +104,103 @@ impl Tool for Submit {
                 json!({"status":"rejected","reason":"Supply a goal, remaining work and tool names for any unknown operations."}),
             );
         }
-        let (job, cancel) = match jobs.accept(origin, handoff) {
+        let (subagent, cancel) = match subagents.accept(origin, request) {
             Ok(accepted) => accepted,
             Err(error) => {
-                tracing::warn!(%error, "Job admission failed");
+                tracing::warn!(%error, "Task acceptance failed");
                 return Ok(
-                    json!({"status":"rejected","reason":"Job acceptance could not be saved. Background execution did not start."}),
+                    json!({"status":"rejected","reason":"Task acceptance could not be saved."}),
                 );
             }
         };
-        let id = job.id.clone();
+        let id = subagent.id.clone();
         let model = self.model.clone();
         let mcp = self.mcp.clone();
-        tokio::spawn(execute(jobs, job, cancel, model, mcp));
+        tokio::spawn(execute(subagents, subagent, cancel, model, mcp));
         context
             .insert_result(Accepted(id.clone()))
             .map_err(io::Error::other)?;
-        Ok(json!({"status":"accepted","job_id":id}))
+        Ok(json!({"status":"accepted","subagent_id":id}))
     }
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct LookupArgs {
-    /// Omit to list recent Jobs and their IDs.
-    job_id: Option<JobId>,
+struct StatusArgs {
+    /// Omit to list recent subagents and their IDs.
+    subagent_id: Option<SubagentId>,
 }
 
-struct Lookup(Weak<Owner>);
+struct Status(Weak<Owner>);
 
-impl Tool for Lookup {
-    const NAME: &'static str = "job_lookup";
-    type Args = LookupArgs;
+impl Tool for Status {
+    const NAME: &'static str = "task_status";
+    type Args = StatusArgs;
     type Output = Value;
     type Error = io::Error;
 
     fn description(&self) -> String {
-        "Look up a Job by ID for its status and durable result, or list recent Jobs when no ID was given.".into()
+        "Look up a subagent by ID for its task status and saved report, or list recent subagents when no ID was given.".into()
     }
 
     fn parameters(&self) -> Value {
         schema::<Self::Args>()
     }
 
-    async fn call(&self, context: &mut ToolContext, args: LookupArgs) -> io::Result<Value> {
+    async fn call(&self, context: &mut ToolContext, args: StatusArgs) -> io::Result<Value> {
         context
-            .require::<JobToolOrigin>()
+            .require::<TaskToolOrigin>()
             .map_err(io::Error::other)?;
-        let jobs = owner(&self.0)?;
-        Ok(match args.job_id {
-            Some(id) => job_reply(jobs.lookup(&id), id),
-            None => json!({"jobs":jobs.recent()}),
+        let subagents = owner(&self.0)?;
+        Ok(match args.subagent_id {
+            Some(id) => subagent_status(subagents.lookup(&id), id),
+            None => json!({"subagents":subagents.recent()}),
         })
     }
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct CancelArgs {
-    job_id: JobId,
+struct StopArgs {
+    subagent_id: SubagentId,
 }
 
-struct Cancel(Weak<Owner>);
+struct Stop(Weak<Owner>);
 
-impl Tool for Cancel {
-    const NAME: &'static str = "job_cancel";
-    type Args = CancelArgs;
+impl Tool for Stop {
+    const NAME: &'static str = "task_stop";
+    type Args = StopArgs;
     type Output = Value;
     type Error = io::Error;
 
     fn description(&self) -> String {
-        "Cancel a Job by exact ID after an explicit current request. An already finished Job keeps its result. Report unknown remote effects separately from local cancellation.".into()
+        "Stop a subagent by exact ID after an explicit current request. A finished subagent keeps its report. Identify unknown remote effects when reporting the stop.".into()
     }
 
     fn parameters(&self) -> Value {
         schema::<Self::Args>()
     }
 
-    async fn call(&self, context: &mut ToolContext, args: CancelArgs) -> io::Result<Value> {
+    async fn call(&self, context: &mut ToolContext, args: StopArgs) -> io::Result<Value> {
         context
-            .require::<JobToolOrigin>()
+            .require::<TaskToolOrigin>()
             .map_err(io::Error::other)?;
-        match owner(&self.0)?.cancel(&args.job_id) {
-            Ok(job) => Ok(job_reply(job, args.job_id)),
+        match owner(&self.0)?.stop(&args.subagent_id) {
+            Ok(subagent) => Ok(subagent_status(subagent, args.subagent_id)),
             Err(error) => {
-                tracing::warn!(job = %args.job_id, %error, "Job cancellation failed");
+                tracing::warn!(subagent = %args.subagent_id, %error, "Could not stop subagent");
                 Ok(
-                    json!({"status":"rejected","job_id":args.job_id,"reason":"Cancellation could not be saved."}),
+                    json!({"status":"rejected","subagent_id":args.subagent_id,"reason":"The stop could not be saved."}),
                 )
             }
         }
     }
 }
 
-fn job_reply(job: Option<Job>, id: JobId) -> Value {
-    job.map_or_else(
-        || json!({"status":"not_found","job_id":id}),
-        |job| json!(job),
+fn subagent_status(subagent: Option<Subagent>, id: SubagentId) -> Value {
+    subagent.map_or_else(
+        || json!({"status":"not_found","subagent_id":id}),
+        |subagent| json!(subagent),
     )
 }
 
@@ -205,54 +208,54 @@ fn schema<T: JsonSchema>() -> Value {
     json!(schemars::schema_for!(T))
 }
 
-fn owner(owner: &Weak<Owner>) -> io::Result<Jobs> {
+fn owner(owner: &Weak<Owner>) -> io::Result<Subagents> {
     owner
         .upgrade()
-        .map(Jobs)
-        .ok_or_else(|| io::Error::other("Job owner is unavailable"))
+        .map(Subagents)
+        .ok_or_else(|| io::Error::other("Subagent owner is unavailable"))
 }
 
 #[derive(Default)]
-struct HandoffState {
+struct DelegationState {
     submit: Option<CallId>,
     submit_dispatched: bool,
-    accepted: Option<JobId>,
+    accepted: Option<SubagentId>,
     unknown: Vec<ExternalOperation>,
 }
 
-/// Rig dispatches tool batches concurrently. Select the sole permitted call
-/// before *any* member can dispatch, even when job_submit is ordered last.
+/// Select the sole permitted call before Rig starts dispatching the batch,
+/// including when `task` follows another call.
 #[derive(Clone, Default)]
-pub(in crate::agent) struct ForegroundHandoff(Arc<Mutex<HandoffState>>);
+pub(in crate::agent) struct ForegroundDelegation(Arc<Mutex<DelegationState>>);
 
-impl ForegroundHandoff {
-    pub(in crate::agent) fn accepted(&self) -> Option<JobId> {
+impl ForegroundDelegation {
+    pub(in crate::agent) fn accepted(&self) -> Option<SubagentId> {
         self.0
             .lock()
-            .expect("foreground Job handoff")
+            .expect("foreground delegation")
             .accepted
             .clone()
     }
 
-    pub(in crate::agent) fn acknowledgment(job: &JobId, input: &str) -> String {
+    pub(in crate::agent) fn acknowledgment(subagent: &SubagentId, input: &str) -> String {
         if input
             .chars()
             .any(|character| ('\u{4e00}'..='\u{9fff}').contains(&character))
         {
-            format!("已接下 {job}，我会在后台继续处理。")
+            format!("已将任务交给 {subagent} 在后台继续处理。")
         } else {
-            format!("I’ve accepted {job} and will work on it in the background.")
+            format!("I’ve handed this task to {subagent} to continue in the background.")
         }
     }
 }
 
-impl AgentHook for ForegroundHandoff {
+impl AgentHook for ForegroundDelegation {
     async fn on_model_turn_finished(
         &self,
         _: &HookContext,
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
-        let mut state = self.0.lock().expect("foreground Job handoff");
+        let mut state = self.0.lock().expect("foreground delegation");
         state.submit = event.content.iter().find_map(|content| match content {
             AssistantContent::ToolCall(call) if call.function.name.as_str() == Submit::NAME => {
                 Some(call.id.clone())
@@ -264,33 +267,33 @@ impl AgentHook for ForegroundHandoff {
     }
 
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        let mut state = self.0.lock().expect("foreground Job handoff");
+        let mut state = self.0.lock().expect("foreground delegation");
         if state.accepted.is_some() && event.completion_request().is_some() {
-            return DispatchAction::stop("Job durably accepted");
+            return DispatchAction::stop("Task durably accepted");
         }
         let (Some(submit), Some(name)) = (&state.submit, event.tool_name()) else {
             return DispatchAction::Proceed;
         };
         if event.call_id != Some(submit) || name != Submit::NAME || state.submit_dispatched {
-            return DispatchAction::skip("No other tools dispatch in a job_submit batch.");
+            return DispatchAction::skip("No other tools dispatch in a task batch.");
         }
         state.submit_dispatched = true;
         if !state.unknown.is_empty()
-            && let Ok(mut handoff) =
-                serde_json::from_str::<JobHandoff>(event.tool_args().unwrap_or_default())
+            && let Ok(mut request) =
+                serde_json::from_str::<TaskRequest>(event.tool_args().unwrap_or_default())
         {
             for operation in &state.unknown {
-                if !handoff.unknown_operations.contains(operation) {
-                    handoff.unknown_operations.push(operation.clone());
+                if !request.unknown_operations.contains(operation) {
+                    request.unknown_operations.push(operation.clone());
                 }
             }
-            return DispatchAction::rewrite_tool_args(event.kind, json!(handoff));
+            return DispatchAction::rewrite_tool_args(event.kind, json!(request));
         }
         DispatchAction::Proceed
     }
 
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        let mut state = self.0.lock().expect("foreground Job handoff");
+        let mut state = self.0.lock().expect("foreground delegation");
         if let Some(Accepted(id)) = event
             .tool_context()
             .and_then(|context| context.result::<Accepted>().ok().flatten())
@@ -323,22 +326,22 @@ impl AgentHook for ForegroundHandoff {
 }
 
 async fn execute(
-    jobs: Jobs,
-    job: Job,
+    subagents: Subagents,
+    subagent: Subagent,
     cancel: CancellationToken,
     model: DynModel<operation::Completion>,
     mcp: Option<McpConnection>,
 ) {
-    match jobs.mark_running(&job.id) {
+    match subagents.mark_running(&subagent.id) {
         Ok(Some(())) => {}
         Ok(None) => return,
         Err(error) => {
-            tracing::warn!(job = %job.id, %error, "Job could not enter running state");
-            jobs.persist_result(
-                &job.id,
+            tracing::warn!(subagent = %subagent.id, %error, "Subagent could not enter running state");
+            subagents.persist_report(
+                &subagent.id,
                 cancel,
-                JobOutcome::Failed {
-                    summary: "The Job could not be started because its state could not be saved."
+                SubagentOutcome::Failed {
+                    summary: "The subagent could not be started because its state could not be saved."
                         .into(),
                 },
             )
@@ -346,28 +349,28 @@ async fn execute(
             return;
         }
     }
-    let id = job.id.clone();
+    let id = subagent.id.clone();
     let outcome = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
-        run = run_job(jobs.clone(), job, model, mcp) => match run {
+        run = run_subagent(subagents.clone(), subagent, model, mcp) => match run {
             Ok(outcome) => outcome,
             Err(error) => {
-                tracing::warn!(job = %id, %error, "Job run failed");
-                JobOutcome::Failed { summary: "The Job run failed before returning a usable result.".into() }
+                tracing::warn!(subagent = %id, %error, "Subagent run failed");
+                SubagentOutcome::Failed { summary: "The subagent run failed before returning a usable report.".into() }
             }
         },
     };
-    jobs.persist_result(&id, cancel, outcome).await;
+    subagents.persist_report(&id, cancel, outcome).await;
 }
 
-async fn run_job(
-    jobs: Jobs,
-    job: Job,
+async fn run_subagent(
+    subagents: Subagents,
+    subagent: Subagent,
     model: DynModel<operation::Completion>,
     mcp: Option<McpConnection>,
-) -> Result<JobOutcome, AgentError> {
-    let mut builder = AgentBuilder::new(model);
+) -> Result<SubagentOutcome, AgentError> {
+    let mut builder = AgentBuilder::new(model).name(subagent.id.to_string());
     let mut external = HashSet::new();
     if let Some(mcp) = mcp {
         // Build a dedicated registry from the configured MCP connection. Never
@@ -378,13 +381,13 @@ async fn run_job(
         }
     }
     let hook = ExternalEffects {
-        jobs,
-        id: job.id,
+        subagents,
+        id: subagent.id,
         external,
     };
     let response = builder
         .build()
-        .prompt(serde_json::to_string(&job.handoff)?)
+        .prompt(serde_json::to_string(&subagent.request)?)
         .preamble(BACKGROUND_INSTRUCTIONS)
         .tool_concurrency(1)
         .max_tokens(2048)
@@ -413,13 +416,13 @@ impl TryFrom<String> for Summary {
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         if text.trim().is_empty() {
-            return Err("Job summary is empty");
+            return Err("Subagent summary is empty");
         }
         Ok(Self(text))
     }
 }
 
-impl From<Conclusion> for JobOutcome {
+impl From<Conclusion> for SubagentOutcome {
     fn from(value: Conclusion) -> Self {
         match value {
             Conclusion::Success { summary } => Self::Success { summary: summary.0 },
@@ -435,8 +438,8 @@ impl From<Conclusion> for JobOutcome {
 }
 
 struct ExternalEffects {
-    jobs: Jobs,
-    id: JobId,
+    subagents: Subagents,
+    id: SubagentId,
     external: HashSet<String>,
 }
 
@@ -457,15 +460,15 @@ impl AgentHook for ExternalEffects {
             arguments,
         };
         match self
-            .jobs
+            .subagents
             .fence_dispatch(&self.id, event.id.as_u64(), operation)
         {
             Ok(Some(())) => DispatchAction::Proceed,
             Ok(None) => DispatchAction::skip(
-                "Job inactive or the tool has an unknown earlier outcome. Do not retry.",
+                "Subagent inactive or the tool has an unknown earlier outcome. Do not retry.",
             ),
             Err(error) => {
-                tracing::warn!(job = %self.id, %error, "Job could not record external dispatch");
+                tracing::warn!(subagent = %self.id, %error, "Subagent could not record external dispatch");
                 DispatchAction::stop("External dispatch could not be saved")
             }
         }
@@ -475,9 +478,9 @@ impl AgentHook for ExternalEffects {
         // Rig publishes the raw MCP reply even for an explicit remote error.
         // A transport/provider error without that reply leaves the fence intact.
         if has_mcp_reply(&event)
-            && let Err(error) = self.jobs.confirm_effect(&self.id, event.id.as_u64())
+            && let Err(error) = self.subagents.confirm_effect(&self.id, event.id.as_u64())
         {
-            tracing::warn!(job = %self.id, %error, "Job could not save confirmed external outcome");
+            tracing::warn!(subagent = %self.id, %error, "Subagent could not save confirmed external outcome");
             return OutcomeAction::stop("External outcome could not be saved");
         }
         OutcomeAction::Proceed

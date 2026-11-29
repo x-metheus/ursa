@@ -8,9 +8,9 @@
 
 ## 按键语音与打断
 
-[Voice Server `serve` 与 `session`](../src/voice_server/mod.rs) 接收 WebSocket 连接。`ButtonDown` 开始录音及听写会话，录音中的二进制帧持续提供 PCM，`ButtonUp` 结束该会话的音频输入。支持实时输入的 ASR 可以边录边识别。最终转写、Conversation ID、前一轮播放事实及取消令牌经 `Agent::ask_with_result_delivery` 进入 `run_turn`。 [ASR 生命周期 ADR](adr/0002-stream-asr-during-push-to-talk.md)Agent 回复提供文本和可选的后台结果标识。Voice Server 逐段合成、发送音频和 `SegmentEnd`，再等当前段的 `PlaybackAck`。
+[Voice Server `serve` 与 `session`](../src/voice_server/mod.rs) 接收 WebSocket 连接。`ButtonDown` 开始录音及听写会话，录音中的二进制帧持续提供 PCM，`ButtonUp` 结束该会话的音频输入。支持实时输入的 ASR 可以边录边识别。最终转写、Conversation ID、前一轮播放事实及取消令牌经 `Agent::ask_with_result_delivery` 进入 `run_turn`。Agent 回复提供文本和可选的后台结果标识。Voice Server 逐段合成、发送音频和 `SegmentEnd`，再等当前段的 `PlaybackAck`。 [ASR 生命周期 ADR](adr/0002-stream-asr-during-push-to-talk.md)
 
-- **设备状态与播放**由 `session` 的 `Phase` 和 `Playback` 持有。需要多步查询时，Agent 可以先流式说一句具体要查什么，再通过同一次模型响应发起工具调用。Voice Server 一收到完整片段就合成，Agent 继续执行工具。简单查询可以直接回答。上一段播完前，Voice Server 可提前为下一段普通回复准备首块 PCM，等有效播放确认后按顺序发送。后台结果在获得交付权时再合成。新按键丢弃旧播放和预合成的片段、取消旧轮前台读取并废弃正在交付的结果。旧确认通过 `PlaybackAckIgnored` 返回。连接关闭丢弃该连接的播放事实。录音超限、听写和合成失败走 `TurnFailed`，WebSocket 读写或超时错误结束该连接。火山 HTTP 合成在收到终止行前遇到 EOF 会报错，Voice Server 不发该段的 `SegmentEnd`。[设备会话](../src/voice_server/mod.rs) · [火山流式合成](../src/providers/speech/volcengine/tts.rs)
+- **设备状态与播放**由 `session` 的 `Phase` 和 `Playback` 持有。需要多步查询时，Agent 可以先流式说一句具体要查什么，再通过同一次模型响应发起工具调用。Voice Server 一收到完整片段就合成，Agent 继续执行工具。简单查询可以直接回答。上一段播完前，Voice Server 可提前为下一段普通回复准备首块 PCM，等有效播放确认后按顺序发送。后台结果在获得交付权时再合成。新按键丢弃旧播放和预合成的片段，放弃正在交付的结果，并触发取消令牌以停止前台 Rig run。旧确认通过 `PlaybackAckIgnored` 返回。连接关闭丢弃该连接的播放事实。录音超限、听写和合成失败走 `TurnFailed`，WebSocket 读写或超时错误结束该连接。火山 HTTP 合成在收到终止行前遇到 EOF 会报错，Voice Server 不发该段的 `SegmentEnd`。[设备会话](../src/voice_server/mod.rs) · [火山流式合成](../src/providers/speech/volcengine/tts.rs)
 - **Conversation 与 Message History**由 Agent 的 `Sessions` 持有。`run_turn` 在模型调用前写入用户输入。打断或模型失败时，已生成的文本、已知的工具结果及不明的工具结果由 `PartialHistory` 和工具观察记录写回同一个 Rig 日志。输入保存失败会在调用模型前终止。删除经同一个 Conversation 写锁执行，未完成的删除用持久标记约束读取和写入，可用相同消息标识重试。Observational Memory 的前台路径只读取已经保存的观察。回复历史保存后，后台按 Conversation 合并更新请求，异步生成观察和反思。新一轮在更新完成前继续用已有观察和未压缩的原文。删除改变历史谱系时，正在运行的旧观察更新不会写回。Recall 用原文标识回到会话日志。[Conversation 存储](../src/agent/conversations.rs) · [前台轮次](../src/agent/mod.rs) · [删除事务](../src/agent/deletion.rs)
 - **Working Memory**由 `WorkingMemory` 管理。它持有用户级的文件写锁，根据本轮明确陈述更新 `working-memory.json`。取消令牌在文件替换前再次检查。资料不可读时，本轮上下文明确标记不可用。Agent Persona 来自启动配置，模型通过前台工具访问的可写对象是 Working Memory。[Working Memory 与 Persona](../src/agent/working_memory.rs)
 
@@ -22,11 +22,11 @@ Voice Server 默认输出 `ursa::voice` 的 `tracing` 调试事件。可以用 `
 - `Agent effect started` 和 `Agent effect finished` 按 `effect` 配对，区分模型和工具。`first model text received` 与 `spoken segment queued` 分别标记首个文本增量流入和可供合成的回复片段。
 - `synthesis started ahead of playback` 和 `next segment synthesis reached first audio` 可用来核对下一段是否提前准备好。`first audio sent` 的 `synthesis_ms` 是启动合成到首块 PCM 可用，`send_ms` 是首块通过服务端 WebSocket 发送的耗时。第一段的 `since_button_up_ms` 是松开按键到服务端发出首块音频。`segment end sent` 后的 `ack_ms` 是结束标记发出到收到设备确认。设备的首个实际出声时刻需要通过设备侧观测测量。
 
-## 前台转 Job 与结果交付
+## 委派给 subagent 与结果交付
 
-[Rig Job 工具和执行器](../src/agent/jobs/rig_run.rs) 接收目标、已核实事实、剩余工作及未知操作。`Jobs::accept` 持久化后才启动独立 Job 并允许 Agent 回复接纳确认。保存失败由前台工具返回拒绝。前台的 handoff hook 封住同一工作之后的分派。已经接纳的 Job 有自己的取消令牌，设备按键与断线只终止前台 Voice turn。
+前台 agent 通过 `task` 发起委派，把目标、已核实事实、剩余工作及结果未知的外部操作交给 subagent。Ursa 保存任务请求，返回 `subagent_id`，并启动带独立取消令牌的 Rig run。保存失败时，提交工具返回拒绝。委派 hook 同批次只放行 `task`，接纳后停止前台 run。按键打断或断线时，subagent 继续执行已接纳的任务。 [Ursa 委派实现](../src/agent/subagents/rig_run.rs) · [Rig 委派术语与实现对照](rig-agent-audit.md)
 
-- **Job 与 Job Result**由每个数据目录的 `Jobs::Owner` 持有。`fence_dispatch` 在调用外部工具前写下操作标记，`confirm_effect` 记录已知结果。`finish` 先保存最终状态，再发出 `JobCompletion`。重启将未完成工作保留为结果未知，避免重发可能已产生效果的操作。结果写入重试只重试保存，模型或外部工具失败可经 Job 查询接口查看。[Job 存储与恢复](../src/agent/jobs.rs) · [持久替换](../src/durable.rs)
+- **任务请求与 report** 由每个数据目录的 `Subagents` 持有。`fence_dispatch` 在外部工具调用前记下操作，`confirm_effect` 在收到 MCP 返回后撤销该标记。`finish` 保存报告，再发出 `SubagentCompletion`。重启将未完成任务的报告标为 `failed`，含有结果未知的外部操作时标为 `uncertain_external_outcome`。恢复与结果写入重试都只更新记录。`task_status` 查询进度和报告，`task_stop` 停止运行中的 subagent。 [存储与恢复](../src/agent/subagents.rs) · [持久替换](../src/durable.rs)
 - **后台结果交付**由每连接的 `ResultDelivery` 管理，Voice Server 持有当前播放器和唯一的段确认。Agent 将完成事件转换成带 Conversation、Connection 和结果标识的 `BackgroundResult`，`ResultDelivery` 按输入和结果相关性决定合并、等待空闲或退出自动交付。`begin` 认领结果，当前段确认后由 `confirm` 消除重复播报。打断或失败走 `abandon`。断线丢弃交付状态，重连可查询已保存结果，自动交付取自新连接的实时事件。[后台结果状态](../src/agent/background_results.rs) · [设备确认](../src/voice_server/mod.rs)
 
 ## 定时触发到完成
@@ -41,8 +41,8 @@ Voice Server 默认输出 `ursa::voice` 的 `tracing` 调试事件。可以用 `
 
 ## 验证记录
 
-- 默认 `cargo run -p server` 使用空数据目录及本地 HTTP/MCP 测试服务。进程创建 Scheduled Task 数据库和 Job 锁，完成带测试 Bearer Token 的 MCP `initialize`、`notifications/initialized`、`tools/list`，接受 WebSocket，收到 `button_down` 后返回 `recording`，收到 SIGINT 后以 0 退出。
-- `cargo run -p server -- --agent-only` 只配置文本路由，从空目录创建调度库、持有 Job 锁，等待 SIGINT 后以 0 退出。`voice_29` 的普通测试以无参数的生产二进制启动，模拟设备走真实 OpenAI 兼容听写、Rig 对话、本地 MCP 的 `station_reading` 工具和火山 HTTP 流式合成。用例确认第一段，打断正在流式发送的第二段，拒绝两个迟到确认，并核验下一轮模型上下文中的生成文本、工具结果和确认状态。`agent_starts_without_voice_configuration` 用同一二进制在无听写和合成配置以及无效设备监听地址的情况下完成文本轮次。[语音集成测试](../tests/voice_29.rs)
+- 默认 `cargo run -p server` 使用空数据目录及本地 HTTP/MCP 测试服务。进程创建 Scheduled Task 数据库和 subagent 存储锁，完成带测试 Bearer Token 的 MCP `initialize`、`notifications/initialized`、`tools/list`，接受 WebSocket，收到 `button_down` 后返回 `recording`，收到 SIGINT 后以 0 退出。
+- `cargo run -p server -- --agent-only` 只配置文本路由，从空目录创建调度库、持有 subagent 存储锁，等待 SIGINT 后以 0 退出。`voice_29` 的普通测试以无参数的生产二进制启动，模拟设备走真实 OpenAI 兼容听写、Rig 对话、本地 MCP 的 `station_reading` 工具和火山 HTTP 流式合成。用例确认第一段，打断正在流式发送的第二段，拒绝两个迟到确认，并核验下一轮模型上下文中的生成文本、工具结果和确认状态。`agent_starts_without_voice_configuration` 用同一二进制在无听写和合成配置以及无效设备监听地址的情况下完成文本轮次。[语音集成测试](../tests/voice_29.rs)
 - `voice_30`、`voice_32` 验证普通记忆读取、Observation/Recall、删除失败隔离、Working Memory 与 Persona。`voice_33` 验证持久接纳、接纳写失败、打断和离线完成、取消及重启后未知操作保护。`voice_34` 至 `voice_36` 验证相关结果合并、空闲交付、确认去重、离线后查询、三种时间规则、漏触发、独立 Agent 安静执行和播报条件。[集成测试](../tests/)
 - `cargo test --locked --workspace --offline` 通过 133 项，两项正式验收按原有 `ignore` 跳过。`cargo check --locked --workspace --all-targets --offline`、`cargo clippy --locked --workspace --all-targets --all-features --offline -- -D warnings` 和 `cargo fmt --all -- --check` 通过。固件独立锁文件以 `cargo tree --locked --offline --manifest-path firmware/Cargo.toml -p protocol --target x86_64-unknown-linux-gnu --depth 1` 验证。
 

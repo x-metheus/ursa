@@ -11,7 +11,7 @@ use std::{io, time::Duration};
 
 use fixture::{Device, Fixture, Request, ask, segment, tool};
 use serde_json::{Value, json};
-use server::agent::{Agent, ConversationId, JobCompletion, JobId, JobState};
+use server::agent::{Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState};
 use tokio::{
     net::TcpListener,
     sync::{broadcast, mpsc},
@@ -31,7 +31,7 @@ async fn waiting_user_hears_completion_after_the_active_spoken_segment() {
     timeout(TIMEOUT, async {
         let mut system = System::start().await;
         let mut device = system.connect().await;
-        let job = system.handoff(&mut device, 1, 1, ARCHIVE).await;
+        let subagent = system.handoff(&mut device, 1, 1, ARCHIVE).await;
         begin(&mut device, 4).await;
         system.classify(&[ARCHIVE], &["related"]).await;
         system
@@ -41,7 +41,7 @@ async fn waiting_user_hears_completion_after_the_active_spoken_segment() {
         let waiting = system
             .spoken(&mut device, "I’m still checking the archive.")
             .await;
-        let completed = system.finish(job, 1, ARCHIVED).await;
+        let completed = system.finish(subagent, 1, ARCHIVED).await;
         ack(&mut device, waiting, true).await;
         let result = system.spoken(&mut device, ARCHIVED).await;
         ack(&mut device, waiting, false).await;
@@ -68,11 +68,11 @@ async fn recording_wins_and_supplemental_reply_reuses_completed_facts() {
     timeout(TIMEOUT, async {
         let mut system = System::start().await;
         let mut device = system.connect().await;
-        let job = system.handoff(&mut device, 1, 1, ARCHIVE).await;
+        let subagent = system.handoff(&mut device, 1, 1, ARCHIVE).await;
         press(&mut device).await;
         // The device stays recording until the #33 post-persistence event arrives.
         // Any early result audio precedes the expected result below and fails the test.
-        let completed = system.finish(job, 1, ARCHIVED).await;
+        let completed = system.finish(subagent, 1, ARCHIVED).await;
         ack(&mut device, 90_000, false).await;
         device.record_sample(5).await;
         system.classify(&[ARCHIVE], &["related"]).await;
@@ -103,7 +103,7 @@ async fn recording_wins_and_supplemental_reply_reuses_completed_facts() {
 }
 
 #[tokio::test]
-async fn changed_goal_retires_both_pending_and_finished_jobs_from_automatic_delivery() {
+async fn changed_goal_retires_both_pending_and_finished_reports_from_automatic_delivery() {
     timeout(TIMEOUT, async {
         for finishes_during_recording in [false, true] {
             let mut system = System::start().await;
@@ -120,8 +120,8 @@ async fn changed_goal_retires_both_pending_and_finished_jobs_from_automatic_deli
             let foreground = system.model().await;
             assert!(!foreground.body.to_string().contains(ARCHIVED));
             foreground.answer(handoff(FORECAST));
-            let new = system.enter_job().await;
-            let acceptance = system.spoken(&mut device, "job-2").await;
+            let new = system.enter_subagent().await;
+            let acceptance = system.spoken(&mut device, "subagent-2").await;
             let retired = match old {
                 Ok(completion) => completion,
                 Err(mcp) => system.finish(mcp, 1, ARCHIVED).await,
@@ -149,10 +149,10 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
     timeout(TIMEOUT, async {
         let mut system = System::start().await;
         let mut device = system.connect().await;
-        let (job, acceptance) = system.submit(&mut device, 1, 1, ARCHIVE).await;
+        let (subagent, acceptance) = system.submit(&mut device, 1, 1, ARCHIVE).await;
         // Completion is durable while the acceptance segment still owns playback.
         // Press before acknowledging it to put both inputs on the same transition.
-        let completed = system.finish(job, 1, ARCHIVED).await;
+        let completed = system.finish(subagent, 1, ARCHIVED).await;
         device.send(json!({"type":"button_down"})).await;
         assert_eq!(
             device.receive().await,
@@ -183,8 +183,8 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
         assert!(prompt.contains(&format!("Segment {interrupted}: playback unconfirmed")));
         assert!(prompt.contains(ARCHIVED));
         new.answer(handoff(FORECAST));
-        let later = system.enter_job().await;
-        system.hear(&mut device, "job-2").await;
+        let later = system.enter_subagent().await;
+        system.hear(&mut device, "subagent-2").await;
         let later = system.finish(later, 2, FORECASTED).await;
         let active = system.spoken(&mut device, FORECASTED).await;
         ack(&mut device, interrupted, false).await;
@@ -211,8 +211,8 @@ async fn offline_and_disconnected_results_remain_queryable_without_reconnect_rep
         )
         .await;
         system.model().await.answer(handoff(ARCHIVE));
-        assert!(segment(&mut standalone).await.contains("job-1"));
-        let offline = system.enter_job().await;
+        assert!(segment(&mut standalone).await.contains("subagent-1"));
+        let offline = system.enter_subagent().await;
         let offline = system
             .finish(offline, 1, "The offline archive is available.")
             .await;
@@ -254,7 +254,7 @@ async fn offline_and_disconnected_results_remain_queryable_without_reconnect_rep
 struct System {
     fixture: Fixture,
     agent: Agent,
-    completions: broadcast::Receiver<JobCompletion>,
+    completions: broadcast::Receiver<SubagentCompletion>,
     delivery_events: mpsc::UnboundedReceiver<String>,
     address: String,
     server: JoinHandle<std::io::Result<()>>,
@@ -310,7 +310,7 @@ impl System {
         let tracing = tracing::subscriber::set_default(subscriber);
         let fixture = Fixture::start().await;
         let agent = fixture.agent().await;
-        let completions = agent.job_completions();
+        let completions = agent.subagent_reports();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("ws://{}", listener.local_addr().unwrap());
         let route = |kind, path| Endpoint {
@@ -339,7 +339,7 @@ impl System {
         }
     }
 
-    fn delivery_event(&mut self, completion: &JobCompletion, event: &str) {
+    fn delivery_event(&mut self, completion: &SubagentCompletion, event: &str) {
         let observed = self
             .delivery_events
             .try_recv()
@@ -348,7 +348,7 @@ impl System {
             observed.contains(&format!("{event} background result delivery")),
             "{observed}"
         );
-        assert!(observed.contains(&completion.result.id.0), "{observed}");
+        assert!(observed.contains(&completion.report.id.0), "{observed}");
         eprint!("{observed}");
     }
 
@@ -374,10 +374,10 @@ impl System {
         request.answer(text(&serde_json::to_string(decisions).unwrap()));
     }
 
-    async fn enter_job(&mut self) -> Request {
+    async fn enter_subagent(&mut self) -> Request {
         let background = self.model().await;
         background.offer("station_reading");
-        assert!(!background.body.to_string().contains("job_lookup"));
+        assert!(!background.body.to_string().contains("task_status"));
         background.answer(json!({"tool_calls":[station("archive")]}));
         let mcp = self.fixture.calls.recv().await.unwrap();
         assert_eq!(mcp.body["arguments"]["station"], "archive");
@@ -393,20 +393,20 @@ impl System {
     ) -> (Request, u64) {
         begin(device, sample).await;
         let foreground = self.model().await;
-        foreground.offer("job_submit");
+        foreground.offer("task");
         foreground.answer(handoff(goal));
-        let job = self.enter_job().await;
-        let acceptance = self.spoken(device, &format!("job-{id}")).await;
-        (job, acceptance)
+        let subagent = self.enter_subagent().await;
+        let acceptance = self.spoken(device, &format!("subagent-{id}")).await;
+        (subagent, acceptance)
     }
 
     async fn handoff(&mut self, device: &mut Device, sample: u8, id: u8, goal: &str) -> Request {
-        let (job, acceptance) = self.submit(device, sample, id, goal).await;
+        let (subagent, acceptance) = self.submit(device, sample, id, goal).await;
         ack(device, acceptance, true).await;
-        job
+        subagent
     }
 
-    async fn finish(&mut self, mcp: Request, id: u8, summary: &str) -> JobCompletion {
+    async fn finish(&mut self, mcp: Request, id: u8, summary: &str) -> SubagentCompletion {
         mcp.answer(json!(summary));
         let background = self.model().await;
         assert!(background.body.to_string().contains(summary));
@@ -414,16 +414,19 @@ impl System {
             &json!({"kind":"success","summary":summary}).to_string(),
         ));
         let event = self.completions.recv().await.unwrap();
-        assert_eq!(event.job_id, JobId(format!("job-{id}")));
+        assert_eq!(event.subagent_id, SubagentId(format!("subagent-{id}")));
         assert_eq!(
-            self.agent.lookup_job(&event.job_id).unwrap().state,
-            JobState::Finished {
-                result: event.result.clone(),
+            self.agent
+                .lookup_subagent(&event.subagent_id)
+                .unwrap()
+                .state,
+            SubagentState::Finished {
+                report: event.report.clone(),
             }
         );
         eprintln!(
             "durable completion {} on {:?}",
-            event.result.id.0, event.origin.connection
+            event.report.id.0, event.origin.connection
         );
         event
     }
@@ -444,15 +447,23 @@ impl System {
         ack(device, id, true).await;
     }
 
-    async fn begin_query(&mut self, device: &mut Device, completion: &JobCompletion) -> Request {
-        let sample = if completion.job_id.0 == "job-1" { 2 } else { 8 };
+    async fn begin_query(
+        &mut self,
+        device: &mut Device,
+        completion: &SubagentCompletion,
+    ) -> Request {
+        let sample = if completion.subagent_id.0 == "subagent-1" {
+            2
+        } else {
+            8
+        };
         begin(device, sample).await;
         let foreground = self.model().await;
-        foreground.offer("job_lookup");
+        foreground.offer("task_status");
         foreground
     }
 
-    async fn query(&mut self, device: &mut Device, completion: &JobCompletion, summary: &str) {
+    async fn query(&mut self, device: &mut Device, completion: &SubagentCompletion, summary: &str) {
         let foreground = self.begin_query(device, completion).await;
         self.query_reply(device, completion, summary, foreground)
             .await;
@@ -461,17 +472,17 @@ impl System {
     async fn query_reply(
         &mut self,
         device: &mut Device,
-        completion: &JobCompletion,
+        completion: &SubagentCompletion,
         summary: &str,
         foreground: Request,
     ) {
         foreground.answer(
-            json!({"tool_calls":[tool("job_lookup", json!({"job_id": completion.job_id}))]}),
+            json!({"tool_calls":[tool("task_status", json!({"subagent_id": completion.subagent_id}))]}),
         );
         let answer = self.model().await;
-        let job = answer.tool_reply("finished");
-        assert_eq!(job["result"]["id"], completion.result.id.0);
-        assert_eq!(job["result"]["outcome"]["summary"], summary);
+        let subagent = answer.tool_reply("finished");
+        assert_eq!(subagent["report"]["id"], completion.report.id.0);
+        assert_eq!(subagent["report"]["outcome"]["summary"], summary);
         answer.answer(text(summary));
         self.hear(device, summary).await;
     }
@@ -505,7 +516,7 @@ async fn ack(device: &mut Device, id: u64, confirmed: bool) {
 }
 
 fn handoff(goal: &str) -> Value {
-    json!({"tool_calls":[tool("job_submit", json!({
+    json!({"tool_calls":[tool("task", json!({
         "goal":goal,
         "verified_facts":[],
         "remaining_work":"Check the fixture",

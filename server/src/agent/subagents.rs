@@ -1,4 +1,4 @@
-//! Durable Job ownership for the Rig Agent. Every transition is written by Jobs.
+//! Durable state for delegated tasks and their subagent reports.
 
 mod rig_run;
 
@@ -23,19 +23,19 @@ use super::{
 };
 use crate::durable::DurableFile;
 
-pub(super) use rig_run::{ForegroundHandoff, JobToolOrigin, VOICE_JOB_INSTRUCTIONS};
+pub(super) use rig_run::{ForegroundDelegation, TaskToolOrigin, VOICE_TASK_INSTRUCTIONS};
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize, JsonSchema)]
 #[serde(transparent)]
-pub struct JobId(pub String);
+pub struct SubagentId(pub String);
 
-impl JobId {
-    pub(super) fn result_id(&self) -> JobResultId {
-        JobResultId(format!("{self}-result"))
+impl SubagentId {
+    pub(super) fn report_id(&self) -> SubagentReportId {
+        SubagentReportId(format!("{self}-result"))
     }
 }
 
-impl std::fmt::Display for JobId {
+impl std::fmt::Display for SubagentId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(formatter)
     }
@@ -43,10 +43,10 @@ impl std::fmt::Display for JobId {
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
-pub struct JobResultId(pub String);
+pub struct SubagentReportId(pub String);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct JobOrigin {
+pub struct TaskOrigin {
     pub turn: SourceRef,
     pub connection: Option<ConnectionId>,
 }
@@ -60,7 +60,7 @@ pub struct ExternalOperation {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct JobHandoff {
+pub struct TaskRequest {
     pub goal: String,
     pub verified_facts: Vec<String>,
     pub remaining_work: String,
@@ -69,7 +69,7 @@ pub struct JobHandoff {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum JobOutcome {
+pub enum SubagentOutcome {
     Success { summary: String },
     Failed { summary: String },
     InsufficientInformation { summary: String },
@@ -78,51 +78,55 @@ pub enum JobOutcome {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct JobResult {
-    pub id: JobResultId,
+pub struct SubagentReport {
+    pub id: SubagentReportId,
     pub finished_at_ms: i64,
-    pub outcome: JobOutcome,
+    pub outcome: SubagentOutcome,
     pub unknown_operations: Vec<ExternalOperation>,
 }
 
-/// Published after terminal state is durable. Identity also survives through Job lookup.
+/// Published after the subagent's report is saved.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JobCompletion {
-    pub job_id: JobId,
-    pub origin: JobOrigin,
-    pub result: JobResult,
+pub struct SubagentCompletion {
+    pub subagent_id: SubagentId,
+    pub origin: TaskOrigin,
+    pub report: SubagentReport,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum JobState {
+pub enum SubagentState {
     Accepted,
     Running,
-    Finished { result: JobResult },
+    Finished {
+        #[serde(alias = "result")]
+        report: SubagentReport,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Job {
-    pub id: JobId,
-    pub origin: JobOrigin,
+pub struct Subagent {
+    pub id: SubagentId,
+    pub origin: TaskOrigin,
     pub accepted_at_ms: i64,
-    pub handoff: JobHandoff,
+    #[serde(alias = "handoff")]
+    pub request: TaskRequest,
     #[serde(flatten)]
-    pub state: JobState,
+    pub state: SubagentState,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Record {
     #[serde(flatten)]
-    job: Job,
+    subagent: Subagent,
     // Absence of a confirmed MCP reply after this marker is an unknown effect.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unconfirmed: BTreeMap<u64, ExternalOperation>,
 }
 
 impl Record {
-    fn finish(&mut self, mut outcome: JobOutcome) -> JobCompletion {
-        let mut unknown_operations = self.job.handoff.unknown_operations.clone();
+    fn finish(&mut self, mut outcome: SubagentOutcome) -> SubagentCompletion {
+        let mut unknown_operations = self.subagent.request.unknown_operations.clone();
         for operation in std::mem::take(&mut self.unconfirmed).into_values() {
             if !unknown_operations.contains(&operation) {
                 unknown_operations.push(operation);
@@ -130,27 +134,27 @@ impl Record {
         }
         if !unknown_operations.is_empty() {
             outcome = match outcome {
-                JobOutcome::Success { summary }
-                | JobOutcome::Failed { summary }
-                | JobOutcome::InsufficientInformation { summary } => {
-                    JobOutcome::UncertainExternalOutcome { summary }
+                SubagentOutcome::Success { summary }
+                | SubagentOutcome::Failed { summary }
+                | SubagentOutcome::InsufficientInformation { summary } => {
+                    SubagentOutcome::UncertainExternalOutcome { summary }
                 }
                 other => other,
             };
         }
-        let result = JobResult {
-            id: self.job.id.result_id(),
+        let report = SubagentReport {
+            id: self.subagent.id.report_id(),
             finished_at_ms: now_ms(),
             outcome,
             unknown_operations,
         };
-        self.job.state = JobState::Finished {
-            result: result.clone(),
+        self.subagent.state = SubagentState::Finished {
+            report: report.clone(),
         };
-        JobCompletion {
-            job_id: self.job.id.clone(),
-            origin: self.job.origin.clone(),
-            result,
+        SubagentCompletion {
+            subagent_id: self.subagent.id.clone(),
+            origin: self.subagent.origin.clone(),
+            report,
         }
     }
 }
@@ -158,23 +162,23 @@ impl Record {
 #[derive(Default)]
 struct State {
     records: Vec<Record>,
-    active: HashMap<JobId, CancellationToken>,
+    active: HashMap<SubagentId, CancellationToken>,
 }
 
 struct Owner {
     file: DurableFile,
     _lock: File,
     state: Mutex<State>,
-    completions: broadcast::Sender<JobCompletion>,
+    completions: broadcast::Sender<SubagentCompletion>,
     active_count: watch::Sender<usize>,
 }
 
 #[derive(Clone)]
-pub(super) struct Jobs(Arc<Owner>);
+pub(super) struct Subagents(Arc<Owner>);
 
 static OWNERS: OnceLock<Mutex<HashMap<PathBuf, Weak<Owner>>>> = OnceLock::new();
 
-impl Jobs {
+impl Subagents {
     pub(super) fn open(data: &Path) -> io::Result<Self> {
         let data = if data.as_os_str().is_empty() {
             Path::new(".")
@@ -188,11 +192,12 @@ impl Jobs {
         let mut owners = OWNERS
             .get_or_init(Mutex::default)
             .lock()
-            .expect("Job owners");
+            .expect("Subagent owners");
         owners.retain(|_, owner| owner.strong_count() != 0);
         if let Some(owner) = owners.get(&data).and_then(Weak::upgrade) {
             return Ok(Self(owner));
         }
+        // Keep the existing data and lock paths so prior records remain queryable.
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -211,9 +216,9 @@ impl Jobs {
         };
         let mut recovered = false;
         for record in &mut records {
-            if !matches!(record.job.state, JobState::Finished { .. }) {
-                record.finish(JobOutcome::Failed {
-                    summary: "The server stopped before this Job finished.".into(),
+            if !matches!(record.subagent.state, SubagentState::Finished { .. }) {
+                record.finish(SubagentOutcome::Failed {
+                    summary: "The server stopped before the subagent finished.".into(),
                 });
                 recovered = true;
             }
@@ -249,63 +254,63 @@ impl Jobs {
         );
     }
 
-    pub(super) fn lookup(&self, id: &JobId) -> Option<Job> {
+    pub(super) fn lookup(&self, id: &SubagentId) -> Option<Subagent> {
         self.0
             .state
             .lock()
-            .expect("Job state")
+            .expect("Subagent state")
             .records
             .iter()
-            .find(|record| &record.job.id == id)
-            .map(|record| record.job.clone())
+            .find(|record| &record.subagent.id == id)
+            .map(|record| record.subagent.clone())
     }
 
-    /// Include ongoing Jobs so a changed goal can retire their eventual result.
+    /// Include active subagents so a changed goal can retire their eventual report.
     pub(super) fn goals_for_connection(
         &self,
         conversation: &ConversationId,
         connection: ConnectionId,
-    ) -> Vec<(JobResultId, String)> {
+    ) -> Vec<(SubagentReportId, String)> {
         self.0
             .state
             .lock()
-            .expect("Job state")
+            .expect("Subagent state")
             .records
             .iter()
-            .map(|record| &record.job)
-            .filter(|job| {
-                job.origin.connection == Some(connection)
-                    && &job.origin.turn.conversation == conversation
+            .map(|record| &record.subagent)
+            .filter(|subagent| {
+                subagent.origin.connection == Some(connection)
+                    && &subagent.origin.turn.conversation == conversation
             })
-            .filter_map(|job| {
-                let id = match &job.state {
-                    JobState::Finished { result } => {
-                        if matches!(result.outcome, JobOutcome::Cancelled { .. }) {
+            .filter_map(|subagent| {
+                let id = match &subagent.state {
+                    SubagentState::Finished { report } => {
+                        if matches!(report.outcome, SubagentOutcome::Cancelled { .. }) {
                             return None;
                         }
-                        result.id.clone()
+                        report.id.clone()
                     }
-                    _ => job.id.result_id(),
+                    _ => subagent.id.report_id(),
                 };
-                Some((id, job.handoff.goal.clone()))
+                Some((id, subagent.request.goal.clone()))
             })
             .collect()
     }
 
-    fn recent(&self) -> Vec<Job> {
+    fn recent(&self) -> Vec<Subagent> {
         self.0
             .state
             .lock()
-            .expect("Job state")
+            .expect("Subagent state")
             .records
             .iter()
             .rev()
             .take(8)
-            .map(|record| record.job.clone())
+            .map(|record| record.subagent.clone())
             .collect()
     }
 
-    pub(super) fn completions(&self) -> broadcast::Receiver<JobCompletion> {
+    pub(super) fn reports(&self) -> broadcast::Receiver<SubagentCompletion> {
         self.0.completions.subscribe()
     }
 
@@ -320,50 +325,50 @@ impl Jobs {
 
     fn accept(
         &self,
-        origin: JobOrigin,
-        handoff: JobHandoff,
-    ) -> io::Result<(Job, CancellationToken)> {
-        let mut state = self.0.state.lock().expect("Job state");
-        let job = Job {
-            id: JobId(format!("job-{}", state.records.len() + 1)),
+        origin: TaskOrigin,
+        request: TaskRequest,
+    ) -> io::Result<(Subagent, CancellationToken)> {
+        let mut state = self.0.state.lock().expect("Subagent state");
+        let subagent = Subagent {
+            id: SubagentId(format!("subagent-{}", state.records.len() + 1)),
             origin,
             accepted_at_ms: now_ms(),
-            handoff,
-            state: JobState::Accepted,
+            request,
+            state: SubagentState::Accepted,
         };
         let mut next = state.records.clone();
         next.push(Record {
-            job: job.clone(),
+            subagent: subagent.clone(),
             unconfirmed: BTreeMap::new(),
         });
         save(&self.0.file, &next)?;
         state.records = next;
         let token = CancellationToken::new();
-        state.active.insert(job.id.clone(), token.clone());
+        state.active.insert(subagent.id.clone(), token.clone());
         self.0.active_count.send_replace(state.active.len());
-        tracing::info!(job = %job.id, conversation = %job.origin.turn.conversation, "Job accepted");
-        Ok((job, token))
+        tracing::info!(subagent = %subagent.id, conversation = %subagent.origin.turn.conversation, "Task accepted");
+        Ok((subagent, token))
     }
 
-    fn mark_running(&self, id: &JobId) -> io::Result<Option<()>> {
+    fn mark_running(&self, id: &SubagentId) -> io::Result<Option<()>> {
         self.update_active(id, |record| {
-            record.job.state = JobState::Running;
+            record.subagent.state = SubagentState::Running;
             Some(())
         })
     }
 
     fn fence_dispatch(
         &self,
-        id: &JobId,
+        id: &SubagentId,
         effect: u64,
         operation: ExternalOperation,
     ) -> io::Result<Option<()>> {
         self.update_active(id, |record| {
             // MCP offers no general idempotency contract. Even different arguments could
-            // address the same remote operation, so fence that tool for the rest of this Job.
+            // address the same remote operation, so fence that tool for the rest of this task.
             let tool_has_unknown = record
-                .job
-                .handoff
+                .subagent
+                .request
                 .unknown_operations
                 .iter()
                 .chain(record.unconfirmed.values())
@@ -376,24 +381,24 @@ impl Jobs {
         })
     }
 
-    fn confirm_effect(&self, id: &JobId, effect: u64) -> io::Result<Option<()>> {
+    fn confirm_effect(&self, id: &SubagentId, effect: u64) -> io::Result<Option<()>> {
         self.update_active(id, |record| record.unconfirmed.remove(&effect).map(|_| ()))
     }
 
     fn update_active<T>(
         &self,
-        id: &JobId,
+        id: &SubagentId,
         change: impl FnOnce(&mut Record) -> Option<T>,
     ) -> io::Result<Option<T>> {
-        let mut state = self.0.state.lock().expect("Job state");
+        let mut state = self.0.state.lock().expect("Subagent state");
         if !state.active.contains_key(id) {
             return Ok(None);
         }
         let mut next = state.records.clone();
         let record = next
             .iter_mut()
-            .find(|record| &record.job.id == id)
-            .expect("active Job record");
+            .find(|record| &record.subagent.id == id)
+            .expect("active Subagent record");
         let Some(result) = change(record) else {
             return Ok(None);
         };
@@ -402,42 +407,54 @@ impl Jobs {
         Ok(Some(result))
     }
 
-    pub(super) fn cancel(&self, id: &JobId) -> io::Result<Option<Job>> {
+    pub(super) fn stop(&self, id: &SubagentId) -> io::Result<Option<Subagent>> {
         self.finish(
             id,
-            JobOutcome::Cancelled {
-                summary: "Local Job execution stopped.".into(),
+            SubagentOutcome::Cancelled {
+                summary: "Local subagent execution stopped.".into(),
             },
         )
     }
 
-    fn finish(&self, id: &JobId, outcome: JobOutcome) -> io::Result<Option<Job>> {
-        let mut state = self.0.state.lock().expect("Job state");
-        let Some(index) = state.records.iter().position(|record| &record.job.id == id) else {
+    fn finish(&self, id: &SubagentId, outcome: SubagentOutcome) -> io::Result<Option<Subagent>> {
+        let mut state = self.0.state.lock().expect("Subagent state");
+        let Some(index) = state
+            .records
+            .iter()
+            .position(|record| &record.subagent.id == id)
+        else {
             return Ok(None);
         };
-        if matches!(state.records[index].job.state, JobState::Finished { .. }) {
-            return Ok(Some(state.records[index].job.clone()));
+        if matches!(
+            state.records[index].subagent.state,
+            SubagentState::Finished { .. }
+        ) {
+            return Ok(Some(state.records[index].subagent.clone()));
         }
-        let cancelled = matches!(outcome, JobOutcome::Cancelled { .. });
+        let cancelled = matches!(outcome, SubagentOutcome::Cancelled { .. });
         let mut next = state.records.clone();
         let completion = next[index].finish(outcome);
         save(&self.0.file, &next)?;
         state.records = next;
-        let token = state.active.remove(id).expect("active Job token");
+        let token = state.active.remove(id).expect("active Subagent token");
         if cancelled {
             token.cancel();
         }
-        tracing::info!(job = %id, result = %completion.result.id.0, "Job finished");
+        tracing::info!(subagent = %id, report = %completion.report.id.0, "Subagent finished");
         let _ = self.0.completions.send(completion);
         self.0.active_count.send_replace(state.active.len());
-        Ok(Some(state.records[index].job.clone()))
+        Ok(Some(state.records[index].subagent.clone()))
     }
 
-    async fn persist_result(&self, id: &JobId, token: CancellationToken, outcome: JobOutcome) {
+    async fn persist_report(
+        &self,
+        id: &SubagentId,
+        token: CancellationToken,
+        outcome: SubagentOutcome,
+    ) {
         let mut delay = Duration::from_millis(100);
         while let Err(error) = self.finish(id, outcome.clone()) {
-            tracing::warn!(job = %id, %error, "Could not save Job result");
+            tracing::warn!(subagent = %id, %error, "Could not save subagent report");
             tokio::select! {
                 _ = token.cancelled() => break,
                 _ = tokio::time::sleep(delay) => (),
@@ -452,7 +469,7 @@ fn save(file: &DurableFile, records: &[Record]) -> io::Result<()> {
     // make a previously rejected write durable as a side effect of a later one.
     if file.has_pending() {
         return Err(io::Error::other(
-            "Job durability is uncertain until the server reopens the store",
+            "Subagent durability is uncertain until the server reopens the store",
         ));
     }
     let bytes = serde_json::to_vec(records).map_err(io::Error::other)?;
@@ -483,4 +500,62 @@ fn ensure_data_dir(path: &Path) -> io::Result<()> {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig::{completion::Message, conversation::Conversation};
+    use serde_json::json;
+
+    #[test]
+    fn legacy_request_and_report_keep_their_ids() {
+        let data = tempfile::tempdir().unwrap();
+        let message_id = Conversation::default().push(Message::user("Check the archive"));
+        let origin = TaskOrigin {
+            turn: SourceRef::new(&ConversationId::default(), message_id),
+            connection: None,
+        };
+        let legacy_id = SubagentId("job-1".into());
+        let records = json!([{
+            "id": legacy_id,
+            "origin": origin,
+            "accepted_at_ms": 100,
+            "handoff": {
+                "goal": "Check the archive",
+                "verified_facts": [],
+                "remaining_work": "Read the station history",
+                "unknown_operations": []
+            },
+            "status": "finished",
+            "result": {
+                "id": "job-1-result",
+                "finished_at_ms": 200,
+                "outcome": {"kind": "success", "summary": "Archived reading: 12"},
+                "unknown_operations": []
+            }
+        }]);
+        fs::write(data.path().join("voice-jobs.json"), records.to_string()).unwrap();
+
+        let subagents = Subagents::open(data.path()).unwrap();
+        let legacy = subagents.lookup(&legacy_id).unwrap();
+        assert_eq!(legacy.request.goal, "Check the archive");
+        let SubagentState::Finished { report } = &legacy.state else {
+            panic!("expected a saved report");
+        };
+        assert_eq!(report.id.0, "job-1-result");
+        assert_eq!(
+            report.outcome,
+            SubagentOutcome::Success {
+                summary: "Archived reading: 12".into()
+            }
+        );
+
+        let (new, _) = subagents.accept(origin, legacy.request.clone()).unwrap();
+        assert_eq!(new.id.0, "subagent-2");
+        subagents.stop(&new.id).unwrap();
+        drop(subagents);
+        let reopened = Subagents::open(data.path()).unwrap();
+        assert_eq!(reopened.lookup(&legacy_id), Some(legacy));
+    }
 }

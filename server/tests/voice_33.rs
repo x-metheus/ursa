@@ -5,7 +5,7 @@ use std::{fs, time::Duration};
 
 use fixture::{CANCEL, Device, Fixture, HANDOFF, LOOKUP, ask, handoff, segment, tool};
 use serde_json::{Value, json};
-use server::agent::{ConversationId, Job, JobId, JobOutcome, JobState};
+use server::agent::{ConversationId, Subagent, SubagentId, SubagentOutcome, SubagentState};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     time::timeout,
@@ -13,7 +13,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
-const ACK: &str = "I’ve accepted job-1 and will work on it in the background.";
+const ACK: &str = "I’ve handed this task to subagent-1 to continue in the background.";
 
 #[tokio::test]
 async fn short_query_keeps_multiple_real_calls_and_spoken_segments() {
@@ -57,18 +57,18 @@ async fn durable_handoff_fences_the_foreground_batch_and_runs_in_isolation() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let agent = fixture.agent().await;
-        let mut completions = agent.job_completions();
+        let mut completions = agent.subagent_reports();
         let cancel = CancellationToken::new();
         let mut replies = ask(&agent, HANDOFF, cancel.clone()).await;
         let first = fixture.models.recv().await.unwrap();
-        first.offer("job_submit");
+        first.offer("task");
         first.offer("fixture_profile_update");
         first.answer(json!({"tool_calls":[station("must-not-dispatch"),handoff(),handoff()]}));
         assert_eq!(segment(&mut replies).await, ACK);
-        let accepted = stored_job(&fixture);
-        assert_eq!(accepted.handoff.goal, "Investigate the station history");
+        let accepted = stored_subagent(&fixture);
+        assert_eq!(accepted.request.goal, "Investigate the station history");
         assert_eq!(
-            accepted.handoff.verified_facts,
+            accepted.request.verified_facts,
             ["The current reading is 17"]
         );
         let origin = accepted.origin.clone();
@@ -79,14 +79,14 @@ async fn durable_handoff_fences_the_foreground_batch_and_runs_in_isolation() {
         let history =
             serde_json::to_string(&agent.history(&origin.turn.conversation).await.unwrap())
                 .unwrap();
-        assert!(history.contains("job_submit") && history.contains("accepted"));
+        assert!(history.contains("\"name\":\"task\"") && history.contains("accepted"));
         assert!(!history.contains("must-not-dispatch"));
 
         let background = fixture.models.recv().await.unwrap();
         let body = background.body.to_string();
         assert!(
             !body.contains(HANDOFF),
-            "foreground context leaked into the Job"
+            "foreground context leaked into the Subagent"
         );
         assert!(body.contains("The current reading is 17"));
         let names: Vec<_> = background.body["tools"]
@@ -98,10 +98,10 @@ async fn durable_handoff_fences_the_foreground_batch_and_runs_in_isolation() {
         assert_eq!(names, ["station_reading"]);
         let peer = fixture.agent().await;
         assert!(matches!(
-            peer.lookup_job(&accepted.id).unwrap().state,
-            JobState::Running
+            peer.lookup_subagent(&accepted.id).unwrap().state,
+            SubagentState::Running
         ));
-        let mut peer_completions = peer.job_completions();
+        let mut peer_completions = peer.subagent_reports();
         background.answer(json!({"tool_calls":[station("archive")]}));
         let archive = fixture.calls.recv().await.unwrap();
         assert_eq!(archive.body["arguments"]["station"], "archive");
@@ -112,37 +112,40 @@ async fn durable_handoff_fences_the_foreground_batch_and_runs_in_isolation() {
         let completion = completions.recv().await.unwrap();
         assert_eq!(peer_completions.recv().await.unwrap(), completion);
         assert_eq!(completion.origin, origin);
-        assert_eq!(completion.job_id, accepted.id);
-        assert!(completion.result.unknown_operations.is_empty());
+        assert_eq!(completion.subagent_id, accepted.id);
+        assert!(completion.report.unknown_operations.is_empty());
         assert_eq!(
-            completion.result.outcome,
-            JobOutcome::Success {
+            completion.report.outcome,
+            SubagentOutcome::Success {
                 summary: "Archived reading: 12".into()
             }
         );
         assert_eq!(
-            stored_job(&fixture).state,
-            JobState::Finished {
-                result: completion.result
+            stored_subagent(&fixture).state,
+            SubagentState::Finished {
+                report: completion.report
             }
         );
-        let stored = stored_job(&fixture);
-        assert_eq!(agent.lookup_job(&accepted.id), Some(stored.clone()));
+        let stored = stored_subagent(&fixture);
+        assert_eq!(agent.lookup_subagent(&accepted.id), Some(stored.clone()));
         assert_eq!(
-            agent.cancel_job(&accepted.id).unwrap(),
+            agent.stop_subagent(&accepted.id).unwrap(),
             Some(stored.clone())
         );
-        agent.wait_for_jobs().await;
+        agent.wait_for_subagents().await;
         assert!(completions.try_recv().is_err());
         drop(peer);
         drop(agent);
         let restarted = fixture.agent().await;
-        assert_eq!(restarted.lookup_job(&accepted.id), Some(stored.clone()));
+        assert_eq!(
+            restarted.lookup_subagent(&accepted.id),
+            Some(stored.clone())
+        );
         evidence(
             "handoff",
             json!({"origin":stored.origin,"state":stored.state,"background_tools":names}),
         );
-        assert!(restarted.job_completions().try_recv().is_err());
+        assert!(restarted.subagent_reports().try_recv().is_err());
         assert!(fixture.calls.try_recv().is_err());
         assert!(fixture.models.try_recv().is_err());
     })
@@ -151,7 +154,7 @@ async fn durable_handoff_fences_the_foreground_batch_and_runs_in_isolation() {
 }
 
 #[tokio::test]
-async fn device_hears_a_real_rejection_when_job_admission_cannot_be_written() {
+async fn device_hears_a_real_rejection_when_task_acceptance_cannot_be_written() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (_voice, address) = fixture.voice().await;
@@ -159,12 +162,12 @@ async fn device_hears_a_real_rejection_when_job_admission_cannot_be_written() {
         let mut device = Device::connect(&address).await;
         device.ask(1).await;
         let foreground = fixture.models.recv().await.unwrap();
-        foreground.offer("job_submit");
+        foreground.offer("task");
         foreground.answer(json!({"tool_calls":[handoff()]}));
         let retry = fixture.models.recv().await.unwrap();
         assert_eq!(retry.tool_reply("rejected")["status"], "rejected");
-        retry.answer(json!({"content":"The background Job could not be saved.\n","tool_calls":[station("current")]}));
-        assert_eq!(fixture.speech.recv().await.unwrap(), "The background Job could not be saved.");
+        retry.answer(json!({"content":"The task could not be saved.\n","tool_calls":[station("current")]}));
+        assert_eq!(fixture.speech.recv().await.unwrap(), "The task could not be saved.");
         device.finish_segment().await;
         let current = fixture.calls.recv().await.unwrap();
         assert_eq!(current.body["arguments"]["station"], "current");
@@ -174,25 +177,25 @@ async fn device_hears_a_real_rejection_when_job_admission_cannot_be_written() {
         device.finish_segment().await;
         assert!(!fixture.data().join("voice-jobs.json").exists());
         assert!(fixture.calls.try_recv().is_err());
-        evidence("admission_rejected", json!({"spoken_rejection":true,"foreground_mcp":"current","job_record_exists":false}));
+        evidence("admission_rejected", json!({"spoken_rejection":true,"foreground_mcp":"current","subagent_record_exists":false}));
     })
     .await
     .unwrap();
 }
 
 #[tokio::test]
-async fn device_reconnects_can_look_up_and_cancel_an_in_flight_job() {
+async fn device_reconnects_can_look_up_and_stop_an_in_flight_subagent() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (_voice, address) = fixture.voice().await;
         let mut first = Device::connect(&address).await;
         first.ask(1).await;
         let foreground = fixture.models.recv().await.unwrap();
-        foreground.offer("job_submit");
+        foreground.offer("task");
         foreground.answer(json!({"tool_calls":[handoff()]}));
         assert_eq!(fixture.speech.recv().await.unwrap(), ACK);
         let old = first.finish_segment().await;
-        let origin = stored_job(&fixture).origin;
+        let origin = stored_subagent(&fixture).origin;
         assert!(origin.connection.is_some());
         fixture
             .models
@@ -215,41 +218,41 @@ async fn device_reconnects_can_look_up_and_cancel_an_in_flight_job() {
         second.ask(2).await;
         let lookup = fixture.models.recv().await.unwrap();
         assert!(lookup.body["messages"].to_string().contains(LOOKUP));
-        lookup.answer(json!({"tool_calls":[job_tool("job_lookup")]}));
+        lookup.answer(json!({"tool_calls":[subagent_tool("task_status")]}));
         let running = fixture.models.recv().await.unwrap();
         assert_eq!(running.tool_reply("running")["status"], "running");
-        running.answer(json!({"content":"Job one is still running.\n"}));
+        running.answer(json!({"content":"Subagent one is still running.\n"}));
         assert_eq!(
             fixture.speech.recv().await.unwrap(),
-            "Job one is still running."
+            "Subagent one is still running."
         );
         assert!(second.finish_segment().await > old);
 
         second.ask(3).await;
         let cancel = fixture.models.recv().await.unwrap();
         assert!(cancel.body["messages"].to_string().contains(CANCEL));
-        cancel.answer(json!({"tool_calls":[job_tool("job_cancel")]}));
+        cancel.answer(json!({"tool_calls":[subagent_tool("task_stop")]}));
         let stopped = fixture.models.recv().await.unwrap();
-        let report = stopped.tool_reply("cancelled");
-        assert_eq!(report["result"]["outcome"]["kind"], "cancelled");
+        let stopped_task = stopped.tool_reply("cancelled");
+        assert_eq!(stopped_task["report"]["outcome"]["kind"], "cancelled");
         assert_eq!(
-            report["result"]["unknown_operations"][0]["tool"],
+            stopped_task["report"]["unknown_operations"][0]["tool"],
             "station_reading"
         );
         stopped.answer(
-            json!({"content":"Job one stopped, but the remote reading outcome is unknown.\n"}),
+            json!({"content":"Subagent one stopped, but the remote reading outcome is unknown.\n"}),
         );
         assert_eq!(
             fixture.speech.recv().await.unwrap(),
-            "Job one stopped, but the remote reading outcome is unknown."
+            "Subagent one stopped, but the remote reading outcome is unknown."
         );
         second.finish_segment().await;
-        let stored = stored_job(&fixture);
+        let stored = stored_subagent(&fixture);
         assert_eq!(stored.origin, origin);
-        assert_eq!(serde_json::to_value(stored).unwrap(), report);
+        assert_eq!(serde_json::to_value(stored).unwrap(), stopped_task);
         evidence(
             "cancel_after_reconnect",
-            json!({"old_ack_ignored":old,"job":report}),
+            json!({"old_ack_ignored":old,"subagent":stopped_task}),
         );
 
         // A late remote answer cannot overwrite the cancellation or start a model turn.
@@ -260,13 +263,13 @@ async fn device_reconnects_can_look_up_and_cancel_an_in_flight_job() {
             .recv()
             .await
             .unwrap()
-            .answer(json!({"tool_calls":[job_tool("job_lookup")]}));
+            .answer(json!({"tool_calls":[subagent_tool("task_status")]}));
         let after = fixture.models.recv().await.unwrap();
-        assert_eq!(after.tool_reply("cancelled"), report);
-        after.answer(json!({"content":"Job one remains cancelled.\n"}));
+        assert_eq!(after.tool_reply("cancelled"), stopped_task);
+        after.answer(json!({"content":"Subagent one remains cancelled.\n"}));
         assert_eq!(
             fixture.speech.recv().await.unwrap(),
-            "Job one remains cancelled."
+            "Subagent one remains cancelled."
         );
         second.finish_segment().await;
     })
@@ -275,7 +278,7 @@ async fn device_reconnects_can_look_up_and_cancel_an_in_flight_job() {
 }
 
 #[tokio::test]
-async fn job_finishes_after_button_interrupt_and_is_available_to_the_next_voice_turn() {
+async fn subagent_finishes_after_button_interrupt_and_reports_to_the_next_voice_turn() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut voice, address) = fixture.voice().await;
@@ -294,19 +297,19 @@ async fn job_finishes_after_button_interrupt_and_is_available_to_the_next_voice_
         assert_eq!(device.receive().await, json!({"type":"playback_ack_ignored","segment":old}));
         background.answer(conclusion("insufficient_information", "Which year should I check?"));
         wait_for_finished_event(&mut process_events).await;
-        let completed = stored_job(&fixture);
-        assert!(matches!(completed.state, JobState::Finished { result } if matches!(result.outcome, JobOutcome::InsufficientInformation { .. })));
+        let completed = stored_subagent(&fixture);
+        assert!(matches!(completed.state, SubagentState::Finished { report } if matches!(report.outcome, SubagentOutcome::InsufficientInformation { .. })));
 
         // The completion occurred while recording. Continue the existing voice request.
         device.record_sample(2).await;
         let policy = fixture.models.recv().await.unwrap();
         assert_ne!(policy.body["stream"], true);
         policy.answer(json!({"content":"[\"related\"]"}));
-        fixture.models.recv().await.unwrap().answer(json!({"tool_calls":[job_tool("job_lookup")]}));
+        fixture.models.recv().await.unwrap().answer(json!({"tool_calls":[subagent_tool("task_status")]}));
         let lookup = fixture.models.recv().await.unwrap();
-        assert_eq!(lookup.tool_reply("insufficient_information")["result"]["outcome"]["summary"], "Which year should I check?");
+        assert_eq!(lookup.tool_reply("insufficient_information")["report"]["outcome"]["summary"], "Which year should I check?");
         lookup.answer(json!({"content":"I can continue once you tell me the year.\n"}));
-        assert_eq!(fixture.speech.recv().await.unwrap(), "The Job needs more information. Which year should I check?");
+        assert_eq!(fixture.speech.recv().await.unwrap(), "The task needs more information. Which year should I check?");
         device.finish_segment().await;
         assert_eq!(fixture.speech.recv().await.unwrap(), "I can continue once you tell me the year.");
         let next = device.finish_segment().await;
@@ -316,7 +319,7 @@ async fn job_finishes_after_button_interrupt_and_is_available_to_the_next_voice_
 }
 
 #[tokio::test]
-async fn job_can_complete_offline_and_be_read_on_a_new_connection() {
+async fn subagent_can_complete_offline_and_be_queried_on_a_new_connection() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut voice, address) = fixture.voice().await;
@@ -335,8 +338,8 @@ async fn job_can_complete_offline_and_be_read_on_a_new_connection() {
         device.disconnect().await;
         background.answer(conclusion("success", "The archive is ready"));
         wait_for_finished_event(&mut process_events).await;
-        let completed = stored_job(&fixture);
-        assert!(matches!(completed.state, JobState::Finished { .. }));
+        let completed = stored_subagent(&fixture);
+        assert!(matches!(completed.state, SubagentState::Finished { .. }));
 
         let mut device = Device::connect(&address).await;
         device.ask(2).await;
@@ -345,7 +348,7 @@ async fn job_can_complete_offline_and_be_read_on_a_new_connection() {
             .recv()
             .await
             .unwrap()
-            .answer(json!({"tool_calls":[job_tool("job_lookup")]}));
+            .answer(json!({"tool_calls":[subagent_tool("task_status")]}));
         let lookup = fixture.models.recv().await.unwrap();
         assert_eq!(
             lookup.tool_reply("success"),
@@ -389,30 +392,32 @@ async fn restart_preserves_an_unknown_effect_and_never_redispatches_it() {
             .answer(json!({"tool_calls":[station("archive")]}));
         let issued = fixture.calls.recv().await.unwrap();
         assert_eq!(issued.body["arguments"]["station"], "archive");
-        let before = stored_job(&fixture);
-        assert!(matches!(before.state, JobState::Running));
+        let before = stored_subagent(&fixture);
+        assert!(matches!(before.state, SubagentState::Running));
         voice.kill().await.unwrap();
         issued.respond_late(json!("unobserved archive result"));
         drop(device);
 
         let agent = fixture.agent().await;
-        let after = agent.lookup_job(&JobId("job-1".into())).unwrap();
-        assert_eq!(after, stored_job(&fixture));
+        let after = agent
+            .lookup_subagent(&SubagentId("subagent-1".into()))
+            .unwrap();
+        assert_eq!(after, stored_subagent(&fixture));
         assert_eq!(after.origin, before.origin);
-        let JobState::Finished { result } = after.state else {
+        let SubagentState::Finished { report: result } = after.state else {
             panic!("expected recovered result");
         };
-        assert_eq!(result.id.0, "job-1-result");
+        assert_eq!(result.id.0, "subagent-1-result");
         assert!(matches!(
             result.outcome,
-            JobOutcome::UncertainExternalOutcome { .. }
+            SubagentOutcome::UncertainExternalOutcome { .. }
         ));
         assert_eq!(result.unknown_operations.len(), 1);
         assert_eq!(
             result.unknown_operations[0].arguments,
             json!({"station":"archive"})
         );
-        agent.wait_for_jobs().await;
+        agent.wait_for_subagents().await;
         assert!(fixture.models.try_recv().is_err());
         assert!(fixture.calls.try_recv().is_err());
         evidence(
@@ -429,7 +434,7 @@ async fn handoff_retains_a_foreground_transport_failure_even_if_the_model_omits_
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let agent = fixture.agent().await;
-        let mut completions = agent.job_completions();
+        let mut completions = agent.subagent_reports();
         let mut replies = ask(&agent, HANDOFF, CancellationToken::new()).await;
         fixture
             .models
@@ -462,14 +467,14 @@ async fn handoff_retains_a_foreground_transport_failure_even_if_the_model_omits_
                 .contains("unknown earlier outcome")
         );
         denied.answer(conclusion("success", "Attempted to confirm the archive"));
-        let result = completions.recv().await.unwrap().result;
+        let result = completions.recv().await.unwrap().report;
         assert!(matches!(
             result.outcome,
-            JobOutcome::UncertainExternalOutcome { .. }
+            SubagentOutcome::UncertainExternalOutcome { .. }
         ));
         assert_eq!(
             result.unknown_operations,
-            stored_job(&fixture).handoff.unknown_operations
+            stored_subagent(&fixture).request.unknown_operations
         );
         assert_eq!(
             result.unknown_operations[0].arguments,
@@ -486,7 +491,7 @@ async fn model_failure_produces_a_distinct_durable_failed_result() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let agent = fixture.agent().await;
-        let mut completions = agent.job_completions();
+        let mut completions = agent.subagent_reports();
         let mut replies = ask(&agent, HANDOFF, CancellationToken::new()).await;
         fixture
             .models
@@ -503,14 +508,14 @@ async fn model_failure_produces_a_distinct_durable_failed_result() {
             .answer(json!({"content":"Malformed result"}));
         let completion = completions.recv().await.unwrap();
         assert!(matches!(
-            completion.result.outcome,
-            JobOutcome::Failed { .. }
+            completion.report.outcome,
+            SubagentOutcome::Failed { .. }
         ));
-        assert!(completion.result.unknown_operations.is_empty());
+        assert!(completion.report.unknown_operations.is_empty());
         assert_eq!(
-            stored_job(&fixture).state,
-            JobState::Finished {
-                result: completion.result
+            stored_subagent(&fixture).state,
+            SubagentState::Finished {
+                report: completion.report
             }
         );
     })
@@ -522,11 +527,11 @@ async fn wait_for_finished_event(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
 ) {
     while let Some(line) = lines.next_line().await.unwrap() {
-        if line.contains("Job finished") {
+        if line.contains("Subagent finished") {
             return;
         }
     }
-    panic!("voice exited before a Job completion was recorded");
+    panic!("voice exited before a subagent report was saved");
 }
 
 fn evidence(scenario: &str, facts: Value) {
@@ -536,19 +541,19 @@ fn evidence(scenario: &str, facts: Value) {
     );
 }
 
-fn stored_job(fixture: &Fixture) -> Job {
+fn stored_subagent(fixture: &Fixture) -> Subagent {
     let bytes = fs::read(fixture.data().join("voice-jobs.json")).unwrap();
-    let mut jobs: Vec<Job> = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(jobs.len(), 1);
-    jobs.pop().unwrap()
+    let mut subagents: Vec<Subagent> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(subagents.len(), 1);
+    subagents.pop().unwrap()
 }
 
 fn station(name: &str) -> Value {
     tool("station_reading", json!({"station":name}))
 }
 
-fn job_tool(name: &str) -> Value {
-    tool(name, json!({"job_id":"job-1"}))
+fn subagent_tool(name: &str) -> Value {
+    tool(name, json!({"subagent_id":"subagent-1"}))
 }
 
 fn conclusion(kind: &str, summary: &str) -> Value {

@@ -193,9 +193,9 @@ async fn persona_defaults_and_configuration_survive_turn_local_style() {
                         "recall"
                             | SAVE_TOOL
                             | "manage_scheduled_tasks"
-                            | "job_submit"
-                            | "job_lookup"
-                            | "job_cancel"
+                            | "task"
+                            | "task_status"
+                            | "task_stop"
                     )
                 })
             }));
