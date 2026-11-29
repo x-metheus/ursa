@@ -13,6 +13,7 @@ use rig::{
         OutcomeAction, OutcomeEvent,
     },
     completion::AssistantContent,
+    effect::EffectKind,
     message::CallId,
     operation,
     tool::{
@@ -268,7 +269,7 @@ impl AgentHook for ForegroundDelegation {
 
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let mut state = self.0.lock().expect("foreground delegation");
-        if state.accepted.is_some() && event.completion_request().is_some() {
+        if state.accepted.is_some() && matches!(event.kind, EffectKind::Completion { .. }) {
             return DispatchAction::stop("Task durably accepted");
         }
         let (Some(submit), Some(name)) = (&state.submit, event.tool_name()) else {

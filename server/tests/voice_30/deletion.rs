@@ -63,11 +63,15 @@ async fn scenario(run: &str) {
     let log_part = root.join(format!("logs/{LOG}.jsonl.rig-part"));
     fs::write(&log_part, &tail).unwrap();
     let other_recovery = format!("recovered/{LOG}-archive-{}.part", "a".repeat(64));
-    store
-        .write_file(&other_recovery, b"another conversation's recovery")
-        .unwrap();
+    let other_tail = b"another conversation's recovery";
+    store.write_file(&other_recovery, other_tail).unwrap();
     let observation_part = root.join("files/observations/field-notes.json.rig-part");
     fs::write(&observation_part, TARGET).unwrap();
+    let numbered_parts = ["logs", "files/observations", "files/recovered"]
+        .map(|directory| root.join(directory).join("42.rig-part"));
+    for part in &numbered_parts {
+        fs::write(part, &tail).unwrap();
+    }
 
     let before = agent.history(&id).await.unwrap();
     let target = find(&before, TARGET);
@@ -121,7 +125,7 @@ async fn scenario(run: &str) {
     ));
     println!(
         "{}",
-        json!({"issue":31, "run":run, "phase":"before", "runtime":"Rig 0.46.0", "store":"rig-memory 0.46.0 DirStore",
+        json!({"issue":31, "run":run, "phase":"before", "runtime":"Rig 0.47.1", "store":"rig-memory 0.47.1 DirStore",
             "target":target.source, "control":control.source, "history_entries":before.len(),
             "target_in_history":true, "control_in_history":true,
             "shared_reflection_sources":mixed.sources.len(), "observation_text":mixed.text,
@@ -208,10 +212,14 @@ async fn scenario(run: &str) {
         .into_iter()
         .filter(|name| name.starts_with("recovered/"))
         .collect();
-    assert_eq!(recovery_files, [other_recovery]);
-    assert!(!recovery_part.exists());
-    assert!(!observation_part.exists());
-    assert!(!log_part.exists());
+    assert_eq!(recovery_files, [other_recovery.as_str()]);
+    assert_eq!(store.read_file(&other_recovery).unwrap(), other_tail);
+    for part in [recovery_part, observation_part, log_part]
+        .into_iter()
+        .chain(numbered_parts)
+    {
+        assert!(!part.exists(), "deletion left {}", part.display());
+    }
     assert!(!bytes_contain(
         &fs::read(root.join("files/observations/field-notes.json")).unwrap(),
         "Falcon observation"
@@ -236,7 +244,8 @@ async fn scenario(run: &str) {
             "reset_audit_records":audit.len(), "target_in_log_bytes":false, "target_in_audit_records":false,
         "target_recovered_as_of":false, "target_log_torn_tail_sidecars_remaining":0,
         "other_conversation_sidecar_retained":true, "target_log_and_observation_temp_files_removed":true,
-        "retained_ids_and_tool_pair":true, "append_after_restart":true, "result":"passed"})
+        "numbered_temp_files_removed":true, "retained_ids_and_tool_pair":true,
+        "append_after_restart":true, "result":"passed"})
     );
 }
 
@@ -376,8 +385,11 @@ async fn failed_log_replacement_keeps_old_raw_bytes_fenced_until_retry() {
     ask(&agent, &id, CONTROL).await;
     let target = agent.recall(QUERY).await.unwrap().hits.remove(0).source;
     let old_log = store.read_log(LOG).unwrap();
-    let blocked_part = root.join(format!("logs/{LOG}.jsonl.rig-part"));
-    fs::create_dir(&blocked_part).unwrap();
+    // Keep the log readable while making DirStore's writer lock unavailable.
+    let write_lock = root.join(".rig-memory.lock");
+    let saved_lock = root.join("saved-rig-lock");
+    fs::rename(&write_lock, &saved_lock).unwrap();
+    fs::create_dir(&write_lock).unwrap();
     assert!(agent.delete_message(&target).await.is_err());
     assert_eq!(store.read_log(LOG).unwrap(), old_log);
     assert!(agent.original(&target).await.is_err());
@@ -387,7 +399,9 @@ async fn failed_log_replacement_keeps_old_raw_bytes_fenced_until_retry() {
     let restarted = provider.agent(data.path());
     assert!(restarted.history(&id).await.is_err());
     assert!(restarted.delete_message(&target).await.is_err());
-    fs::remove_dir(blocked_part).unwrap();
+    assert_eq!(store.read_log(LOG).unwrap(), old_log);
+    fs::remove_dir(&write_lock).unwrap();
+    fs::rename(saved_lock, write_lock).unwrap();
     assert!(restarted.delete_message(&target).await.unwrap());
     assert!(restarted.original(&target).await.unwrap().is_none());
     assert!(!bytes_contain(&store.read_log(LOG).unwrap(), TARGET));

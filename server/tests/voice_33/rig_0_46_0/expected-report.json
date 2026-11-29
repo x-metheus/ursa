@@ -1,0 +1,9 @@
+{
+  "id": "job-1-result",
+  "finished_at_ms": 1795918366953,
+  "outcome": {
+    "kind": "success",
+    "summary": "Archived reading: 12"
+  },
+  "unknown_operations": []
+}

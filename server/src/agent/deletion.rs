@@ -103,16 +103,30 @@ impl Deletion {
             self.observations.save(&self.sessions, id)?;
         }
         let root = &self.sessions.root;
+        // A numbered part has no destination in its name. Acquire the DirStore writer
+        // lock before sweeping so every numbered part we see is a crash remnant.
+        // DirStore writes above acquire this same lock internally.
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(".rig-memory.lock"))?;
+        lock.lock()?;
+
+        let files = root.join("files");
         let observation = observations::file(id);
-        sync_if_present(&root.join("files").join(&observation))?;
-        remove_if_present(&root.join("files").join(format!("{observation}.rig-part")))?;
-        sync_if_present(&root.join("files/observations"))?;
-        sync_if_present(&root.join("files"))?;
+        sync_if_present(&files.join(&observation))?;
+        remove_if_present(&files.join(format!("{observation}.rig-part")))?;
+        purge_parts(&files.join("observations"), |_| false)?;
 
         let log = id.log_name();
-        remove_if_present(&root.join("logs").join(format!("{log}.jsonl.rig-part")))?;
-        File::open(root.join("logs"))?.sync_all()?;
-        purge_recovery(&root.join("files/recovered"), &log)?;
+        let log_part = format!("{log}.jsonl.rig-part");
+        purge_parts(&root.join("logs"), |name| name == log_part)?;
+        let recovery_prefix = format!("{log}-");
+        purge_parts(&files.join("recovered"), |name| {
+            is_recovery_file(name, &recovery_prefix)
+        })?;
+        sync_if_present(&files)?;
 
         // The marker is the last removal. If it reappears after a crash, the purge is idempotent.
         let marker = self.sessions.marker(id);
@@ -293,34 +307,39 @@ fn remove_results(entries: &mut Vec<Entry>, mut index: usize, calls: &HashSet<&C
     }
 }
 
-// Rig 0.46 sets torn writes aside at recovered/<log>-<sha256>.part. Those
-// fragments have no reliable MessageId. Purge this log's recovery files and
-// their atomic-write temporaries as a unit, leaving other logs' tails alone.
-fn purge_recovery(directory: &Path, log: &str) -> io::Result<()> {
+fn purge_parts(directory: &Path, matches_conversation: impl Fn(&str) -> bool) -> io::Result<()> {
     let files = match fs::read_dir(directory) {
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let prefix = format!("{log}-");
     for entry in files {
         let entry = entry?;
-        let name = entry.file_name();
-        let digest = name.to_str().and_then(|name| {
-            let tail = name.strip_prefix(&prefix)?;
-            tail.strip_suffix(".part")
-                .or_else(|| tail.strip_suffix(".part.rig-part"))
-        });
-        if digest.is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        if entry.file_name().to_str().is_some_and(|name| {
+            name.strip_suffix(".rig-part").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            }) || matches_conversation(name)
         }) {
             remove_if_present(&entry.path())?;
         }
     }
     File::open(directory)?.sync_all()
+}
+
+// Torn tails have no reliable MessageId. Match this log's committed sidecars
+// (recovered/<log>-<sha256>.part) and their destination-named Rig 0.46 temporaries.
+fn is_recovery_file(name: &str, log_prefix: &str) -> bool {
+    let Some(tail) = name.strip_prefix(log_prefix) else {
+        return false;
+    };
+    tail.strip_suffix(".part")
+        .or_else(|| tail.strip_suffix(".part.rig-part"))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {

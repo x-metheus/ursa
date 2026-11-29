@@ -16,29 +16,68 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const ACK: &str = "I’ve handed this task to subagent-1 to continue in the background.";
 
 #[tokio::test]
+async fn agent_reads_rig_0_46_conversation_and_report_with_stable_ids() {
+    timeout(TIMEOUT, async {
+        let fixture = Fixture::start().await;
+        let logs = fixture.data().join("voice-sessions/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("conversation-default.jsonl"),
+            include_bytes!("voice_33/rig_0_46_0/conversation-default.jsonl"),
+        )
+        .unwrap();
+        fs::write(
+            fixture.data().join("voice-jobs.json"),
+            include_bytes!("voice_33/rig_0_46_0/voice-jobs.json"),
+        )
+        .unwrap();
+
+        let agent = fixture.agent().await;
+        let history = agent.history(&ConversationId::default()).await.unwrap();
+        let expected_history: Value =
+            serde_json::from_str(include_str!("voice_33/rig_0_46_0/expected-history.json"))
+                .unwrap();
+        assert_eq!(json!(history), expected_history);
+
+        let subagent = agent.lookup_subagent(&SubagentId("job-1".into())).unwrap();
+        assert_eq!(subagent.origin.turn, history[0].source);
+        let SubagentState::Finished { report } = subagent.state else {
+            panic!("the saved subagent should have a finished Report");
+        };
+        let expected_report: Value =
+            serde_json::from_str(include_str!("voice_33/rig_0_46_0/expected-report.json")).unwrap();
+        assert_eq!(json!(report), expected_report);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn short_query_keeps_multiple_real_calls_and_spoken_segments() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let agent = fixture.agent().await;
         let mut replies = ask(
             &agent,
-            "Compare the two current station readings",
+            "Compare the three current station readings",
             CancellationToken::new(),
         )
         .await;
-        fixture
-            .models
-            .recv()
-            .await
-            .unwrap()
-            .answer(json!({"tool_calls":[station("north")]}));
-        let north = fixture.calls.recv().await.unwrap();
-        assert_eq!(north.body["arguments"]["station"], "north");
-        north.answer(json!("north: 17"));
+        let first = fixture.models.recv().await.unwrap();
+        first.offer("station_reading");
+        first.answer(json!({"tool_calls":[station("north"),station("east")]}));
+        for (station, reading) in [("north", "north: 17"), ("east", "east: 18")] {
+            let call = fixture.calls.recv().await.unwrap();
+            assert_eq!(call.body["arguments"]["station"], station);
+            call.answer(json!(reading));
+        }
         let second = fixture.models.recv().await.unwrap();
-        assert!(second.body["messages"].to_string().contains("north: 17"));
-        second.answer(json!({"content":"North is 17.\n","tool_calls":[station("south")]}));
-        assert_eq!(segment(&mut replies).await, "North is 17.");
+        let context = second.body["messages"].to_string();
+        assert!(context.contains("north: 17") && context.contains("east: 18"));
+        second.answer(
+            json!({"content":"North is 17 and east is 18.\n","tool_calls":[station("south")]}),
+        );
+        assert_eq!(segment(&mut replies).await, "North is 17 and east is 18.");
         let south = fixture.calls.recv().await.unwrap();
         assert_eq!(south.body["arguments"]["station"], "south");
         south.answer(json!("south: 19"));
@@ -47,6 +86,11 @@ async fn short_query_keeps_multiple_real_calls_and_spoken_segments() {
         last.answer(json!({"content":"South is 19.\n"}));
         assert_eq!(segment(&mut replies).await, "South is 19.");
         assert!(replies.recv().await.is_none());
+        let history = json!(agent.history(&ConversationId::default()).await.unwrap());
+        let transcript = history.to_string();
+        for text in ["north: 17", "east: 18", "south: 19", "South is 19."] {
+            assert!(transcript.contains(text), "missing {text} in {transcript}");
+        }
     })
     .await
     .unwrap();
