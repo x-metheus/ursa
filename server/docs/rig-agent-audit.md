@@ -1,5 +1,9 @@
 # Rig 0.46.0 与 Ursa Agent 实现核对
 
+Ursa 已在 #41 升到 Rig `0.47.1` 和 rmcp `3.12.0`。下文记录升级前的核对基线。新版仍由 `AgentRunner::stream()` 驱动前台，`Agent::into_tool()` 仍等待子 run。`ToolExecutionStarted` 发生在分派 hook 前，`ToolResultItem` 在批次结算前提供已接受的输出条目。跨批次的历史和外部操作判断仍使用 Rig 的最终响应、回执和分派证据。 [Rig 0.47.1 流式事件](https://docs.rs/rig/0.47.1/rig/agent/enum.MultiTurnStreamItem.html) · [Rig 0.47.1 `Agent::into_tool()`](https://docs.rs/rig/0.47.1/rig/agent/struct.Agent.html#method.into_tool)
+
+`rig-memory` 仍使用 `rig-session/4`，旧 Conversation 和 Report 已通过实际 Agent 的升级回归。`DirStore` 改用编号 `.rig-part`，删除流程在持有写锁时一起清理崩溃残留。序列化 Rig run 格式从 5 升到 7。Ursa 按自己的持久化记录恢复任务状态，已有的恢复策略继续适用。 [Rig 迁移指南](https://github.com/0xPlaygrounds/rig/blob/v0.47.1/MIGRATING.md?plain=1#L1543) · [旧数据回归](../tests/voice_33/rig_0_46_0/README.md) · [消息删除验收](issue-31-memory-deletion-acceptance.md)
+
 在 Rig 官方 coding agent 中，`task` 发起委派请求，`subagent` 执行委派，`report` 将结果传回发起者。Ursa 使用同一套术语，先保存任务请求，再启动具名的 Rig Agent 执行委派。 [Rig 官方 Subagents 指南](https://github.com/0xPlaygrounds/rig/blob/6e039cd24994bc1e7d963af6f6278df73a81b130/docs/agent.md#L225-L248) · [Ursa 委派](../src/agent/subagents/rig_run.rs#L90) · [Voice Server 术语](../../docs/glossary/voice-server/GLOSSARY.md)
 
 ## 版本与依赖

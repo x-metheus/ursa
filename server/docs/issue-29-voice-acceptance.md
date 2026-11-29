@@ -25,7 +25,7 @@ printf 'report=%s\n' "$report"
 test "$status" -eq 0
 ```
 
-请回传报告文件。通过记录应包含 `acceptance_exit=0`、`rig v0.46.0`、`rmcp v3.5.1`、一条通过的测试结果及 `{"issue":29,"result":"passed"}`。实现方根据以下证据核验报告。
+请回传报告文件。通过记录应包含 `acceptance_exit=0`、`rig v0.47.1`、`rmcp v3.12.0`、一条通过的测试结果及 `{"issue":29,"result":"passed"}`。实现方根据以下证据核验报告。
 
 1. `recording` 后出现 `{"asr":21}`。样本在按下前发送了其他 PCM 和单独的松开事件，听写端只收到按下到松开之间的采样。
 2. `wire_tool_call` 是环回 MCP 服务接收的 `station_reading` JSON-RPC 调用，参数为 `{"station":"test"}`。`tool_result` 与模型实际收到的同一调用结果吻合。
@@ -39,6 +39,6 @@ test "$status" -eq 0
 
 Ursa Agent 通过 `rig-memory::DirStore` 保存会话历史。每次 Rig run 通过 `AgentRunner::history` 传入已有历史，正常结束采用 `FinalResponse.messages`。按键打断 Voice turn 时，Agent 丢弃 `AgentRunner::stream()` 返回的流，并保存此前观察到的 `StreamEvent::Text`。`AgentHook::on_model_turn_finished`、`on_dispatch` 和 `on_outcome` 用于保存已观察到的工具调用，包括整批工具尚未提交时已经返回的结果，以及结果未知的在途调用。`McpConnection` 随 Agent 生命周期保留，工具由 Rig 的 `ToolServer` 管理。Voice Server 将最近一轮的播放确认传给 Agent，历史保存独立于设备确认。
 
-工作区锁定 Rig `0.46.0` 和 rmcp `3.5.1`。这个 Rig 版本的最低 Rust 版本为 `1.97.1`。 [官方迁移指南](https://github.com/0xPlaygrounds/rig/blob/v0.46.0/MIGRATING.md) · [AgentRunner](https://docs.rs/rig/0.46.0/rig/struct.AgentRunner.html) · [AgentHook](https://docs.rs/rig/0.46.0/rig/agent/trait.AgentHook.html) · [流式事件](https://docs.rs/rig/0.46.0/rig/agent/enum.MultiTurnStreamItem.html) · [Rig 0.46.0 会话记忆](https://github.com/0xPlaygrounds/rig/blob/v0.46.0/crates/rig-agent/README.md#conversation-memory) · [Rig MCP](https://docs.rs/rig-rmcp/0.46.0/rig_rmcp/)
+工作区锁定 Rig `0.47.1` 和 rmcp `3.12.0`，最低 Rust 版本为 `1.97.1`。 [官方迁移指南](https://github.com/0xPlaygrounds/rig/blob/v0.47.1/MIGRATING.md) · [AgentRunner](https://docs.rs/rig/0.47.1/rig/struct.AgentRunner.html) · [AgentHook](https://docs.rs/rig/0.47.1/rig/agent/trait.AgentHook.html) · [流式事件](https://docs.rs/rig/0.47.1/rig/agent/enum.MultiTurnStreamItem.html) · [Rig MCP](https://docs.rs/rig-rmcp/0.47.1/rig_rmcp/)
 
 正式验收覆盖固定模型样本。实时分段依赖模型按提示输出换行，模型轮次结束时会发送剩余文本。播放事实限于连接生命周期。实体固件接入与播放确认的验收步骤见 [#38 固件按键语音验收](../../firmware/docs/issue-38-push-to-talk-acceptance.md)。
