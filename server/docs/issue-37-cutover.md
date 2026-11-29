@@ -26,7 +26,7 @@ Voice Server 默认输出 `ursa::voice` 的 `tracing` 调试事件。可以用 `
 
 前台 Agent 通过 `task` 提交目标、已核实事实、剩余工作及结果未知的外部操作。每个数据目录的 `Subagents` 在一项独立操作中持久接纳 Task request 并启动一个 Rig run，之后才返回 `subagent_id`。按键或断线可以结束前台等待，已经持久接纳的任务仍会启动。保存被拒绝时没有 subagent 启动。委派 hook 在同批次只放行 `task`，接纳后结束前台 run。 [任务工具](../src/agent/subagents/rig_run.rs) · [持久接纳](../src/agent/subagents.rs)
 
-- **Report 提交**由同一个存储所有者负责。目录同步失败时，已核实的自然完成 Report 保留原 ID 和时间，继续同步同一替换。同步成功才更新查询并发布完成事件。此前拒绝的接纳或停止有各自的写入结果。无法核实替换时，`--agent-only TEXT` 通过正常错误路径退出。`task_status` 查询进度与 Report，`task_stop` 停止本地执行。 [存储与恢复](../src/agent/subagents.rs) · [持久替换](../src/durable.rs)
+- **Report 提交**由同一个存储所有者负责。目录同步失败时，已核实的自然完成 Report 保留原 ID 和时间，继续同步同一替换。同步成功才更新查询并发布完成事件。接纳或停止的候选写入在目录同步重试失败后，先恢复并同步原快照，再返回拒绝。无法确认恢复时，工具报告写入结果未知，存储停止新写入，`--agent-only TEXT` 通过正常错误路径退出。`task_status` 查询进度与 Report，`task_stop` 停止本地执行。 [存储与恢复](../src/agent/subagents.rs) · [持久替换](../src/durable.rs)
 - **MCP 回执**区分已确认成功、明确工具失败、未执行和已分派但结果未知。Subagent 在执行外部调用前保存标记，在 Rig 回执或未执行证据明确后清除该标记。重启时未完成任务根据持久标记报告 `failed` 或 `uncertain_external_outcome`。Scheduled Execution 复用回执判定，并使用自己的终态和恢复规则。 [Rig 回执判定](../src/agent/mcp_receipt.rs) · [两类执行回归](../tests/mcp_receipts.rs)
 - **后台结果交付**从保存后的完成事件读取稳定结果 ID、发起来源、目标和内容。Report 在存储锁内退出活跃集合并进入发起连接的事件队列。分类先读取活跃目标，再在待播队列的锁内处理已到达的 Report，因此保存完成后即可参与分类，开始播放后也会退出后续分类。`ResultDelivery` 按稳定 ID 合并相关事实、保留空闲播报或撤下旧目标。待分类的定时结果仍以 #36 的最终待播快照为截止点。 [待播队列与分类](../src/agent/background_results.rs) · [完成事件](../src/agent/subagents.rs)
 - **Spoken segment** 在实际开始时从待播队列取走结果 ID，持有该 ID 直到确认或结束本次播放。只有发出 `SegmentEnd` 后收到与当前段匹配的 `PlaybackAck` 才会确认。`synthesis started`、确认和打断事件用结果 ID 与段 ID 串联。按键打断后，尚未开始的合格结果仍待播。非空录音的转写为空或失败时，自动交付等下一次可解释的请求。断线释放连接的待播队列，重连后可主动查询已保存结果。 [设备会话](../src/voice_server/mod.rs) · [#42 按键与播放测试](../tests/voice_34/delivery.rs)

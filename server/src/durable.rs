@@ -123,7 +123,7 @@ impl DurableFile {
             }
             Err(WriteFailure::DirectorySync(_)) => (),
         }
-        let error = match self.recover(&mut state, &mut |_| Ok(())) {
+        let error = match self.recover(&mut state) {
             Ok(()) => return Ok(()),
             Err(RecoveryFailure::Frozen(error)) => {
                 return Err(io::Error::other(UncertainWrite(error.to_string())));
@@ -155,12 +155,9 @@ impl DurableFile {
     }
 
     fn write_unguarded(&self, state: &mut State, bytes: &[u8]) -> Result<(), WriteFailure> {
-        self.write(
-            state,
-            bytes,
-            |tmp, path| fs::rename(tmp, path).map(|()| true),
-            &mut |_| Ok(()),
-        )
+        self.write(state, bytes, |tmp, path| {
+            fs::rename(tmp, path).map(|()| true)
+        })
         .map(|_| ())
     }
 
@@ -171,7 +168,7 @@ impl DurableFile {
         } else {
             fs::remove_file(&self.path)?;
         }
-        if let Err(error) = self.sync(&mut |_| Ok(())) {
+        if let Err(error) = self.sync() {
             let verified = match previous {
                 Some(bytes) => fs::read(&self.path).ok().as_deref() == Some(bytes),
                 None => fs::symlink_metadata(&self.path)
@@ -182,7 +179,7 @@ impl DurableFile {
                     "visible restoration could not be verified: {error}"
                 )));
             }
-            self.sync(&mut |_| Ok(()))?;
+            self.sync()?;
         }
         Ok(())
     }
@@ -192,16 +189,10 @@ impl DurableFile {
     }
 
     pub(crate) fn retry_pending(&self) -> Result<(), RecoveryFailure> {
-        self.recover(&mut self.state.lock().expect("durable file"), &mut |_| {
-            Ok(())
-        })
+        self.recover(&mut self.state.lock().expect("durable file"))
     }
 
-    fn recover(
-        &self,
-        state: &mut State,
-        before_sync: &mut impl FnMut(&Path) -> io::Result<()>,
-    ) -> Result<(), RecoveryFailure> {
+    fn recover(&self, state: &mut State) -> Result<(), RecoveryFailure> {
         if let Some(reason) = &state.frozen {
             return Err(RecoveryFailure::Frozen(io::Error::other(reason.clone())));
         }
@@ -212,28 +203,24 @@ impl DurableFile {
                 state.pending = None;
                 return Err(RecoveryFailure::Frozen(io::Error::other(reason)));
             }
-            self.sync(before_sync)
-                .map_err(RecoveryFailure::DirectorySync)?;
+            self.sync().map_err(RecoveryFailure::DirectorySync)?;
             state.pending = None;
         }
         Ok(())
     }
 
-    /// `rename` may refuse a stale turn at the exact commit point. The sync
-    /// seam supports fault injection at the directory durability boundary.
+    /// `rename` may refuse a stale turn at the exact commit point.
     pub(crate) fn replace_guarded(
         &self,
         bytes: &[u8],
         rename: impl FnOnce(&Path, &Path) -> io::Result<bool>,
-        mut before_sync: impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<bool, WriteFailure> {
         let mut state = self.state.lock().expect("durable file");
-        self.recover(&mut state, &mut before_sync)
-            .map_err(|failure| match failure {
-                RecoveryFailure::DirectorySync(error) => WriteFailure::BeforeRename(error),
-                RecoveryFailure::Frozen(error) => WriteFailure::Blocked(error),
-            })?;
-        self.write(&mut state, bytes, rename, &mut before_sync)
+        self.recover(&mut state).map_err(|failure| match failure {
+            RecoveryFailure::DirectorySync(error) => WriteFailure::BeforeRename(error),
+            RecoveryFailure::Frozen(error) => WriteFailure::Blocked(error),
+        })?;
+        self.write(&mut state, bytes, rename)
     }
 
     fn write(
@@ -241,7 +228,6 @@ impl DurableFile {
         state: &mut State,
         bytes: &[u8],
         rename: impl FnOnce(&Path, &Path) -> io::Result<bool>,
-        before_sync: &mut impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<bool, WriteFailure> {
         let before = WriteFailure::BeforeRename;
         self.stage(bytes).map_err(before)?;
@@ -249,7 +235,7 @@ impl DurableFile {
             fs::remove_file(&self.temporary).map_err(before)?;
             return Ok(false);
         }
-        if let Err(error) = self.sync(before_sync) {
+        if let Err(error) = self.sync() {
             if fs::read(&self.path).ok().as_deref() == Some(bytes) {
                 state.pending = Some(bytes.to_vec());
                 return Err(WriteFailure::DirectorySync(error));
@@ -269,8 +255,7 @@ impl DurableFile {
         file.sync_all()
     }
 
-    fn sync(&self, before_sync: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
-        before_sync(&self.path)?;
+    fn sync(&self) -> io::Result<()> {
         #[cfg(test)]
         if let Some(hook) = self
             .before_sync
@@ -298,22 +283,19 @@ mod tests {
         let file = document(dir.path());
         file.replace(b"old").unwrap();
         let rename = |tmp: &Path, path: &Path| fs::rename(tmp, path).map(|()| true);
-        let fail_sync = |_: &Path| Err(io::Error::other("directory sync unavailable"));
+        file.set_before_sync(|_| Err(io::Error::other("directory sync unavailable")));
 
-        let first = file
-            .replace_guarded(b"heard", rename, fail_sync)
-            .unwrap_err();
+        let first = file.replace_guarded(b"heard", rename).unwrap_err();
         assert!(matches!(first, WriteFailure::DirectorySync(_)));
         assert!(matches!(
             file.replace(b"later"),
             Err(WriteFailure::Blocked(_))
         ));
-        let next = file
-            .replace_guarded(b"later", rename, fail_sync)
-            .unwrap_err();
+        let next = file.replace_guarded(b"later", rename).unwrap_err();
         assert!(matches!(next, WriteFailure::BeforeRename(_)));
         assert_eq!(fs::read(file.path()).unwrap(), b"heard");
 
+        file.set_before_sync(|_| Ok(()));
         file.retry().unwrap();
         file.replace(b"later").unwrap();
         assert_eq!(fs::read(file.path()).unwrap(), b"later");
@@ -379,15 +361,14 @@ mod tests {
     fn an_unverified_rename_stops_writes_until_the_file_is_reopened() {
         let dir = tempfile::tempdir().unwrap();
         let file = document(dir.path());
+        file.set_before_sync(|path| {
+            fs::write(path, b"external change")?;
+            Err(io::Error::other("directory sync unavailable"))
+        });
         let error = file
-            .replace_guarded(
-                b"candidate",
-                |tmp, path| fs::rename(tmp, path).map(|()| true),
-                |path| {
-                    fs::write(path, b"external change")?;
-                    Err(io::Error::other("directory sync unavailable"))
-                },
-            )
+            .replace_guarded(b"candidate", |tmp, path| {
+                fs::rename(tmp, path).map(|()| true)
+            })
             .unwrap_err();
         assert!(matches!(error, WriteFailure::Blocked(_)));
         assert!(file.replace(b"later").is_err());

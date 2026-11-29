@@ -444,16 +444,12 @@ impl WorkingMemory {
     fn save(&self, record: &ProfileRecord, active: Option<&CancellationToken>) -> io::Result<()> {
         let committed = self
             .document
-            .replace_guarded(
-                &serde_json::to_vec(record)?,
-                |temp, destination| {
-                    if active.is_some_and(CancellationToken::is_cancelled) {
-                        return Ok(false);
-                    }
-                    fs::rename(temp, destination).map(|()| true)
-                },
-                |_| Ok(()),
-            )
+            .replace_guarded(&serde_json::to_vec(record)?, |temp, destination| {
+                if active.is_some_and(CancellationToken::is_cancelled) {
+                    return Ok(false);
+                }
+                fs::rename(temp, destination).map(|()| true)
+            })
             .map_err(|error| error.into_io())?;
         if committed {
             Ok(())

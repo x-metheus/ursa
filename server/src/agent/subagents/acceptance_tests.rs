@@ -74,15 +74,11 @@ async fn accepts_task_after(end_turn: EndTurn) {
     // Hold the real DurableFile lock at its guarded rename seam. Declining this
     // rename leaves the store untouched for the one admission queued behind it.
     let gate = tokio::task::spawn_blocking(move || {
-        let replaced = store.0.file.replace_guarded(
-            b"[]",
-            |_, _| {
-                entered_rename.send(()).unwrap();
-                let _ = blocked.blocking_recv();
-                Ok(false)
-            },
-            |_| Ok(()),
-        );
+        let replaced = store.0.file.replace_guarded(b"[]", |_, _| {
+            entered_rename.send(()).unwrap();
+            let _ = blocked.blocking_recv();
+            Ok(false)
+        });
         assert!(!replaced.unwrap());
     });
     at_rename.await.unwrap();
