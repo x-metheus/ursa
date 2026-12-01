@@ -133,7 +133,7 @@ fn a_failed_write_cannot_advance_or_publish_an_occurrence() {
 }
 
 #[test]
-fn legacy_record_only_tasks_and_executions_survive_schema_upgrade() {
+fn record_only_tasks_and_executions_survive_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let now = time("2026-01-01T00:00:00Z");
     let mut store = Store::open(directory.path(), now).unwrap();
@@ -155,10 +155,6 @@ fn legacy_record_only_tasks_and_executions_survive_schema_upgrade() {
         .unwrap()
         .unwrap();
     drop(store);
-    let db = rusqlite::Connection::open(directory.path().join("scheduled-tasks.sqlite3")).unwrap();
-    db.execute("ALTER TABLE execution DROP COLUMN announcement", [])
-        .unwrap();
-    drop(db);
 
     let mut store = Store::open(directory.path(), due.at).unwrap();
     assert_eq!(
@@ -168,6 +164,49 @@ fn legacy_record_only_tasks_and_executions_survive_schema_upgrade() {
     let next = store.next().unwrap().unwrap();
     let claim = store.claim(next, next.at).unwrap().unwrap();
     assert_eq!(claim.task_type, TaskType::RecordOnly);
+}
+
+#[test]
+fn an_incompatible_execution_schema_leaves_saved_executions_untouched() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("scheduled-tasks.sqlite3");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE task (
+               id INTEGER PRIMARY KEY,
+               revision INTEGER NOT NULL DEFAULT 1,
+               spec TEXT NOT NULL,
+               next_due INTEGER,
+               state TEXT NOT NULL
+           );
+           CREATE TABLE execution (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               task_id INTEGER NOT NULL REFERENCES task(id),
+               revision INTEGER NOT NULL,
+               scheduled_at INTEGER NOT NULL,
+               task_type TEXT NOT NULL,
+               completed_at INTEGER,
+               outcome TEXT,
+               UNIQUE(task_id, revision, scheduled_at)
+           );
+           INSERT INTO task (id, spec, next_due, state) VALUES (
+               1,
+               '{"instruction":"record","rule":{"kind":"interval","seconds":10},"task_type":"record_only"}',
+               1767225620000,
+               'scheduled'
+           );
+           INSERT INTO execution (task_id, revision, scheduled_at, task_type)
+               VALUES (1, 1, 1767225610000, '"record_only"');"#,
+    )
+    .unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+
+    let error = Store::open(directory.path(), time("2026-01-01T00:01:00Z"))
+        .err()
+        .expect("startup should reject an incompatible Scheduled Execution schema");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
 #[test]

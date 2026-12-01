@@ -7,21 +7,94 @@ use std::{
     time::Duration,
 };
 
+use rig::{completion::Message, conversation::Conversation};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Subagent, SubagentId, SubagentOutcome, SubagentReport, SubagentState,
+    ReportAttempt, Subagent, SubagentId, SubagentOutcome, SubagentReport, SubagentState, Subagents,
+    TaskOrigin, TaskRequest,
     fixture::{self, Fixture, HANDOFF, ask, handoff, segment, tool},
 };
 use crate::{
-    agent::{Agent, ConversationId},
+    agent::{Agent, ConversationId, conversations::SourceRef},
     agent_only::run_agent_only,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const SUMMARY: &str = "Archived reading: 12";
+
+#[test]
+fn incompatible_task_request_and_report_fields_leave_saved_records_untouched() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("voice-jobs.json");
+    let saved = include_bytes!("../../../tests/voice_33/rig_0_46_0/voice-jobs.json");
+    let records: Value = serde_json::from_slice(saved).unwrap();
+    for (legacy, current) in [("handoff", "request"), ("result", "report")] {
+        let mut records = records.clone();
+        let record = records[0].as_object_mut().unwrap();
+        let field = record.remove(legacy).unwrap();
+        record.insert(current.into(), field);
+        let bytes = serde_json::to_vec(&records).unwrap();
+        fs::write(&path, &bytes).unwrap();
+
+        let error = Subagents::open(data.path())
+            .err()
+            .expect("startup should reject incompatible Subagent records");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn report_retry_after_a_staging_failure_keeps_new_sibling_records() {
+    let data = tempfile::tempdir().unwrap();
+    let subagents = Subagents::open(data.path()).unwrap();
+    let owner = &subagents.0;
+    let mut reports = subagents.reports();
+    let origin = TaskOrigin {
+        turn: SourceRef::new(
+            &ConversationId::default(),
+            Conversation::default().push(Message::user("Check the archive")),
+        ),
+        connection: None,
+    };
+    let request = TaskRequest {
+        goal: "Check the archive".into(),
+        verified_facts: Vec::new(),
+        remaining_work: "Read the station history".into(),
+        unknown_operations: Vec::new(),
+    };
+    let (first, _) = subagents.accept(origin.clone(), request.clone()).unwrap();
+    let outcome = SubagentOutcome::Success {
+        summary: SUMMARY.into(),
+    };
+    let staging = data.path().join("voice-jobs.json.tmp");
+    fs::create_dir(&staging).unwrap();
+    let mut prepared = None;
+    let mut attempt = || {
+        owner.try_commit_report(
+            &mut owner.state.lock().unwrap(),
+            &first.id,
+            &outcome,
+            &mut prepared,
+        )
+    };
+    assert!(matches!(attempt().unwrap(), ReportAttempt::Retry(_)));
+    assert!(reports.is_empty());
+    assert_eq!(subagents.lookup(&first.id), Some(first.clone()));
+
+    fs::remove_dir(staging).unwrap();
+    let (sibling, _) = subagents.accept(origin, request).unwrap();
+    assert!(matches!(attempt().unwrap(), ReportAttempt::Done));
+    let completion = reports.try_recv().unwrap();
+    assert_eq!(completion.subagent_id, first.id);
+    assert_eq!(subagents.lookup(&sibling.id), Some(sibling.clone()));
+    let bytes = fs::read(owner.file.path()).unwrap();
+    assert_eq!(visible_subagent(&bytes, &sibling.id), sibling);
+    assert_eq!(visible_report(&bytes, &first.id), completion.report);
+}
 
 #[tokio::test]
 async fn verified_report_commits_after_two_failed_directory_syncs_without_replay() {
