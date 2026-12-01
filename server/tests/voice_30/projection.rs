@@ -1,4 +1,11 @@
-use rig::message::{Message, ToolResultContent, UserContent};
+use rig::{
+    conversation::Conversation,
+    message::{
+        AssistantContent, AssistantMessage, CallId, Message, ToolName, ToolResultContent,
+        UserContent,
+    },
+};
+use rig_memory::Files;
 use server::agent::{ConnectionId, Original, SourceRef};
 
 use super::*;
@@ -252,6 +259,108 @@ async fn overlapping_background_observation_cannot_hide_required_tool_exchange_a
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn selecting_an_observation_does_not_reassign_an_orphaned_tool_result() {
+    let provider = Provider::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let tool = ToolName::new("station_reading").unwrap();
+    let original = [
+        Message::user("Read the station."),
+        Message::Assistant(AssistantMessage::new(vec![AssistantContent::tool_call(
+            REUSED_CALL,
+            tool.clone(),
+            json!({}),
+        )])),
+        Message::assistant("An intervening reply"),
+        Message::tool_result(
+            CallId::from_wire(REUSED_CALL),
+            tool,
+            "Orphaned legacy result",
+        ),
+    ];
+    let note = "Observation of the intervening reply.";
+    seed_observations(data.path(), original, &[(note, &[2])]);
+    let agent = provider.agent(data.path());
+    let id = ConversationId::default();
+    assert_eq!(agent.observations(&id).await.unwrap()[0].text, note);
+    ask(&agent, &id, FOLLOW_UP).await;
+    let request = streamed_request(&provider, FOLLOW_UP).await;
+    assert_eq!(system_count(&request, note), 1);
+    let output = request["messages"].to_string();
+    assert!(output.contains(REUSED_CALL));
+    assert!(!output.contains("Orphaned legacy result"));
+    assert!(
+        agent
+            .history(&id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| contains(&entry.message, "Orphaned legacy result"))
+    );
+}
+
+#[tokio::test]
+async fn first_eligible_observation_wins_a_source_overlap_after_restart() {
+    let provider = Provider::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let shared = "The shared original source";
+    let later_only = "The later note's unique original";
+    seed_observations(
+        data.path(),
+        [
+            Message::user(shared),
+            Message::assistant("First reply"),
+            Message::user(later_only),
+            Message::assistant("Reply to the later user"),
+        ],
+        &[(FIRST_SUMMARY, &[0, 1]), (REOBSERVED_SUMMARY, &[0, 2, 3])],
+    );
+    let id = ConversationId::default();
+    for input in [
+        "Inspect eligible overlapping observations",
+        "Inspect them after restart",
+    ] {
+        let agent = provider.agent(data.path());
+        let notes = agent.observations(&id).await.unwrap();
+        assert_eq!(notes[0].sources[0], notes[1].sources[0]);
+        ask(&agent, &id, input).await;
+        let request = streamed_request(&provider, input).await;
+        assert_eq!(system_count(&request, FIRST_SUMMARY), 1);
+        assert_eq!(system_count(&request, REOBSERVED_SUMMARY), 0);
+        assert_eq!(user_count(&request, shared), 0);
+        assert_eq!(user_count(&request, later_only), 1);
+    }
+}
+
+fn seed_observations<const N: usize>(
+    data: &std::path::Path,
+    messages: [Message; N],
+    notes: &[(&str, &[usize])],
+) {
+    let store = DirStore::open(data.join("voice-sessions")).unwrap();
+    let mut history = Conversation::from_messages(messages);
+    rig_memory::save(&store, "conversation-default", &mut history).unwrap();
+    // Seed persisted data shapes that need not be created by the current writer.
+    let entries: Vec<_> = history.entries().collect();
+    let records: Vec<_> = notes.iter().map(|(text, indexes)| {
+        let mut digest = blake3::Hasher::new();
+        let sources: Vec<_> = indexes.iter().map(|&index| {
+            let entry = entries[index];
+            digest.update(&entry.id.get().to_le_bytes());
+            digest.update(&entry.made.to_le_bytes());
+            digest.update(blake3::hash(&serde_json::to_vec(entry.message).unwrap()).as_bytes());
+            json!({"conversation": "default", "message_id": entry.id})
+        }).collect();
+        json!({"text":text,"sources":sources,"reflection":false,"source_digest":digest.finalize().to_hex().to_string()})
+    }).collect();
+    store
+        .write_file(
+            "observations/default.json",
+            &serde_json::to_vec(&records).unwrap(),
+        )
+        .unwrap();
 }
 
 async fn filler(agent: &Agent, id: &ConversationId, turn: usize) {

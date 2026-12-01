@@ -8,7 +8,7 @@ use std::{
 use rig::{
     Agent as RigAgent,
     completion::Message,
-    conversation::{Conversation, EntryRef, MessageId, pairing::answered_by},
+    conversation::{Conversation, EntryRef, MessageId, pairing},
     message::UserContent,
 };
 use rig_memory::Files;
@@ -279,9 +279,9 @@ impl Observations {
             // A split exchange forces both entries back to originals. Those
             // requirements only grow, even when a different note can now fit.
             let before = required_originals.len();
-            for &(call, result) in &exchanges {
-                if covered.contains(&call) != covered.contains(&result) {
-                    required_originals.extend([call, result]);
+            for pair in &exchanges {
+                if covered.contains(&pair.call_message) != covered.contains(&pair.result.message) {
+                    required_originals.extend([pair.call_message, pair.result.message]);
                 }
             }
             if required_originals.len() == before {
@@ -295,18 +295,50 @@ impl Observations {
                 preamble.push('\n');
             }
         }
+        let paired_results: HashSet<_> = exchanges.into_iter().map(|pair| pair.result).collect();
         entries
             .into_iter()
             .filter(|entry| !covered.contains(&entry.id))
-            .map(|entry| entry.message.clone())
+            .filter_map(|entry| original_for_prompt(entry, &paired_results))
             .collect()
     }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct ResultLocation {
+    message: MessageId,
+    part: usize,
+}
+
+struct ToolMessagePair {
+    call_message: MessageId,
+    result: ResultLocation,
+}
+
+fn original_for_prompt(
+    entry: EntryRef<'_>,
+    paired_results: &HashSet<ResultLocation>,
+) -> Option<Message> {
+    let Message::User { content } = entry.message else {
+        return Some(entry.message.clone());
+    };
+    // Rig would discard an orphan in the full transcript. Drop it before
+    // pruning can bring it next to an unrelated call with the same ID.
+    let kept = content.iter().enumerate().filter(|(part, content)| {
+        !matches!(content, UserContent::ToolResult(_))
+            || paired_results.contains(&ResultLocation {
+                message: entry.id,
+                part: *part,
+            })
+    });
+    let kept: Vec<_> = kept.map(|(_, content)| content.clone()).collect();
+    (content.is_empty() || !kept.is_empty()).then_some(Message::User { content: kept })
 }
 
 /// Pairs the message holding each call with the message holding its answer.
 /// Calls wait within one assistant reply. Rig reads adjacent nonempty user
 /// messages together, and results can span a system message while calls wait.
-fn paired_messages(entries: &[EntryRef<'_>]) -> Vec<(MessageId, MessageId)> {
+fn paired_messages(entries: &[EntryRef<'_>]) -> Vec<ToolMessagePair> {
     let mut pairs = Vec::new();
     let mut entries = entries.iter().peekable();
     while let Some(entry) = entries.next() {
@@ -339,9 +371,12 @@ fn paired_messages(entries: &[EntryRef<'_>]) -> Vec<(MessageId, MessageId)> {
                         })
                     {
                         entries.next();
-                        for part in content {
-                            match part {
-                                UserContent::ToolResult(result) => results.push((&result.call, id)),
+                        for (part, content) in content.iter().enumerate() {
+                            match content {
+                                UserContent::ToolResult(result) => {
+                                    results
+                                        .push((&result.call, ResultLocation { message: id, part }));
+                                }
                                 _ => ends_exchange = true,
                             }
                         }
@@ -353,10 +388,13 @@ fn paired_messages(entries: &[EntryRef<'_>]) -> Vec<(MessageId, MessageId)> {
             }
         }
         pairs.extend(
-            answered_by(calls, results)
+            pairing::answered_by(calls, results)
                 .into_iter()
                 .flatten()
-                .map(|result| (entry.id, result)),
+                .map(|result| ToolMessagePair {
+                    call_message: entry.id,
+                    result,
+                }),
         );
     }
     pairs

@@ -1,34 +1,34 @@
 # Ursa Observational Memory 设计复核
 
-复核基准为 Ursa `b2818b3` 和 Mastra `@mastra/memory` 1.41.3。本页对照实现并记录待验证的设计建议。[记忆流程与请求证据](memory-flow.md) · [Mastra 上游核对](mastra-observational-memory-research.md)
+复核基准为 Ursa `b2818b3` 和 Mastra `@mastra/memory` 1.41.3。本页记录优化前的对照与后续预算建议。#48–#50 落地后的流程见记忆流程。[记忆流程与请求证据](memory-flow.md) · [Mastra 上游核对](mastra-observational-memory-research.md)
 
 ## 优化方向
 
 由 Observational Memory 统一决定历史如何进入前台模型。模型每轮接收当前输入、仍需原样保留的历史和已激活的 observations。Message History 持久保存原文，供 OM、Recall、恢复和删除使用。Working Memory 继续提供当前用户资料。这里沿用 Mastra 的职责划分，Ursa 的验收规则落实到实际发出的请求。[当前记忆流程](memory-flow.md)
 
-1. **先修正请求组装。** 以消息 ID 和工具调用／结果配对为边界，统一选择原文和摘要。当前输入和本轮待使用的工具结果保留原样。对已完成的历史，成功保存且来源有效的 observation 替换它覆盖的原文。已覆盖的旧消息因删除重新进入最近四轮时，继续用摘要表示。工具配对或原文依赖与摘要冲突时，保留受影响的原文并暂缓注入对应摘要，同时补齐该摘要覆盖的其他原文。用正常连续对话、两条已复现的删除路径和观察失败作为请求级验收。每项同时检查来源仅出现一次、需要的内容仍然可用和工具配对完整。[已验证场景](memory-flow.md#ursa-请求中何时重复)
+1. **先修正请求组装。** 以消息 ID 和工具调用／结果配对为边界，统一选择原文和摘要。当前输入和本轮待使用的工具结果保留原样。对已完成的历史，成功保存且来源有效的 observation 替换它覆盖的原文。已覆盖的旧消息因删除重新进入最近四轮时，继续用摘要表示。工具配对或原文依赖与摘要冲突时，保留受影响的原文并暂缓注入对应摘要，同时补齐该摘要覆盖的其他原文。用正常连续对话、两条已复现的删除路径和观察失败作为请求级验收。每项同时检查来源仅出现一次、需要的内容仍然可用和工具配对完整。[已验证场景](memory-flow.md#修复前的重复路径)
 2. **再给工具内容和上下文设预算。** 先为大工具结果保留结论、必要参数、状态与来源，按工具类型限制送进模型和 Observer 的载荷。然后用实际请求的 token 数据校准后台观察、原文保留及反思预算，逐步替换固定四轮。优先保证中文语音追问、打断恢复和工具链继续执行，再比较成本与首段音频延迟。[阈值回放方案](#阈值如何定)
 
 ## 模型上下文与 Message History
 
 Mastra 启用 Observational Memory（OM）时，默认跳过独立的 `MessageHistory` 输入和输出处理器，由 OM 加载原文并维持持久化。客户端每轮传新消息。模型读取已激活的 observations、未被覆盖的原始消息以及当前输入。OM 生成的 observations 替换已覆盖的旧原文在 prompt 中的位置。`lastMessages` 的独立自动注入在此路径上不负责组装原文窗口。[Mastra core 源码](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/packages/core/src/memory/memory.ts#L949-L977) · [OM 消息持久化](https://github.com/mastra-ai/mastra/blob/05cad114ab838c3248e21dd8673203c636611cb1/packages/memory/src/processors/observational-memory/processor.ts#L576-L646) · [Mastra OM scope](https://mastra.ai/docs/memory/observational-memory#thread-scope-default)
 
-Ursa 已实现这项核心语义。`Observations::apply` 将保存且来源校验通过的 observations 放入 preamble，`.history(context)` 传入最近四轮以及其他尚未完整覆盖的轮次。当前用户输入由 `.prompt(input)` 单独提供。建议让 OM 继续独占「哪些历史原文进入模型」的决策，保留 `.history(context)` 作为这份筛选结果的传输入口。Message History 继续作为 Conversation 的原文记录，供 Recall、重启恢复和精确删除使用。后台结果的相关性判断目前还从 `context` 读取最近四条用户请求。调整原文窗口时，应让该判断直接从 Message History 取最近请求，以保持“继续刚才那个”的匹配行为。[前台路径](../src/agent/mod.rs#L525) · [原文选择](../src/agent/observations.rs#L253) · [后台结果](../src/agent/background_results.rs#L240) · [删除契约](issue-31-memory-deletion-acceptance.md)
+优化前，Ursa 已用摘要替换一部分历史原文。`Observations::apply` 将保存且来源校验通过的 observations 放入 preamble，`.history(context)` 传入最近四轮以及其他尚未完整覆盖的轮次。当前用户输入由 `.prompt(input)` 单独提供。Message History 保存 Conversation 的原文，支持 Recall、重启恢复和精确删除。后台结果的相关性判断当时从 `context` 读取最近四个用户文本片段。#48 将这一读取移到同一份 Message History 快照，以便“继续刚才那个”仍能匹配。[基线前台路径](https://github.com/x-metheus/ursa/blob/b2818b39ebd61cdde06ca06b85491d99d8196047/server/src/agent/mod.rs#L525-L546) · [基线原文选择](https://github.com/x-metheus/ursa/blob/b2818b39ebd61cdde06ca06b85491d99d8196047/server/src/agent/observations.rs#L253-L278) · [当前记忆流程](memory-flow.md) · [删除契约](issue-31-memory-deletion-acceptance.md)
 
-去重应按原始消息 ID 判断。每次请求先确定本轮实际注入的 observations，再用它们的覆盖范围选择原文。同一条消息应由一种表示进入默认会话上下文，工具调用和结果一起保留或一起被替换。现在的 `apply` 无条件注入有效 observations，再按轮次决定保留原文。本地请求探针确认了两个重复场景。删除较新的未回答请求使已观察的旧轮次进入最近四轮。删除已观察的工具结果让该轮含有尚未观察的新占位消息。两次请求都同时含对应摘要和旧原文。普通连续对话的测试则确认了完整覆盖的较早轮次从请求移出。后续调整应为两条删除路径补充长期回归断言。需要保留某个工具交换或近期原文时，不能同时注入覆盖它的摘要，也要确保该摘要涵盖的其他消息仍有可用表示。[当前选择规则](../src/agent/observations.rs#L253) · [删除规则](../src/agent/deletion.rs#L199) · [请求断言](../tests/voice_30.rs#L101)
+去重应按原始消息 ID 判断。每次请求先确定本轮实际注入的 observations，再用它们的覆盖范围选择原文。同一条消息应由一种表示进入默认会话上下文，工具调用和结果一起保留或一起被替换。优化前的 `apply` 无条件注入有效 observations，再按轮次决定保留原文。本地请求探针确认了两个重复场景。删除较新的未回答请求使已观察的旧轮次进入最近四轮。删除已观察的工具结果让该轮含有尚未观察的新占位消息。两次请求都同时含对应摘要和旧原文。普通连续对话的测试则确认了完整覆盖的较早轮次从请求移出。#49 与 #50 用请求级测试覆盖这两条删除路径以及再次观察后的来源重叠。[基线选择规则](https://github.com/x-metheus/ursa/blob/b2818b39ebd61cdde06ca06b85491d99d8196047/server/src/agent/observations.rs#L253-L278) · [删除规则](../src/agent/deletion.rs#L199) · [请求级回归](../tests/voice_30/projection.rs)
 
 同一仓库的旧路径曾配置 OM 的准备、激活和反思预算。`99fa88d` 切换到当前 Rig Agent 路径时替换了旧记忆模块。旧 `.env.example` 的 `URSA_MEMORY_*` 数值只可作为历史设计参考。[切换提交](https://github.com/x-metheus/ursa/commit/99fa88dd57977930764c612ca04e3a5eb15c67b5) · [切换前配置](https://github.com/x-metheus/ursa/blob/b036bcccf62d9d74970319d9448a97ab8be0a97d/.env.example#L57-L105)
 
 ## 机制差异与优先顺序
 
-| 机制 | Mastra 默认行为 | Ursa 当前行为和建议 |
+| 机制 | Mastra 默认行为 | Ursa 调整前的行为和后续方向 |
 | --- | --- | --- |
-| 观察与激活 | 约每 6k token 后台准备，原文到 30k 时激活，默认留下约 6k 原文。 | 留最近四轮。更早的待观察内容达四轮或 6k 估算 token 才触发，每批至多四轮，成功保存后直接用于后续请求。请求组装完成去重后，分别衡量待覆盖原文、后台批次和保留原文，再用 token 预算替换固定四轮。 |
+| 观察与激活 | 约每 6k token 后台准备，原文到 30k 时激活，默认留下约 6k 原文。 | 后台维护跳过最近四轮。更早的待观察内容达四轮或 6k 估算 token 才触发，每批至多四轮，成功保存后可用于后续请求。预算阶段分别衡量待覆盖原文、后台批次和保留原文，再用 token 预算替换固定四轮。 |
 | 工具链与超限 | 可在同一 Agent run 的步骤间检测；缓冲落后达 36k 时可同步观察，provider 报上下文超限有一次恢复重试。 | 主 Agent 结束本轮后才排后台观察，同一轮后续模型调用可反复接收越来越大的工具输出。优先限制单个工具结果进入模型的体积，并给下一次模型调用预留空间。先压缩已完成的工具交换，保持 call/result 配对；恢复动作应重试受影响的模型步骤，沿用已取得的结果，避免再次执行已发生的副作用。 |
 | 反思 | 观察日志按 token 预算反思，默认阈值 40k，可提前准备。 | 四条到达后尝试合并最早三条，以 UTF-8 字节数校验缩短；三条的 JSON 超 24,000 字节时直接失败，之后重试仍选相同三条。改用活跃 observations 的 token 预算，按能放入单次反思请求的范围压缩，并保留来源引用。 |
 | 内容 | Observer 可读工具参数、结果和可用附件。默认笔记带日期、优先级，合并重复动作，支持输入转换和脱敏。 | `searchable_text` 为 Recall 和 Observer 共用，工具名、参数、结果文本或 JSON 被抽成字符串。Observer 只有通用的事实提取指令，无按工具筛选、时间或时效字段；每批新观察也看不到旧笔记。给 Observer 独立的结构化输入，先按用途过滤，再做摘要和反思。 |
 
-[Mastra 原理及默认值](https://mastra.ai/docs/memory/observational-memory#how-it-works) · [Mastra 配置参考](https://mastra.ai/reference/memory/observational-memory) · [Ursa 触发和批次](../src/agent/observations.rs#L182) · [Ursa Observer 与 Reflector](../src/agent/observations.rs#L297) · [工具内容抽取](../src/agent/conversations.rs#L274)
+[Mastra 原理及默认值](https://mastra.ai/docs/memory/observational-memory#how-it-works) · [Mastra 配置参考](https://mastra.ai/reference/memory/observational-memory) · [Ursa 触发和批次](../src/agent/observations.rs#L182) · [Ursa Observer 与 Reflector 基线](https://github.com/x-metheus/ursa/blob/b2818b39ebd61cdde06ca06b85491d99d8196047/server/src/agent/observations.rs#L297-L370) · [工具内容抽取](../src/agent/conversations.rs#L274)
 
 ## 进入 observations 的内容
 
