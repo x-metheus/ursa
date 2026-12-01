@@ -231,8 +231,8 @@ async fn scenario(run: &str) {
     assert!(
         find(&appended, FOLLOW_UP).source.message_id > before.last().unwrap().source.message_id
     );
-    let requests = provider.requests.lock().await;
-    let context = requests.last().unwrap()["messages"].to_string();
+    let request = streamed_request(&provider, FOLLOW_UP).await;
+    let context = request["messages"].to_string();
     assert!(context.contains("Blue jar observation"));
     assert!(!context.contains(TARGET) && !context.contains("Falcon observation"));
     println!(

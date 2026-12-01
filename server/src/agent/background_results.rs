@@ -241,14 +241,14 @@ impl ResultDelivery {
         &self,
         (input_version, source): (u64, SourceRef),
         input: &str,
-        previous: &[Message],
+        previous_messages: &[Arc<Message>],
         subagents: &Subagents,
         observer: &RigAgent,
         cancel: &CancellationToken,
     ) -> Result<Vec<ResultSegment>, AgentError> {
-        let earlier: Vec<_> = previous
+        let earlier: Vec<_> = previous_messages
             .iter()
-            .filter_map(|message| match message {
+            .filter_map(|message| match message.as_ref() {
                 Message::User { content } => Some(content.iter()),
                 _ => None,
             })

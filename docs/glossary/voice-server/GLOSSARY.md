@@ -27,3 +27,20 @@ Saved instructions paired with a rule that determines when they run.
 **Scheduled Execution**
 
 One execution of a Scheduled Task for a particular due time.
+
+**Message History**
+
+The original messages recorded for a Conversation, including recorded tool exchanges.
+
+**Observational Memory**
+
+A Conversation's condensed account of earlier messages, used alongside recent messages to maintain continuity.
+_Avoid_: Observation Memory, OB Memory
+
+**Observation**
+
+A condensed note drawn from one or more original messages in a Conversation.
+
+**Working Memory**
+
+The current user profile shared across Conversations.

@@ -26,8 +26,12 @@ const TOOL_QUERY: &str = "Use recall to find the raptor's home.";
 
 #[path = "voice_30/deletion.rs"]
 mod deletion;
+#[path = "voice_30/observation_storage.rs"]
+mod observation_storage;
 #[path = "support/profile.rs"]
 mod profile;
+#[path = "voice_30/projection.rs"]
+mod projection;
 
 #[tokio::test]
 async fn long_conversation_preserves_originals_and_recalls_sources_after_restart() {
@@ -375,7 +379,11 @@ impl Provider {
 
 fn chat(request: Value) -> axum::response::Response {
     let messages = request["messages"].to_string();
+    if request["stream"] == true && projection::rejects(&request) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     if request["stream"] != true {
+        let fixture_answer = projection::completion(&request, &messages);
         let reflects = messages.contains("Compress earlier observations");
         let falcon = messages.contains(if reflects {
             "Falcon observation"
@@ -387,7 +395,9 @@ fn chat(request: Value) -> axum::response::Response {
         } else {
             CONTROL
         });
-        let text = if falcon && jar && reflects {
+        let text = if let Some(answer) = fixture_answer.as_deref() {
+            answer
+        } else if falcon && jar && reflects {
             "Falcon observation: a raptor nests near a landmark. Blue jar observation: baking culture."
         } else if falcon && jar {
             "Falcon observation: the peregrine nested near the tall landmark in the field notes. The user supplied the location as an observation. Blue jar observation: the user keeps a baking culture in a ceramic jar."
@@ -404,7 +414,9 @@ fn chat(request: Value) -> axum::response::Response {
             "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}]})).into_response();
     }
     let use_tool = messages.contains(TOOL_QUERY) && !messages.contains("\"role\":\"tool\"");
-    let (delta, reason) = if use_tool {
+    let (delta, reason) = if let Some(calls) = projection::tool_calls(&request) {
+        (json!({"role":"assistant","tool_calls":calls}), "tool_calls")
+    } else if use_tool {
         (
             json!({"role":"assistant","tool_calls":[{"index":0,"id":"recall_fixture","type":"function",
             "function":{"name":"recall","arguments":json!({"query":QUERY}).to_string()}}]}),
