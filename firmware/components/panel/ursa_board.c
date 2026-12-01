@@ -74,7 +74,7 @@ static esp_lcd_panel_io_handle_t ursa_display_io;
 static i2c_master_dev_handle_t ursa_touch_dev;
 static bool ursa_touch_was_ok = true;
 
-/* BQ27220 与触摸、音频共用新 I2C 驱动；现成 bq27220 组件使用旧 i2c_bus。 */
+/* BQ27220 与触摸和音频共用板载 I2C 主总线。 */
 esp_err_t ursa_battery_read(uint16_t *percent, int16_t *current_ma, uint16_t *voltage_mv)
 {
     static i2c_master_dev_handle_t battery;

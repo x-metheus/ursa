@@ -210,29 +210,11 @@ pub struct SavedNetworkInfo {
     pub last_success: u64,
 }
 
-/// 存放里读回的内容：新格式的记录，以及还没迁移的旧单条凭据。
-///
-/// 旧版只有一组 `ssid` / `pass`。它继续用于接入，成功之后才作为一条默认
-/// 自动加入的记录写进新列表；写失败时它仍留在存放里。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct StoredCredentials {
-    pub networks: Vec<SavedNetwork>,
-    pub legacy: Option<Credentials>,
-}
-
 /// 已保存网络的存放。固件写 NVS，主机测试写内存。
 pub trait CredentialStore {
-    /// 读回全部记录和可能还没迁移的旧凭据。键不存在是 `Ok` 的空列表；
-    /// 读失败或内容损坏是 `Err`——调用方必须保留原来的字节，不能当成空。
-    fn load(&self) -> Result<StoredCredentials, String>;
+    /// 键不存在是 `Ok` 的空列表；读失败或内容损坏时返回 `Err`，保留原来的字节。
+    fn load(&self) -> Result<Vec<SavedNetwork>, String>;
 
-    /// 一次写入整份记录。只在取得可用地址之后调用。
-    ///
-    /// 实现必须把整份记录当成一次提交：写失败时旧记录仍然可用。固件用单个
-    /// NVS blob 做到这一点。
+    /// 一次提交整份记录。写失败时旧记录仍然可用。
     fn save(&mut self, networks: &[SavedNetwork]) -> Result<(), String>;
-
-    /// 新列表可靠保存之后移除旧版单条凭据。列表已经可用，这一步失败只会留下
-    /// 过时的键；下次启动时 `load` 会因身份已在列表里而忽略它们。
-    fn clear_legacy(&mut self) -> Result<(), String>;
 }

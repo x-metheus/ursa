@@ -9,9 +9,7 @@ use rig::{
     Agent as RigAgent,
     completion::Message,
     conversation::{Conversation, EntryRef, MessageId},
-    message::UserContent,
 };
-use rig_memory::Files;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -19,6 +17,7 @@ use tokio::sync::mpsc;
 use super::{
     AgentError,
     conversations::{ConversationId, Sessions, SourceRef, searchable_text, text_chunks},
+    message_history,
 };
 
 const RECENT_TURNS: usize = 4;
@@ -89,20 +88,17 @@ async fn refresh(
     // This lock is only used by maintenance, including workers in other Agent instances.
     let _maintenance = sessions.lock_observations(id)?;
     let (history, mut notes) = {
-        let _visibility = sessions.lock_visibility(true)?;
-        if sessions.pending_deletion(id)?.is_some() {
+        let visible = sessions.visible()?;
+        let Some(history) = visible.snapshot(id)? else {
             return Ok(());
-        }
-        let history = sessions.load(id)?;
+        };
         let notes = Observations::load(sessions, id, &history)?;
         (history, notes)
     };
     let started_at = Instant::now();
     while notes.update(observer, id, &history).await? {
-        let _visibility = sessions.lock_visibility(true)?;
-        if sessions.pending_deletion(id)?.is_some()
-            || sessions.load(id)?.lineage() != history.lineage()
-        {
+        let visible = sessions.visible()?;
+        if !visible.includes(id, &history)? {
             tracing::debug!(target: "ursa::voice", conversation = %id, "discarded observations from superseded history");
             return Ok(());
         }
@@ -127,7 +123,7 @@ impl Observations {
     }
 
     pub(super) fn read(sessions: &Sessions, id: &ConversationId) -> Result<Self, AgentError> {
-        match sessions.store.read_file(&file(id)) {
+        match sessions.read_observations(id) {
             Ok(bytes) => Ok(Self(serde_json::from_slice(&bytes)?)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self(Vec::new())),
             Err(error) => Err(error.into()),
@@ -167,9 +163,7 @@ impl Observations {
     }
 
     pub(super) fn save(&self, sessions: &Sessions, id: &ConversationId) -> Result<(), AgentError> {
-        sessions
-            .store
-            .write_file(&file(id), &serde_json::to_vec(&self.0)?)?;
+        sessions.write_observations(id, &serde_json::to_vec(&self.0)?)?;
         Ok(())
     }
 
@@ -258,7 +252,8 @@ impl Observations {
         previous_len: usize,
     ) -> Vec<Message> {
         let entries: Vec<_> = history.entries().take(previous_len).collect();
-        let exchanges = paired_messages(&entries);
+        let exchanges =
+            message_history::exchanges(entries.iter().map(|entry| (entry.id, entry.message)));
         let mut required_originals = HashSet::new();
         let (observations, covered) = loop {
             let mut covered = HashSet::new();
@@ -280,8 +275,8 @@ impl Observations {
             // requirements only grow, even when a different note can now fit.
             let before = required_originals.len();
             for pair in &exchanges {
-                if covered.contains(&pair.call_message) != covered.contains(&pair.result.message) {
-                    required_originals.extend([pair.call_message, pair.result.message]);
+                if covered.contains(&pair.call.message) != covered.contains(&pair.result.message) {
+                    required_originals.extend([pair.call.message, pair.result.message]);
                 }
             }
             if required_originals.len() == before {
@@ -295,113 +290,12 @@ impl Observations {
                 preamble.push('\n');
             }
         }
-        let paired_results: HashSet<_> = exchanges.into_iter().map(|pair| pair.result).collect();
         entries
             .into_iter()
             .filter(|entry| !covered.contains(&entry.id))
-            .filter_map(|entry| original_for_prompt(entry, &paired_results))
+            .map(|entry| entry.message.clone())
             .collect()
     }
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct ResultLocation {
-    message: MessageId,
-    part: usize,
-}
-
-struct ToolMessagePair {
-    call_message: MessageId,
-    result: ResultLocation,
-}
-
-fn original_for_prompt(
-    entry: EntryRef<'_>,
-    paired_results: &HashSet<ResultLocation>,
-) -> Option<Message> {
-    let Message::User { content } = entry.message else {
-        return Some(entry.message.clone());
-    };
-    // Rig would discard an orphan in the full transcript. Drop it before
-    // pruning can bring it next to an unrelated call with the same ID.
-    let kept = content.iter().enumerate().filter(|(part, content)| {
-        !matches!(content, UserContent::ToolResult(_))
-            || paired_results.contains(&ResultLocation {
-                message: entry.id,
-                part: *part,
-            })
-    });
-    let kept: Vec<_> = kept.map(|(_, content)| content.clone()).collect();
-    (content.is_empty() || !kept.is_empty()).then_some(Message::User { content: kept })
-}
-
-/// Resolve results against the original history before pruning changes its
-/// boundaries. Rig drops blank text before grouping adjacent user messages.
-/// A group keeps calls pending across a system message only when it supplied
-/// at least one matching result and contained no other sendable content.
-fn paired_messages(entries: &[EntryRef<'_>]) -> Vec<ToolMessagePair> {
-    let mut pairs = Vec::new();
-    let mut entries = entries
-        .iter()
-        .filter(|entry| match entry.message {
-            Message::System { content } => !content.trim().is_empty(),
-            Message::User { content } => content.iter().any(|part| !blank_user_text(part)),
-            Message::Assistant(_) => true,
-        })
-        .peekable();
-    while let Some(entry) = entries.next() {
-        let Message::Assistant(reply) = entry.message else {
-            continue;
-        };
-        if reply.stop.as_ref().is_some_and(|stop| stop.is_failure()) {
-            continue;
-        }
-        let mut waiting: Vec<_> = reply.tool_calls().map(|call| &call.id).collect();
-        while !waiting.is_empty() {
-            let Some(next) = entries.peek() else { break };
-            match next.message {
-                Message::Assistant(_) => break,
-                Message::System { .. } => {
-                    entries.next();
-                }
-                Message::User { .. } => {
-                    let before = pairs.len();
-                    let mut has_input = false;
-                    while let Some((id, content)) =
-                        entries.peek().and_then(|entry| match entry.message {
-                            Message::User { content } => Some((entry.id, content)),
-                            _ => None,
-                        })
-                    {
-                        entries.next();
-                        for (part, content) in content.iter().enumerate() {
-                            if let UserContent::ToolResult(result) = content {
-                                if let Some(call) =
-                                    waiting.iter().position(|id| **id == result.call)
-                                {
-                                    waiting.remove(call);
-                                    pairs.push(ToolMessagePair {
-                                        call_message: entry.id,
-                                        result: ResultLocation { message: id, part },
-                                    });
-                                }
-                            } else if !blank_user_text(content) {
-                                has_input = true;
-                            }
-                        }
-                    }
-                    if has_input || pairs.len() == before {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    pairs
-}
-
-fn blank_user_text(part: &UserContent) -> bool {
-    matches!(part, UserContent::Text(text) if text.text.trim().is_empty())
 }
 
 impl StoredObservation {

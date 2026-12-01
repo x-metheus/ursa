@@ -272,16 +272,20 @@ impl ScanSchedule {
     /// 结果的恢复扫描。
     pub fn refresh_for_recovery(&mut self) {
         self.recovery = true;
-        self.pending = true;
+        if !self.in_flight {
+            self.pending = true;
+        }
     }
 
     /// 恢复流程那次扫描结束了（成功、失败或被连接打断都算）。
     pub fn recovery_finished(&mut self) {
         self.recovery = false;
+        if self.presence != Presence::Visible {
+            self.pending = false;
+        }
     }
 
     /// 有恢复流程的扫描在排队或在飞。
-    #[cfg(test)]
     pub fn recovery_pending(&self) -> bool {
         self.recovery
     }

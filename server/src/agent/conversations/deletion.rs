@@ -9,19 +9,17 @@ use std::{
 use rig::{
     Agent as RigAgent,
     completion::Message,
-    conversation::{
-        Author, Change, Conversation, Entry, MessageId,
-        pairing::{self, PairingError},
-    },
-    message::{CallId, ToolResultContent, UserContent},
+    conversation::{Author, Change, Conversation, Entry, MessageId},
+    message::{ToolResultContent, UserContent},
 };
 use rig_memory::{Files, LogRecord, MemoryStore, Store};
 
-use super::{
-    AgentError,
-    conversations::{ConversationId, Sessions, SourceRef},
+use crate::agent::{
+    AgentError, message_history,
     observations::{self, Observations},
 };
+
+use super::{ConversationId, Sessions, SourceRef};
 
 /// Owns the conversation writer lock until the purge finishes or is left for retry.
 pub(super) struct Deletion {
@@ -116,13 +114,9 @@ impl Deletion {
         let files = root.join("files");
         let observation = observations::file(id);
         sync_if_present(&files.join(&observation))?;
-        remove_if_present(&files.join(format!("{observation}.rig-part")))?;
         purge_parts(&files.join("observations"), |_| false)?;
-
-        let log = id.log_name();
-        let log_part = format!("{log}.jsonl.rig-part");
-        purge_parts(&root.join("logs"), |name| name == log_part)?;
-        let recovery_prefix = format!("{log}-");
+        purge_parts(&root.join("logs"), |_| false)?;
+        let recovery_prefix = format!("{}-", id.log_name());
         purge_parts(&files.join("recovered"), |name| {
             is_recovery_file(name, &recovery_prefix)
         })?;
@@ -141,7 +135,7 @@ impl Sessions {
         self.turn_locks().join(format!("{id}.deleting"))
     }
 
-    pub(super) fn pending_deletion(
+    pub(in crate::agent::conversations) fn pending_deletion(
         &self,
         id: &ConversationId,
     ) -> Result<Option<MessageId>, AgentError> {
@@ -150,15 +144,6 @@ impl Sessions {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
-    }
-
-    pub(super) fn check_available(&self, id: &ConversationId) -> Result<(), AgentError> {
-        if self.pending_deletion(id)?.is_some() {
-            return Err(
-                io::Error::other("this conversation has an unfinished message deletion").into(),
-            );
-        }
-        Ok(())
     }
 
     fn mark_deletion(&self, source: &SourceRef) -> Result<(), AgentError> {
@@ -197,73 +182,54 @@ fn encode_reset(
 }
 
 fn remove_entry(history: &mut Conversation, index: usize) -> Result<(), AgentError> {
-    let before = history.clone();
     let by = Author::plugin("ursa-message-deletion");
-    let target = history.messages()[index].clone();
-    if let Message::Assistant(assistant) = target.as_ref()
-        && assistant.tool_calls().next().is_some()
+    if let Message::Assistant(reply) = history.messages()[index].as_ref()
+        && reply.tool_calls().next().is_some()
     {
-        // Remove only results associated with this assistant turn. Reused wire call IDs in
-        // other turns are independent. A result entry with other content keeps its own ID.
-        let calls: HashSet<_> = assistant.tool_calls().map(|call| &call.id).collect();
-        let mut entries: Vec<_> = (0..history.messages().len())
-            .filter_map(|at| history.entry(at))
+        let exchanges =
+            message_history::exchanges(history.messages().iter().map(Arc::as_ref).enumerate());
+        let answers: HashSet<_> = exchanges
+            .into_iter()
+            .filter(|exchange| exchange.call.message == index)
+            .map(|exchange| exchange.result)
             .collect();
-        entries.remove(index);
-        remove_results(&mut entries, index, &calls);
+        let entries = (0..history.messages().len())
+            .filter(|&at| at != index)
+            .filter_map(|at| {
+                let mut entry = history.entry(at)?;
+                if let Message::User { content } = entry.message.as_ref()
+                    && answers.iter().any(|answer| answer.message == at)
+                {
+                    let mut retained = content.clone();
+                    message_history::retain_parts(&mut retained, at, &answers);
+                    if retained.is_empty() {
+                        return None;
+                    }
+                    entry.message = Arc::new(Message::User { content: retained });
+                }
+                Some(entry)
+            })
+            .collect();
         history.set_entries(entries, by);
     } else {
-        // Keep a surviving call paired with a content-free error result under a fresh ID.
-        // Where a plain user message separated two assistant entries, a neutral boundary
-        // preserves both IDs and keeps Rig from merging the entries.
-        let replacement = match target.as_ref() {
+        let replacement = match history.messages()[index].as_ref() {
             Message::User { content } => deleted_results(content),
             _ => None,
         }
         .or_else(|| {
-            let assistant = |at: usize| {
-                history
-                    .messages()
-                    .get(at)
-                    .is_some_and(|message| matches!(message.as_ref(), Message::Assistant(_)))
+            // Keep the stored replies on either side distinct during model replay.
+            let is_reply = |at| {
+                matches!(
+                    history.messages().get(at).map(Arc::as_ref),
+                    Some(Message::Assistant(_))
+                )
             };
-            (index > 0 && assistant(index - 1) && assistant(index + 1))
+            (index.checked_sub(1).is_some_and(is_reply) && is_reply(index + 1))
                 .then(|| Message::system("A previous message was deleted."))
         });
         history.splice(index..=index, replacement.map(Entry::new), by);
     }
-    if let Err(error) = history.validate() {
-        // #30 may already have adjacent assistant entries after filtering a Recall exchange.
-        // Preserve their distinct stable IDs and refuse only new pairing problems.
-        let mut existing = pairing_problems(&before);
-        for problem in pairing_problems(history) {
-            let Some(index) = existing.iter().position(|previous| previous == &problem) else {
-                return Err(error.into());
-            };
-            existing.swap_remove(index);
-        }
-    }
-    Ok(())
-}
-
-fn pairing_problems(history: &Conversation) -> Vec<(MessageId, PairingError)> {
-    let messages = history
-        .messages()
-        .iter()
-        .map(|message| (**message).clone())
-        .collect();
-    pairing::repair(messages)
-        .repairs
-        .into_iter()
-        .filter_map(|mut problem| {
-            let index = match &mut problem {
-                PairingError::ConsecutiveAssistant { index }
-                | PairingError::UnansweredToolCall { index, .. }
-                | PairingError::OrphanToolResult { index, .. } => std::mem::take(index),
-            };
-            history.id(index).map(|id| (id, problem))
-        })
-        .collect()
+    Ok(message_history::validate(history)?)
 }
 
 fn deleted_results(content: &[UserContent]) -> Option<Message> {
@@ -280,31 +246,6 @@ fn deleted_results(content: &[UserContent]) -> Option<Message> {
         })
         .collect();
     (!results.is_empty()).then(|| Message::tool_results(results))
-}
-
-fn remove_results(entries: &mut Vec<Entry>, mut index: usize, calls: &HashSet<&CallId>) {
-    while let Some(entry) = entries.get_mut(index) {
-        match entry.message.as_ref() {
-            Message::Assistant(_) => break,
-            Message::System { .. } => index += 1,
-            Message::User { content } => {
-                let ends_turn = content
-                    .iter()
-                    .any(|part| !matches!(part, UserContent::ToolResult(_)));
-                let mut retained = content.clone();
-                retained.retain(|part| !matches!(part, UserContent::ToolResult(result) if calls.contains(&result.call)));
-                if retained.is_empty() {
-                    entries.remove(index);
-                } else {
-                    entry.message = Arc::new(Message::User { content: retained });
-                    index += 1;
-                }
-                if ends_turn {
-                    break;
-                }
-            }
-        }
-    }
 }
 
 fn purge_parts(directory: &Path, matches_conversation: impl Fn(&str) -> bool) -> io::Result<()> {
@@ -327,19 +268,17 @@ fn purge_parts(directory: &Path, matches_conversation: impl Fn(&str) -> bool) ->
 }
 
 // Torn tails have no reliable MessageId. Match this log's committed sidecars
-// (recovered/<log>-<sha256>.part) and their destination-named Rig 0.46 temporaries.
+// (recovered/<log>-<sha256>.part).
 fn is_recovery_file(name: &str, log_prefix: &str) -> bool {
     let Some(tail) = name.strip_prefix(log_prefix) else {
         return false;
     };
-    tail.strip_suffix(".part")
-        .or_else(|| tail.strip_suffix(".part.rig-part"))
-        .is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
+    tail.strip_suffix(".part").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {

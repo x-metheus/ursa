@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 use rig::completion::Message;
 use serde_json::json;
@@ -68,26 +68,18 @@ async fn accepts_task_after(end_turn: EndTurn) {
     foreground.offer("task");
 
     let subagents = Subagents::open(fixture.data()).unwrap();
-    let store = subagents.clone();
-    let (entered_rename, at_rename) = oneshot::channel();
+    let (entered_sync, at_sync) = oneshot::channel();
     let (release, blocked) = oneshot::channel();
-    // Hold the real DurableFile lock at its guarded rename seam. Declining this
-    // rename leaves the store untouched for the one admission queued behind it.
-    let gate = tokio::task::spawn_blocking(move || {
-        let replaced = store.0.file.replace_guarded(b"[]", |_, _| {
-            entered_rename.send(()).unwrap();
+    let gate = Mutex::new(Some((entered_sync, blocked)));
+    subagents.0.file.set_before_sync(move |_| {
+        if let Some((entered, blocked)) = gate.lock().unwrap().take() {
+            entered.send(()).unwrap();
             let _ = blocked.blocking_recv();
-            Ok(false)
-        });
-        assert!(!replaced.unwrap());
+        }
+        Ok(())
     });
-    at_rename.await.unwrap();
     foreground.answer(json!({"tool_calls":[handoff()]}));
-    // The foreground has reached the blocked storage call once it holds the
-    // Subagents state lock, which it acquires before trying the file lock.
-    while subagents.0.state.try_lock().is_ok() {
-        tokio::task::yield_now().await;
-    }
+    at_sync.await.unwrap();
 
     let recording = match end_turn {
         EndTurn::ButtonDown => {
@@ -112,7 +104,6 @@ async fn accepts_task_after(end_turn: EndTurn) {
         Ok(request) => request.unwrap(),
         Err(_) => {
             release.send(()).unwrap();
-            gate.await.unwrap();
             panic!("the foreground run should release the Agent while admission stays blocked");
         }
     };
@@ -129,7 +120,6 @@ async fn accepts_task_after(end_turn: EndTurn) {
     assert!(reports.try_recv().is_err());
 
     release.send(()).unwrap();
-    gate.await.unwrap();
     let background = fixture.models.recv().await.unwrap();
     assert_ne!(background.body["stream"], true);
     assert!(

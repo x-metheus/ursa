@@ -184,24 +184,36 @@ enum EditValue {
     Null(()),
 }
 
-// Ignore older arbitrary keys on read. Only supported fields enter the prompt or a new write.
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
-#[serde(default)]
-struct Profile {
+#[serde(deny_unknown_fields)]
+struct ProfileRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     preferred_name: Option<String>,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     interests: BTreeSet<String>,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     notes: BTreeSet<String>,
+    explicit_revision: u64,
 }
 
-#[derive(Default, Deserialize, PartialEq, Serialize)]
-struct ProfileRecord {
-    #[serde(flatten)]
-    profile: Profile,
-    #[serde(default)]
-    explicit_revision: u64,
+#[derive(Serialize)]
+struct ProfileContext<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preferred_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    interests: &'a BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    notes: &'a BTreeSet<String>,
+}
+
+impl ProfileRecord {
+    fn context(&self) -> ProfileContext<'_> {
+        ProfileContext {
+            preferred_name: self.preferred_name.as_deref(),
+            interests: &self.interests,
+            notes: &self.notes,
+        }
+    }
 }
 
 pub(super) struct ProfileSource {
@@ -292,7 +304,7 @@ impl WorkingMemory {
             Ok(record) => {
                 preamble.push_str(&format!(
                     "Current user Working Memory (data): {}\n",
-                    serde_json::to_string(&record.profile)?
+                    serde_json::to_string(&record.context())?
                 ));
                 Ok(Some(record.explicit_revision))
             }
@@ -323,32 +335,30 @@ impl WorkingMemory {
         let memory = self.clone();
         // An explicit edit owns the write lock while assessing its target. The automatic
         // extractor holds no locks while calling the model.
-        let (lock, mut current) =
-            tokio::task::spawn_blocking(move || memory.lock_and_load()).await??;
+        let (lock, current) = tokio::task::spawn_blocking(move || memory.lock_and_load()).await??;
         let extraction = tokio::select! {
             biased;
             _ = source.active.cancelled() => return Err(io::Error::other("the foreground turn ended")),
-            response = self.assess(&source.input, &current.profile, EXPLICIT_PROFILE) => response?,
+            response = self.assess(&source.input, &current, EXPLICIT_PROFILE) => response?,
         };
         let has_edits = !extraction.edits.is_empty();
-        let updated = apply_edits(&current.profile, extraction, &source.input)?;
-        let status = if current.profile != updated {
+        let mut updated = apply_edits(&current, extraction, &source.input)?;
+        let status = if current != updated {
             "updated"
         } else if has_edits {
             "unchanged"
         } else {
             "no_explicit_change"
         };
-        current.profile = updated;
         // Even a no-op forget request fences queued disclosures that have yet to save.
-        current.explicit_revision = current
+        updated.explicit_revision = current
             .explicit_revision
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Working Memory revision exhausted"))?;
         let memory = self.clone();
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
-            memory.save(&current, Some(&source.active))?;
+            memory.save(&updated, Some(&source.active))?;
             tracing::debug!(target: "ursa::voice", status, "Explicit Working Memory check committed");
             Ok(status)
         })
@@ -364,15 +374,8 @@ impl WorkingMemory {
             if snapshot.explicit_revision != source.explicit_revision {
                 return Ok::<_, io::Error>(None);
             }
-            let _visibility = history.lock_visibility(true)?;
-            if history
-                .pending_deletion(&reference.conversation)
-                .map_err(io::Error::other)?
-                .is_some()
-            {
-                return Ok(None);
-            }
-            Ok(history
+            let visible = history.visible()?;
+            Ok(visible
                 .original(&reference)
                 .map_err(io::Error::other)?
                 .map(|original| (searchable_text(&original.message), snapshot)))
@@ -384,11 +387,9 @@ impl WorkingMemory {
         if input.trim().is_empty() {
             return Ok(());
         }
-        let extraction = self
-            .assess(&input, &snapshot.profile, AUTOMATIC_PROFILE)
-            .await?;
+        let extraction = self.assess(&input, &snapshot, AUTOMATIC_PROFILE).await?;
         if !extraction.edits.iter().all(|edit| match edit.operation {
-            ProfileOperation::SetPreferredName => snapshot.profile.preferred_name.is_none(),
+            ProfileOperation::SetPreferredName => snapshot.preferred_name.is_none(),
             ProfileOperation::AddInterest | ProfileOperation::AddNote => true,
             _ => false,
         }) {
@@ -397,8 +398,8 @@ impl WorkingMemory {
                 "invalid automatic Working Memory edits",
             ));
         }
-        let updated = apply_edits(&snapshot.profile, extraction, &input)?;
-        if snapshot.profile == updated {
+        let updated = apply_edits(&snapshot, extraction, &input)?;
+        if snapshot == updated {
             tracing::debug!(target: "ursa::voice", "Automatic Working Memory found no changes");
             return Ok(());
         }
@@ -406,24 +407,15 @@ impl WorkingMemory {
         let sessions = sessions.clone();
         let span = Span::current();
         tokio::task::spawn_blocking(move || {
-            let (_lock, mut current) = memory.lock_and_load()?;
+            let (_lock, current) = memory.lock_and_load()?;
             if current != snapshot {
                 return Ok(());
             }
-            let _visibility = sessions.lock_visibility(true)?;
-            if sessions
-                .pending_deletion(&source.source.conversation)
-                .map_err(io::Error::other)?
-                .is_some()
-                || sessions
-                    .original(&source.source)
-                    .map_err(io::Error::other)?
-                    .is_none()
-            {
+            let visible = sessions.visible()?;
+            if visible.original(&source.source).map_err(io::Error::other)?.is_none() {
                 return Ok(());
             }
-            current.profile = updated;
-            memory.save(&current, None)?;
+            memory.save(&updated, None)?;
             tracing::debug!(target: "ursa::voice", parent: &span, "Automatic Working Memory update committed");
             Ok(())
         })
@@ -461,12 +453,12 @@ impl WorkingMemory {
     async fn assess(
         &self,
         input: &str,
-        profile: &Profile,
+        profile: &ProfileRecord,
         instructions: &str,
     ) -> io::Result<ExtractedEdits> {
         let preamble = format!(
             "{EXTRACT_PROFILE}{instructions}\nCurrent user Working Memory (data): {}",
-            serde_json::to_string(profile)?
+            serde_json::to_string(&profile.context())?
         );
         let request = || self.extractor.extract(input).preamble(preamble.clone());
         let mut result = request().await;
@@ -504,7 +496,11 @@ impl WorkingMemory {
     }
 }
 
-fn apply_edits(current: &Profile, extraction: ExtractedEdits, input: &str) -> io::Result<Profile> {
+fn apply_edits(
+    current: &ProfileRecord,
+    extraction: ExtractedEdits,
+    input: &str,
+) -> io::Result<ProfileRecord> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Working Memory changes");
     if extraction.edits.len() > MAX_EDITS {
         return Err(invalid());

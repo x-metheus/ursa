@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     AgentError, ConnectionId,
-    conversations::{ConversationId, SourceRef},
+    conversations::{ConversationId, ConversationWriter, SourceRef},
     scheduled_tasks::{CompletedOccurrence, Outcome, TaskType},
     subagents::{
         ConnectionReports, SubagentCompletion, SubagentOutcome, SubagentReportId, Subagents,
@@ -47,6 +47,13 @@ pub struct BackgroundResult {
 }
 
 impl BackgroundResult {
+    fn segment(&self) -> ResultSegment {
+        ResultSegment {
+            id: self.id.clone(),
+            text: self.speech.clone(),
+        }
+    }
+
     fn from_subagent(completion: SubagentCompletion) -> Option<Self> {
         let connection = completion.origin.connection?;
         let summary = match completion.report.outcome {
@@ -98,7 +105,6 @@ impl BackgroundResult {
 pub struct ResultSegment {
     pub id: BackgroundResultId,
     pub text: String,
-    pub(super) history_saved: bool,
 }
 
 /// Pending result delivery and relatedness policy for one live connection.
@@ -211,23 +217,62 @@ impl ResultDelivery {
             .next()
     }
 
-    /// Transfer a pending result ID to the Spoken segment that is starting.
+    /// Transfer a prepared result to the Spoken segment that is starting.
     pub fn take_for_segment(&self, id: &BackgroundResultId) -> Option<BackgroundResultId> {
         let mut state = self.state.lock().expect("background results");
-        if !state.understood {
+        if !state.understood
+            || !state
+                .pending
+                .iter()
+                .any(|result| &result.id == id && result.history_saved)
+        {
             return None;
         }
         state.remove_pending(id).map(|result| result.id)
     }
 
-    pub(super) fn mark_history_saved(&self, segments: &[ResultSegment]) {
-        let mut state = self.state.lock().expect("background results");
-        // A selected result can stay pending across interruption and Message History deletion.
-        for result in &mut state.pending {
-            if segments.iter().any(|segment| segment.id == result.id) {
-                result.history_saved = true;
+    /// Prepare generated speech before handing it to playback. A selected result
+    /// can remain pending after interruption or deletion of its Message History entry.
+    pub(super) fn prepare_segments(
+        &self,
+        history: &mut ConversationWriter<'_>,
+        selected: &[ResultSegment],
+    ) -> Result<Vec<ResultSegment>, AgentError> {
+        let prepared: Vec<_> = {
+            let state = self.state.lock().expect("background results");
+            if !state.understood {
+                return Ok(Vec::new());
             }
-        }
+            selected
+                .iter()
+                .filter_map(|segment| {
+                    let result = state
+                        .pending
+                        .iter()
+                        .find(|result| result.id == segment.id)?;
+                    Some((result.segment(), result.history_saved))
+                })
+                .collect()
+        };
+        // The socket stays responsive while Message History is being written.
+        history.save_background(
+            prepared
+                .iter()
+                .filter_map(|(segment, saved)| (!saved).then_some(segment)),
+        )?;
+        let mut state = self.state.lock().expect("background results");
+        let understood = state.understood;
+        Ok(prepared
+            .into_iter()
+            .filter_map(|(segment, _)| {
+                let result = state
+                    .pending
+                    .iter_mut()
+                    .find(|result| result.id == segment.id)?;
+                result.history_saved = true;
+                understood.then_some(segment)
+            })
+            .collect())
     }
 
     pub(super) fn discard(&self, id: &BackgroundResultId) {
@@ -422,10 +467,6 @@ impl State {
                     None => !related_only || self.turn.as_ref() == Some(&result.turn),
                 }
             })
-            .map(|result| ResultSegment {
-                id: result.id.clone(),
-                text: result.speech.clone(),
-                history_saved: result.history_saved,
-            })
+            .map(BackgroundResult::segment)
     }
 }

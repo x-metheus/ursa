@@ -15,6 +15,8 @@
 
 管理页依赖：`npm --prefix web ci`。
 
+升级时使用当前格式的数据目录。旧版 Subagent 或 Scheduled Execution 存储会拒绝启动，旧 Working Memory 会报告不可用。保留原目录供归档或离线转换，或将 `URSA_DATA_DIR` 指向一个新目录。仅保存过旧版单条 Wi-Fi 凭据的设备需要通过配网热点重新连接。
+
 ## 命令
 
 除另有说明，命令都在仓库根目录执行。

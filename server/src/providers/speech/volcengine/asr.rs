@@ -665,7 +665,7 @@ mod tests {
                 .unwrap_err();
             assert!(errors::is_transient(&error), "ASR close={close}: {error}");
 
-            let frame = vec![0x11, 0xb0, 0, 0, 0, 0, 0, 1, 1, 0, 2, 0];
+            let frame = vec![0x11, 0xb0, 0, 0, 0, 0, 0, 4, 1, 0, 2, 0];
             let tts = VolcTtsEndpoint {
                 url: websocket_reply(frame, close).await,
                 api_key: "test-key".into(),
@@ -690,7 +690,11 @@ mod tests {
             "EMO"
         );
 
-        let mut frame = vec![0x11, 0x90, 0x10, 0, 0xff, 0xff, 0xff, 0xff];
+        let mut frame = vec![0x11, 0x94, 0x10, 0];
+        frame.extend_from_slice(&152_u32.to_be_bytes());
+        frame.extend_from_slice(&7_u32.to_be_bytes());
+        frame.extend_from_slice(b"session");
+        frame.extend_from_slice(&2_u32.to_be_bytes());
         frame.extend_from_slice(b"{}");
         let tts = VolcTtsEndpoint {
             url: websocket_reply(frame, false).await,
@@ -750,7 +754,9 @@ mod tests {
 
     #[tokio::test]
     async fn speech_synthesis_accepts_terminal_audio_without_json_trailer() {
-        let frame = vec![0x11, 0xb3, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 2, 0];
+        let frame = vec![
+            0x11, 0xb3, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 4, 1, 0, 2, 0,
+        ];
         let tts = VolcTtsEndpoint {
             url: websocket_reply(frame, false).await,
             api_key: "test-key".into(),

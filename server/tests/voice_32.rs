@@ -212,24 +212,16 @@ async fn invalid_or_failed_edits_leave_the_durable_profile_unchanged() {
         let (agent, _) = provider.agent(data.path());
         ask(&agent, &room, CLAIM).await;
         let profile = data.path().join("working-memory.json");
-        let mut stored: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+        let before = fs::read(&profile).unwrap();
         assert_eq!(
-            public_profile(&serde_json::to_vec(&stored).unwrap()),
+            public_profile(&before),
             json!({"preferred_name":"小羽", "interests":["天文", "恐龙"], "notes":[CAT_NOTE]})
         );
-        stored["unconfigured_field"] = json!("以前写入的资料");
-        let before = serde_json::to_vec(&stored).unwrap();
-        fs::write(&profile, &before).unwrap();
         assert_eq!(ask(&agent, &room, PROBE).await, "小羽");
         for input in [INVALID_EVIDENCE, MISSING_VALUE, RECENT_MOOD] {
             assert_eq!(ask(&agent, &room, input).await, "资料更新未确认");
             assert_eq!(fs::read(&profile).unwrap(), before);
         }
-        assert!(provider.requests.lock().await.iter().all(|request| {
-            !context(request, PROFILE)
-                .to_string()
-                .contains("unconfigured_field")
-        }));
 
         let blocked = data.path().join("working-memory.json.tmp");
         fs::create_dir(&blocked).unwrap();
@@ -245,6 +237,29 @@ async fn invalid_or_failed_edits_leave_the_durable_profile_unchanged() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_profile_documents_are_neither_used_nor_overwritten() {
+    let provider = Provider::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let room = "room".parse().unwrap();
+    let profile = data.path().join("working-memory.json");
+    let (agent, _) = provider.agent(data.path());
+    for document in [
+        json!({"preferred_name":"旧称呼"}),
+        json!({"explicit_revision":0, "preferred_name":"旧称呼", "unconfigured_field":"旧资料"}),
+    ] {
+        let original = serde_json::to_vec(&document).unwrap();
+        fs::write(&profile, &original).unwrap();
+        assert_eq!(ask(&agent, &room, PROBE).await, "资料中没有这项偏好");
+        assert_eq!(ask(&agent, &room, REMOVAL).await, "资料更新未确认");
+        assert_eq!(fs::read(&profile).unwrap(), original);
+    }
+    assert!(provider.requests.lock().await.iter().all(|request| {
+        let messages = request["messages"].to_string();
+        !messages.contains("旧称呼") && !messages.contains("旧资料")
+    }));
 }
 
 #[tokio::test]

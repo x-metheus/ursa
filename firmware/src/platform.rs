@@ -74,7 +74,7 @@ impl slint::platform::Platform for Panel {
         let pixels = WIDTH * HEIGHT;
         // 这块屏要的是高字节在前的 RGB565。直接画进这个格式，
         // 局部重画才不会把上一帧的字节再翻一次，字边和底色才会稳。
-        let mut buffer = unsafe {
+        let buffer = unsafe {
             let ptr = esp_idf_svc::sys::heap_caps_malloc(
                 pixels
                     * core::mem::size_of::<slint::platform::software_renderer::Rgb565BigEndianPixel>(
@@ -132,7 +132,7 @@ impl slint::platform::Platform for Panel {
             let mut drain_error = ESP_OK;
             self.window.draw_if_needed(|renderer| {
                 let debug_started = std::time::Instant::now();
-                let damage = renderer.render(&mut buffer, WIDTH);
+                let damage = renderer.render(buffer, WIDTH);
                 let debug_rendered = std::time::Instant::now();
                 // iter() 在 Slint 1.18 会分配 Vec；包围框覆盖全部 damage 且无需分配。
                 let origin = damage.bounding_box_origin();
@@ -198,9 +198,9 @@ impl slint::platform::Platform for Panel {
             });
             crate::ui::face_ui::report_performance();
             if drain_error != ESP_OK {
-                return Err(slint::PlatformError::Other(
-                    format!("等待刷屏完成失败 {drain_error}").into(),
-                ));
+                return Err(slint::PlatformError::Other(format!(
+                    "等待刷屏完成失败 {drain_error}"
+                )));
             }
             if draw_error != ESP_OK {
                 log::error!("刷屏失败 {draw_error}");

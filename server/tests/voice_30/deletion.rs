@@ -58,15 +58,9 @@ async fn scenario(run: &str) {
         .find(|name| name.starts_with("recovered/"))
         .unwrap();
     assert!(bytes_contain(&store.read_file(&recovered).unwrap(), TARGET));
-    let recovery_part = root.join("files").join(format!("{recovered}.rig-part"));
-    fs::write(&recovery_part, &tail).unwrap();
-    let log_part = root.join(format!("logs/{LOG}.jsonl.rig-part"));
-    fs::write(&log_part, &tail).unwrap();
     let other_recovery = format!("recovered/{LOG}-archive-{}.part", "a".repeat(64));
     let other_tail = b"another conversation's recovery";
     store.write_file(&other_recovery, other_tail).unwrap();
-    let observation_part = root.join("files/observations/field-notes.json.rig-part");
-    fs::write(&observation_part, TARGET).unwrap();
     let numbered_parts = ["logs", "files/observations", "files/recovered"]
         .map(|directory| root.join(directory).join("42.rig-part"));
     for part in &numbered_parts {
@@ -214,10 +208,7 @@ async fn scenario(run: &str) {
         .collect();
     assert_eq!(recovery_files, [other_recovery.as_str()]);
     assert_eq!(store.read_file(&other_recovery).unwrap(), other_tail);
-    for part in [recovery_part, observation_part, log_part]
-        .into_iter()
-        .chain(numbered_parts)
-    {
+    for part in numbered_parts {
         assert!(!part.exists(), "deletion left {}", part.display());
     }
     assert!(!bytes_contain(
@@ -345,12 +336,11 @@ async fn deleting_one_side_of_a_tool_exchange_preserves_unrelated_call_occurrenc
 }
 
 #[tokio::test]
-async fn deletes_from_history_with_consecutive_assistant_entries_left_by_filtered_recall() {
+async fn deletion_keeps_independent_ids_for_consecutive_assistant_entries() {
     let provider = Provider::start().await;
     let data = tempfile::tempdir().unwrap();
     let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
     let id: ConversationId = "field-notes".parse().unwrap();
-    // #30 can retain both text messages when it filters the Recall tool exchange between them.
     let mut stored = rig_memory::load(&store, LOG).unwrap();
     stored.extend([
         Message::user(CONTROL),

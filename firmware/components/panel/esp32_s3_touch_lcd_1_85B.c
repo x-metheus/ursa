@@ -26,16 +26,8 @@
 
 static const char *TAG = "esp32_s3_touch_lcd_1_85B";
 
-/**
- * @brief I2C handle for BSP usage
- *
- * In IDF v5.4 you can call i2c_master_get_bus_handle(BSP_I2C_NUM, i2c_master_bus_handle_t *ret_handle)
- * from #include "esp_private/i2c_platform.h" to get this handle
- *
- * For IDF 5.2 and 5.3 you must call bsp_i2c_get_handle()
- */
+/* Shared I2C master bus for the board peripherals. */
 static i2c_master_bus_handle_t i2c_handle = NULL;
-static i2c_bus_handle_t i2c_bus = NULL;
 static bool i2c_initialized = false;
 static sdmmc_card_t *bsp_sdcard = NULL;    // Global uSD card handler
 static esp_lcd_touch_handle_t tp;   // LCD touch handle
@@ -492,9 +484,7 @@ esp_err_t bsp_i2c_init(void)
         return ESP_OK;
     }
 
-    /* 新 I2C 驱动只建一条主总线，触摸、编解码器和 IMU 都挂到它上面。
-       以前这里在 i2c_new_master_bus 之后又调 i2c_bus_create（旧驱动）占用同一组引脚，
-       编解码器一开就开始抢总线，CST816S 之后一直读失败。 */
+    /* 触摸、编解码器、IMU 和电量计共用这条主总线。 */
     i2c_master_bus_config_t i2c_bus_conf = {
         .clk_source = I2C_CLK_SRC_DEFAULT,
         .sda_io_num = BSP_I2C_SDA,
@@ -521,11 +511,6 @@ i2c_master_bus_handle_t bsp_i2c_get_handle(void)
 {
     bsp_i2c_init();
     return i2c_handle;
-}
-i2c_bus_handle_t bsp_i2c_bus_get_handle(void)
-{
-    bsp_i2c_init();
-    return i2c_bus;
 }
 sdmmc_card_t *bsp_sdcard_get_handle(void)
 {
