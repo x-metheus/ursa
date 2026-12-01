@@ -536,6 +536,7 @@ async fn run_turn(
     let context = observations.apply(&mut preamble, &history, previous_len);
     let source = SourceRef::new(id, input_id);
     if let Some((results, version)) = &turn.results {
+        let previous_messages = &history.messages()[..previous_len];
         let related_started = Instant::now();
         let segments = tokio::select! {
             biased;
@@ -543,7 +544,7 @@ async fn run_turn(
                 tracing::debug!(target: "ursa::voice", stage = "background_results", "Agent turn interrupted during preparation");
                 return Ok(None);
             }
-            result = results.for_reply((*version, source.clone()), &turn.input, &context, subagents, observer, &turn.cancel) => result,
+            result = results.for_reply((*version, source.clone()), &turn.input, previous_messages, subagents, observer, &turn.cancel) => result,
         };
         tracing::debug!(target: "ursa::voice", elapsed_ms = related_started.elapsed().as_millis(),
             matched = segments.as_ref().map_or(0, Vec::len), ok = segments.is_ok(), "background results checked");
