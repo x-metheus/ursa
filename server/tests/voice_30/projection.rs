@@ -265,23 +265,21 @@ async fn overlapping_background_observation_cannot_hide_required_tool_exchange_a
 async fn selecting_an_observation_does_not_reassign_an_orphaned_tool_result() {
     let provider = Provider::start().await;
     let data = tempfile::tempdir().unwrap();
-    let tool = ToolName::new("station_reading").unwrap();
-    let original = [
-        Message::user("Read the station."),
-        Message::Assistant(AssistantMessage::new(vec![AssistantContent::tool_call(
-            REUSED_CALL,
-            tool.clone(),
-            json!({}),
-        )])),
-        Message::assistant("An intervening reply"),
-        Message::tool_result(
-            CallId::from_wire(REUSED_CALL),
-            tool,
-            "Orphaned legacy result",
-        ),
-    ];
+    let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
+    store
+        .append_log(
+            "conversation-default",
+            0,
+            include_bytes!("fixtures/legacy-orphan.jsonl"),
+        )
+        .unwrap();
+    store
+        .write_file(
+            "observations/default.json",
+            include_bytes!("fixtures/legacy-orphan-observations.json"),
+        )
+        .unwrap();
     let note = "Observation of the intervening reply.";
-    seed_observations(data.path(), original, &[(note, &[2])]);
     let agent = provider.agent(data.path());
     let id = ConversationId::default();
     assert_eq!(agent.observations(&id).await.unwrap()[0].text, note);
@@ -302,65 +300,129 @@ async fn selecting_an_observation_does_not_reassign_an_orphaned_tool_result() {
 }
 
 #[tokio::test]
-async fn first_eligible_observation_wins_a_source_overlap_after_restart() {
-    let provider = Provider::start().await;
-    let data = tempfile::tempdir().unwrap();
-    let shared = "The shared original source";
-    let later_only = "The later note's unique original";
-    seed_observations(
-        data.path(),
-        [
-            Message::user(shared),
-            Message::assistant("First reply"),
-            Message::user(later_only),
-            Message::assistant("Reply to the later user"),
-        ],
-        &[(FIRST_SUMMARY, &[0, 1]), (REOBSERVED_SUMMARY, &[0, 2, 3])],
-    );
-    let id = ConversationId::default();
-    for input in [
-        "Inspect eligible overlapping observations",
-        "Inspect them after restart",
-    ] {
-        let agent = provider.agent(data.path());
-        let notes = agent.observations(&id).await.unwrap();
-        assert_eq!(notes[0].sources[0], notes[1].sources[0]);
-        ask(&agent, &id, input).await;
-        let request = streamed_request(&provider, input).await;
-        assert_eq!(system_count(&request, FIRST_SUMMARY), 1);
-        assert_eq!(system_count(&request, REOBSERVED_SUMMARY), 0);
-        assert_eq!(user_count(&request, shared), 0);
-        assert_eq!(user_count(&request, later_only), 1);
-    }
+async fn unmatched_result_group_closes_the_pending_call_before_later_results() {
+    let request = replay_legacy_exchange([
+        Message::tool_result(
+            CallId::from_wire("unrelated-call"),
+            ToolName::new("station_reading").unwrap(),
+            "Orphaned first result",
+        ),
+        Message::system("A boundary between result groups"),
+    ])
+    .await;
+    assert_eq!(legacy_tool_result(&request), "No result provided");
 }
 
-fn seed_observations<const N: usize>(
-    data: &std::path::Path,
-    messages: [Message; N],
-    notes: &[(&str, &[usize])],
-) {
-    let store = DirStore::open(data.join("voice-sessions")).unwrap();
-    let mut history = Conversation::from_messages(messages);
+#[tokio::test]
+async fn blank_messages_do_not_end_an_exchange_before_its_result() {
+    let request = replay_legacy_exchange([Message::user("  \t"), Message::system("  \n")]).await;
+    assert_eq!(legacy_tool_result(&request), "The original station result");
+}
+
+async fn replay_legacy_exchange(between: [Message; 2]) -> Value {
+    let provider = Provider::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let tool = ToolName::new("station_reading").unwrap();
+    let [first, second] = between;
+    let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
+    let mut history = Conversation::from_messages([
+        Message::user("Read the station."),
+        Message::Assistant(AssistantMessage::new(vec![AssistantContent::tool_call(
+            REUSED_CALL,
+            tool.clone(),
+            json!({}),
+        )])),
+        first,
+        second,
+        Message::tool_result(
+            CallId::from_wire(REUSED_CALL),
+            tool,
+            "The original station result",
+        ),
+    ]);
     rig_memory::save(&store, "conversation-default", &mut history).unwrap();
-    // Seed persisted data shapes that need not be created by the current writer.
-    let entries: Vec<_> = history.entries().collect();
-    let records: Vec<_> = notes.iter().map(|(text, indexes)| {
-        let mut digest = blake3::Hasher::new();
-        let sources: Vec<_> = indexes.iter().map(|&index| {
-            let entry = entries[index];
-            digest.update(&entry.id.get().to_le_bytes());
-            digest.update(&entry.made.to_le_bytes());
-            digest.update(blake3::hash(&serde_json::to_vec(entry.message).unwrap()).as_bytes());
-            json!({"conversation": "default", "message_id": entry.id})
-        }).collect();
-        json!({"text":text,"sources":sources,"reflection":false,"source_digest":digest.finalize().to_hex().to_string()})
-    }).collect();
-    store
-        .write_file(
-            "observations/default.json",
-            &serde_json::to_vec(&records).unwrap(),
-        )
-        .unwrap();
+    let agent = provider.agent(data.path());
+    ask(&agent, &ConversationId::default(), FOLLOW_UP).await;
+    streamed_request(&provider, FOLLOW_UP).await
+}
+
+fn legacy_tool_result(request: &Value) -> &str {
+    let results: Vec<_> = messages(request)
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    let [result] = results.as_slice() else {
+        panic!("expected one result for the station call: {results:?}");
+    };
+    assert_eq!(result["tool_call_id"], REUSED_CALL);
+    result["content"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn first_eligible_observation_wins_after_deletion_and_background_reobservation() {
+    const DELETED_REQUEST: &str = "The observation source that will be deleted.";
+    tokio::time::timeout(TIMEOUT, async {
+        let provider = Provider::start().await;
+        let data = tempfile::tempdir().unwrap();
+        let agent = provider.agent(data.path());
+        let id = ConversationId::default();
+        for turn in 0..12 {
+            match turn {
+                4 => ask(&agent, &id, EARLY_TOOL).await,
+                5 => ask(&agent, &id, DELETED_REQUEST).await,
+                8 => ask(&agent, &id, REOBSERVED_NEIGHBOR).await,
+                9 => ask(&agent, &id, LATER_TOOL).await,
+                _ => filler(&agent, &id, turn).await,
+            }
+        }
+        let history = agent.history(&id).await.unwrap();
+        let deleted = &original(&history, DELETED_REQUEST).source;
+        let shared = &original(&history, EARLY_TOOL).source;
+        let later_only = &original(&history, REOBSERVED_NEIGHBOR).source;
+        let raw_result = &results_after(&history, LATER_TOOL).source;
+        let initial = wait_for_observations(&agent, &id, |notes| notes.len() == 2).await;
+        assert!(initial[1].sources.contains(deleted));
+        assert!(agent.delete_message(deleted).await.unwrap());
+        for turn in 12..15 {
+            filler(&agent, &id, turn).await;
+        }
+        let notes = wait_for_observations(&agent, &id, |notes| notes.len() == 3).await;
+        assert_eq!(notes[1].text, EARLY_SUMMARY);
+        assert_eq!(notes[2].text, REOBSERVED_SUMMARY);
+        assert!(notes[1].sources.contains(shared) && notes[2].sources.contains(shared));
+        assert_exclusive_source(&notes, later_only, 2);
+        assert_exclusive_source(&notes, raw_result, 2);
+        drop(agent);
+
+        for input in [
+            "Inspect eligible overlapping observations",
+            "Inspect them after restart",
+        ] {
+            let agent = provider.agent(data.path());
+            assert_eq!(agent.observations(&id).await.unwrap(), notes);
+            ask(&agent, &id, input).await;
+            let request = streamed_request(&provider, input).await;
+            assert_eq!(system_count(&request, EARLY_SUMMARY), 1);
+            assert_eq!(system_count(&request, REOBSERVED_SUMMARY), 0);
+            assert_eq!(user_count(&request, EARLY_TOOL), 0);
+            assert_eq!(user_count(&request, DELETED_REQUEST), 0);
+            assert_eq!(user_count(&request, REOBSERVED_NEIGHBOR), 1);
+            let start = user_position(&request, LATER_TOOL);
+            let messages = messages(&request);
+            let calls = messages[start + 1]["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 2);
+            for (result, call) in messages[start + 2..start + 4].iter().zip(calls) {
+                assert_eq!(result["role"], "tool");
+                assert_eq!(result["tool_call_id"], call["id"]);
+                assert_eq!(
+                    result["content"],
+                    tool_result_text(results_after(&history, LATER_TOOL))
+                );
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn filler(agent: &Agent, id: &ConversationId, turn: usize) {

@@ -1,6 +1,6 @@
 # Voice Server 记忆流程
 
-本页记录 Ursa 在 #48–#50 后的请求组装，并对照 Mastra `@mastra/memory` **1.41.3**（`05cad114ab838c3248e21dd8673203c636611cb1`）。Ursa 的“会话轮次”在本页指从一条请求到下一条请求之前的历史消息组，按 Rig 的 `EntryRef::is_request()` 分组。一个会话轮次可包含多条消息和多个模型步骤。[Ursa 分组代码](../src/agent/observations.rs#L498) · [Voice server glossary](../../docs/glossary/voice-server/GLOSSARY.md) · [Mastra 版本与来源](mastra-observational-memory-research.md)
+本页记录 Ursa 在 #48–#50 后的请求组装，并对照 Mastra `@mastra/memory` **1.41.3**（`05cad114ab838c3248e21dd8673203c636611cb1`）。Ursa 的“会话轮次”在本页指从一条请求到下一条请求之前的历史消息组，按 Rig 的 `EntryRef::is_request()` 分组。一个会话轮次可包含多条消息和多个模型步骤。[Ursa 分组代码](../src/agent/observations.rs#L502) · [Voice server glossary](../../docs/glossary/voice-server/GLOSSARY.md) · [Mastra 版本与来源](mastra-observational-memory-research.md)
 
 ## Ursa 的数据从哪里来
 
@@ -16,7 +16,7 @@
 ## Ursa 每一轮怎样运行
 
 1. **先保存本轮输入。** `run_turn` 获取 Conversation 的写锁，加载历史，记下写入前的 `previous_len`，保存本轮用户输入。保存失败时，本轮止于模型调用之前。该轮用户输入由 `.prompt(input)` 提供，`.history(context)` 只从前 `previous_len` 条历史记录选取消息。[保存输入](../src/agent/mod.rs#L520) · [Rig 调用](../src/agent/mod.rs#L608)
-2. **组装第一步模型请求。** OM 按持久列表顺序选择已保存且来源有效的 observations。遇到来源重叠时优先保留靠前且符合工具配对约束的摘要。每个未被最终入选摘要覆盖的消息按历史顺序保留原文。若选择拆开了工具调用和结果，两条消息均保留原文，重新选择摘要直到配对完整。工具结果按原始历史中的调用位置配对，旧日志里的孤立结果仍保存在 Message History，前台请求不会把它重新配给其他调用。入选摘要和 Working Memory、Persona、播放确认及适用的后台结果进入 preamble。后台结果的相关性判断从同一快照读取本轮输入之前最多四段用户文本，按从新到旧排列。[前台上下文](../src/agent/mod.rs#L532) · [筛选条件](../src/agent/observations.rs#L253)
+2. **组装第一步模型请求。** OM 按持久列表顺序选择已保存且来源有效的 observations。遇到来源重叠时优先保留靠前且符合工具配对约束的摘要。每个未被最终入选摘要覆盖的消息按历史顺序保留原文。若选择拆开了工具调用和结果，两条消息均保留原文，重新选择摘要直到配对完整。工具结果按原始历史中的调用位置配对。配对时，纯空白文本不划分工具交换，完全不匹配的一组结果会结束等待。旧日志里的孤立结果仍保存在 Message History，前台请求不会把它重新配给其他调用。入选摘要和 Working Memory、Persona、播放确认及适用的后台结果进入 preamble。后台结果的相关性判断从同一快照读取本轮输入之前最多四段用户文本，按从新到旧排列。[前台上下文](../src/agent/mod.rs#L532) · [筛选条件](../src/agent/observations.rs#L253)
 3. **在同一轮继续运行工具。** Rig 把本轮的调用和结果交给下一模型步骤。若调用 Recall，工具在数据目录下各可见 Conversation 中搜索，排除当前用户输入的 `SourceRef`，最多返回五个来源的摘录。现在 Recall 没有用请求已经携带的原文或摘要覆盖范围过滤结果，因此按需回查也能带回本轮上下文已有的来源。[Recall 检索](../src/agent/recall.rs#L51) · [工具输出](../src/agent/recall.rs#L216)
 4. **写回本轮产生的记录。** 正常完成写回 Rig transcript 中的新助手消息及工具交换，跳过第 1 步已保存的输入。打断或模型失败时，写回已收集的部分文本和工具事实。Recall 调用及其结果在写回前移除，助手据此生成的回复文本照常保存。生成与播放确认分别处理。[写回](../src/agent/mod.rs#L684) · [Recall 写回过滤](../src/agent/mod.rs#L743) · [播放流程](issue-37-cutover.md#按键语音与打断)
 5. **后台更新观察。** 前台轮次返回成功后按 Conversation 提交维护请求。Observer 从最近四轮以外的待观察轮次取材，至少四轮或约 6,000 估算 token 时触发，每批至多四轮。记录达到四条时尝试反思最旧三条。下次前台请求只使用已经保存且与当前历史一致的结果，后台工作未完成或失败时仍可读取未覆盖的原文。删除改变历史谱系后，旧快照生成的结果会被丢弃。Working Memory 的自动维护走自己的队列。[调度](../src/agent/mod.rs#L230) · [后台保存检查](../src/agent/observations.rs#L84) · [触发条件](../src/agent/observations.rs#L182) · [删除重建](../src/agent/deletion.rs#L89)

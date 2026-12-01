@@ -8,7 +8,7 @@ use std::{
 use rig::{
     Agent as RigAgent,
     completion::Message,
-    conversation::{Conversation, EntryRef, MessageId, pairing},
+    conversation::{Conversation, EntryRef, MessageId},
     message::UserContent,
 };
 use rig_memory::Files;
@@ -335,12 +335,20 @@ fn original_for_prompt(
     (content.is_empty() || !kept.is_empty()).then_some(Message::User { content: kept })
 }
 
-/// Pairs the message holding each call with the message holding its answer.
-/// Calls wait within one assistant reply. Rig reads adjacent nonempty user
-/// messages together, and results can span a system message while calls wait.
+/// Resolve results against the original history before pruning changes its
+/// boundaries. Rig drops blank text before grouping adjacent user messages.
+/// A group keeps calls pending across a system message only when it supplied
+/// at least one matching result and contained no other sendable content.
 fn paired_messages(entries: &[EntryRef<'_>]) -> Vec<ToolMessagePair> {
     let mut pairs = Vec::new();
-    let mut entries = entries.iter().peekable();
+    let mut entries = entries
+        .iter()
+        .filter(|entry| match entry.message {
+            Message::System { content } => !content.trim().is_empty(),
+            Message::User { content } => content.iter().any(|part| !blank_user_text(part)),
+            Message::Assistant(_) => true,
+        })
+        .peekable();
     while let Some(entry) = entries.next() {
         let Message::Assistant(reply) = entry.message else {
             continue;
@@ -348,56 +356,52 @@ fn paired_messages(entries: &[EntryRef<'_>]) -> Vec<ToolMessagePair> {
         if reply.stop.as_ref().is_some_and(|stop| stop.is_failure()) {
             continue;
         }
-        let calls: Vec<_> = reply.tool_calls().map(|call| &call.id).collect();
-        if calls.is_empty() {
-            continue;
-        }
-        let mut results = Vec::new();
-        while let Some(next) = entries.peek() {
+        let mut waiting: Vec<_> = reply.tool_calls().map(|call| &call.id).collect();
+        while !waiting.is_empty() {
+            let Some(next) = entries.peek() else { break };
             match next.message {
                 Message::Assistant(_) => break,
                 Message::System { .. } => {
                     entries.next();
                 }
-                Message::User { content } if content.is_empty() => break,
                 Message::User { .. } => {
-                    let mut ends_exchange = false;
+                    let before = pairs.len();
+                    let mut has_input = false;
                     while let Some((id, content)) =
                         entries.peek().and_then(|entry| match entry.message {
-                            Message::User { content } if !content.is_empty() => {
-                                Some((entry.id, content))
-                            }
+                            Message::User { content } => Some((entry.id, content)),
                             _ => None,
                         })
                     {
                         entries.next();
                         for (part, content) in content.iter().enumerate() {
-                            match content {
-                                UserContent::ToolResult(result) => {
-                                    results
-                                        .push((&result.call, ResultLocation { message: id, part }));
+                            if let UserContent::ToolResult(result) = content {
+                                if let Some(call) =
+                                    waiting.iter().position(|id| **id == result.call)
+                                {
+                                    waiting.remove(call);
+                                    pairs.push(ToolMessagePair {
+                                        call_message: entry.id,
+                                        result: ResultLocation { message: id, part },
+                                    });
                                 }
-                                _ => ends_exchange = true,
+                            } else if !blank_user_text(content) {
+                                has_input = true;
                             }
                         }
                     }
-                    if ends_exchange {
+                    if has_input || pairs.len() == before {
                         break;
                     }
                 }
             }
         }
-        pairs.extend(
-            pairing::answered_by(calls, results)
-                .into_iter()
-                .flatten()
-                .map(|result| ToolMessagePair {
-                    call_message: entry.id,
-                    result,
-                }),
-        );
     }
     pairs
+}
+
+fn blank_user_text(part: &UserContent) -> bool {
+    matches!(part, UserContent::Text(text) if text.text.trim().is_empty())
 }
 
 impl StoredObservation {
