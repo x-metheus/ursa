@@ -5,6 +5,8 @@ mod delivery;
 mod fixture;
 #[path = "voice_34/history.rs"]
 mod history;
+#[path = "voice_34/relatedness.rs"]
+mod relatedness;
 
 use server::{
     config::{Endpoint, ProviderKind},
