@@ -7,13 +7,12 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use super::super::autojoin::AutoStatus;
-use super::super::scan::Security;
 use super::super::{usable_station_address, CONNECT_WAIT};
 #[cfg(test)]
 use super::{saved_network_json, saved_networks_json};
 use super::{
     CredentialStore, Credentials, InvalidCredentials, LastAttempt, Link, NetworkId, Outcome,
-    SavedNetwork, SavedNetworkInfo, Status, StoredCredentials, MAX_SAVED_NETWORKS,
+    SavedNetwork, SavedNetworkInfo, Status, MAX_SAVED_NETWORKS,
 };
 
 /// 这份请求为什么不能排队。字段就够网页用了。
@@ -63,7 +62,7 @@ enum Intent {
     /// 新连接或点击已保存网络：成功后更新密码和最近成功顺序；新身份会新增。
     Connect,
     /// 更新密码：只改已有记录；验证成功才替换。
-    UpdatePassword(NetworkId),
+    UpdatePassword,
 }
 
 struct Attempt {
@@ -78,11 +77,6 @@ pub struct Provision<S> {
     store: S,
     /// 最近成功连接优先。自动选择取第一条允许自动加入的记录。
     networks: Vec<SavedNetwork>,
-    /// 旧版单条凭据的原始键。只要键还在就留着，即使已经被同名记录取代；
-    /// 忘记那条记录时要靠它把过时键退掉。
-    legacy: Option<Credentials>,
-    /// 旧版凭据能不能参与接入。同名记录出现后它就只等清理，不再参与选择。
-    legacy_active: bool,
     /// 站点实际在用（已下发或已连上）的身份。与排队中的目标分开：接受
     /// 另一次连接请求不会让正在使用的网络失去「当前」保护。
     active: Option<NetworkId>,
@@ -94,9 +88,6 @@ pub struct Provision<S> {
     next_success: u64,
     /// 已保存列表或自动加入设置改过一次就加一。固件据此避免每拍重建 JSON。
     saved_revision: u64,
-    /// 驱动实际协商出来的安全类型。旧版推断出的 `wpa2` 可能和扫描到的
-    /// `wpa-wpa2` 不一致；迁移时以它校正身份，避免同一条网络存成两条。
-    observed_security: Option<Security>,
     /// 手动换网前实际在用的凭据。只有这一次手动尝试失败后才交给恢复流程，
     /// 用来撤回切换：它可能是一条关闭了自动加入的记录，恢复仍允许这次例外。
     previous: Option<Credentials>,
@@ -115,16 +106,15 @@ pub struct Provision<S> {
 
 impl<S: CredentialStore> Provision<S> {
     pub fn new(store: S) -> Self {
-        let (stored, store_ok) = match store.load() {
-            Ok(stored) => (stored, true),
+        let (mut loaded, store_ok) = match store.load() {
+            Ok(loaded) => (loaded, true),
             Err(err) => {
                 eprintln!("已保存网络读不出来，暂停写入: {err}");
-                (StoredCredentials::default(), false)
+                (Vec::new(), false)
             }
         };
-        let mut networks: Vec<SavedNetwork> = Vec::with_capacity(stored.networks.len());
+        let mut networks: Vec<SavedNetwork> = Vec::with_capacity(loaded.len());
         // 先按最近成功排序；同身份重复只保留最近的一条。
-        let mut loaded = stored.networks;
         loaded.sort_by_key(|a| std::cmp::Reverse(a.last_success));
         for network in loaded {
             if networks.len() >= MAX_SAVED_NETWORKS {
@@ -134,13 +124,6 @@ impl<S: CredentialStore> Provision<S> {
                 networks.push(network);
             }
         }
-        // 旧键还在就记着，哪怕同名记录已经取代它：忘记那条记录时要把
-        // 过时键一并退掉。能不能参与接入另算——同名记录存在时它只等清理。
-        let legacy_active = stored
-            .legacy
-            .as_ref()
-            .is_some_and(|legacy| !networks.iter().any(|network| network.ssid == legacy.ssid));
-        let legacy = stored.legacy;
         let next_success = networks
             .iter()
             .map(SavedNetwork::last_success)
@@ -166,13 +149,10 @@ impl<S: CredentialStore> Provision<S> {
             },
             store,
             networks,
-            legacy,
-            legacy_active,
             active: None,
             active_credentials: None,
             next_success,
             saved_revision: 0,
-            observed_security: None,
             previous: None,
             restore_pending: false,
             forgotten: Vec::new(),
@@ -198,21 +178,6 @@ impl<S: CredentialStore> Provision<S> {
         self.networks.iter().filter(|network| network.autojoin())
     }
 
-    /// 开机或掉线后先试的凭据：最近成功且允许自动加入的记录；没有时用旧版
-    /// 单条凭据。05 会在候选之间继续轮换。
-    #[cfg(test)]
-    pub fn startup_credentials(&self) -> Option<Credentials> {
-        self.autojoin_candidates()
-            .next()
-            .map(SavedNetwork::credentials)
-            .or_else(|| self.legacy.clone().filter(|_| self.legacy_active))
-    }
-
-    /// 还没迁移、仍能参与接入的旧版凭据。被同名记录取代后只剩清理，
-    /// 不再从这里报出去。
-    pub fn legacy_credentials(&self) -> Option<&Credentials> {
-        self.legacy.as_ref().filter(|_| self.legacy_active)
-    }
     /// 已保存列表或自动加入设置改过一次就加一。
     pub fn saved_revision(&self) -> u64 {
         self.saved_revision
@@ -287,7 +252,7 @@ impl<S: CredentialStore> Provision<S> {
             network.hidden(),
         );
         credentials.validate()?;
-        self.begin_attempt(credentials, Intent::UpdatePassword(id.clone()));
+        self.begin_attempt(credentials, Intent::UpdatePassword);
         Ok(())
     }
 
@@ -317,8 +282,7 @@ impl<S: CredentialStore> Provision<S> {
         }
     }
 
-    /// 忘记一条已保存网络。当前网络也可以忘记：记录和同名的旧版键先可靠
-    /// 删除，之后才把「立即断开」交给固件，所以删除失败时链路保持原样。
+    /// 忘记一条已保存网络。当前网络也可以忘记：记录可靠删除后才安排断开。
     ///
     /// 忘记非当前网络只删记录，不碰链路。已经排队的、目标正是这条网络的
     /// 连接请求一并取消：否则它连上之后又会把刚忘掉的记录写回来。
@@ -330,33 +294,12 @@ impl<S: CredentialStore> Provision<S> {
             return Err(ForgetError::Missing);
         };
         let current = self.active.as_ref() == Some(id);
-        // 同名的旧版键要在删记录之前退掉：否则记录没了、旧键还在，重启后
-        // 它又会被当成待迁移配置。清不掉就整体失败，记录先留着。
-        let retires_legacy = self
-            .legacy
-            .as_ref()
-            .is_some_and(|legacy| legacy.ssid == id.ssid);
-        if retires_legacy {
-            if let Err(err) = self.store.clear_legacy() {
-                eprintln!("旧版凭据没能移除: {err}");
-                return Err(ForgetError::Store);
-            }
-            self.legacy = None;
-            self.legacy_active = false;
-        }
         let mut candidate = self.networks.clone();
         candidate.remove(index);
-        // 换网失败后的撤回目标如果就是这条记录，不能留下：恢复流程会拿它
-        // 再连一次，等于复用刚删掉的凭据。迁移后记录的身份可能被驱动协商
-        // 出的安全类型校正过，撤回目标里仍是最初请求的那一种；密码更新接上
-        // 但写盘失败时撤回目标里的密码又和记录不同。所以按身份、或按名称加
-        // 记录里的密码认定是同一条网络。同名不同安全类型是另一条记录，
-        // 忘记它不能连带丢掉仍在用的那条网络的撤回机会。
-        let forgotten = &self.networks[index];
-        let retires_previous = self.previous.as_ref().is_some_and(|previous| {
-            previous.id() == *id
-                || (previous.ssid == id.ssid && previous.password == forgotten.password)
-        });
+        let retires_previous = self
+            .previous
+            .as_ref()
+            .is_some_and(|previous| previous.id() == *id);
         match self.store.save(&candidate) {
             Ok(()) => {
                 self.networks = candidate;
@@ -408,15 +351,10 @@ impl<S: CredentialStore> Provision<S> {
         self.status.signal = signal;
     }
 
-    /// 自动选择与恢复的状态。固件每拍把 [`super::super::Recovery::status`] 放进来，
+    /// 自动选择与恢复的状态。固件每拍把 [`super::super::autojoin::Recovery::status`] 放进来，
     /// 状态接口和网页据此显示当前在等扫描、在试哪个网络、离下一轮还有多久。
     pub fn note_auto(&mut self, auto: AutoStatus) {
         self.status.auto = auto;
-    }
-
-    /// 迁移时用它校正身份。只接受驱动支持的类型。
-    pub fn note_negotiated_security(&mut self, security: Option<Security>) {
-        self.observed_security = security.filter(|security| security.supported());
     }
 
     /// 有没有一次连接还没结算。固件据此在连接期间暂停扫描。
@@ -485,35 +423,13 @@ impl<S: CredentialStore> Provision<S> {
             Some(_) => {
                 // 只有取得可用地址才提交保存。失败的那一次不留下痕迹。
                 let ssid = credentials.ssid.clone();
-                let committed = self.commit_success(&credentials, &intent);
-                self.observed_security = None;
-                match committed {
-                    Some(id) => {
-                        self.status.saved_ssid = Some(ssid.clone());
-                        self.status.save_failed = false;
-                        self.status.security = Some(id.security);
-                        self.active = Some(id);
-                    }
-                    // 链路是通的，只是没能留住这条记录：连接结果照实报，另外
-                    // 标出保存失败，网页不能把它当成已保存。
-                    None => {
-                        self.status.save_failed = true;
-                        self.active = Some(credentials.id());
-                    }
-                }
-                // 这条链路实际用过的凭据，独立于是否写进存放：写盘失败时记录
-                // 里可能还是旧密码，撤回必须用这一份。
-                self.active_credentials = Some(credentials.clone());
-                self.status.ssid = Some(ssid.clone());
+                self.record_connection(&credentials, intent);
                 self.status.link = Link::Online;
                 self.status.last_attempt = Some(LastAttempt {
                     ssid,
                     outcome: Outcome::Online,
                 });
                 self.attempt = None;
-                // 目标连上了，没有要撤回的东西。
-                self.previous = None;
-                self.restore_pending = false;
             }
             None if elapsed >= CONNECT_WAIT => {
                 let ssid = credentials.ssid.clone();
@@ -551,8 +467,9 @@ impl<S: CredentialStore> Provision<S> {
             .saved_network(&credentials.id())
             .map(|network| network.ssid().to_string());
         self.status.save_failed = false;
-        self.observed_security = None;
         self.active = Some(credentials.id());
+        self.status.address = None;
+        self.active_credentials = None;
         // 还没连上，但这就是驱动现在真正在试的凭据；拿到地址后它才成为
         // 当前链路实际用过的凭据（见 [`Provision::note_connected`]）。
     }
@@ -562,37 +479,33 @@ impl<S: CredentialStore> Provision<S> {
     pub fn auto_failed(&mut self) {
         self.status.link = Link::Offline;
         self.status.ssid = None;
+        self.status.address = None;
         self.status.security = None;
         self.status.signal = None;
         self.status.saved_ssid = None;
+        self.status.save_failed = false;
         self.active = None;
         self.active_credentials = None;
     }
 
-    /// 开机或后台自动接入拿到可用地址时调用。`credentials` 来自已保存列表
-    /// 或还没迁移的旧版单条凭据；成功之后更新最近成功顺序，旧版凭据纳入列表。
-    ///
-    /// 返回记录是否可靠写进存放。失败时 `save_failed` 为真，链路照实报在线。
-    pub fn note_connected(&mut self, credentials: &Credentials) -> bool {
-        let committed = self.commit_success(credentials, &Intent::Connect);
-        self.observed_security = None;
-        let saved = committed.is_some();
+    /// 自动接入拿到可用地址后，更新最近成功顺序。
+    pub fn note_connected(&mut self, credentials: &Credentials) {
+        self.record_connection(credentials, Intent::Connect);
+    }
+
+    fn record_connection(&mut self, credentials: &Credentials, intent: Intent) {
+        let saved = self.commit_success(credentials, intent);
         self.status.save_failed = !saved;
         self.status.saved_ssid = saved.then(|| credentials.ssid.clone());
         self.status.ssid = Some(credentials.ssid.clone());
-        // 迁移可能用驱动协商出的类型校正身份；状态跟着记录走。
-        self.status.security = committed
-            .as_ref()
-            .map(|id| id.security)
-            .or(Some(credentials.security));
-        self.active = Some(committed.unwrap_or_else(|| credentials.id()));
+        self.status.security = Some(credentials.security);
+        self.active = Some(credentials.id());
         // 实际连上的那一份；写盘失败时记录里可能没有它或还是旧密码。
         self.active_credentials = Some(credentials.clone());
         // 链路已经通到某个网络，没有要撤回的东西了；失败结果仍在
         // `last_attempt` 里。
         self.previous = None;
         self.restore_pending = false;
-        saved
     }
 
     /// 当前状态。网页服务直接读这一份，不去碰 Wi-Fi。
@@ -614,7 +527,7 @@ impl<S: CredentialStore> Provision<S> {
     /// 密码（甚至没有这条记录），撤回仍要用真正连上的那一份。
     ///
     /// 它可能是一条关闭了自动加入的记录：这是撤回失败切换的特例，交给
-    /// [`super::super::Recovery::restore_first`] 在本轮先试它；之后的普通自动选择仍
+    /// [`super::super::autojoin::Recovery::restore_first`] 在本轮先试它；之后的普通自动选择仍
     /// 只挑允许自动加入的记录。
     ///
     /// 记录在尝试期间被忘记时，[`Provision::forget`] 已经把 `previous` 清掉：
@@ -671,7 +584,6 @@ impl<S: CredentialStore> Provision<S> {
         self.status.signal = None;
         self.status.saved_ssid = None;
         self.status.save_failed = false;
-        self.observed_security = None;
         self.status.last_attempt = Some(LastAttempt {
             ssid: credentials.ssid.clone(),
             outcome: Outcome::Connecting,
@@ -750,35 +662,12 @@ impl<S: CredentialStore> Provision<S> {
 
     /// 一次连接成功之后更新记录。整份列表写成功才替换内存里的版本；写失败
     /// 时旧记录（包括旧密码）继续可用，网页看到 `save_failed`。
-    ///
-    /// 返回写进存放的身份；失败时是 `None`。
-    fn commit_success(&mut self, credentials: &Credentials, intent: &Intent) -> Option<NetworkId> {
-        let requested = credentials.id();
-        // 旧版只有名称和密码，推断出的 `wpa2` 在 WPA/WPA2 混合网络上和扫描
-        // 到的 `wpa-wpa2` 对不上。只有这次成功确实用的是旧版凭据（名称和
-        // 密码都相同）时才用驱动实际协商出的类型校正身份。
-        let from_legacy = self.legacy.as_ref().is_some_and(|legacy| {
-            legacy.ssid == credentials.ssid && legacy.password == credentials.password
-        });
-        // 同名的记录一旦可靠写入，旧版单条凭据就过时了：密码可能已经换成
-        // 新的，安全类型也可能被协商结果校正过。读回时同名记录也会压掉旧
-        // 键，所以这里按名称认定，不再要求密码相同。
-        let supersedes_legacy = self
-            .legacy
-            .as_ref()
-            .is_some_and(|legacy| legacy.ssid == credentials.ssid);
-        let id = match (from_legacy, self.observed_security) {
-            (true, Some(security)) => NetworkId::new(&credentials.ssid, security),
-            _ => requested,
-        };
-        let existing = self.index(&id);
-        if matches!(intent, Intent::UpdatePassword(_)) && existing.is_none() {
-            return None;
-        }
+    fn commit_success(&mut self, credentials: &Credentials, intent: Intent) -> bool {
         // 存放读不回来时先不写：一条新记录不能盖掉读不出来的旧列表。
         if !self.store_ok {
-            return None;
+            return false;
         }
+        let existing = self.index(&credentials.id());
         let mut candidate = self.networks.clone();
         match existing {
             Some(index) => {
@@ -788,16 +677,10 @@ impl<S: CredentialStore> Provision<S> {
                 network.last_success = self.next_success;
             }
             None => {
-                if candidate.len() >= MAX_SAVED_NETWORKS {
-                    return None;
+                if intent == Intent::UpdatePassword || candidate.len() >= MAX_SAVED_NETWORKS {
+                    return false;
                 }
-                let record = Credentials::with_security(
-                    &credentials.ssid,
-                    &credentials.password,
-                    id.security,
-                    credentials.hidden,
-                );
-                candidate.push(SavedNetwork::new(&record, true, self.next_success));
+                candidate.push(SavedNetwork::new(credentials, true, self.next_success));
             }
         }
         candidate.sort_by_key(|a| std::cmp::Reverse(a.last_success));
@@ -805,22 +688,12 @@ impl<S: CredentialStore> Provision<S> {
             Ok(()) => {
                 self.networks = candidate;
                 self.next_success = self.next_success.saturating_add(1);
-                // 新记录可靠保存之后旧键就不再参与接入；键本身留到清理
-                // 成功为止，这样忘记这条记录时还能把过时键一起退掉。
-                if supersedes_legacy {
-                    self.legacy_active = false;
-                    if let Err(err) = self.store.clear_legacy() {
-                        eprintln!("旧版凭据没能移除: {err}");
-                    } else {
-                        self.legacy = None;
-                    }
-                }
                 self.saved_revision = self.saved_revision.wrapping_add(1);
-                Some(id)
+                true
             }
             Err(err) => {
                 eprintln!("已保存网络没能写入: {err}");
-                None
+                false
             }
         }
     }

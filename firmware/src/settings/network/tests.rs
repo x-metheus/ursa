@@ -1,24 +1,21 @@
+use super::autojoin::{Action, Recovery, RecoveryInput};
 use super::manage::{
-    LastAttempt, Link, Outcome, Status, MAX_SAVED_NETWORKS, PASSWORD_MAX_BYTES, SSID_MAX_BYTES,
+    ForgottenNetwork, LastAttempt, Link, Outcome, Status, MAX_SAVED_NETWORKS, PASSWORD_MAX_BYTES,
+    SSID_MAX_BYTES,
 };
+use super::scan::VisibleNetwork;
 use super::*;
 
 #[derive(Clone, Default)]
 struct MemoryStore {
     networks: Vec<SavedNetwork>,
-    legacy: Option<Credentials>,
     /// 写入永远失败时的板子：NVS 满了之类。
     refuses: bool,
-    /// 新列表写成功、但旧键删不掉。模拟迁移后的清理失败。
-    refuses_cleanup: bool,
 }
 
 impl CredentialStore for MemoryStore {
-    fn load(&self) -> Result<StoredCredentials, String> {
-        Ok(StoredCredentials {
-            networks: self.networks.clone(),
-            legacy: self.legacy.clone(),
-        })
+    fn load(&self) -> Result<Vec<SavedNetwork>, String> {
+        Ok(self.networks.clone())
     }
 
     fn save(&mut self, networks: &[SavedNetwork]) -> Result<(), String> {
@@ -26,14 +23,6 @@ impl CredentialStore for MemoryStore {
             return Err("nvs full".to_string());
         }
         self.networks = networks.to_vec();
-        Ok(())
-    }
-
-    fn clear_legacy(&mut self) -> Result<(), String> {
-        if self.refuses || self.refuses_cleanup {
-            return Err("nvs full".to_string());
-        }
-        self.legacy = None;
         Ok(())
     }
 }
@@ -57,14 +46,6 @@ struct Board {
 impl Board {
     fn new() -> Self {
         Self::with_store(MemoryStore::default())
-    }
-
-    /// 板子开机时 NVS 里只有旧版的一组凭据。
-    fn with_legacy(ssid: &str, password: &str) -> Self {
-        Self::with_store(MemoryStore {
-            legacy: Some(Credentials::new(ssid, password)),
-            ..Default::default()
-        })
     }
 
     fn with_networks(networks: Vec<SavedNetwork>) -> Self {
@@ -474,7 +455,6 @@ fn the_restore_ignores_the_previous_autojoin_then_normal_rules_resume() {
         manual: false,
         visible: &visible,
         networks: board.provision.saved_networks(),
-        legacy: board.provision.legacy_credentials(),
         current: current.as_ref(),
         ap_up: false,
     };
@@ -484,13 +464,15 @@ fn the_restore_ignores_the_previous_autojoin_then_normal_rules_resume() {
         Action::Connect(Credentials::new("Home", "home-pass"))
     );
     // 撤回也失败：之后只按普通规则试允许自动加入的 Cafe。
-    assert_eq!(recovery.advance(CONNECT_WAIT, &input), Action::Scan);
+    recovery.attempt_failed();
+    assert_eq!(recovery.advance(Duration::ZERO, &input), Action::Scan);
     recovery.scanned();
     assert_eq!(
         recovery.advance(Duration::ZERO, &input),
         Action::Connect(Credentials::new("Cafe", "cafe-pass"))
     );
-    assert_eq!(recovery.advance(CONNECT_WAIT, &input), Action::Hotspot);
+    recovery.attempt_failed();
+    assert_eq!(recovery.advance(Duration::ZERO, &input), Action::Hotspot);
     assert!(recovery.wants_hotspot());
 }
 
@@ -563,7 +545,6 @@ fn a_new_manual_operation_discards_a_pending_restore() {
         manual: true,
         visible: &[],
         networks: board.provision.saved_networks(),
-        legacy: board.provision.legacy_credentials(),
         current: current.as_ref(),
         ap_up: false,
     };
@@ -747,7 +728,7 @@ fn the_hotspot_address_is_reported_while_it_is_up() {
     assert!(json.contains(r#""portal":"192.168.71.1""#));
 }
 
-// ---- 已保存网络：身份、容量、自动加入、顺序与迁移 ----
+// ---- 已保存网络：身份、容量、自动加入与顺序 ----
 
 fn succeed(board: &mut Board, ssid: &str, password: &str) {
     board.start(ssid, password);
@@ -898,13 +879,6 @@ fn the_most_recent_success_comes_first_and_drives_autojoin() {
             .collect::<Vec<_>>(),
         vec!["Cafe", "Home"]
     );
-    assert_eq!(
-        board
-            .provision
-            .startup_credentials()
-            .map(|saved| saved.ssid),
-        Some("Cafe".to_string())
-    );
 }
 
 // 自动加入默认开启；关闭后仍可手动连接，且当前链路不因此断开。
@@ -1046,73 +1020,6 @@ fn the_saved_json_lists_metadata_and_never_the_password() {
     );
 }
 
-// 旧版只有一组凭据：先照常接入；成功之后以默认自动加入纳入列表，
-// 并且不再重复迁移。
-#[test]
-fn a_legacy_credential_is_migrated_once_after_a_successful_connection() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    assert_eq!(startup, Credentials::new("Home", "old-pass"));
-    assert!(board.networks().is_empty());
-    assert!(board.provision.note_connected(&startup));
-    assert_eq!(board.networks().len(), 1);
-    assert!(board.networks()[0].autojoin());
-    assert!(board.provision.store_mut().legacy.is_none());
-    // 重复迁移不会多出一条。
-    assert!(board.provision.note_connected(&startup));
-    assert_eq!(board.networks().len(), 1);
-}
-
-// 迁移失败不丢原配置：旧凭据仍留在存放里，下次启动还能接入。
-#[test]
-fn a_failed_migration_keeps_the_legacy_credential() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    board.provision.store_mut().refuses = true;
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    assert!(!board.provision.note_connected(&startup));
-    assert!(board.status().save_failed);
-    assert_eq!(
-        board.provision.store_mut().legacy,
-        Some(Credentials::new("Home", "old-pass"))
-    );
-    assert_eq!(
-        board.provision.startup_credentials(),
-        Some(Credentials::new("Home", "old-pass"))
-    );
-}
-
-// 旧版按密码推断成 wpa2；实际协商出 WPA/WPA2 混合时迁移记录用实际类型，
-// 免得下次扫描到的 `wpa-wpa2` 又被当成另一条。
-#[test]
-fn migration_reconciles_the_legacy_security_with_the_negotiated_type() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    board
-        .provision
-        .note_negotiated_security(Some(Security::WpaWpa2Personal));
-    assert!(board.provision.note_connected(&startup));
-    assert_eq!(
-        board.ids(),
-        vec![NetworkId::new("Home", Security::WpaWpa2Personal)]
-    );
-    assert_eq!(board.status().security, Some(Security::WpaWpa2Personal));
-}
-
-#[test]
-fn the_negotiated_security_only_overrides_a_legacy_identity() {
-    let mut board = Board::new();
-    board
-        .provision
-        .note_negotiated_security(Some(Security::WpaWpa2Personal));
-    succeed(&mut board, "Home", "pass");
-    // 普通连接的身份仍按请求里的安全类型。
-    assert_eq!(
-        board.ids(),
-        vec![NetworkId::new("Home", Security::Wpa2Personal)]
-    );
-}
-
-// 已保存列表跨重启保留：记录、自动加入和最近成功顺序都读回来。
 #[test]
 fn saved_records_reload_in_recent_success_order() {
     let records = vec![
@@ -1150,16 +1057,12 @@ fn an_unreadable_store_refuses_writes_until_recovered() {
     struct BrokenStore;
 
     impl CredentialStore for BrokenStore {
-        fn load(&self) -> Result<StoredCredentials, String> {
+        fn load(&self) -> Result<Vec<SavedNetwork>, String> {
             Err("nvs read".to_string())
         }
 
         fn save(&mut self, _networks: &[SavedNetwork]) -> Result<(), String> {
             panic!("读不出来时不该写入");
-        }
-
-        fn clear_legacy(&mut self) -> Result<(), String> {
-            panic!("读不出来时不该清理旧键");
         }
     }
 
@@ -1206,125 +1109,6 @@ fn an_auto_attempt_reports_the_candidate_it_is_trying_and_clears_on_failure() {
     assert_eq!(board.status().attempt_id, 0);
 }
 
-// 旧版凭据按密码推断成 wpa2，接入点报 wpa-wpa2：驱动协商出的类型校正
-// 身份，只存一条记录，旧键可靠清除。
-#[test]
-fn a_legacy_wpa2_identity_is_corrected_to_the_negotiated_mixed_type() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    board
-        .provision
-        .note_negotiated_security(Some(Security::WpaWpa2Personal));
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    assert!(board.provision.note_connected(&startup));
-    assert_eq!(
-        board.ids(),
-        vec![NetworkId::new("Home", Security::WpaWpa2Personal)]
-    );
-    assert!(board.provision.legacy_credentials().is_none());
-}
-
-// 迁移用协商类型校正过身份、清理旧键又失败时，旧凭据不能重新参与
-// 自动选择：下次启动按名称和密码认定它已经迁移。
-#[test]
-fn a_corrected_legacy_identity_is_not_resurrected_after_a_failed_cleanup() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    board
-        .provision
-        .note_negotiated_security(Some(Security::WpaWpa2Personal));
-    board.provision.store_mut().refuses_cleanup = true;
-    assert!(board.provision.note_connected(&startup));
-    assert_eq!(
-        board.provision.store_mut().legacy,
-        Some(Credentials::new("Home", "old-pass"))
-    );
-    let id = NetworkId::new("Home", Security::WpaWpa2Personal);
-    board
-        .provision
-        .set_autojoin(&id, false)
-        .expect("关闭自动加入");
-    // 重启：读回混合模式的记录和没删掉的旧键。
-    let store = board.provision.store_mut().clone();
-    let reloaded = Provision::new(store);
-    assert_eq!(reloaded.saved_networks().len(), 1);
-    assert_eq!(reloaded.autojoin_candidates().count(), 0);
-    assert_eq!(reloaded.legacy_credentials(), None);
-    assert_eq!(reloaded.startup_credentials(), None);
-}
-
-// 旧凭据被同名记录以新密码取代后也算过时：即使清理旧键失败，重启后
-// 关闭了自动加入的记录也不能让旧密码重新参与接入。
-#[test]
-fn a_new_password_supersedes_the_legacy_credential_across_a_reload() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    assert!(board.provision.note_connected(&startup));
-    board.provision.store_mut().refuses_cleanup = true;
-    board.address = None;
-    let id = NetworkId::new("Home", Security::Wpa2Personal);
-    assert_eq!(board.provision.request_password(&id, "new-pass"), Ok(()));
-    board.provision.next_request().expect("待配置的凭据");
-    board.waiting = true;
-    board.link_up();
-    board.advance(Duration::from_millis(1));
-    assert_eq!(board.networks()[0].credentials().password, "new-pass");
-    // 旧键没删掉：读回时同名记录压掉它。
-    board
-        .provision
-        .set_autojoin(&id, false)
-        .expect("关闭自动加入");
-    let store = board.provision.store_mut().clone();
-    let reloaded = Provision::new(store);
-    assert_eq!(reloaded.saved_networks().len(), 1);
-    assert_eq!(reloaded.legacy_credentials(), None);
-    assert_eq!(reloaded.startup_credentials(), None);
-}
-
-// 迁移后清理旧键失败：同名记录被忘记时仍要把旧键退掉，否则重启后
-// 旧凭据会把刚忘记的网络带回来。
-#[test]
-fn forgetting_a_migrated_record_retires_the_stale_legacy_keys() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    board.provision.store_mut().refuses_cleanup = true;
-    assert!(board.provision.note_connected(&startup));
-    assert_eq!(
-        board.provision.store_mut().legacy,
-        Some(Credentials::new("Home", "old-pass")),
-        "清理失败时键仍在"
-    );
-    // 连到别处，Home 不再是当前网络。
-    board.provision.store_mut().refuses_cleanup = false;
-    board.address = None;
-    succeed(&mut board, "Cafe", "");
-    let home = NetworkId::new("Home", Security::Wpa2Personal);
-    board.provision.forget(&home).expect("非当前网络");
-    assert_eq!(board.provision.store_mut().legacy, None);
-    let store = board.provision.store_mut().clone();
-    let reloaded = Provision::new(store);
-    assert_eq!(
-        reloaded.saved_ids().collect::<Vec<_>>(),
-        vec![NetworkId::new("Cafe", Security::Open)]
-    );
-    assert_eq!(reloaded.legacy_credentials(), None);
-}
-
-// 清理旧键失败时忘记不宣告成功：记录留着，下次还能再试。
-#[test]
-fn a_failed_legacy_cleanup_keeps_the_record_on_forget() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    board.provision.store_mut().refuses_cleanup = true;
-    assert!(board.provision.note_connected(&startup));
-    board.address = None;
-    succeed(&mut board, "Cafe", "");
-    let home = NetworkId::new("Home", Security::Wpa2Personal);
-    assert_eq!(board.provision.forget(&home), Err(ForgetError::Store));
-    assert!(board.networks().iter().any(|network| network.id() == home));
-}
-
-// 接受 B 的请求但还没下发给驱动时，A 仍是当前网络：排队中的目标不算
-// 当前链路。忘记 A 会删记录并请求断开；B 的排队请求仍照常下发。
 #[test]
 fn a_queued_target_does_not_replace_the_active_network() {
     let mut board = Board::new();
@@ -1445,7 +1229,6 @@ fn redirect_and_caption_use_the_hotspot_address() {
 fn signal_stays_connecting_until_the_station_has_an_ip() {
     let phase = link_phase(false, Duration::from_secs(1));
     assert_eq!(phase, LinkPhase::Connecting);
-    assert!(!reads_signal(phase));
     assert_eq!(signal_line(phase, Some(-40)), "连接中");
     assert_eq!(name_line(phase, "Home"), "Home");
     assert_eq!(
@@ -1521,7 +1304,7 @@ fn the_line_goes_back_to_the_placeholder_when_the_address_is_gone() {
     assert_eq!(portal_line(Hotspot::Down, None), PORTAL_PLACEHOLDER);
 }
 
-// ---- 07 忘记当前网络：删除、断开、恢复与旧凭据 ----
+// ---- 07 忘记当前网络：删除、断开与恢复 ----
 
 fn recovery_input<'a>(
     board: &'a Board,
@@ -1533,7 +1316,6 @@ fn recovery_input<'a>(
         manual: false,
         visible,
         networks: board.provision.saved_networks(),
-        legacy: board.provision.legacy_credentials(),
         current,
         ap_up: false,
     }
@@ -1579,9 +1361,10 @@ fn forgetting_the_current_network_never_offers_its_credentials_again() {
         Action::Connect(Credentials::new("Home", "home-pass"))
     );
     // Home 也失败：没有别的候选，热点照常开启。
-    assert_eq!(recovery.advance(CONNECT_WAIT, &input), Action::Hotspot);
+    recovery.attempt_failed();
+    assert_eq!(recovery.advance(Duration::ZERO, &input), Action::Hotspot);
     assert!(recovery.wants_hotspot());
-    // 重启后读回列表：删掉的网络不在，也不会从旧版键回来。
+    // 重启后读回列表：删掉的网络不在。
     let store = board.provision.store_mut().clone();
     let reloaded = Provision::new(store);
     assert_eq!(
@@ -1589,8 +1372,11 @@ fn forgetting_the_current_network_never_offers_its_credentials_again() {
         vec![NetworkId::new("Home", Security::Wpa2Personal)]
     );
     assert_eq!(
-        reloaded.startup_credentials().map(|saved| saved.ssid),
-        Some("Home".to_string())
+        reloaded
+            .autojoin_candidates()
+            .next()
+            .map(SavedNetwork::ssid),
+        Some("Home")
     );
 }
 
@@ -1645,21 +1431,6 @@ fn a_failed_current_forget_keeps_the_link() {
     assert_eq!(board.provision.current_id(), Some(home));
     assert_eq!(board.status().link, Link::Online);
     assert!(board.provision.take_forgotten().is_empty());
-}
-
-// 同名的旧版键要先退掉：忘记当前网络之后重启，旧凭据不能把网络带回来。
-#[test]
-fn forgetting_the_current_network_retires_the_legacy_keys() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    assert!(board.provision.note_connected(&startup));
-    let home = NetworkId::new("Home", Security::Wpa2Personal);
-    board.provision.forget(&home).expect("当前网络也能忘记");
-    assert_eq!(board.provision.store_mut().legacy, None);
-    let store = board.provision.store_mut().clone();
-    let reloaded = Provision::new(store);
-    assert!(reloaded.saved_networks().is_empty());
-    assert_eq!(reloaded.startup_credentials(), None);
 }
 
 // 目标正是被忘记网络的排队请求一并取消：它不会在删除之后又把记录写回来。
@@ -1780,29 +1551,6 @@ fn forgetting_the_current_network_clears_the_save_failure() {
     assert_eq!(board.status().address, None);
 }
 
-// 迁移把身份从推断出的 `wpa2` 校正成驱动协商出的类型之后，撤回目标里
-// 仍是旧的那一种。忘记这条记录要把这次撤回一起丢掉，不能按删除的凭据
-// 再连一次；按名称和密码认定是同一条网络。
-#[test]
-fn forgetting_a_corrected_identity_drops_the_restore_target() {
-    let mut board = Board::with_legacy("Home", "old-pass");
-    board
-        .provision
-        .note_negotiated_security(Some(Security::WpaWpa2Personal));
-    let startup = board.provision.startup_credentials().expect("旧凭据");
-    assert!(board.provision.note_connected(&startup));
-    board.link_up();
-    board.advance(Duration::from_millis(1));
-    let home = NetworkId::new("Home", Security::WpaWpa2Personal);
-    // 换网失败：撤回目标是一次成功用过的旧版凭据（`wpa2` 身份）。
-    board.address = None;
-    board.start("Away", "typo");
-    board.advance(CONNECT_WAIT);
-    board.provision.forget(&home).expect("当前网络也能忘记");
-    assert_eq!(board.provision.take_restore(), None);
-    assert!(board.networks().is_empty());
-}
-
 // 关闭当前网络的自动加入不断开链路，之后也不再是自动候选。
 #[test]
 fn turning_autojoin_off_for_the_current_network_keeps_the_link() {
@@ -1824,7 +1572,6 @@ fn turning_autojoin_off_for_the_current_network_keeps_the_link() {
 fn giving_up_does_not_invent_a_signal() {
     let phase = link_phase(false, Duration::from_secs(30));
     assert_eq!(phase, LinkPhase::Failed);
-    assert!(!reads_signal(phase));
     assert_eq!(signal_line(phase, Some(-63)), "未接上");
     assert_eq!(name_line(phase, "Home"), "没连上");
 }

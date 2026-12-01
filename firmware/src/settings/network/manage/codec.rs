@@ -81,7 +81,7 @@ pub fn decode_saved(bytes: &[u8]) -> Option<Vec<SavedNetwork>> {
         let last_success = u64::from_be_bytes(take(bytes, &mut cursor, 8)?.try_into().ok()?);
         let credentials = Credentials::with_security(ssid, password, security, flags & 1 == 1);
         let network = SavedNetwork::new(&credentials, flags & 2 == 2, last_success);
-        // 同身份重复只保留最近成功的那条，重复迁移不会多占位置。
+        // 同身份重复只保留最近成功的那条。
         match networks.iter_mut().find(|seen| seen.id() == network.id()) {
             Some(seen) if seen.last_success < network.last_success => *seen = network,
             Some(_) => {}

@@ -36,13 +36,13 @@
 - [ui/app.slint](ui/app.slint) 是板端屏幕布局。[src/ui/](src/ui/) 驱动熊脸动画，构建脚本将字体和轮廓资源编进固件。界面从 `settings` 读取配置。
 - `src/talk.rs` 连接 BOOT 按键、采集、播放 DMA 和 WebSocket；`src/voice/` 维护按键语音会话。`src/platform.rs` 和 `src/screen.rs` 负责屏幕。
 - `src/web/` 提供设备管理接口与 Flash 静态资源。保持固定大小分块传输，避免将整个资源复制进内存。
-- [src/settings/](src/settings/) 管理设备的已保存网络、服务端地址、音量、亮度和时钟格式。[src/wifi.rs](src/wifi.rs) 推进无线连接、扫描和配网热点。
+- [src/settings/](src/settings/) 管理设备的已保存网络、服务端地址、音量、亮度和时钟格式。[Wi-Fi 生命周期](src/settings/network/lifecycle.rs) 推进无线连接、扫描和配网热点。[src/wifi.rs](src/wifi.rs) 接入 ESP 驱动并发布屏幕和管理页状态。
 - `src/audio/` 实现播放抖动缓冲和 Spoken segment 的样本位置跟踪。
 - `components/panel/` 包含屏幕、触摸、ES8311、ES7210、功放和 I2S 的板级 C 代码。按键语音直接使用单路麦克风。
 
 ## 配网与持久化约束
 
-- 设备保留 `ursa` NVS 命名空间中的已保存网络、旧版凭据和服务端地址键。修改网络设置时同时检查管理页请求、固件读写和升级兼容。
+- `ursa` NVS 命名空间中的 `nets` 存放已保存网络，`server` 存放服务端地址。驱动的试连配置保存在 RAM。修改网络设置时同时检查管理页请求和固件读写。
 - 保留当前原生 NVS 写入路径。`EspNvs::set_str`、`set_blob` 会先删除旧值，不能满足写入失败保留旧配置的要求；读取失败也应与键不存在区分。
 - 热点是否启动以 `is_ap_started` 生命周期为准；配置模式和残留地址不能代替实际状态。重配失败后仍应恢复管理入口。
 - 扫描取消或失败后释放驱动的接入点记录。保留 `apply_pmf` 对驱动配置的补写，认证模式是否可用需板上验证。

@@ -1,4 +1,4 @@
-use super::super::{Credentials, Provision, SavedNetwork, StoredCredentials};
+use super::super::{Credentials, Provision, SavedNetwork};
 use super::*;
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -245,19 +245,12 @@ fn server_settings_and_network_credentials_do_not_share_state() {
     struct MemoryCredentials(Vec<SavedNetwork>);
 
     impl super::super::CredentialStore for MemoryCredentials {
-        fn load(&self) -> Result<StoredCredentials, String> {
-            Ok(StoredCredentials {
-                networks: self.0.clone(),
-                legacy: None,
-            })
+        fn load(&self) -> Result<Vec<SavedNetwork>, String> {
+            Ok(self.0.clone())
         }
 
         fn save(&mut self, networks: &[SavedNetwork]) -> Result<(), String> {
             self.0 = networks.to_vec();
-            Ok(())
-        }
-
-        fn clear_legacy(&mut self) -> Result<(), String> {
             Ok(())
         }
     }

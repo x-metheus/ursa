@@ -6,9 +6,8 @@
 //! 时间由调用方推进：固件把主循环的一拍传进来，主机测试传可控的经过时长。
 //! 这里不读墙上时钟，也不用真实的 30 秒或 60 秒等待。
 //!
-//! 一轮里每个候选最多试一次，每次最多等 [`CONNECT_WAIT`]；一轮失败后热点
-//! 打开并留到重启，等 [`RETRY_INTERVAL`] 再开始下一轮。站点恢复成功就结束
-//! 当前轮次，不因为别的网络信号更强再切；热点不会被关掉。
+//! 一轮里每个候选最多试一次。整轮失败后开启热点并留到重启，等
+//! [`RETRY_INTERVAL`] 再开始下一轮。站点恢复成功就结束当前轮次。
 //!
 //! 普通候选要求扫描可见；标记隐藏的记录即使扫描不可见也参与尝试。当前网络
 //! 正常时什么都不做，掉线后先给它一次恢复机会，再按最近成功顺序试其他候选。
@@ -17,7 +16,6 @@ use std::time::Duration;
 
 use super::manage::{Credentials, NetworkId, SavedNetwork};
 use super::scan::{Security, VisibleNetwork};
-use super::CONNECT_WAIT;
 
 /// 一轮失败后，等这么久再开始下一轮。热点开着也照常重试。
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(60);
@@ -91,8 +89,6 @@ pub struct RecoveryInput<'a> {
     pub visible: &'a [VisibleNetwork],
     /// 已保存网络，按最近成功连接从近到远。
     pub networks: &'a [SavedNetwork],
-    /// 还没迁移的旧版单条凭据。
-    pub legacy: Option<&'a Credentials>,
     /// 当前链路的身份。掉线后先给它一次恢复机会。
     pub current: Option<&'a NetworkId>,
     /// 驱动里实际开着的热点。重配 Wi-Fi 失败会把已有的 AP 停掉，必须按这个
@@ -120,8 +116,7 @@ pub struct Recovery {
     /// 这一轮已经试过的身份，保证每个候选最多一次。
     tried: Vec<NetworkId>,
     /// 自动发起、还没结算的尝试。
-    attempt: Option<Credentials>,
-    attempt_elapsed: Duration,
+    attempt: Option<NetworkId>,
     /// 这一轮已经拿到过扫描结果。
     scanned: bool,
     /// 这一轮已经请求过扫描。
@@ -130,9 +125,6 @@ pub struct Recovery {
     waited: Duration,
     /// 热点已经被要求开启。留到重启，不会在这里关掉。
     hotspot: bool,
-    /// 驱动里实际读到的热点状态。`hotspot` 为真而这里为假，说明重配 Wi-Fi
-    /// 把 AP 停了，要尽快恢复，不能因为「已经要求过」就再也不管。
-    ap_up: bool,
     /// 距上次尝试恢复热点过了多久。
     ap_waited: Duration,
     /// 下一次恢复热点前要等多久。连续失败会翻倍，封顶
@@ -164,12 +156,10 @@ impl Recovery {
             phase: Phase::Round,
             tried: Vec::new(),
             attempt: None,
-            attempt_elapsed: Duration::ZERO,
             scanned: false,
             scan_requested: false,
             waited: Duration::ZERO,
             hotspot: false,
-            ap_up: false,
             ap_waited: Duration::ZERO,
             ap_delay: HOTSPOT_RETRY,
             ap_restore_tried: false,
@@ -180,17 +170,11 @@ impl Recovery {
     }
     /// 这一拍推进一次。`elapsed` 是距上一拍的经过时长，由调用方推进。
     pub fn advance(&mut self, elapsed: Duration, input: &RecoveryInput<'_>) -> Action {
+        if input.ap_up {
+            self.hotspot_started();
+        }
         if input.manual {
-            // 手动优先：自动选择让位。手动有结论之后从这里重新开始；上一次
-            // 失败留下的恢复目标也一起丢掉，不能在新手动操作期间插进来。
-            self.attempt = None;
-            self.attempt_elapsed = Duration::ZERO;
-            self.tried.clear();
-            self.scan_requested = false;
-            self.scanned = false;
-            self.forced = None;
-            self.prefer_current = false;
-            self.phase = Phase::Round;
+            self.yield_to_manual();
             return Action::None;
         }
         if input.online {
@@ -203,16 +187,13 @@ impl Recovery {
             self.forced = None;
             self.prefer_current = false;
             self.attempt = None;
-            self.attempt_elapsed = Duration::ZERO;
         }
         // 热点已经要求开过，但驱动里现在没有它：重配 Wi-Fi 失败会把 AP 一起
         // 停掉。热点恢复优先于继续等扫描或等下一轮，否则管理入口一直不在，
         // 扫描又因为驱动停了永远等不到结果。等一次连接尝试结算之后再动，
         // 重配期间 AP 暂时不在是正常的。
         //
-        // 这一条在「站点在线」之后也要跑：恢复成功时 `start_client` 可能因为
-        // 当时读到的 AP 不在而选了 Client 模式；热点是已经要求过的入口，不能
-        // 因为站点后来连上就永远不补。
+        // 站点在线也要恢复丢失的管理入口。
         if self.hotspot && !input.ap_up && self.attempt.is_none() {
             self.ap_waited += elapsed;
             if self.ap_waited >= self.ap_delay {
@@ -248,19 +229,10 @@ impl Recovery {
             Phase::Round => {}
         }
         if self.attempt.is_some() {
-            self.attempt_elapsed += elapsed;
-            if self.attempt_elapsed < CONNECT_WAIT {
-                return Action::None;
-            }
-            // 这个候选没拿到地址：本轮到下一个，不再重试它。
-            self.attempt = None;
-            self.attempt_elapsed = Duration::ZERO;
+            return Action::None;
         }
         if let Some(credentials) = self.forced.take() {
             return self.begin_attempt(credentials);
-        }
-        if !self.has_candidates(input) {
-            return self.exhausted();
         }
         if !self.scanned && self.needs_scan(input) {
             if self.scan_requested {
@@ -282,10 +254,21 @@ impl Recovery {
         self.scan_requested = false;
     }
 
-    /// 驱动没接受这次自动配置。这个候选立刻算失败，下一拍换下一个。
-    pub fn rejected(&mut self) {
+    /// 重配取消了扫描。这一轮仍要等新结果再选可见网络。
+    pub fn scan_cancelled(&mut self) {
+        self.scan_requested = false;
+    }
+
+    /// 手动优先。操作有结论后从新一轮开始。
+    pub fn yield_to_manual(&mut self) {
+        self.begin_round();
+        self.forced = None;
+        self.prefer_current = false;
+    }
+
+    /// 自动候选没能连接。本轮继续试下一个候选。
+    pub fn attempt_failed(&mut self) {
         self.attempt = None;
-        self.attempt_elapsed = Duration::ZERO;
     }
 
     /// 一条已保存网络刚被忘记。还没用上的凭据、这一轮的记录和当前网络都
@@ -298,26 +281,16 @@ impl Recovery {
         if self.current.as_ref() == Some(id) {
             self.current = None;
         }
-        // 撤回目标可能还带着迁移前的安全类型（旧版凭据推断成 `wpa2`，记录
-        // 已被协商结果校正成 `wpa-wpa2`）。只比身份会漏掉它，下一轮又会拿
-        // 删掉的凭据去连；同名就丢掉这次例外，普通候选仍只按已保存列表选。
-        // 这里拿不到记录密码，同名不同安全类型的另一条记录被忘记时也会一并
-        // 丢掉撤回：宁可少一次例外，也不要复用已删除的凭据。
         if self
             .forced
             .as_ref()
-            .is_some_and(|forced| forced.id() == *id || forced.ssid == id.ssid)
+            .is_some_and(|forced| forced.id() == *id)
         {
             self.forced = None;
         }
         self.tried.retain(|tried| tried != id);
-        if self
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.id() == *id)
-        {
+        if self.attempt.as_ref() == Some(id) {
             self.attempt = None;
-            self.attempt_elapsed = Duration::ZERO;
         }
         if current {
             self.prefer_current = false;
@@ -333,38 +306,16 @@ impl Recovery {
         self.prefer_current = false;
     }
 
-    /// 这次开热点没成功。**保留**「热点要留着」的意图：管理入口是已经承诺过
-    /// 的，不能因为一次重启失败就永远不补。只清掉实际状态，下一次按当前的
-    /// 恢复间隔再试；连续失败会把这个间隔翻倍，封顶 [`HOTSPOT_RETRY_MAX`]，
-    /// 免得每 5 秒把一条正常链路连同 Wi-Fi 一起重启。候选轮次照旧继续。
-    pub fn hotspot_failed(&mut self) {
-        self.ap_up = false;
+    /// 驱动确认热点已启动时复位恢复间隔。
+    pub fn hotspot_started(&mut self) {
         self.ap_waited = Duration::ZERO;
-    }
-
-    /// 驱动里实际的热点状态。重配 Wi-Fi 之后由固件每拍报告；已经要求开过而
-    /// 现在不在时，[`Recovery::advance`] 会重新要求一次，直到它真的回来。
-    ///
-    /// 热点真的回来了就把恢复间隔复位：下一次意外丢失仍然可以很快补上。
-    pub fn note_hotspot(&mut self, up: bool) {
-        self.ap_up = up;
-        if up {
-            self.ap_waited = Duration::ZERO;
-            self.ap_delay = HOTSPOT_RETRY;
-            self.ap_restore_tried = false;
-        }
+        self.ap_delay = HOTSPOT_RETRY;
+        self.ap_restore_tried = false;
     }
 
     /// 热点是不是已经该开着。开过之后一直是真，留到重启。
     pub fn wants_hotspot(&self) -> bool {
         self.hotspot
-    }
-
-    /// 热点是不是真的还在驱动里。`wants_hotspot` 为真而这里为假时，固件正在
-    /// 恢复它；网页和圆屏按实际状态显示地址。
-    #[cfg(test)]
-    pub fn hotspot_up(&self) -> bool {
-        self.hotspot && self.ap_up
     }
 
     /// 网页和圆屏读的状态。
@@ -377,7 +328,7 @@ impl Recovery {
         };
         AutoStatus {
             phase,
-            trying: self.attempt.as_ref().map(|attempt| attempt.ssid.clone()),
+            trying: self.attempt.as_ref().map(|id| id.ssid.clone()),
             retry_in: (phase == AutoPhase::Waiting)
                 .then(|| RETRY_INTERVAL.saturating_sub(self.waited).as_secs()),
         }
@@ -389,14 +340,13 @@ impl Recovery {
         self.scanned = false;
         self.scan_requested = false;
         self.attempt = None;
-        self.attempt_elapsed = Duration::ZERO;
         self.waited = Duration::ZERO;
     }
 
     fn begin_attempt(&mut self, credentials: Credentials) -> Action {
-        self.tried.push(credentials.id());
-        self.attempt = Some(credentials.clone());
-        self.attempt_elapsed = Duration::ZERO;
+        let id = credentials.id();
+        self.tried.push(id.clone());
+        self.attempt = Some(id);
         Action::Connect(credentials)
     }
 
@@ -404,7 +354,6 @@ impl Recovery {
         self.phase = Phase::Waiting;
         self.waited = Duration::ZERO;
         self.attempt = None;
-        self.attempt_elapsed = Duration::ZERO;
         self.scan_requested = false;
         if self.hotspot {
             Action::None
@@ -414,25 +363,11 @@ impl Recovery {
         }
     }
 
-    /// 有没有任何还能试的候选：已保存的自动加入记录或旧版凭据。
-    fn has_candidates(&self, input: &RecoveryInput<'_>) -> bool {
-        input.networks.iter().any(|network| network.autojoin()) || input.legacy.is_some()
-    }
-
     /// 还有没试过的普通候选时，这一轮要先拿到扫描结果。只有隐藏候选时不用扫。
     fn needs_scan(&self, input: &RecoveryInput<'_>) -> bool {
-        let saved = input.networks.iter().any(|network| {
+        input.networks.iter().any(|network| {
             network.autojoin() && !network.hidden() && !self.tried.contains(&network.id())
-        });
-        let legacy = input.legacy.is_some_and(|legacy| {
-            !legacy.hidden
-                && !self.tried.contains(&legacy.id())
-                && !input
-                    .networks
-                    .iter()
-                    .any(|network| network.ssid() == legacy.ssid)
-        });
-        saved || legacy
+        })
     }
 
     fn next_candidate(&mut self, input: &RecoveryInput<'_>) -> Option<Credentials> {
@@ -446,28 +381,11 @@ impl Recovery {
                 }
             }
         }
-        if let Some(network) = input
+        input
             .networks
             .iter()
             .find(|network| network.autojoin() && self.eligible(network, input))
-        {
-            return Some(network.credentials());
-        }
-        if let Some(legacy) = input.legacy {
-            let duplicate = input
-                .networks
-                .iter()
-                .any(|network| network.ssid() == legacy.ssid);
-            let tried = self.tried.contains(&legacy.id());
-            let visible = legacy.hidden
-                || input.visible.iter().any(|seen| {
-                    seen.ssid == legacy.ssid && compatible_security(legacy.security, seen.security)
-                });
-            if !duplicate && !tried && visible {
-                return Some(legacy.clone());
-            }
-        }
-        None
+            .map(SavedNetwork::credentials)
     }
 
     /// 这一轮里没试过、而且扫描可见（隐藏记录不要求可见）。
@@ -493,10 +411,8 @@ impl Default for Recovery {
 
 /// 存放里记录的类型能不能试扫描到的这个网络。
 ///
-/// 同一种网络在不同接入点上可能报成 WPA2、WPA/WPA2 或 WPA2/WPA3；旧版凭据
-/// 按密码推断出的 `wpa2` 也要能接上这类接入点。两种类型必须属于同一族，且
-/// 记录里的认证方式要能被扫描到的模式接受；WPA3 与 WPA2 互不冒充，开放网络
-/// 只对开放网络。
+/// 同一种网络在不同接入点上可能报成 WPA2、WPA/WPA2 或 WPA2/WPA3。
+/// 记录里的认证方式要能被扫描到的模式接受。
 fn compatible_security(stored: Security, seen: Security) -> bool {
     use Security::*;
     match stored {

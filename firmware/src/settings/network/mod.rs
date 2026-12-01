@@ -3,20 +3,21 @@
 
 mod autojoin;
 mod json;
+mod lifecycle;
 mod manage;
 mod scan;
 mod server;
 
-pub use autojoin::{Action, Recovery, RecoveryInput};
+pub use lifecycle::{
+    HotspotObservation, Radio, RadioMode, ScanDemand, ScanResult, ScanVersion, StationObservation,
+    WifiLifecycle,
+};
 pub use manage::{
     decode_saved, encode_saved, management_status_json, saved_network_json, saved_networks_json,
-    CredentialStore, Credentials, ForgetError, ForgottenNetwork, InvalidCredentials, NetworkId,
-    Provision, RequestError, SavedError, SavedNetwork, SavedNetworkInfo, StoredCredentials,
-    MAX_SAVED_BYTES,
+    CredentialStore, Credentials, ForgetError, InvalidCredentials, NetworkId, Provision,
+    RequestError, SavedError, SavedNetwork, SavedNetworkInfo, MAX_SAVED_BYTES,
 };
-pub use scan::{
-    merge, networks_json, AccessPoint, Presence, ScanSchedule, Security, VisibleNetwork,
-};
+pub use scan::{networks_json, AccessPoint, Presence, Security};
 pub use server::{
     server_settings_json, SaveServerError, ServerSettings, ServerStore, MAX_SERVER_BYTES,
 };
@@ -44,11 +45,6 @@ pub fn link_phase(has_ip: bool, waited: Duration) -> LinkPhase {
     }
 }
 
-/// 只有站点已经拿到地址，才可以读信号。
-pub fn reads_signal(phase: LinkPhase) -> bool {
-    phase == LinkPhase::Online
-}
-
 /// 服务端默认监听的端口，与 `server/src/config.rs` 的 `DEFAULT_BIND_ADDR`
 /// (`0.0.0.0:8080`) 的最后一段一致。手机网页上端口框的初始值就是它。
 pub const DEFAULT_PORT: &str = "8080";
@@ -70,7 +66,7 @@ pub fn server_address(host: &str, port: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-pub fn signal_line(phase: LinkPhase, rssi: Option<i32>) -> String {
+pub fn signal_line(phase: LinkPhase, rssi: Option<i16>) -> String {
     match phase {
         LinkPhase::Connecting => "连接中".to_string(),
         LinkPhase::Failed => "未接上".to_string(),
@@ -87,8 +83,6 @@ pub fn name_line(phase: LinkPhase, ssid: &str) -> String {
         LinkPhase::Connecting | LinkPhase::Online => ssid.to_string(),
     }
 }
-// 这次开机是否在线过不再决定热点：热点由 [`Recovery`] 在候选耗尽时打开，
-// 即使本次开机曾经在线也允许，开过之后留到重启。
 
 /// 站点地址是否可用：没地址（`0.0.0.0`）和链路本地地址（`169.254.0.0/16`）都不算。
 pub fn usable_station_address(ip: Ipv4Addr) -> bool {
@@ -124,14 +118,9 @@ impl Hotspot {
     }
 }
 
-/// 从固件观察到的两个事实推出热点状态：Wi-Fi 是不是 AP / APSTA 模式，热点网卡上
-/// 读到什么地址。
-///
-/// 地址单独看不算数：热点关掉之后网卡上还留着旧地址（`get_ip_info` 只读地址，
-/// 网卡停了它也不会变成 `0.0.0.0`），而那个接口已经不在了。所以模式不是 AP 就是
-/// `Down`，地址再读到什么也不当热点地址用。
-pub fn hotspot_state(ap_enabled: bool, ap: Option<Ipv4Addr>) -> Hotspot {
-    match (ap_enabled, ap) {
+/// 热点启动事件确认网卡仍可用后，才发布它的地址。
+fn hotspot_state(ap_started: bool, ap: Option<Ipv4Addr>) -> Hotspot {
+    match (ap_started, ap.filter(|ip| !ip.is_unspecified())) {
         (true, Some(ip)) => Hotspot::Up(ip),
         _ => Hotspot::Down,
     }
