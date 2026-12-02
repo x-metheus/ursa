@@ -277,10 +277,16 @@ fn validate_volc_speech_url(route: &Route, url: &str, streaming_path: &str) -> R
     let url = reqwest::Url::parse(url).map_err(|_| invalid("must be a valid WebSocket URL"))?;
     let path = url.path().trim_end_matches('/');
     let unsupported_path = match route.capability {
-        Capability::Transcribe if Some(path) == Capability::Synthesize.streaming_path() => {
+        Capability::Transcribe
+            if Some(path) == Capability::Synthesize.streaming_path()
+                || path == "/api/v3/tts/bidirection" =>
+        {
             Some("points to a synthesis route")
         }
-        Capability::Synthesize if Some(path) == Capability::Transcribe.streaming_path() => {
+        Capability::Synthesize
+            if Some(path) == Capability::Transcribe.streaming_path()
+                || path == "/api/v3/sauc/bigmodel_async" =>
+        {
             Some("points to a transcription route")
         }
         Capability::Transcribe => (path.contains("/auc/")
@@ -759,6 +765,16 @@ mod tests {
         );
         let get = env_owned(&pairs);
         for (variable, wrong_path, correct_path) in [
+            (
+                "URSA_TRANSCRIBE_BASE_URL",
+                "/api/v3/tts/bidirection",
+                "/api/v3/plan/sauc/bigmodel_async",
+            ),
+            (
+                "URSA_SYNTHESIZE_BASE_URL",
+                "/api/v3/sauc/bigmodel_async",
+                "/api/v3/plan/tts/bidirection",
+            ),
             (
                 "URSA_TRANSCRIBE_BASE_URL",
                 "/api/v3/plan/tts/bidirection",
