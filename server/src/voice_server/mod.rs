@@ -37,20 +37,133 @@ pub type RecordingAudio = mpsc::Receiver<Vec<i16>>;
 pub type Transcribe = Arc<dyn Fn(RecordingAudio) -> Transcript + Send + Sync>;
 type Transcript = BoxFuture<'static, Result<String, String>>;
 
-/// Ordered 16 kHz mono PCM. The provider must report failures, including a
-/// truncated response, as `Err` so they cannot produce a segment end marker.
-pub type SynthesisStream = Pin<Box<dyn Stream<Item = Result<Vec<i16>, String>> + Send>>;
+/// Context for a single spoken segment.
+#[derive(Clone, Debug, Default)]
+pub struct SynthesisContext {
+    /// The user's words for this turn, available for prosody context.
+    pub turn_text: String,
+    /// Monotonic ID of this spoken segment.
+    pub segment: u64,
+}
 
-/// Synthesize a reply segment with the transcript and a local utterance ID.
-/// Dropping the stream cancels the local wait.
-pub type StreamingSynthesize = Arc<dyn Fn(String, String, u64) -> SynthesisStream + Send + Sync>;
+/// Stage or cause of a synthesis failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SynthesisErrorKind {
+    Connect,
+    FirstAudio,
+    Stall,
+    Finish,
+    Protocol,
+    Provider,
+}
+
+/// Failure reported by a synthesis session, including truncated audio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SynthesisError {
+    pub kind: SynthesisErrorKind,
+    pub message: String,
+}
+
+impl SynthesisError {
+    /// Construct a failure with a category and diagnostic detail.
+    pub fn new(kind: SynthesisErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SynthesisError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.kind {
+            SynthesisErrorKind::Connect => "connect",
+            SynthesisErrorKind::FirstAudio => "first audio",
+            SynthesisErrorKind::Stall => "stall",
+            SynthesisErrorKind::Finish => "finish",
+            SynthesisErrorKind::Protocol => "protocol",
+            SynthesisErrorKind::Provider => "provider",
+        };
+        write!(f, "{kind}: {}", self.message)
+    }
+}
+
+impl std::error::Error for SynthesisError {}
+
+/// Ordered 16 kHz mono PCM. Dropping the stream cancels synthesis.
+pub type SynthesisStream = Pin<Box<dyn Stream<Item = Result<Vec<i16>, SynthesisError>> + Send>>;
+
+/// Text to speak or the explicit end of the segment's text input.
+#[derive(Debug)]
+pub enum SynthesisInput {
+    Text(String),
+    Finish,
+}
+
+/// Provider output for one synthesis session.
+pub type SynthesisOutput = mpsc::Sender<Result<Vec<i16>, SynthesisError>>;
+
+/// One logical spoken segment with independently streaming text and audio.
+#[must_use]
+pub struct SynthesisSession {
+    input: mpsc::UnboundedSender<SynthesisInput>,
+    pub audio: SynthesisStream,
+}
+
+impl SynthesisSession {
+    /// Start a synthesis task whose lifetime is tied to the audio stream.
+    pub fn spawn<F>(
+        run: impl FnOnce(mpsc::UnboundedReceiver<SynthesisInput>, SynthesisOutput) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<(), SynthesisError>> + Send + 'static,
+    {
+        let (input, text) = mpsc::unbounded_channel();
+        let (output, mut audio) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let cancel_on_drop = cancel.clone().drop_guard();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = async {
+                    if let Err(error) = run(text, output.clone()).await {
+                        let _ = output.send(Err(error)).await;
+                    }
+                } => {}
+            }
+        });
+        let audio = Box::pin(stream::poll_fn(move |cx| {
+            let _guard = &cancel_on_drop;
+            audio.poll_recv(cx)
+        }));
+        Self { input, audio }
+    }
+
+    /// Queue a readable text increment. Empty increments are ignored.
+    pub fn speak(&self, text: impl Into<String>) {
+        let text = text.into();
+        if !text.is_empty() {
+            let _ = self.input.send(SynthesisInput::Text(text));
+        }
+    }
+
+    /// End text input once and keep receiving audio until the provider finishes.
+    pub fn finish(self) -> SynthesisStream {
+        let _ = self.input.send(SynthesisInput::Finish);
+        self.audio
+    }
+}
+
+/// Open a single spoken segment with its synthesis context.
+pub type OpenSynthesis = Arc<dyn Fn(SynthesisContext) -> SynthesisSession + Send + Sync>;
 
 pub async fn serve(
     listener: TcpListener,
     agent: Agent,
     conversation: ConversationId,
     transcribe: Transcribe,
-    synthesize: StreamingSynthesize,
+    open_synthesis: OpenSynthesis,
 ) -> std::io::Result<()> {
     let mut next_segment = 1;
     loop {
@@ -68,7 +181,7 @@ pub async fn serve(
             &agent,
             &conversation,
             &transcribe,
-            &synthesize,
+            &open_synthesis,
             &mut next_segment,
         )
         .await
@@ -141,7 +254,7 @@ impl Recording {
 struct Playback {
     replies: tokio::sync::mpsc::UnboundedReceiver<Reply>,
     _cancel_on_drop: DropGuard,
-    heard: String,
+    turn_text: String,
     facts: Vec<Delivery>,
     segment: SegmentPlayback,
     queued: Option<QueuedReply>,
@@ -169,25 +282,22 @@ struct SegmentAudio {
 }
 
 impl SegmentAudio {
-    fn new(
-        id: u64,
-        text: String,
-        heard: &str,
-        utterance: u64,
-        synthesize: &StreamingSynthesize,
-    ) -> Self {
+    fn new(id: u64, text: String, turn_text: &str, open_synthesis: &OpenSynthesis) -> Self {
         let started_at = Instant::now();
-        let audio: SynthesisStream = Box::pin(
-            synthesize(text, heard.to_owned(), utterance).flat_map(|block| {
-                stream::iter(match block {
-                    Ok(pcm) => pcm
-                        .chunks(protocol::SAMPLES_PER_FRAME)
-                        .map(|samples| Ok(samples.to_vec()))
-                        .collect(),
-                    Err(error) => vec![Err(error)],
-                })
-            }),
-        );
+        let session = open_synthesis(SynthesisContext {
+            turn_text: turn_text.to_owned(),
+            segment: id,
+        });
+        session.speak(text);
+        let audio: SynthesisStream = Box::pin(session.finish().flat_map(|block| {
+            stream::iter(match block {
+                Ok(pcm) => pcm
+                    .chunks(protocol::SAMPLES_PER_FRAME)
+                    .map(|samples| Ok(samples.to_vec()))
+                    .collect(),
+                Err(error) => vec![Err(error)],
+            })
+        }));
         Self {
             id,
             audio: audio.peekable(),
@@ -248,12 +358,12 @@ impl Playback {
     fn new(
         replies: tokio::sync::mpsc::UnboundedReceiver<Reply>,
         cancel: CancellationToken,
-        heard: String,
+        turn_text: String,
     ) -> Self {
         Self {
             replies,
             _cancel_on_drop: cancel.drop_guard(),
-            heard,
+            turn_text,
             facts: Vec::new(),
             segment: SegmentPlayback::Idle,
             queued: None,
@@ -369,7 +479,7 @@ async fn session(
     agent: &Agent,
     conversation: &ConversationId,
     transcribe: &Transcribe,
-    synthesize: &StreamingSynthesize,
+    open_synthesis: &OpenSynthesis,
     next_segment: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let connection = ConnectionId(uuid::Uuid::new_v4());
@@ -381,7 +491,6 @@ async fn session(
     futures::pin_mut!(completions);
     let mut phase = Phase::Idle;
     let mut previous_delivery = Vec::new();
-    let mut utterance = 0;
     let mut turn_number = 0;
     let mut timing: Option<TurnTiming> = None;
     loop {
@@ -498,7 +607,6 @@ async fn session(
                         elapsed_ms = turn.since_submit_ms(), "transcription finished");
                     match result {
                         Ok(text) if has_text => {
-                            utterance += 1;
                             let cancel = CancellationToken::new();
                             let replies = agent.ask_with_result_delivery(
                                 &results, text.clone(), previous_delivery.clone(), cancel.clone(),
@@ -520,7 +628,6 @@ async fn session(
                         playback.replies = replies;
                         playback._cancel_on_drop = cancel.drop_guard();
                     } else {
-                        utterance += 1;
                         turn_number += 1;
                         timing = Some(TurnTiming::new(&connection_span, turn_number, Instant::now()));
                         phase = Phase::Reply(Box::new(Playback::new(replies, cancel, String::new())));
@@ -533,7 +640,7 @@ async fn session(
                             let turn = timing.as_ref().expect("playback has timing");
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = *next_segment,
                                 since_button_up_ms = turn.since_submit_ms(), "synthesis started ahead of playback");
-                            let audio = SegmentAudio::new(*next_segment, text, &playback.heard, utterance, synthesize);
+                            let audio = SegmentAudio::new(*next_segment, text, &playback.turn_text, open_synthesis);
                             *next_segment += 1;
                             QueuedReply::Prepared(audio)
                         }
@@ -563,7 +670,7 @@ async fn session(
                             let turn = timing.as_ref().expect("playback has timing");
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = *next_segment,
                                 ?result, since_button_up_ms = turn.since_submit_ms(), "synthesis started");
-                            let audio = SegmentAudio::new(*next_segment, text, &playback.heard, utterance, synthesize);
+                            let audio = SegmentAudio::new(*next_segment, text, &playback.turn_text, open_synthesis);
                             *next_segment += 1;
                             (audio, result)
                         }

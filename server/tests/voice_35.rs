@@ -14,7 +14,7 @@ use axum::{
     routing::post,
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::{SinkExt, StreamExt, future::BoxFuture, stream};
+use futures::{SinkExt, StreamExt, future::BoxFuture};
 use rig::{
     AgentBuilder,
     http_client::ReqwestClient,
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use server::{
     agent::scheduled_tasks::{CompletedOccurrence, Outcome, ScheduleClock, TaskType},
     agent::{Agent, ConversationId, Reply},
-    voice_server::{self, StreamingSynthesize, Transcribe},
+    voice_server::{self, OpenSynthesis, SynthesisInput, SynthesisSession, Transcribe},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -365,9 +365,15 @@ impl Fixture {
         });
         let utterances = Arc::new(Mutex::new(Vec::new()));
         let speech = utterances.clone();
-        let synthesize: StreamingSynthesize = Arc::new(move |text, _, _| {
-            speech.lock().unwrap().push(text);
-            Box::pin(stream::iter([Ok(vec![1, 2])]))
+        let synthesize: OpenSynthesis = Arc::new(move |_| {
+            let speech = speech.clone();
+            SynthesisSession::spawn(move |mut input, audio| async move {
+                while let Some(SynthesisInput::Text(text)) = input.recv().await {
+                    speech.lock().unwrap().push(text);
+                    let _ = audio.send(Ok(vec![1, 2])).await;
+                }
+                Ok(())
+            })
         });
         let task = tokio::spawn(voice_server::serve(
             listener,

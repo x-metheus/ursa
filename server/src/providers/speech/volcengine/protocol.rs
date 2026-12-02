@@ -6,6 +6,8 @@
 //! - byte 2: [serialization_method: 4 bits][compression_type: 4 bits]
 //! - byte 3: reserved (0x00)
 
+use crate::voice_server::{SynthesisError, SynthesisErrorKind};
+
 pub const PROTOCOL_VERSION_1: u8 = 1;
 pub const DEFAULT_HEADER_SIZE: u8 = 1; // 1 * 4 = 4 bytes
 
@@ -64,8 +66,6 @@ pub enum VolcInboundFrame {
         flags: u8,
         payload: Vec<u8>,
     },
-    /// Audio-only chunk returned from TTS
-    Audio { seq: i32, pcm: Vec<u8> },
     /// Server error message
     Error { code: Option<i32>, message: String },
     /// Other / Ignored
@@ -127,101 +127,180 @@ pub fn parse_asr_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> {
     })
 }
 
-/// Parse a server response binary packet according to Volcengine V3 protocol.
-pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> {
-    if data.len() < 8 {
-        return Err("火山协议帧长度不足 8 字节".into());
-    }
-    let msg_type = data[1] >> 4;
-    let flags = data[1] & 0x0f;
-    let _serialization = data[2] >> 4;
+#[derive(Clone, Copy)]
+pub(super) enum TtsClientEvent<'a> {
+    StartConnection,
+    StartSession(&'a str),
+    TaskRequest(&'a str),
+    FinishSession(&'a str),
+}
 
-    match msg_type {
-        MSG_TYPE_SERVER_ERROR => {
-            let error_text = if data.len() > 12 {
-                String::from_utf8_lossy(&data[12..]).to_string()
-            } else if data.len() > 8 {
-                String::from_utf8_lossy(&data[8..]).to_string()
-            } else {
-                "未知错误".to_string()
-            };
-            Ok(VolcInboundFrame::Error {
-                code: None,
-                message: error_text,
-            })
+impl TtsClientEvent<'_> {
+    pub(super) fn number(self) -> u32 {
+        match self {
+            Self::StartConnection => 1,
+            Self::StartSession(_) => 100,
+            Self::TaskRequest(_) => 200,
+            Self::FinishSession(_) => 102,
         }
-        MSG_TYPE_FULL_SERVER_RESPONSE => {
-            let seq = if data.len() >= 8 {
-                i32::from_be_bytes([data[4], data[5], data[6], data[7]])
-            } else {
-                0
-            };
-            // 1. Direct JSON starting at byte 8 (ASR response format)
-            if data.len() >= 9 && data[8] == b'{' {
-                return Ok(VolcInboundFrame::Json {
-                    seq,
-                    flags,
-                    payload: data[8..].to_vec(),
-                });
-            }
-            // 2. TTS format with 4-byte session_id length prefix at byte 8
-            if data.len() >= 12 {
-                let session_len =
-                    u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
-                let payload_start = 12 + session_len;
-                if data.len() > payload_start && data[payload_start] == b'{' {
-                    return Ok(VolcInboundFrame::Json {
-                        seq,
-                        flags,
-                        payload: data[payload_start..].to_vec(),
-                    });
-                }
-            }
-            // 3. Fallback: find first '{'
-            if let Some(pos) = data.iter().position(|&b| b == b'{') {
-                return Ok(VolcInboundFrame::Json {
-                    seq,
-                    flags,
-                    payload: data[pos..].to_vec(),
-                });
-            }
-            Ok(VolcInboundFrame::Json {
-                seq,
-                flags,
-                payload: data[8..].to_vec(),
-            })
-        }
-        MSG_TYPE_AUDIO_SERVER_RESPONSE => {
-            let seq = i32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-            // Structure: [4-byte header][4-byte seq][4-byte session_id_len][session_id][4-byte audio_len][audio_data]
-            if data.len() >= 12 {
-                let session_id_len =
-                    u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
-                let audio_len_start = 12 + session_id_len;
-                if data.len() >= audio_len_start + 4 {
-                    let audio_len = u32::from_be_bytes([
-                        data[audio_len_start],
-                        data[audio_len_start + 1],
-                        data[audio_len_start + 2],
-                        data[audio_len_start + 3],
-                    ]) as usize;
-                    let audio_data_start = audio_len_start + 4;
-                    if data.len() >= audio_data_start + audio_len {
-                        return Ok(VolcInboundFrame::Audio {
-                            seq,
-                            pcm: data[audio_data_start..audio_data_start + audio_len].to_vec(),
-                        });
-                    }
-                }
-            }
-            // Fallback if no session_id wrapper
-            Ok(VolcInboundFrame::Audio {
-                seq,
-                pcm: data[8..].to_vec(),
-            })
-        }
-        _ => Ok(VolcInboundFrame::Other),
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TtsServerEvent {
+    ConnectionStarted,
+    ConnectionFinished,
+    SessionStarted,
+    SessionFinished,
+    SentenceBoundary,
+    Audio(Vec<i16>),
+    Unknown(u32),
+}
+
+pub(super) fn build_tts_request(
+    event: TtsClientEvent<'_>,
+    json: &[u8],
+) -> Result<Vec<u8>, SynthesisError> {
+    let mut frame = vec![0x11, 0x14, 0x10, 0];
+    frame.extend(event.number().to_be_bytes());
+    match event {
+        TtsClientEvent::StartConnection => {}
+        TtsClientEvent::StartSession(id)
+        | TtsClientEvent::TaskRequest(id)
+        | TtsClientEvent::FinishSession(id) => {
+            append_tts_field(&mut frame, id.as_bytes())?;
+        }
+    }
+    append_tts_field(&mut frame, json)?;
+    Ok(frame)
+}
+
+pub(super) fn parse_tts_response(
+    frame: &[u8],
+    session_id: Option<&str>,
+) -> Result<TtsServerEvent, SynthesisError> {
+    let (&[header, type_flags, encoding, _], mut body) = frame
+        .split_first_chunk::<4>()
+        .ok_or_else(|| tts_protocol_error("truncated synthesis frame header"))?;
+    if header != 0x11 || encoding & 0x0f != 0 {
+        return Err(tts_protocol_error(
+            "unsupported synthesis frame header or compression",
+        ));
+    }
+    let message_type = type_flags >> 4;
+    let flags = type_flags & 0x0f;
+    // Error frames carry an error code here instead of an event number.
+    if message_type == MSG_TYPE_SERVER_ERROR {
+        if flags != 0 || !matches!(encoding >> 4, SERIALIZATION_NONE | SERIALIZATION_JSON) {
+            return Err(tts_protocol_error("invalid synthesis error frame header"));
+        }
+        let code = take_tts_u32(&mut body)?;
+        let payload = take_tts_payload(&mut body)?;
+        let json: serde_json::Value = serde_json::from_slice(payload)
+            .map_err(|_| tts_protocol_error("invalid synthesis error JSON"))?;
+        let message = json["error"]
+            .as_str()
+            .ok_or_else(|| tts_protocol_error("missing synthesis error description"))?;
+        return Err(SynthesisError::new(
+            SynthesisErrorKind::Provider,
+            format!("Volcengine error {code}: {message}"),
+        ));
+    }
+    if flags != 0x4
+        || !matches!(
+            message_type,
+            MSG_TYPE_FULL_SERVER_RESPONSE | MSG_TYPE_AUDIO_SERVER_RESPONSE
+        )
+    {
+        return Err(tts_protocol_error("expected a synthesis event frame"));
+    }
+    let event = take_tts_u32(&mut body)?;
+    let connection_event = match event {
+        50..=52 => true,
+        150..=153 | 350..=352 => false,
+        // The body layout is specific to the event.
+        _ => return Ok(TtsServerEvent::Unknown(event)),
+    };
+    let id = std::str::from_utf8(take_tts_field(&mut body)?)
+        .map_err(|_| tts_protocol_error("invalid synthesis event ID"))?;
+    if id.is_empty() || (!connection_event && session_id != Some(id)) {
+        return Err(tts_protocol_error(format!(
+            "unexpected ID for synthesis event {event}"
+        )));
+    }
+    let payload = take_tts_payload(&mut body)?;
+    if event == 352 {
+        if message_type != MSG_TYPE_AUDIO_SERVER_RESPONSE || encoding != 0 {
+            return Err(tts_protocol_error(
+                "expected raw PCM in synthesis audio frame",
+            ));
+        }
+        let (samples, leftover) = payload.as_chunks::<2>();
+        if samples.is_empty() || !leftover.is_empty() {
+            return Err(tts_protocol_error(
+                "synthesis PCM payload must contain a nonempty whole number of samples",
+            ));
+        }
+        return Ok(TtsServerEvent::Audio(
+            samples.iter().copied().map(i16::from_le_bytes).collect(),
+        ));
+    }
+    if message_type != MSG_TYPE_FULL_SERVER_RESPONSE || encoding != 0x10 {
+        return Err(tts_protocol_error("expected a JSON synthesis event"));
+    }
+    match event {
+        50 => Ok(TtsServerEvent::ConnectionStarted),
+        52 => Ok(TtsServerEvent::ConnectionFinished),
+        150 => Ok(TtsServerEvent::SessionStarted),
+        152 => Ok(TtsServerEvent::SessionFinished),
+        350 | 351 => Ok(TtsServerEvent::SentenceBoundary),
+        _ => Err(SynthesisError::new(
+            SynthesisErrorKind::Provider,
+            format!(
+                "Volcengine failure event {event}: {}",
+                String::from_utf8_lossy(payload)
+            ),
+        )),
+    }
+}
+
+fn tts_protocol_error(message: impl Into<String>) -> SynthesisError {
+    SynthesisError::new(SynthesisErrorKind::Protocol, message)
+}
+
+fn append_tts_field(frame: &mut Vec<u8>, bytes: &[u8]) -> Result<(), SynthesisError> {
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| tts_protocol_error("synthesis request field too long"))?;
+    frame.extend(length.to_be_bytes());
+    frame.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn take_tts_u32(body: &mut &[u8]) -> Result<u32, SynthesisError> {
+    let (bytes, rest) = body
+        .split_first_chunk::<4>()
+        .ok_or_else(|| tts_protocol_error("truncated synthesis frame field"))?;
+    *body = rest;
+    Ok(u32::from_be_bytes(*bytes))
+}
+
+fn take_tts_field<'a>(body: &mut &'a [u8]) -> Result<&'a [u8], SynthesisError> {
+    let length = take_tts_u32(body)? as usize;
+    let (value, rest) = body
+        .split_at_checked(length)
+        .ok_or_else(|| tts_protocol_error("truncated synthesis frame field"))?;
+    *body = rest;
+    Ok(value)
+}
+
+fn take_tts_payload<'a>(body: &mut &'a [u8]) -> Result<&'a [u8], SynthesisError> {
+    let payload = take_tts_field(body)?;
+    if !body.is_empty() {
+        return Err(tts_protocol_error(
+            "unexpected bytes after synthesis frame payload",
+        ));
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]

@@ -398,9 +398,6 @@ pub async fn transcribe_volc_http(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::TryStreamExt;
-
-    use super::super::tts::{VolcTtsEndpoint, synthesize};
 
     const DEFAULT_VOLC_ASR_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
 
@@ -422,17 +419,6 @@ mod tests {
 
     async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Result<String, String> {
         transcribe_websocket(endpoint, buffered_recording(pcm)).await
-    }
-
-    async fn synthesize_fixture(
-        http: &reqwest::Client,
-        endpoint: VolcTtsEndpoint,
-    ) -> Result<Vec<i16>, String> {
-        let blocks: Vec<Vec<i16>> =
-            synthesize(http, endpoint, "hello".into(), String::new(), "1".into())
-                .try_collect()
-                .await?;
-        Ok(blocks.into_iter().flatten().collect())
     }
 
     async fn status_endpoint(status: u16) -> String {
@@ -546,7 +532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speech_adapters_classify_http_and_websocket_statuses() {
+    async fn transcription_classifies_http_and_websocket_statuses() {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         for (status, retryable) in [
             (408, true),
@@ -573,25 +559,6 @@ mod tests {
                     errors::is_transient(&error),
                     retryable,
                     "ASR {status}, websocket={websocket}: {error}"
-                );
-
-                let url = status_endpoint(status).await;
-                let url = if websocket {
-                    url.replacen("http://", "ws://", 1)
-                } else {
-                    url
-                };
-                let tts = VolcTtsEndpoint {
-                    url,
-                    api_key: "test-key".into(),
-                    resource_id: "seed-tts-2.0".into(),
-                    voice_type: "test-voice".into(),
-                };
-                let error = synthesize_fixture(&http, tts).await.unwrap_err();
-                assert_eq!(
-                    errors::is_transient(&error),
-                    retryable,
-                    "TTS {status}, websocket={websocket}: {error}"
                 );
             }
         }
@@ -652,7 +619,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speech_adapters_retry_incomplete_websocket_results() {
+    async fn transcription_retries_incomplete_websocket_results() {
         let http = reqwest::Client::new();
         for close in [false, true] {
             let payload = br#"{"result":{"text":"partial"}}"#;
@@ -664,21 +631,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(errors::is_transient(&error), "ASR close={close}: {error}");
-
-            let frame = vec![0x11, 0xb0, 0, 0, 0, 0, 0, 1, 1, 0, 2, 0];
-            let tts = VolcTtsEndpoint {
-                url: websocket_reply(frame, close).await,
-                api_key: "test-key".into(),
-                resource_id: "seed-tts-2.0".into(),
-                voice_type: "test-voice".into(),
-            };
-            let error = synthesize_fixture(&http, tts).await.unwrap_err();
-            assert!(errors::is_transient(&error), "TTS close={close}: {error}");
         }
     }
 
     #[tokio::test]
-    async fn speech_adapters_preserve_complete_results_and_permanent_payload_errors() {
+    async fn transcription_preserves_complete_results_and_permanent_payload_errors() {
         let http = reqwest::Client::new();
         let mut frame = vec![0x11, 0x93, 0x10, 0, 0xff, 0xff, 0xff, 0xff];
         let payload = br#"{"result":{"text":"EMO"}}"#;
@@ -690,35 +647,16 @@ mod tests {
             "EMO"
         );
 
-        let mut frame = vec![0x11, 0x90, 0x10, 0, 0xff, 0xff, 0xff, 0xff];
-        frame.extend_from_slice(b"{}");
-        let tts = VolcTtsEndpoint {
-            url: websocket_reply(frame, false).await,
-            api_key: "test-key".into(),
-            resource_id: "seed-tts-2.0".into(),
-            voice_type: "test-voice".into(),
-        };
-        assert!(
-            synthesize_fixture(&http, tts.clone())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
         let frame = vec![0x11, 0x90, 0x10, 0, 0, 0, 0, 1, b'{'];
-        let url = websocket_reply(frame.clone(), false).await;
+        let url = websocket_reply(frame, false).await;
         let error = transcribe_volc(&http, &endpoint(url), &[])
             .await
             .unwrap_err();
         assert!(!errors::is_transient(&error), "ASR invalid JSON: {error}");
-        let mut tts = tts;
-        tts.url = websocket_reply(frame, false).await;
-        let error = synthesize_fixture(&http, tts).await.unwrap_err();
-        assert!(!errors::is_transient(&error), "TTS invalid JSON: {error}");
     }
 
     #[tokio::test]
-    async fn speech_adapters_retry_refused_connections_but_reject_invalid_urls() {
+    async fn transcription_retries_refused_connections_but_rejects_invalid_urls() {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -737,34 +675,11 @@ mod tests {
                 retryable,
                 "ASR {url}: {error}"
             );
-            let tts = VolcTtsEndpoint {
-                url,
-                api_key: "test-key".into(),
-                resource_id: "seed-tts-2.0".into(),
-                voice_type: "test-voice".into(),
-            };
-            let error = synthesize_fixture(&http, tts).await.unwrap_err();
-            assert_eq!(errors::is_transient(&error), retryable, "TTS: {error}");
         }
     }
 
     #[tokio::test]
-    async fn speech_synthesis_accepts_terminal_audio_without_json_trailer() {
-        let frame = vec![0x11, 0xb3, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 2, 0];
-        let tts = VolcTtsEndpoint {
-            url: websocket_reply(frame, false).await,
-            api_key: "test-key".into(),
-            resource_id: "seed-tts-2.0".into(),
-            voice_type: "test-voice".into(),
-        };
-        let samples = synthesize_fixture(&reqwest::Client::new(), tts)
-            .await
-            .unwrap();
-        assert_eq!(samples.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn speech_adapters_retry_http_response_timeouts() {
+    async fn transcription_retries_http_response_timeouts() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -781,61 +696,41 @@ mod tests {
             .timeout(std::time::Duration::from_millis(100))
             .build()
             .unwrap();
-        let error = transcribe_volc(&http, &endpoint(url.clone()), &[])
+        let error = transcribe_volc(&http, &endpoint(url), &[])
             .await
             .unwrap_err();
         assert!(errors::is_transient(&error), "ASR timeout: {error}");
-        let tts = VolcTtsEndpoint {
-            url,
-            api_key: "test-key".into(),
-            resource_id: "seed-tts-2.0".into(),
-            voice_type: "test-voice".into(),
-        };
-        let error = synthesize_fixture(&http, tts).await.unwrap_err();
-        assert!(errors::is_transient(&error), "TTS timeout: {error}");
         server.abort();
     }
 
     #[tokio::test]
-    async fn speech_adapters_preserve_permanent_websocket_close_codes() {
+    async fn transcription_preserves_permanent_websocket_close_codes() {
         use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
         let http = reqwest::Client::new();
         for (code, retryable) in [(1002u16, false), (1008, false), (1012, true), (1013, true)] {
-            for synthesis in [false, true] {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let url = format!("ws://{}", listener.local_addr().unwrap());
-                tokio::spawn(async move {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
-                    websocket.next().await.unwrap().unwrap();
-                    websocket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: code.into(),
-                            reason: "test closure".into(),
-                        })))
-                        .await
-                        .unwrap();
-                });
-                let error = if synthesis {
-                    let tts = VolcTtsEndpoint {
-                        url,
-                        api_key: "test-key".into(),
-                        resource_id: "seed-tts-2.0".into(),
-                        voice_type: "test-voice".into(),
-                    };
-                    synthesize_fixture(&http, tts).await.unwrap_err()
-                } else {
-                    transcribe_volc(&http, &endpoint(url), &[])
-                        .await
-                        .unwrap_err()
-                };
-                assert_eq!(
-                    errors::is_transient(&error),
-                    retryable,
-                    "close {code}, synthesis={synthesis}: {error}"
-                );
-            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                websocket.next().await.unwrap().unwrap();
+                websocket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: code.into(),
+                        reason: "test closure".into(),
+                    })))
+                    .await
+                    .unwrap();
+            });
+            let error = transcribe_volc(&http, &endpoint(url), &[])
+                .await
+                .unwrap_err();
+            assert_eq!(
+                errors::is_transient(&error),
+                retryable,
+                "ASR close {code}: {error}"
+            );
         }
     }
 

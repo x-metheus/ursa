@@ -1,6 +1,5 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use futures::{StreamExt, stream};
 use tokio::sync::oneshot;
 
 use super::*;
@@ -8,30 +7,8 @@ use super::*;
 #[tokio::test]
 async fn interrupting_the_first_related_segment_leaves_the_second_report_pending() {
     timeout(TIMEOUT, async {
-        let (end_first, end) = oneshot::channel();
-        let end = Mutex::new(Some(end));
-        let mut system = System::start_with_speech(None, |synthesize| {
-            Arc::new(move |text, heard, utterance| {
-                let gate = if text == ARCHIVED {
-                    end.lock().unwrap().take()
-                } else {
-                    None
-                };
-                let speech = synthesize(text, heard, utterance);
-                match gate {
-                    Some(gate) => Box::pin(
-                        speech.chain(
-                            stream::once(async move {
-                                gate.await.unwrap();
-                            })
-                            .filter_map(|()| async { None }),
-                        ),
-                    ),
-                    None => speech,
-                }
-            })
-        })
-        .await;
+        let end_first = Arc::new(Notify::new());
+        let mut system = System::start_with_speech(None, Some((ARCHIVED, end_first.clone()))).await;
         let mut device = system.connect().await;
         let archive = system.handoff(&mut device, 1, 1, ARCHIVE).await;
         begin(&mut device, 1).await;
@@ -58,7 +35,7 @@ async fn interrupting_the_first_related_segment_leaves_the_second_report_pending
         assert_eq!(system.fixture.speech.recv().await.unwrap(), ARCHIVED);
         ack(&mut device, first, false).await;
         assert!(system.delivery_events.try_recv().is_err());
-        end_first.send(()).unwrap();
+        end_first.notify_one();
         assert_eq!(
             device.receive().await,
             json!({"type":"segment_end","segment":first})
@@ -134,8 +111,7 @@ async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_
                     }
                 })
             });
-            let mut system =
-                System::start_with_speech(Some(transcribe), |synthesize| synthesize).await;
+            let mut system = System::start_with_speech(Some(transcribe), None).await;
             let mut device = system.connect().await;
             let archive = system.handoff(&mut device, 1, 1, ARCHIVE).await;
             assert!(

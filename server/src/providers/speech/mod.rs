@@ -6,7 +6,10 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::config::Endpoint;
-use crate::voice_server::{RecordingAudio, StreamingSynthesize, SynthesisStream, Transcribe};
+use crate::voice_server::{
+    OpenSynthesis, RecordingAudio, SynthesisError, SynthesisErrorKind, SynthesisInput,
+    SynthesisSession, Transcribe,
+};
 
 mod audio;
 mod errors;
@@ -46,35 +49,42 @@ async fn collect_recording(mut audio: RecordingAudio) -> Vec<i16> {
     pcm
 }
 
-/// The Volcengine HTTP route yields PCM as it arrives. OpenAI-compatible WAV
-/// and the Volcengine WebSocket route each yield their decoded audio once.
+/// Open synthesis sessions for the configured speech provider.
 pub fn synthesize_streaming(
     http: reqwest::Client,
     endpoint: Endpoint,
     voice: Option<String>,
-) -> StreamingSynthesize {
-    Arc::new(move |text, heard, utterance| {
-        if text.is_empty() {
-            return Box::pin(futures::stream::empty());
-        }
-        if endpoint.is_volc_agent_plan() {
-            let endpoint = tts::VolcTtsEndpoint {
-                url: endpoint.base_url.clone(),
-                api_key: endpoint.api_key.clone(),
-                resource_id: endpoint.model.clone(),
-                voice_type: voice
-                    .as_deref()
-                    .unwrap_or(tts::DEFAULT_VOLC_TTS_VOICE)
-                    .to_owned(),
-            };
-            return tts::synthesize(&http, endpoint, text, heard, utterance.to_string());
-        }
+) -> OpenSynthesis {
+    if endpoint.is_volc_agent_plan() {
+        let endpoint = Arc::new(tts::VolcTtsEndpoint {
+            url: endpoint.base_url,
+            api_key: endpoint.api_key,
+            resource_id: endpoint.model,
+            voice_type: voice.unwrap_or_else(|| tts::DEFAULT_VOLC_TTS_VOICE.to_owned()),
+        });
+        return Arc::new(move |context| tts::open(endpoint.clone(), context, Default::default()));
+    }
+    Arc::new(move |_| {
         let http = http.clone();
         let endpoint = endpoint.clone();
         let voice = voice.clone();
-        Box::pin(futures::stream::once(async move {
-            synthesize_http(&http, &endpoint, voice.as_deref(), &text).await
-        })) as SynthesisStream
+        SynthesisSession::spawn(move |mut input, audio| async move {
+            let mut text = String::new();
+            loop {
+                match input.recv().await {
+                    Some(SynthesisInput::Text(increment)) => text.push_str(&increment),
+                    Some(SynthesisInput::Finish) => break,
+                    None => return Ok(()),
+                }
+            }
+            if !text.is_empty() {
+                let pcm = synthesize_http(&http, &endpoint, voice.as_deref(), &text)
+                    .await
+                    .map_err(|error| SynthesisError::new(SynthesisErrorKind::Provider, error))?;
+                let _ = audio.send(Ok(pcm)).await;
+            }
+            Ok(())
+        })
     })
 }
 
