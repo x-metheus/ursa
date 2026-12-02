@@ -128,7 +128,8 @@ pub(in crate::providers::speech) async fn transcribe(
     {
         transcribe_websocket(endpoint, recording).await
     } else {
-        let pcm = collect_recording(recording).await;
+        let pcm = protocol::decode_pcm(&collect_recording(recording).await)
+            .ok_or("recording PCM has an odd byte length")?;
         transcribe_volc_http(http, endpoint, &pcm).await
     }
 }
@@ -197,7 +198,7 @@ async fn transcribe_websocket(
     Ok(text)
 }
 
-const ASR_CHUNK_BYTES: usize = protocol::SAMPLE_RATE_HZ as usize / 10 * size_of::<i16>();
+const ASR_CHUNK_BYTES: usize = protocol::MAX_UPLINK_PCM_BYTES;
 
 async fn upload_audio(
     mut write: impl Sink<Message, Error = tungstenite::Error> + Unpin,
@@ -206,8 +207,9 @@ async fn upload_audio(
 ) -> Result<(), String> {
     let mut chunk = Vec::with_capacity(ASR_CHUNK_BYTES);
     let mut first = true;
-    while let Some(samples) = recording.recv().await {
-        for sample in samples {
+    while let Some(frame) = recording.recv().await {
+        let mut remaining = frame.as_slice();
+        while !remaining.is_empty() {
             // Keep the last chunk so the terminal packet carries audio even on exact boundaries.
             if chunk.len() == ASR_CHUNK_BYTES {
                 send_audio(&mut write, &chunk, false).await?;
@@ -216,7 +218,10 @@ async fn upload_audio(
                     tracing::debug!(target: "ursa::voice", "first ASR audio packet sent");
                 }
             }
-            chunk.extend_from_slice(&sample.to_le_bytes());
+            let available = ASR_CHUNK_BYTES - chunk.len();
+            let (prefix, rest) = remaining.split_at(remaining.len().min(available));
+            chunk.extend_from_slice(prefix);
+            remaining = rest;
         }
     }
     finishing.store(true, Ordering::Relaxed);
@@ -407,7 +412,8 @@ mod tests {
     fn buffered_recording(pcm: &[i16]) -> RecordingAudio {
         let (send, recording) = tokio::sync::mpsc::channel(1);
         if !pcm.is_empty() {
-            send.try_send(pcm.to_vec()).unwrap();
+            send.try_send(protocol::encode_pcm(pcm))
+                .expect("the recording channel has room for the fixture audio");
         }
         recording
     }

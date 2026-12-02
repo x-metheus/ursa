@@ -25,13 +25,13 @@ use crate::agent::{
     ResultSegment,
 };
 
-const MAX_RECORDING_SAMPLES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize;
+const MAX_RECORDING_BYTES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize * size_of::<i16>();
 const RECORDING_QUEUE_FRAMES: usize = 256;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 type Socket = WebSocketStream<TcpStream>;
 
-/// Ordered PCM at the device sample rate. Dropping its sender finishes the recording.
-pub type RecordingAudio = mpsc::Receiver<Vec<i16>>;
+/// Ordered little-endian PCM frames. Dropping the sender finishes the recording.
+pub type RecordingAudio = mpsc::Receiver<Vec<u8>>;
 
 /// Start transcription for one recording and resolve only with its final text.
 pub type Transcribe = Arc<dyn Fn(RecordingAudio) -> Transcript + Send + Sync>;
@@ -106,9 +106,9 @@ enum Phase {
 }
 
 struct Recording {
-    audio: mpsc::Sender<Vec<i16>>,
+    audio: mpsc::Sender<Vec<u8>>,
     transcript: Transcript,
-    samples: usize,
+    bytes: usize,
 }
 
 impl Recording {
@@ -117,18 +117,21 @@ impl Recording {
         Self {
             audio,
             transcript: Box::pin(transcribe(incoming).instrument(span.clone())),
-            samples: 0,
+            bytes: 0,
         }
     }
 
-    fn push(&mut self, audio: Vec<i16>) -> Result<(), &'static str> {
-        if audio.len() > MAX_RECORDING_SAMPLES - self.samples {
+    fn push(&mut self, frame: Vec<u8>) -> Result<(), &'static str> {
+        let frame_bytes = frame.len();
+        protocol::validate_uplink_pcm(&frame).ok_or("invalid uplink PCM frame length")?;
+        if frame_bytes > MAX_RECORDING_BYTES - self.bytes {
             return Err("recording limit reached");
         }
-        self.samples += audio.len();
         self.audio
-            .try_send(audio)
-            .map_err(|_| "recording audio queue unavailable")
+            .try_send(frame)
+            .map_err(|_| "recording audio queue unavailable")?;
+        self.bytes += frame_bytes;
+        Ok(())
     }
 
     fn finish(self) -> Transcript {
@@ -424,8 +427,8 @@ async fn session(
                         let turn = timing.as_mut().expect("recording has timing");
                         let submitted_at = Instant::now();
                         tracing::debug!(target: "ursa::voice", parent: &turn.span,
-                            samples = recording.samples, recording_ms = turn.started_at.elapsed().as_millis(), "button up");
-                        if recording.samples != 0 {
+                            bytes = recording.bytes, recording_ms = turn.started_at.elapsed().as_millis(), "button up");
+                        if recording.bytes != 0 {
                             turn.submitted_at = Some(submitted_at);
                             results.await_input();
                             phase = Phase::Transcribing(recording.finish());
@@ -453,13 +456,12 @@ async fn session(
                     _ => {}
                 },
                 Some(Message::Binary(bytes)) => {
+                    let frame_bytes = bytes.len();
                     if let Phase::Recording(recording) = &mut phase
-                        && let Some(audio) = protocol::decode_pcm(&bytes)
-                        && !audio.is_empty()
-                        && let Err(reason) = recording.push(audio)
+                        && let Err(reason) = recording.push(bytes.into())
                     {
                         if let Some(turn) = &timing {
-                            tracing::debug!(target: "ursa::voice", parent: &turn.span, reason, "recording failed");
+                            tracing::debug!(target: "ursa::voice", parent: &turn.span, reason, frame_bytes, "recording failed");
                         }
                         results.await_input();
                         phase = Phase::Idle;
@@ -624,4 +626,32 @@ async fn send(
     let text = serde_json::to_string(&event)?;
     tokio::time::timeout(SOCKET_TIMEOUT, socket.send(Message::Text(text.into()))).await??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_limits_sixty_seconds_of_pcm_by_bytes() {
+        let (audio, mut received) = mpsc::channel(1);
+        let mut recording = Recording {
+            audio,
+            transcript: Box::pin(pending()),
+            bytes: 0,
+        };
+
+        for frame in 1..600 {
+            assert_eq!(recording.push(vec![0; 3_200]), Ok(()), "frame {frame}");
+            assert_eq!(received.try_recv().expect("frame reaches ASR").len(), 3_200);
+        }
+        assert_eq!(recording.push(vec![0; 3_198]), Ok(()));
+        assert_eq!(received.try_recv().expect("frame reaches ASR").len(), 3_198);
+
+        assert_eq!(recording.push(vec![0; 4]), Err("recording limit reached"));
+        assert_eq!(received.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert_eq!(recording.push(vec![0x34, 0x12]), Ok(()));
+        assert_eq!(received.try_recv(), Ok(vec![0x34, 0x12]));
+        assert_eq!(recording.push(vec![0; 2]), Err("recording limit reached"));
+    }
 }
