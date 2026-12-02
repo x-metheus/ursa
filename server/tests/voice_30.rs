@@ -311,6 +311,7 @@ struct Provider {
     fail_next_observation: Arc<AtomicBool>,
     observation_gate: Arc<ProviderGate>,
     query_gate: Arc<ProviderGate>,
+    recall_reply_gate: Arc<ProviderGate>,
 }
 
 impl Provider {
@@ -323,6 +324,8 @@ impl Provider {
         let observer = observation_gate.clone();
         let query_gate = Arc::new(ProviderGate::default());
         let query = query_gate.clone();
+        let recall_reply_gate = Arc::new(ProviderGate::default());
+        let recall_reply = recall_reply_gate.clone();
         let app = Router::new()
             .route(
                 "/chat/completions",
@@ -336,6 +339,12 @@ impl Provider {
                         if fail.swap(false, Ordering::Relaxed) {
                             return StatusCode::BAD_REQUEST.into_response();
                         }
+                    } else if body["messages"].as_array().is_some_and(|messages| {
+                        messages.iter().any(|message| {
+                            message["role"] == "tool" && message["tool_call_id"] == "recall_fixture"
+                        })
+                    }) {
+                        recall_reply.pause_once().await;
                     }
                     chat(body)
                 }),
@@ -358,6 +367,7 @@ impl Provider {
             fail_next_observation,
             observation_gate,
             query_gate,
+            recall_reply_gate,
         }
     }
 

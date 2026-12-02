@@ -150,34 +150,46 @@ pub(super) struct Sessions {
 impl Sessions {
     pub(super) fn open(data_dir: &Path) -> Result<Self, SessionError> {
         let root = data_dir.join("voice-sessions");
-        Ok(Self {
+        let sessions = Self {
             store: DirStore::open(&root)?,
             root,
-        })
+        };
+        fs::create_dir_all(sessions.turn_locks())?;
+        fs::create_dir_all(sessions.observation_locks())?;
+        open_or_create_lock_file(&sessions.visibility_lock())?;
+        Ok(sessions)
     }
 
     pub(super) fn turn_locks(&self) -> PathBuf {
         self.root.join("turn-locks")
     }
 
+    fn observation_locks(&self) -> PathBuf {
+        self.root.join("observation-locks")
+    }
+
+    fn visibility_lock(&self) -> PathBuf {
+        self.root.join("visibility.lock")
+    }
+
     // Rig guards individual writes. Hold ownership across the whole turn or deletion.
     pub(super) fn lock_turn(&self, id: &ConversationId) -> io::Result<File> {
-        lock_file(&self.turn_locks().join(format!("{id}.lock")), false)
+        let file = open_or_create_lock_file(&self.turn_locks().join(format!("{id}.lock")))?;
+        lock_file(file, false)
     }
 
     pub(super) fn lock_observations(&self, id: &ConversationId) -> io::Result<File> {
-        lock_file(
-            &self
-                .root
-                .join("observation-locks")
-                .join(format!("{id}.lock")),
-            false,
-        )
+        let file = open_or_create_lock_file(&self.observation_locks().join(format!("{id}.lock")))?;
+        lock_file(file, false)
     }
 
     // Separate from writer ownership so a turn may call Recall while holding its turn lock.
     pub(super) fn lock_visibility(&self, shared: bool) -> io::Result<File> {
-        lock_file(&self.root.join("visibility.lock"), shared)
+        let file = OpenOptions::new()
+            .read(true)
+            .write(!shared)
+            .open(self.visibility_lock())?;
+        lock_file(file, shared)
     }
 
     pub(super) fn load(&self, id: &ConversationId) -> Result<Conversation, SessionError> {
@@ -244,16 +256,16 @@ impl Sessions {
     }
 }
 
-fn lock_file(path: &Path, shared: bool) -> io::Result<File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file = OpenOptions::new()
+fn open_or_create_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(path)
+}
+
+fn lock_file(file: File, shared: bool) -> io::Result<File> {
     let result = if shared {
         file.try_lock_shared()
     } else {
