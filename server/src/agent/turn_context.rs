@@ -10,17 +10,18 @@ use std::{
 use rig::{completion::Message, conversation::Conversation};
 use rig_memory::SessionError;
 use tokio::task::spawn_blocking;
+use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
 use super::{
     AgentError,
     background_results::ResultSegment,
     conversations::{ConversationId, Sessions, SourceRef},
-    turn_cache::{HistorySnapshot, TurnCache},
+    turn_cache::{HistorySnapshot, TurnCache, TurnCandidate},
     working_memory::{ProfilePrompt, WorkingMemory},
 };
 
-/// Owns the turn and visibility locks for a prepared turn through reply publication.
+/// Owns the locks that protect prewarm revalidation and the turn through reply publication.
 pub(super) struct TurnContext {
     store: Arc<LockedStore>,
     cache: Arc<TurnCache>,
@@ -46,18 +47,31 @@ impl TurnContext {
         input: Message,
         working_memory: &WorkingMemory,
         cache: &Arc<TurnCache>,
+        candidate: Option<TurnCandidate>,
         started_at: Instant,
+        cancel: &CancellationToken,
     ) -> Result<(Self, TurnPrompt), AgentError> {
         let sessions = sessions.clone();
         let id = id.clone();
         let working_memory = working_memory.clone();
         let cache = Arc::clone(cache);
+        let cancel = cancel.clone();
         let span = Span::current();
         spawn_blocking(move || {
             let _span = span.enter();
             let store = LockedStore::acquire(sessions, id)?;
             let persistence_started = Instant::now();
-            let mut history = cache.history(&store.sessions, &store.id)?;
+            // Discard a cancelled recording's snapshot before it can seed history.
+            // The submitted turn still commits its own input.
+            let candidate = candidate.filter(|candidate| {
+                !cancel.is_cancelled() && candidate.belongs_to(&store.sessions, &store.id)
+            });
+            let mut history = cache.history(&store.sessions, &store.id, candidate.as_ref())?;
+            // An append only adds entries, so a candidate's memory stays valid only when it was
+            // read at the history version this turn has before its own append.
+            let candidate = candidate.filter(|candidate| {
+                !cancel.is_cancelled() && candidate.recorded_at(&history)
+            });
             let previous_len = history.conversation.messages().len();
             let input_id = history.conversation.push(input);
             store.sessions.save(&store.id, &mut history.conversation)?;
@@ -66,9 +80,9 @@ impl TurnContext {
             tracing::debug!(target: "ursa::voice", elapsed_ms = started_at.elapsed().as_millis(), "input saved to history");
 
             let observation_started = Instant::now();
-            let observations = cache.observations(&store.sessions, &store.id, &history)?;
+            let observations = cache.observations(&store.sessions, &store.id, &history, candidate.as_ref())?;
             tracing::debug!(target: "ursa::voice", elapsed_ms = observation_started.elapsed().as_millis(), "saved observations loaded");
-            let profile = cache.working_memory(&working_memory)?;
+            let profile = cache.working_memory(working_memory.path(), candidate.as_ref())?;
             let projection_started = Instant::now();
             let mut observation_preamble = String::new();
             let messages = observations.observations.apply(

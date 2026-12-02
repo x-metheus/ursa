@@ -22,7 +22,10 @@ use rig::{
     tool::{Tool, ToolResult, rmcp::McpConnection},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot},
+    task::{JoinHandle, spawn_blocking},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span};
 
@@ -54,6 +57,8 @@ pub use subagents::{
     ExternalOperation, Subagent, SubagentCompletion, SubagentId, SubagentOutcome, SubagentReport,
     SubagentReportId, SubagentState, TaskOrigin, TaskRequest,
 };
+#[cfg(test)]
+pub(crate) use turn_cache::CandidateLatch;
 pub use turn_cache::{TurnCacheStats, TurnPreparationTimings};
 pub use working_memory::Persona;
 
@@ -63,7 +68,7 @@ use observations::{ObservationMaintenance, Observations};
 use recall::{Recall, RecallRequestSource};
 use subagents::{ForegroundDelegation, Subagents, TaskToolOrigin, VOICE_TASK_INSTRUCTIONS};
 use timing::EffectTiming;
-use turn_cache::TurnCache;
+use turn_cache::{TurnCache, TurnCandidate};
 use turn_context::{TurnContext, TurnPrompt};
 use working_memory::{
     ProfilePrompt, ProfileRequest, ProfileSource, UpdateWorkingMemory, WorkingMemory,
@@ -105,11 +110,54 @@ pub enum Reply {
     Failed,
 }
 
+/// A read-only context prewarm started when a device begins recording.
+///
+/// Reading takes neither turn lock, writes nothing and calls no model or tool, so
+/// the result is only a candidate: the submitted turn re-reads every stored version
+/// under its locks and uses the candidate only where those versions still match.
+/// Dropping the handle discards the candidate, including one still reading.
+#[derive(Default)]
+pub struct Preheat {
+    candidate: Option<JoinHandle<Result<TurnCandidate, AgentError>>>,
+}
+
+impl Preheat {
+    fn spawn(read: impl FnOnce() -> Result<TurnCandidate, AgentError> + Send + 'static) -> Self {
+        Self {
+            candidate: Some(spawn_blocking(read)),
+        }
+    }
+
+    /// Resolve the candidate this recording read, or `None` if it was cancelled or failed.
+    async fn resolve(&mut self) -> Option<TurnCandidate> {
+        match self.candidate.take()?.await {
+            Ok(Ok(candidate)) => Some(candidate),
+            Ok(Err(error)) => {
+                tracing::debug!(target: "ursa::voice", %error, "recorded context read failed");
+                None
+            }
+            Err(error) => {
+                tracing::debug!(target: "ursa::voice", %error, "recorded context task did not complete");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Preheat {
+    fn drop(&mut self) {
+        if let Some(task) = self.candidate.take() {
+            task.abort();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Agent {
     subagents: Subagents,
     turns: mpsc::Sender<Request>,
     turn_cache: Arc<TurnCache>,
+    working_memory: WorkingMemory,
     sessions: Sessions,
     recall: Recall,
     observer: RigAgent,
@@ -142,6 +190,7 @@ pub struct SpokenTurn {
     input: String,
     delivery: Vec<Delivery>,
     cancel: CancellationToken,
+    preheat: Preheat,
 }
 
 impl SpokenTurn {
@@ -159,6 +208,7 @@ impl SpokenTurn {
             input: input.into(),
             delivery,
             cancel,
+            preheat: Preheat::default(),
         }
     }
 
@@ -177,7 +227,14 @@ impl SpokenTurn {
             input: input.into(),
             delivery,
             cancel,
+            preheat: Preheat::default(),
         }
+    }
+
+    /// Attach a read-only context snapshot prewarmed while the device recorded.
+    pub fn with_preheat(mut self, preheat: Preheat) -> Self {
+        self.preheat = preheat;
+        self
     }
 }
 
@@ -271,20 +328,22 @@ impl Agent {
         let writer = sessions.clone();
         let turn_subagents = subagents.clone();
         let cache = Arc::clone(&turn_cache);
+        let turn_working_memory = working_memory.clone();
         tokio::spawn(async move {
             let _mcp = mcp;
             while let Some(request) = receive.recv().await {
                 match request {
-                    Request::Turn(turn) => {
+                    Request::Turn(mut turn) => {
+                        let span = turn.span.clone();
                         async {
                             match run_turn(
                                 &rig,
                                 &turn_observer,
                                 &writer,
                                 &cache,
-                                &working_memory,
+                                &turn_working_memory,
                                 &turn_subagents,
-                                &turn,
+                                &mut turn,
                             ).await {
                                 Ok(profile_source) => {
                                     observation_maintenance.schedule(&turn.request.conversation);
@@ -300,7 +359,7 @@ impl Agent {
                                 }
                             }
                         }
-                        .instrument(turn.span.clone())
+                        .instrument(span)
                         .await;
                     }
                     Request::Background {
@@ -333,6 +392,7 @@ impl Agent {
             subagents,
             turns,
             turn_cache,
+            working_memory,
             sessions,
             recall,
             observer,
@@ -399,6 +459,23 @@ impl Agent {
     pub async fn recall(&self, query: &str) -> Result<RecallResult, AgentError> {
         let (_visibility, result) = self.recall.search(query, None).await?;
         Ok(result)
+    }
+
+    /// Start a read-only context prewarm for the conversation a device is recording.
+    #[must_use = "the prewarm is discarded when the handle is dropped"]
+    pub fn preheat(&self, conversation: ConversationId) -> Preheat {
+        let root = self.sessions.root().to_owned();
+        let cache = Arc::clone(&self.turn_cache);
+        let profile = self.working_memory.path().to_owned();
+        Preheat::spawn(move || {
+            let sessions = Sessions::peek(root)?;
+            cache.candidate(&sessions, &conversation, &profile)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latch_preheats(&self, latch: Arc<CandidateLatch>) {
+        self.turn_cache.latch(latch);
     }
 
     /// Queue a foreground request and receive its streamed reply.
@@ -573,10 +650,28 @@ async fn run_turn(
     cache: &Arc<TurnCache>,
     working_memory: &WorkingMemory,
     subagents: &Subagents,
-    turn: &QueuedTurn,
+    turn: &mut QueuedTurn,
 ) -> Result<Option<ProfileSource>, AgentError> {
     let started_at = Instant::now();
     tracing::debug!(target: "ursa::voice", queue_ms = turn.queued_at.elapsed().as_millis(), "Agent turn started");
+    let abort = turn
+        .request
+        .preheat
+        .candidate
+        .as_ref()
+        .map(JoinHandle::abort_handle);
+    let candidate = tokio::select! {
+        biased;
+        () = turn.request.cancel.cancelled() => {
+            if let Some(abort) = abort {
+                abort.abort();
+            }
+            drop(std::mem::take(&mut turn.request.preheat));
+            None
+        }
+        candidate = turn.request.preheat.resolve() => candidate,
+    };
+    tracing::debug!(target: "ursa::voice", prewarmed = candidate.is_some(), elapsed_ms = started_at.elapsed().as_millis(), "recorded context resolved");
     let id = &turn.request.conversation;
     let input = Message::user(turn.request.input.clone());
     let (
@@ -595,7 +690,9 @@ async fn run_turn(
         input.clone(),
         working_memory,
         cache,
+        candidate,
         started_at,
+        &turn.request.cancel,
     )
     .await?;
     let mut background_segments = Vec::new();
