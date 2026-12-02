@@ -7,7 +7,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use base64::Engine;
 use futures::{SinkExt, StreamExt, stream};
 use serde_json::{Value, json};
 use tokio::{
@@ -36,6 +35,8 @@ type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
 mod asr;
 #[path = "support/profile.rs"]
 mod profile;
+#[path = "support/tts_ws.rs"]
+mod tts_ws;
 
 #[tokio::test]
 async fn button_voice_retains_generated_facts_after_interrupt() {
@@ -510,7 +511,8 @@ async fn audio(device: &mut Device, report: bool) -> u64 {
 struct Gates {
     model_tail: Notify,
     slow_opening: Notify,
-    tts_tail: Notify,
+    first_task_request: Notify,
+    tts_tail: Arc<Notify>,
     mcp_tail: Notify,
 }
 
@@ -520,6 +522,7 @@ struct Fixture {
     gates: Arc<Gates>,
     events: mpsc::UnboundedReceiver<Value>,
     synthesis: mpsc::UnboundedReceiver<String>,
+    tts: tts_ws::Fixture,
 }
 
 impl Fixture {
@@ -527,19 +530,37 @@ impl Fixture {
         let gates = Arc::new(Gates::default());
         let (tx, events) = mpsc::unbounded_channel();
         let (synthesis_tx, synthesis) = mpsc::unbounded_channel();
+        let tts_gates = gates.clone();
+        let tts = tts_ws::Fixture::start(synthesis_tx, move |text| {
+            assert!(
+                [FIRST, SECOND, FOLLOW_REPLY, SLOW_OPENING, SLOW_REPLY].contains(&text),
+                "unexpected synthesis {text}"
+            );
+            if text == FIRST {
+                tts_gates.first_task_request.notify_one();
+            }
+            let pcm = if text == FOLLOW_REPLY {
+                [0, 64, 0, 64]
+            } else {
+                [1, 0, 2, 0]
+            };
+            tts_ws::Reply {
+                pcm,
+                tail: (text == SECOND).then(|| tts_ws::Tail {
+                    release: tts_gates.tts_tail.clone(),
+                    pcm: Some(pcm),
+                }),
+            }
+        })
+        .await;
         let asr_events = tx.clone();
         let mcp_events = tx.clone();
         let model_gates = gates.clone();
-        let tts_gates = gates.clone();
         let mcp_gates = gates.clone();
         let app = Router::new()
             .route(
                 "/audio/transcriptions",
                 post(move |body| transcribe(asr_events.clone(), body)),
-            )
-            .route(
-                "/tts",
-                post(move |body| synthesize(tts_gates.clone(), synthesis_tx.clone(), body)),
             )
             .route(
                 "/chat/completions",
@@ -558,6 +579,7 @@ impl Fixture {
             gates,
             events,
             synthesis,
+            tts,
         }
     }
 
@@ -575,7 +597,7 @@ impl Fixture {
             .env("URSA_TRANSCRIBE_BASE_URL", &self.address)
             .env("URSA_TRANSCRIBE_MODEL", "fixture")
             .env("URSA_SYNTHESIZE_PROVIDER", "test_tts")
-            .env("URSA_SYNTHESIZE_BASE_URL", format!("{}/tts", self.address))
+            .env("URSA_SYNTHESIZE_BASE_URL", &self.tts.url)
             .env("URSA_SYNTHESIZE_MODEL", "fixture")
             .env("URSA_MCP_URL", format!("{}/mcp", self.address))
             .env("URSA_BIND_ADDR", "127.0.0.1:0")
@@ -616,36 +638,6 @@ async fn transcribe(events: mpsc::UnboundedSender<Value>, body: Bytes) -> Json<V
     Json(
         json!({"text":match sample { 21 => INPUT, 22 => FOLLOW_UP, 23 => BATCH_INPUT, 24 => SLOW_INPUT, _ => panic!("unexpected PCM") }}),
     )
-}
-
-async fn synthesize(
-    gates: Arc<Gates>,
-    events: mpsc::UnboundedSender<String>,
-    Json(body): Json<Value>,
-) -> Body {
-    let text = body["req_params"]["text"].as_str().unwrap();
-    assert!(
-        [FIRST, SECOND, FOLLOW_REPLY, SLOW_OPENING, SLOW_REPLY].contains(&text),
-        "unexpected synthesis {text}"
-    );
-    events.send(text.to_owned()).unwrap();
-    let samples = if text == FOLLOW_REPLY {
-        [0, 64, 0, 64]
-    } else {
-        [1, 0, 2, 0]
-    };
-    let data = base64::engine::general_purpose::STANDARD.encode(samples);
-    let pcm = format!("{}\n", json!({"code":0,"data":data}));
-    let terminal = format!("{}\n", json!({"code":20000000}));
-    let interruptible = text == SECOND;
-    body_stream(vec![pcm.clone()], async move {
-        if interruptible {
-            gates.tts_tail.notified().await;
-            format!("{pcm}{terminal}")
-        } else {
-            terminal
-        }
-    })
 }
 
 async fn model(
@@ -691,14 +683,13 @@ async fn model(
         )
             .into_response();
     }
-    let (head, tail, gate) = if has_message(messages, "user", FOLLOW_UP) {
+    let (head, tail) = if has_message(messages, "user", FOLLOW_UP) {
         (
             vec![chunk(
                 json!({"role":"assistant","content":FOLLOW_REPLY}),
                 None,
             )],
             format!("{}{done}", chunk(json!({}), Some("stop"))),
-            false,
         )
     } else if has_message(messages, "tool", RESULT) && has_message(messages, "user", SLOW_INPUT) {
         (
@@ -707,23 +698,39 @@ async fn model(
                 None,
             )],
             format!("{}{done}", chunk(json!({}), Some("stop"))),
-            false,
         )
     } else if has_message(messages, "tool", RESULT) {
-        (
-            vec![
-                chunk(
-                    json!({"role":"assistant","content":format!("{FIRST}\n")}),
-                    None,
-                ),
-                chunk(json!({"content":format!("{SECOND}\n")}), None),
-            ],
-            format!(
-                "{}{done}",
-                chunk(json!({"content":" obsolete model tail."}), Some("stop"))
-            ),
-            true,
+        let first = chunk(
+            json!({"role":"assistant","content":format!("{FIRST}\n")}),
+            None,
+        );
+        let second = chunk(json!({"content":format!("{SECOND}\n")}), None);
+        let tail = format!(
+            "{}{done}",
+            chunk(json!({"content":" obsolete model tail."}), Some("stop"))
+        );
+        let second_gates = gates.clone();
+        // Segments use independent synthesis connections, so synchronize the
+        // model increments at the first observed TaskRequest.
+        let second = stream::once(async move {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                second_gates.first_task_request.notified(),
+            )
+            .await
+            .expect("missing TaskRequest for the first spoken segment");
+            second
+        });
+        let tail = stream::once(async move {
+            gates.model_tail.notified().await;
+            tail
+        });
+        let chunks = stream::iter([first]).chain(second).chain(tail);
+        return (
+            [("content-type", "text/event-stream")],
+            Body::from_stream(chunks.map(Ok::<_, std::io::Error>)),
         )
+            .into_response();
     } else {
         let mut calls = vec![json!({"index":0,"id":"call_station","type":"function",
             "function":{"name":"station_reading","arguments":"{\"station\":\"test\"}"}})];
@@ -734,17 +741,11 @@ async fn model(
         (
             vec![chunk(json!({"role":"assistant","tool_calls":calls}), None)],
             format!("{}{done}", chunk(json!({}), Some("tool_calls"))),
-            false,
         )
     };
     (
         [("content-type", "text/event-stream")],
-        body_stream(head, async move {
-            if gate {
-                gates.model_tail.notified().await;
-            }
-            tail
-        }),
+        body_stream(head, std::future::ready(tail)),
     )
         .into_response()
 }

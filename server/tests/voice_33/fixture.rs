@@ -2,19 +2,18 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
 };
-use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use rig::{
     AgentBuilder,
@@ -32,11 +31,14 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
+
+#[path = "../support/tts_ws.rs"]
+mod tts_ws;
 
 pub const HANDOFF: &str = "Investigate the station's historical readings in the background.";
 pub const LOOKUP: &str = "What did subagent one report?";
@@ -52,6 +54,7 @@ pub const ANNOUNCE_THIRD: &str = "In thirty seconds, announce the current statio
 pub struct Fixture {
     directory: tempfile::TempDir,
     address: String,
+    tts: tts_ws::Fixture,
     pub models: mpsc::UnboundedReceiver<Request>,
     pub calls: mpsc::UnboundedReceiver<Request>,
     pub speech: mpsc::UnboundedReceiver<String>,
@@ -69,11 +72,25 @@ impl Drop for AbortOnDrop {
 
 impl Fixture {
     pub async fn start() -> Self {
+        Self::start_with_speech_gate(None).await
+    }
+
+    pub async fn start_with_speech_gate(gate: Option<(&'static str, Arc<Notify>)>) -> Self {
         let (model_tx, models) = mpsc::unbounded_channel();
         let (mcp_tx, calls) = mpsc::unbounded_channel();
         let mcp_call_count = Arc::new(AtomicUsize::new(0));
         let count = mcp_call_count.clone();
         let (speech_tx, speech) = mpsc::unbounded_channel();
+        let gate = Mutex::new(gate);
+        let tts = tts_ws::Fixture::start(speech_tx, move |text| tts_ws::Reply {
+            pcm: [1, 0, 2, 0],
+            tail: gate
+                .lock()
+                .expect("speech gate lock poisoned")
+                .take_if(|(gated_text, _)| *gated_text == text)
+                .map(|(_, release)| tts_ws::Tail { release, pcm: None }),
+        })
+        .await;
         let app = Router::new()
             .route(
                 "/chat/completions",
@@ -83,17 +100,14 @@ impl Fixture {
                 "/mcp",
                 post(move |Json(body)| mcp(mcp_tx.clone(), count.clone(), body)),
             )
-            .route("/audio/transcriptions", post(transcribe))
-            .route(
-                "/tts",
-                post(move |Json(body)| synthesize(speech_tx.clone(), body)),
-            );
+            .route("/audio/transcriptions", post(transcribe));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             directory: tempfile::tempdir().unwrap(),
             address,
+            tts,
             models,
             calls,
             speech,
@@ -114,6 +128,10 @@ impl Fixture {
     #[allow(dead_code)] // Also shared with the in-process Voice Server tests in #34.
     pub fn provider_url(&self) -> &str {
         &self.address
+    }
+
+    pub fn synthesis_url(&self) -> &str {
+        &self.tts.url
     }
 
     pub async fn agent(&self) -> Agent {
@@ -171,7 +189,7 @@ impl Fixture {
             .env("URSA_TRANSCRIBE_BASE_URL", &self.address)
             .env("URSA_TRANSCRIBE_MODEL", "fixture")
             .env("URSA_SYNTHESIZE_PROVIDER", "test_tts")
-            .env("URSA_SYNTHESIZE_BASE_URL", format!("{}/tts", self.address))
+            .env("URSA_SYNTHESIZE_BASE_URL", self.synthesis_url())
             .env("URSA_SYNTHESIZE_MODEL", "fixture")
             .env("URSA_MCP_URL", format!("{}/mcp", self.address))
             .env("URSA_BIND_ADDR", "127.0.0.1:0")
@@ -362,18 +380,6 @@ async fn transcribe(body: Bytes) -> Json<Value> {
         _ => panic!("unexpected PCM"),
     };
     Json(json!({"text":text}))
-}
-
-async fn synthesize(events: mpsc::UnboundedSender<String>, body: Value) -> Body {
-    events
-        .send(body["req_params"]["text"].as_str().unwrap().into())
-        .unwrap();
-    let pcm = base64::engine::general_purpose::STANDARD.encode([1, 0, 2, 0]);
-    Body::from(format!(
-        "{}\n{}\n",
-        json!({"code":0,"data":pcm}),
-        json!({"code":20000000})
-    ))
 }
 
 pub async fn ask(

@@ -104,39 +104,3 @@ pub fn resample(input: &[i16], from: u32, to: u32) -> Vec<i16> {
     }
     out
 }
-
-pub fn decode_mp3(bytes: &[u8]) -> Result<(u32, Vec<i16>), String> {
-    use minimp3::{Decoder, Error};
-    use std::io::Cursor;
-
-    let mut decoder = Decoder::new(Cursor::new(bytes));
-    let mut pcm = Vec::new();
-    let mut sample_rate = 0u32;
-    let mut channels;
-
-    loop {
-        match decoder.next_frame() {
-            Ok(frame) => {
-                sample_rate = frame.sample_rate as u32;
-                channels = frame.channels;
-                if channels == 1 {
-                    pcm.extend_from_slice(&frame.data);
-                } else {
-                    for chunk in frame.data.chunks_exact(channels) {
-                        let sum: i32 = chunk.iter().map(|&s| i32::from(s)).sum();
-                        pcm.push((sum / channels as i32) as i16);
-                    }
-                }
-            }
-            Err(Error::Eof) => break,
-            Err(Error::SkippedData) => continue,
-            Err(err) => return Err(format!("MP3 解码错误: {err:?}")),
-        }
-    }
-
-    if pcm.is_empty() {
-        return Err("MP3 没有解码出任何音频".into());
-    }
-
-    Ok((sample_rate, pcm))
-}

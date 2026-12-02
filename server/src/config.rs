@@ -246,9 +246,14 @@ fn route_endpoint(
     let api_key = value(get, &format!("URSA_PROVIDER_{suffix}_API_KEY"))
         .ok_or_else(|| format!("missing configuration: URSA_PROVIDER_{suffix}_API_KEY"))?;
     let base_url = value(get, route.base_url)
-        .ok_or_else(|| format!("missing configuration: {}", route.base_url))?
-        .trim_end_matches('/')
-        .to_owned();
+        .ok_or_else(|| format!("missing configuration: {}", route.base_url))?;
+    let base_url =
+        if route.capability == Capability::Synthesize && kind == ProviderKind::VolcAgentPlan {
+            validate_volc_synthesis_url(route.base_url, &base_url)?;
+            base_url
+        } else {
+            base_url.trim_end_matches('/').to_owned()
+        };
     let model =
         value(get, route.model).ok_or_else(|| format!("missing configuration: {}", route.model))?;
     Ok(Endpoint {
@@ -258,6 +263,27 @@ fn route_endpoint(
         api_key,
         model,
     })
+}
+
+fn validate_volc_synthesis_url(variable: &str, url: &str) -> Result<(), String> {
+    let Some(("http" | "https" | "ws" | "wss", authority_and_path)) = url.split_once("://") else {
+        return Err(format!("{variable} must use http, https, ws or wss"));
+    };
+    let (target, _) = authority_and_path
+        .split_once(['?', '#'])
+        .unwrap_or((authority_and_path, ""));
+    let path = target.find('/').map_or("", |start| &target[start..]);
+    let path = path.trim_end_matches('/');
+    let removed = if path.contains("/unidirectional") {
+        "单向 HTTP"
+    } else if path.ends_with("/stream") || path.contains("/tts/stream") {
+        "单向 WebSocket（24 kHz MP3）"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{variable} 指向已移除的火山{removed}合成，请使用 /api/v3/plan/tts/bidirection"
+    ))
 }
 
 fn recall_endpoint(
@@ -576,6 +602,83 @@ mod tests {
         assert!(
             error.contains("cannot serve") && error.contains("文本"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn volc_synthesis_rejects_removed_routes_with_a_migration_message() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            None,
+        );
+        let get = env_owned(&pairs);
+        for (url, transport) in [
+            (
+                "https://tts.invalid/api/v3/plan/tts/unidirectional",
+                "单向 HTTP",
+            ),
+            ("wss://tts.invalid/stream", "单向 WebSocket"),
+            ("wss://tts.invalid/tts/stream/voice?x=1", "单向 WebSocket"),
+        ] {
+            let config = |name: &str| match name {
+                "URSA_SYNTHESIZE_BASE_URL" => Some(url.into()),
+                _ => get(name),
+            };
+            let error = super::Config::from_env(false, &config)
+                .err()
+                .expect("removed Volcengine synthesis route must fail at startup");
+            assert!(error.contains("URSA_SYNTHESIZE_BASE_URL"), "{error}");
+            assert!(error.contains(transport), "{error}");
+            assert!(error.contains("/api/v3/plan/tts/bidirection"), "{error}");
+            let agent_only = super::Config::from_env(true, &config).unwrap();
+            assert!(agent_only.voice.is_none());
+            assert_eq!(agent_only.recall.base_url, agent_only.text.base_url);
+        }
+    }
+
+    #[test]
+    fn synthesis_config_accepts_bidirection_and_openai_speech() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            None,
+        );
+        let get = env_owned(&pairs);
+        for scheme in ["wss", "ws", "https", "http"] {
+            let url = format!("{scheme}://tts.invalid/api/v3/plan/tts/bidirection");
+            let config = super::Config::from_env(false, &|name| match name {
+                "URSA_SYNTHESIZE_BASE_URL" => Some(url.clone()),
+                _ => get(name),
+            })
+            .unwrap();
+            assert_eq!(config.voice.unwrap().synthesize.base_url, url);
+            assert_eq!(config.recall.base_url, config.text.base_url);
+        }
+        let error = super::Config::from_env(false, &|name| match name {
+            "URSA_SYNTHESIZE_BASE_URL" => Some("ftp://tts.invalid/bidirection".into()),
+            _ => get(name),
+        })
+        .err()
+        .expect("Volcengine synthesis requires a WebSocket or HTTP URL");
+        assert!(error.contains("URSA_SYNTHESIZE_BASE_URL"), "{error}");
+        let config = super::Config::from_env(false, &|name| match name {
+            "URSA_SYNTHESIZE_PROVIDER" => Some("ark".into()),
+            "URSA_SYNTHESIZE_BASE_URL" => Some("https://tts.invalid/audio/speech".into()),
+            _ => get(name),
+        })
+        .unwrap();
+        assert_eq!(
+            config.voice.unwrap().synthesize.kind,
+            super::ProviderKind::OpenAi
         );
     }
 

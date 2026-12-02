@@ -14,14 +14,14 @@ use server::{
     voice_server,
 };
 
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use fixture::{Device, Fixture, Request, ask, segment, tool};
 use serde_json::{Value, json};
 use server::agent::{Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState};
 use tokio::{
     net::TcpListener,
-    sync::{broadcast, mpsc},
+    sync::{Notify, broadcast, mpsc},
     task::JoinHandle,
     time::timeout,
 };
@@ -307,12 +307,12 @@ impl Drop for System {
 
 impl System {
     async fn start() -> Self {
-        Self::start_with_speech(None, |synthesize| synthesize).await
+        Self::start_with_speech(None, None).await
     }
 
     async fn start_with_speech(
         transcribe: Option<voice_server::Transcribe>,
-        synthesize: impl FnOnce(voice_server::StreamingSynthesize) -> voice_server::StreamingSynthesize,
+        speech_gate: Option<(&'static str, Arc<Notify>)>,
     ) -> Self {
         // These tests use Tokio's current-thread runtime, so the per-test
         // subscriber also sees the spawned Voice Server and Agent tasks.
@@ -329,15 +329,15 @@ impl System {
             })
             .finish();
         let tracing = tracing::subscriber::set_default(subscriber);
-        let fixture = Fixture::start().await;
+        let fixture = Fixture::start_with_speech_gate(speech_gate).await;
         let agent = fixture.agent().await;
         let completions = agent.subagent_reports();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("ws://{}", listener.local_addr().unwrap());
-        let route = |kind, path| Endpoint {
+        let route = |kind, base_url: &str| Endpoint {
             provider: "fixture".into(),
             kind,
-            base_url: format!("{}{path}", fixture.provider_url()),
+            base_url: base_url.into(),
             api_key: "fixture".into(),
             model: "fixture".into(),
         };
@@ -347,13 +347,16 @@ impl System {
             agent.clone(),
             ConversationId::default(),
             transcribe.unwrap_or_else(|| {
-                speech::transcribe(http.clone(), route(ProviderKind::OpenAi, ""))
+                speech::transcribe(
+                    http.clone(),
+                    route(ProviderKind::OpenAi, fixture.provider_url()),
+                )
             }),
-            synthesize(speech::synthesize_streaming(
+            speech::synthesize_streaming(
                 http,
-                route(ProviderKind::VolcAgentPlan, "/tts"),
+                route(ProviderKind::VolcAgentPlan, fixture.synthesis_url()),
                 None,
-            )),
+            ),
         ));
         Self {
             fixture,
