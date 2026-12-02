@@ -7,7 +7,10 @@ use std::{
 
 use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, sleep_until},
+};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
@@ -60,7 +63,9 @@ pub(in crate::providers::speech) struct VolcTtsClient {
 
 struct IdleConnection {
     socket: Socket,
-    returned_at: Instant,
+    expires_at: Instant,
+    // Dropping the idle entry wakes its expiration task, including on checkout.
+    _cancel_expiration: oneshot::Sender<()>,
 }
 
 impl VolcTtsClient {
@@ -82,26 +87,46 @@ impl VolcTtsClient {
             .expect("idle TTS connection lock poisoned")
             .take()?;
         // A frame or disconnect may have arrived since the last session returned the socket.
-        if idle.returned_at.elapsed() > self.timeouts.idle_ttl
-            || idle.socket.next().now_or_never().is_some()
-        {
+        if Instant::now() >= idle.expires_at || idle.socket.next().now_or_never().is_some() {
             return None;
         }
         Some(idle.socket)
     }
 
-    fn return_idle(&self, mut socket: Socket, audio: &SynthesisOutput) {
+    fn return_idle(self: &Arc<Self>, mut socket: Socket, audio: &SynthesisOutput) {
         // A ready read includes EOF, errors, and control frames as well as residual TTS frames.
         if socket.next().now_or_never().is_some() {
             return;
         }
         let mut idle = self.idle.lock().expect("idle TTS connection lock poisoned");
-        if idle.is_none() && !audio.is_closed() {
-            *idle = Some(IdleConnection {
-                socket,
-                returned_at: Instant::now(),
-            });
+        if idle.is_some() || audio.is_closed() {
+            return;
         }
+        let expires_at = Instant::now() + self.timeouts.idle_ttl;
+        let (cancel_expiration, expiration_cancelled) = oneshot::channel();
+        *idle = Some(IdleConnection {
+            socket,
+            expires_at,
+            _cancel_expiration: cancel_expiration,
+        });
+        drop(idle);
+
+        let client = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = sleep_until(expires_at) => {}
+                _ = expiration_cancelled => return,
+            }
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            let mut idle = client
+                .idle
+                .lock()
+                .expect("idle TTS connection lock poisoned");
+            // Checkout may have removed the entry or returned a socket with a new deadline.
+            drop(idle.take_if(|idle| idle.expires_at <= Instant::now()));
+        });
     }
 
     async fn begin_session(&self) -> Result<(Socket, String, bool), SynthesisError> {

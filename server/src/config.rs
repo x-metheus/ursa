@@ -276,7 +276,13 @@ fn validate_volc_speech_url(route: &Route, url: &str, streaming_path: &str) -> R
     };
     let url = reqwest::Url::parse(url).map_err(|_| invalid("must be a valid WebSocket URL"))?;
     let path = url.path().trim_end_matches('/');
-    let removed = match route.capability {
+    let unsupported_path = match route.capability {
+        Capability::Transcribe if Some(path) == Capability::Synthesize.streaming_path() => {
+            Some("points to a synthesis route")
+        }
+        Capability::Synthesize if Some(path) == Capability::Transcribe.streaming_path() => {
+            Some("points to a transcription route")
+        }
         Capability::Transcribe => (path.contains("/auc/")
             || (path.contains("/sauc/") && !path.ends_with("/bigmodel_async"))
             || path.ends_with("/audio/transcriptions"))
@@ -292,7 +298,7 @@ fn validate_volc_speech_url(route: &Route, url: &str, streaming_path: &str) -> R
         }
         Capability::Text => None,
     };
-    if let Some(reason) = removed {
+    if let Some(reason) = unsupported_path {
         return Err(invalid(reason));
     }
     match url.scheme() {
@@ -546,7 +552,7 @@ mod tests {
             ("URSA_SYNTHESIZE_PROVIDER".into(), synthesize.into()),
             (
                 "URSA_SYNTHESIZE_BASE_URL".into(),
-                "ws://tts.invalid/v1".into(),
+                "wss://tts.invalid/v1".into(),
             ),
             ("URSA_SYNTHESIZE_MODEL".into(), "tts-model".into()),
         ]
@@ -590,6 +596,7 @@ mod tests {
         assert_eq!(text.api_key, "ark-key");
         assert_eq!(synthesize.provider, "tts");
         assert_eq!(synthesize.kind, super::ProviderKind::VolcAgentPlan);
+        assert_eq!(synthesize.base_url, "wss://tts.invalid/v1");
     }
 
     #[test]
@@ -740,7 +747,50 @@ mod tests {
     }
 
     #[test]
-    fn synthesis_config_accepts_bidirection_websocket_and_http_aliases() {
+    fn startup_rejects_streaming_urls_for_the_opposite_speech_capability() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            None,
+        );
+        let get = env_owned(&pairs);
+        for (variable, wrong_path, correct_path) in [
+            (
+                "URSA_TRANSCRIBE_BASE_URL",
+                "/api/v3/plan/tts/bidirection",
+                "/api/v3/plan/sauc/bigmodel_async",
+            ),
+            (
+                "URSA_SYNTHESIZE_BASE_URL",
+                "/api/v3/plan/sauc/bigmodel_async",
+                "/api/v3/plan/tts/bidirection",
+            ),
+        ] {
+            for scheme in ["ws", "wss", "http", "https"] {
+                let url = format!("{scheme}://speech.invalid{wrong_path}/?fixture=1");
+                let error = super::Config::from_env(false, &|name| {
+                    if name == variable {
+                        Some(url.clone())
+                    } else {
+                        get(name)
+                    }
+                })
+                .err()
+                .expect("the opposite speech route must fail at startup");
+                assert!(error.contains(variable), "{error}");
+                assert!(error.contains(&format!(
+                    "use the volc_agent_plan streaming WebSocket route wss://openspeech.bytedance.com{correct_path}"
+                )), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn speech_config_accepts_streaming_websocket_and_http_aliases() {
         let pairs = with_provider(
             with_provider(
                 routes("volc", "ark", "volc"),
@@ -752,13 +802,17 @@ mod tests {
         );
         let get = env_owned(&pairs);
         for scheme in ["wss", "ws", "https", "http"] {
-            let url = format!("{scheme}://tts.invalid/api/v3/plan/tts/bidirection");
+            let asr = format!("{scheme}://asr.invalid/api/v3/plan/sauc/bigmodel_async");
+            let tts = format!("{scheme}://tts.invalid/api/v3/plan/tts/bidirection");
             let config = super::Config::from_env(false, &|name| match name {
-                "URSA_SYNTHESIZE_BASE_URL" => Some(url.clone()),
+                "URSA_TRANSCRIBE_BASE_URL" => Some(asr.clone()),
+                "URSA_SYNTHESIZE_BASE_URL" => Some(tts.clone()),
                 _ => get(name),
             })
             .unwrap();
-            assert_eq!(config.voice.unwrap().synthesize.base_url, url);
+            let voice = config.voice.unwrap();
+            assert_eq!(voice.transcribe.base_url, asr);
+            assert_eq!(voice.synthesize.base_url, tts);
             assert_eq!(config.recall.base_url, config.text.base_url);
         }
         let error = super::Config::from_env(false, &|name| match name {

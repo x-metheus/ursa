@@ -257,6 +257,26 @@ async fn assert_disconnect_without_requests(mut peer: Peer) {
 }
 
 #[tokio::test]
+async fn bidirectional_releases_an_idle_socket_without_another_session() {
+    let (endpoint, server) = loopback(|mut peer| async move {
+        let id = start_session(&mut peer).await;
+        serve_segment(&mut peer, &id, "first", &[&[1, 0]]).await;
+        assert_disconnect_without_requests(peer).await;
+    })
+    .await;
+    let open = open_with_timeouts(
+        endpoint,
+        SynthesisTimeouts {
+            idle_ttl: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    assert_segment(&open, "first", &[&[1]]).await;
+    server.await.unwrap();
+    drop(open);
+}
+
+#[tokio::test]
 async fn bidirectional_reconnects_after_idle_ttl_expires() {
     let (endpoint, connections, server) = loopback_recovery(|mut peer| async move {
         let id = start_session(&mut peer).await;
