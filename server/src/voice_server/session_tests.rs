@@ -2,7 +2,11 @@ use std::{
     fs,
     future::{pending, ready},
     path::Path,
-    sync::{Arc, mpsc as blocking_mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc as blocking_mpsc,
+    },
     time::Duration,
 };
 
@@ -29,16 +33,20 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    OpenSynthesis, Playback, SegmentAudio, SpeechError, SpeechErrorKind, SynthesisInput,
-    SynthesisSession, Transcribe, Work,
+    ACK_DRAIN_MARGIN, OpenSynthesis, Playback, SegmentAudio, SegmentPlayback, SpeechError,
+    SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput, SynthesisSession,
+    Transcribe, Work,
     memory_transport::{MemoryDevice, pair},
     serve, session,
-    transport::{DownlinkFrame, UplinkFrame},
+    transport::{
+        DeviceTransport, DownlinkFrame, TransportError, UplinkEvent, UplinkFrame,
+        WRITE_QUEUE_FRAMES,
+    },
 };
 use crate::agent::{
     Agent, BackgroundResultId, CandidateLatch, ConnectionId, ConversationId, Delivery,
-    DeliveryPoint, DeliverySource, Preheat, Reply, ResultSegment, SourceRef, SpokenTurn,
-    SubagentReportId,
+    DeliveryPoint, DeliverySource, Preheat, REPLY_QUEUE_INCREMENTS, Reply, ResultSegment,
+    SourceRef, SpokenTurn, SubagentReportId,
 };
 
 const PREHEAT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -503,7 +511,7 @@ async fn submit_prewarmed(
     agent: &Agent,
     id: &ConversationId,
     preheat: Preheat,
-) -> mpsc::UnboundedReceiver<Reply> {
+) -> mpsc::Receiver<Reply> {
     let results = agent.result_delivery(id.clone(), ConnectionId(uuid::Uuid::new_v4()));
     results.await_input();
     agent
@@ -522,7 +530,7 @@ async fn submit_prewarmed(
 
 async fn complete_turn(
     requests: &mut mpsc::UnboundedReceiver<Value>,
-    mut replies: mpsc::UnboundedReceiver<Reply>,
+    mut replies: mpsc::Receiver<Reply>,
 ) -> Value {
     time::timeout(PREHEAT_TIMEOUT, async {
         let request = requests.recv().await.unwrap();
@@ -612,7 +620,8 @@ async fn read_silent_websocket_releases_the_listener_for_the_next_device() {
 }
 
 #[tokio::test]
-async fn paused_recording_signal_holds_the_session_until_the_device_accepts_it() {
+async fn a_paused_device_still_consumes_a_press_a_recording_and_a_disconnect() {
+    // The recording runs and reads PCM before the device can accept its signal.
     let directory = tempfile::tempdir().unwrap();
     let (started, mut recordings) = mpsc::unbounded_channel();
     let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
@@ -635,14 +644,15 @@ async fn paused_recording_signal_holds_the_session_until_the_device_accepts_it()
     tokio::pin!(session);
 
     device.pause_writes();
-    device
-        .send(UplinkFrame::Control(DeviceEvent::ButtonDown))
-        .await;
-    device.send(UplinkFrame::Audio(vec![0x34, 0x12])).await;
+    control(&device, DeviceEvent::ButtonDown).await;
     assert!(futures::poll!(&mut session).is_pending());
     let mut recording = recordings.try_recv().expect("transcription was opened");
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    assert_eq!(recording.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    device.send(UplinkFrame::Audio(vec![0x34, 0x12])).await;
+    assert!(futures::poll!(&mut session).is_pending());
+    assert_eq!(recording.try_recv(), Ok(vec![0x34, 0x12]));
+    assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
     device.resume_writes();
     assert!(futures::poll!(&mut session).is_pending());
@@ -650,9 +660,225 @@ async fn paused_recording_signal_holds_the_session_until_the_device_accepts_it()
         device.try_recv(),
         Ok(DownlinkFrame::Control(VoiceEvent::Recording))
     );
-    assert_eq!(recording.try_recv(), Ok(vec![0x34, 0x12]));
+    control(&device, DeviceEvent::ButtonUp).await;
+    assert!(futures::poll!(&mut session).is_pending());
+    assert_eq!(
+        recording.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    );
     drop(device);
     session.await.unwrap();
+}
+
+/// Signals when dropping the playback stream cancels its running synthesis task.
+struct CancelProbe(Arc<AtomicUsize>);
+
+impl Drop for CancelProbe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_write_queue_cancels_synthesis_and_never_plays_the_abandoned_audio() {
+    // A press while the device accepts no writes discards queued PCM and cancels synthesis.
+    let directory = tempfile::tempdir().unwrap();
+    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
+    let emitted = Arc::new(Notify::new());
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let synthesis: OpenSynthesis = {
+        let emitted = emitted.clone();
+        let cancelled = cancelled.clone();
+        Arc::new(move |_| {
+            let emitted = emitted.clone();
+            let cancelled = cancelled.clone();
+            SynthesisSession::spawn(move |mut input, output| async move {
+                let _probe = CancelProbe(cancelled);
+                assert!(matches!(input.recv().await, Some(SynthesisInput::Text(_))));
+                output.send(Ok(reading_frame())).await.unwrap();
+                emitted.notify_one();
+                pending().await
+            })
+        })
+    };
+    let (transport, mut device) = pair(2, 1);
+    let transcribe = reading_transcription();
+    let conversation = ConversationId::default();
+    let mut next_segment = 1;
+    let run = session(
+        transport,
+        &agent,
+        &conversation,
+        &transcribe,
+        &synthesis,
+        &mut next_segment,
+    );
+    tokio::pin!(run);
+
+    control(&device, DeviceEvent::ButtonDown).await;
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(
+        device.try_recv(),
+        Ok(DownlinkFrame::Control(VoiceEvent::Recording))
+    );
+    device.pause_writes();
+    submit_recording(&device).await;
+    time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            () = emitted.notified() => {},
+            result = &mut run => panic!("session ended before synthesis emitted PCM: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    // Let the session queue the PCM while the device remains paused.
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(cancelled.load(Ordering::Relaxed), 0);
+
+    control(&device, DeviceEvent::ButtonDown).await;
+    assert!(futures::poll!(&mut run).is_pending());
+    device.resume_writes();
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(
+        device.try_recv(),
+        Ok(DownlinkFrame::Control(VoiceEvent::Interrupted {
+            unconfirmed: vec![1]
+        }))
+    );
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(
+        device.try_recv(),
+        Ok(DownlinkFrame::Control(VoiceEvent::Recording))
+    );
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    time::timeout(Duration::from_secs(1), async {
+        while cancelled.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping the segment should cancel its synthesis");
+    assert_eq!(cancelled.load(Ordering::Relaxed), 1);
+    drop(device);
+    run.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_synthesis_failure_mid_segment_sends_no_segment_end_and_never_confirms() {
+    // Even after PCM reaches the device, provider failure leaves the segment unconfirmed.
+    let directory = tempfile::tempdir().unwrap();
+    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
+    let fail = Arc::new(Notify::new());
+    let synthesis: OpenSynthesis = {
+        let fail = fail.clone();
+        Arc::new(move |_| {
+            let fail = fail.clone();
+            SynthesisSession::spawn(move |mut input, output| async move {
+                assert!(matches!(input.recv().await, Some(SynthesisInput::Text(_))));
+                assert!(matches!(input.recv().await, Some(SynthesisInput::Finish)));
+                output.send(Ok(reading_frame())).await.unwrap();
+                fail.notified().await;
+                Err(SynthesisError::new(
+                    SynthesisErrorKind::Stall,
+                    "fixture stalled after PCM",
+                ))
+            })
+        })
+    };
+
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &synthesis,
+        async |mut device| {
+            control(&device, DeviceEvent::ButtonDown).await;
+            expect_control(&mut device, VoiceEvent::Recording).await;
+            submit_recording(&device).await;
+            expect_audio(&mut device, 1, reading_frame()).await;
+            fail.notify_one();
+            expect_control(&mut device, VoiceEvent::TurnFailed).await;
+            expect_ignored_ack(&mut device, 1).await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_segment_that_never_acks_times_out_and_the_session_stays_usable() {
+    // A missing acknowledgment releases the turn and a late one cannot confirm it.
+    let directory = tempfile::tempdir().unwrap();
+    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
+    let synthesis: OpenSynthesis = Arc::new(|_| {
+        SynthesisSession::spawn(|mut input, output| async move {
+            assert!(matches!(input.recv().await, Some(SynthesisInput::Text(_))));
+            loop {
+                match input.recv().await {
+                    Some(SynthesisInput::Text(_)) => {}
+                    Some(SynthesisInput::Finish) => break,
+                    None => panic!("synthesis input closed before finish"),
+                }
+            }
+            output.send(Ok(reading_frame())).await.unwrap();
+            Ok(())
+        })
+    });
+
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &synthesis,
+        async |mut device| {
+            control(&device, DeviceEvent::ButtonDown).await;
+            expect_control(&mut device, VoiceEvent::Recording).await;
+            submit_recording(&device).await;
+            expect_audio(&mut device, 1, reading_frame()).await;
+            expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 1 }).await;
+
+            time::pause();
+            expect_control(&mut device, VoiceEvent::TurnFailed).await;
+            control(&device, DeviceEvent::ButtonDown).await;
+            expect_control(&mut device, VoiceEvent::Recording).await;
+            expect_ignored_ack(&mut device, 1).await;
+            time::resume();
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_segment_acknowledgment_budget_counts_its_audio_and_a_drain_margin() {
+    // Each queued frame contributes one nominal PCM frame of playback time.
+    let source = DeliverySource::Reply(SourceRef {
+        conversation: ConversationId::default(),
+        message_id: "m1".parse().unwrap(),
+    });
+    let mut next_segment = 1;
+    let audio = SegmentAudio::new(
+        &mut next_segment,
+        "First reading.".into(),
+        source,
+        "turn",
+        &stub_open_synthesis(),
+    )
+    .unwrap();
+    let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
+    let mut playback = Playback::new(replies, CancellationToken::new(), String::new());
+    playback.play(audio);
+    for _ in 0..3 {
+        playback.count_audio_frame();
+    }
+    playback.end_segment();
+
+    let SegmentPlayback::AwaitingAcknowledgment { deadline, .. } = playback.segment else {
+        panic!("expected the segment to wait for acknowledgment");
+    };
+    assert_eq!(
+        deadline,
+        time::Instant::now() + Duration::from_millis(60) + ACK_DRAIN_MARGIN
+    );
 }
 
 #[tokio::test]
@@ -862,10 +1088,11 @@ async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
         source.clone(),
         "turn",
         &stub_open_synthesis(),
-    );
+    )
+    .unwrap();
     assert_eq!(audio.point, DeliveryPoint::Selected);
 
-    let (_, replies) = mpsc::unbounded_channel();
+    let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
     let mut playback = Playback::new(replies, CancellationToken::new(), String::new());
     playback.first_audio_written();
     assert!(playback.facts.is_empty());
@@ -930,7 +1157,8 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
         DeliverySource::Result(claimed),
         "turn",
         &stub_open_synthesis(),
-    );
+    )
+    .unwrap();
     audio.end_input();
     playback.play(audio);
     assert_eq!(
@@ -1298,45 +1526,54 @@ impl HttpClientExt for ModelHttp {
 }
 
 #[tokio::test]
-async fn memory_transport_backpressures_both_directions_and_preserves_a_canceled_send() {
+async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_audio_is_dropped() {
     use futures::FutureExt;
 
-    use super::transport::DeviceTransport;
-
+    // A stalled device stops audio at the queue limit, and discarding it preserves controls.
     let (mut transport, mut device) = pair(1, 1);
-    control(&device, DeviceEvent::ButtonDown).await;
-    assert!(
-        control(&device, DeviceEvent::ButtonUp)
-            .now_or_never()
-            .is_none()
-    );
-    assert_eq!(
-        transport.recv().await.unwrap(),
-        Some(UplinkFrame::Control(DeviceEvent::ButtonDown))
-    );
-    assert!(transport.recv().now_or_never().is_none());
-    control(&device, DeviceEvent::ButtonUp).await;
-    assert_eq!(
-        transport.recv().await.unwrap(),
-        Some(UplinkFrame::Control(DeviceEvent::ButtonUp))
-    );
-
-    transport
-        .send(&mut Some(DownlinkFrame::Control(VoiceEvent::Recording)))
-        .await
-        .unwrap();
-    let mut next = Some(DownlinkFrame::Control(VoiceEvent::TurnFailed));
-    assert!(transport.send(&mut next).now_or_never().is_none());
-    assert_eq!(next, Some(DownlinkFrame::Control(VoiceEvent::TurnFailed)));
-
     device.pause_writes();
-    expect_control(&mut device, VoiceEvent::Recording).await;
-    assert!(transport.send(&mut next).now_or_never().is_none());
+    let audio = DownlinkFrame::Audio(DownlinkAudio {
+        segment: 1,
+        samples: reading_frame(),
+    });
+    for _ in 0..WRITE_QUEUE_FRAMES {
+        transport.write(audio.clone()).unwrap();
+    }
+    assert_eq!(transport.write_room(), 0);
+    assert!(matches!(
+        transport.write(audio.clone()),
+        Err(TransportError::Overflow)
+    ));
+    assert!(transport.recv().now_or_never().is_none());
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    transport.discard_queued_audio();
+    assert_eq!(transport.write_room(), WRITE_QUEUE_FRAMES);
+
+    let controls = [
+        DownlinkFrame::Control(VoiceEvent::Recording),
+        DownlinkFrame::Control(VoiceEvent::TurnFailed),
+    ];
+    transport.write(controls[0].clone()).unwrap();
+    transport.write(audio).unwrap();
+    transport.write(controls[1].clone()).unwrap();
+    transport.discard_queued_audio();
+    control(&device, DeviceEvent::ButtonUp).await;
     device.resume_writes();
-    transport.send(&mut next).await.unwrap();
-    assert_eq!(next, None);
-    expect_control(&mut device, VoiceEvent::TurnFailed).await;
+
+    let mut received = Vec::new();
+    loop {
+        match transport.recv().await.unwrap() {
+            Some(UplinkEvent::Writable) => {
+                while let Ok(frame) = device.try_recv() {
+                    received.push(frame);
+                }
+            }
+            Some(UplinkEvent::Frame(UplinkFrame::Control(DeviceEvent::ButtonUp))) => break,
+            event => panic!("unexpected uplink event: {event:?}"),
+        }
+    }
+    assert_eq!(received, controls);
+    assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     transport.close().await.unwrap();
     assert_eq!(device.recv().await, None);
 }

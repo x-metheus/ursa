@@ -369,7 +369,7 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
         segment: 7,
     });
     for increment in ["hello", "", " from", " Ursa"] {
-        session.speak(increment);
+        session.speak(increment).unwrap();
     }
     let audio = session.finish();
     let chunks: Vec<Vec<i16>> = timeout(LIMIT, audio.try_collect()).await.unwrap().unwrap();
@@ -400,13 +400,13 @@ fn open(endpoint: Endpoint, timeouts: SynthesisTimeouts) -> SynthesisSession {
 
 fn start_segment(open: &OpenSynthesis, text: &str) -> SynthesisSession {
     let session = open(SynthesisContext::default());
-    session.speak(text);
+    session.speak(text).unwrap();
     session
 }
 
 fn speak_and_finish(endpoint: Endpoint, timeouts: SynthesisTimeouts) -> SynthesisStream {
     let session = open(endpoint, timeouts);
-    session.speak("hello");
+    session.speak("hello").unwrap();
     session.finish()
 }
 
@@ -463,10 +463,10 @@ async fn bidirectional_emits_audio_before_the_session_finishes() {
     })
     .await;
     let mut session = open(endpoint, SynthesisTimeouts::default());
-    session.speak("hello");
+    session.speak("hello").unwrap();
     assert_eq!(receive(&mut session.audio).await, Some(Ok(vec![1, 2])));
     release.send(()).unwrap();
-    session.speak(" again");
+    session.speak(" again").unwrap();
     assert!(receive(&mut session.finish()).await.is_none());
     server.await.unwrap();
 }

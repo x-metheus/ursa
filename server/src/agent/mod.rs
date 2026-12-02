@@ -41,6 +41,8 @@ mod delivery;
 mod mcp_receipt;
 mod observations;
 mod recall;
+#[cfg(test)]
+mod reply_tests;
 pub mod scheduled_tasks;
 mod subagents;
 mod timing;
@@ -75,6 +77,12 @@ use working_memory::{
 };
 
 pub type AgentError = Box<dyn Error + Send + Sync>;
+
+/// Text increments queued for playback before a model turn waits for the Voice
+/// Server to consume them. Each increment is a token-sized piece of a Spoken
+/// segment; the bound keeps a fast model from buffering a whole reply while a
+/// segment is still being spoken.
+pub(crate) const REPLY_QUEUE_INCREMENTS: usize = 64;
 
 const PREAMBLE: &str = "You are a voice assistant. Keep spoken replies concise. Use tools when \
     needed and keep the reply grounded in their results. Use recall to look up relevant original \
@@ -171,7 +179,7 @@ enum Request {
         results: ResultDelivery,
         segment: ResultSegment,
         cancel: CancellationToken,
-        reply: mpsc::UnboundedSender<Reply>,
+        reply: mpsc::Sender<Reply>,
     },
 }
 
@@ -179,7 +187,7 @@ struct QueuedTurn {
     request: SpokenTurn,
     span: Span,
     queued_at: Instant,
-    reply: mpsc::UnboundedSender<Reply>,
+    reply: mpsc::Sender<Reply>,
 }
 
 /// One foreground request with the context known to the Voice Server session.
@@ -355,7 +363,7 @@ impl Agent {
                                 }
                                 Err(error) => {
                                     tracing::warn!(%error, conversation = %turn.request.conversation, "Agent turn failed");
-                                    let _ = turn.reply.send(Reply::Failed);
+                                    send_reply(&turn.reply, &turn.request.cancel, Reply::Failed).await;
                                 }
                             }
                         }
@@ -378,10 +386,10 @@ impl Agent {
                             {
                                 tracing::warn!(%error, result = ?segment.id, "Could not save background result speech");
                                 results.discard(&segment.id);
-                                let _ = reply.send(Reply::Failed);
+                                send_reply(&reply, &cancel, Reply::Failed).await;
                             } else {
                                 results.mark_history_saved(std::slice::from_ref(&segment));
-                                let _ = reply.send(Reply::Background(segment));
+                                send_reply(&reply, &cancel, Reply::Background(segment)).await;
                             }
                         }
                     }
@@ -479,11 +487,8 @@ impl Agent {
     }
 
     /// Queue a foreground request and receive its streamed reply.
-    pub async fn ask(
-        &self,
-        turn: SpokenTurn,
-    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
-        let (reply, receive) = mpsc::unbounded_channel();
+    pub async fn ask(&self, turn: SpokenTurn) -> Result<mpsc::Receiver<Reply>, &'static str> {
+        let (reply, receive) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
         self.turns
             .send(Request::Turn(QueuedTurn {
                 request: turn,
@@ -546,8 +551,8 @@ impl Agent {
         results: &ResultDelivery,
         segment: ResultSegment,
         cancel: CancellationToken,
-    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
-        let (reply, receive) = mpsc::unbounded_channel();
+    ) -> Result<mpsc::Receiver<Reply>, &'static str> {
+        let (reply, receive) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
         self.turns
             .send(Request::Background {
                 results: results.clone(),
@@ -643,6 +648,15 @@ fn assemble_preamble(
     Ok(preamble)
 }
 
+/// Send one reply, waiting only while the turn is still live.
+async fn send_reply(reply: &mpsc::Sender<Reply>, cancel: &CancellationToken, item: Reply) -> bool {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        sent = reply.send(item) => sent.is_ok(),
+    }
+}
+
 async fn run_turn(
     rig: &RigAgent,
     observer: &RigAgent,
@@ -734,7 +748,12 @@ async fn run_turn(
         turn.request.results.is_some(),
     )?;
     for segment in background_segments {
-        let _ = turn.reply.send(Reply::Background(segment));
+        send_reply(
+            &turn.reply,
+            &turn.request.cancel,
+            Reply::Background(segment),
+        )
+        .await;
     }
     let explicit_revision = profile.explicit_revision;
     let active = turn.request.cancel.child_token();
@@ -777,7 +796,7 @@ async fn run_turn(
         model_preparation_us: assembly_started.elapsed().as_micros(),
     });
     let mut partial = PartialHistory::default();
-    let mut spoken = SpokenReply::new(&turn.reply, source.clone());
+    let mut spoken = SpokenReply::new(&turn.reply, &turn.request.cancel, source.clone());
     let mut model_turn_finished = false;
     let mut has_model_text = false;
     let mut failed = false;
@@ -788,7 +807,7 @@ async fn run_turn(
             item = run.next() => item,
         };
         if handoff.accepted().is_some() {
-            spoken.end();
+            spoken.end().await;
             break None;
         }
         match item {
@@ -802,15 +821,15 @@ async fn run_turn(
                         tracing::debug!(target: "ursa::voice", elapsed_ms = model_started.elapsed().as_millis(), "first model text received");
                     }
                     partial.text.push_str(&text);
-                    spoken.publish(&text);
+                    spoken.publish(&text).await;
                 }
             }
             Some(Ok(MultiTurnStreamItem::CompletionCall(_))) => {
                 model_turn_finished = true;
-                spoken.end();
+                spoken.end().await;
             }
             Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
-                spoken.end();
+                spoken.end().await;
                 // Rig's transcript starts with the input already committed above.
                 break Some(response.messages.into_iter().skip(1).collect());
             }
@@ -853,8 +872,8 @@ async fn run_turn(
         .await;
     if let Some(text) = acknowledgment {
         if !turn.request.cancel.is_cancelled() {
-            spoken.publish(&text);
-            spoken.end();
+            spoken.publish(&text).await;
+            spoken.end().await;
         }
         // Task acceptance is already durable when writing the transcript.
         if let Err(error) = saved {
@@ -863,7 +882,7 @@ async fn run_turn(
     } else {
         saved?;
         if failed {
-            let _ = turn.reply.send(Reply::Failed);
+            send_reply(&turn.reply, &turn.request.cancel, Reply::Failed).await;
         }
     }
     Ok(explicit_revision
@@ -915,23 +934,29 @@ fn without_recall(messages: Vec<Message>) -> Vec<Message> {
 }
 
 struct SpokenReply<'a> {
-    reply: &'a mpsc::UnboundedSender<Reply>,
+    reply: &'a mpsc::Sender<Reply>,
+    cancel: &'a CancellationToken,
     source: SourceRef,
     trailing_whitespace: String,
     open: bool,
 }
 
 impl<'a> SpokenReply<'a> {
-    fn new(reply: &'a mpsc::UnboundedSender<Reply>, source: SourceRef) -> Self {
+    fn new(
+        reply: &'a mpsc::Sender<Reply>,
+        cancel: &'a CancellationToken,
+        source: SourceRef,
+    ) -> Self {
         Self {
             reply,
+            cancel,
             source,
             trailing_whitespace: String::new(),
             open: false,
         }
     }
 
-    fn publish(&mut self, text: &str) {
+    async fn publish(&mut self, text: &str) {
         let text = if self.open { text } else { text.trim_start() };
         let readable = text.trim_end();
         if readable.is_empty() {
@@ -946,16 +971,16 @@ impl<'a> SpokenReply<'a> {
             text: increment,
             source: self.source.clone(),
         };
-        if self.reply.send(reply).is_ok() && !self.open {
+        if send_reply(self.reply, self.cancel, reply).await && !self.open {
             tracing::debug!(target: "ursa::voice", "spoken segment queued");
+            self.open = true;
         }
-        self.open = true;
     }
 
-    fn end(&mut self) {
+    async fn end(&mut self) {
         self.trailing_whitespace.clear();
         if std::mem::take(&mut self.open) {
-            let _ = self.reply.send(Reply::SegmentEnd);
+            send_reply(self.reply, self.cancel, Reply::SegmentEnd).await;
         }
     }
 }

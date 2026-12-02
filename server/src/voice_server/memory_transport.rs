@@ -1,13 +1,16 @@
-use std::io;
+use std::collections::VecDeque;
 
 use tokio::sync::{mpsc, watch};
 
-use super::transport::{DeviceTransport, DownlinkFrame, TransportError, UplinkFrame};
+use super::transport::{
+    DeviceTransport, DownlinkFrame, TransportError, UplinkEvent, UplinkFrame, WRITE_QUEUE_FRAMES,
+};
 
 pub(super) struct MemoryTransport {
     uplink: mpsc::Receiver<UplinkFrame>,
     downlink: mpsc::Sender<DownlinkFrame>,
     paused: watch::Receiver<bool>,
+    queue: VecDeque<DownlinkFrame>,
 }
 
 pub(super) struct MemoryDevice {
@@ -28,6 +31,7 @@ pub(super) fn pair(
             uplink: uplink_rx,
             downlink: downlink_tx,
             paused: pause_rx,
+            queue: VecDeque::new(),
         },
         MemoryDevice {
             uplink: uplink_tx,
@@ -50,6 +54,7 @@ impl MemoryDevice {
         self.downlink.try_recv()
     }
 
+    /// Stop accepting frames so pending writes stay in the transport queue.
     pub(super) fn pause_writes(&self) {
         self.paused.send_replace(true);
     }
@@ -60,34 +65,67 @@ impl MemoryDevice {
 }
 
 impl DeviceTransport for MemoryTransport {
-    async fn recv(&mut self) -> Result<Option<UplinkFrame>, TransportError> {
-        Ok(self.uplink.recv().await)
+    async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
+        let mut paused = *self.paused.borrow();
+        let mut watch_pause = true;
+        loop {
+            if !paused {
+                let mut delivered = false;
+                while let Some(frame) = self.queue.pop_front() {
+                    match self.downlink.try_send(frame) {
+                        Ok(()) => delivered = true,
+                        Err(mpsc::error::TrySendError::Full(frame)) => {
+                            self.queue.push_front(frame);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
+                    }
+                }
+                if delivered {
+                    return Ok(Some(UplinkEvent::Writable));
+                }
+            }
+            let mut pause_changed = false;
+            tokio::select! {
+                biased;
+                change = self.paused.changed(), if watch_pause => match change {
+                    Ok(()) => pause_changed = true,
+                    Err(_) => watch_pause = false,
+                },
+                permit = self.downlink.reserve(), if !paused && !self.queue.is_empty() => {
+                    match permit {
+                        Ok(permit) => {
+                            permit.send(self.queue.pop_front().expect("queued frame"));
+                            return Ok(Some(UplinkEvent::Writable));
+                        }
+                        Err(_) => return Ok(None),
+                    }
+                }
+                uplink = self.uplink.recv() => return Ok(uplink.map(UplinkEvent::Frame)),
+            }
+            if pause_changed {
+                paused = *self.paused.borrow();
+            }
+        }
     }
 
-    async fn send(&mut self, frame: &mut Option<DownlinkFrame>) -> Result<(), TransportError> {
-        if frame.is_none() {
-            return Ok(());
+    fn write(&mut self, frame: DownlinkFrame) -> Result<(), TransportError> {
+        if self.write_room() == 0 {
+            return Err(TransportError::Overflow);
         }
-        let permit = self.downlink.reserve().await.map_err(|_| disconnected())?;
-        // Hold the watch guard through the enqueue so a concurrent pause and
-        // frame acceptance take effect in a well-defined order.
-        let resumed = self
-            .paused
-            .wait_for(|paused| !*paused)
-            .await
-            .map_err(|_| disconnected())?;
-        if let Some(frame) = frame.take() {
-            permit.send(frame);
-        }
-        drop(resumed);
+        self.queue.push_back(frame);
         Ok(())
+    }
+
+    fn write_room(&self) -> usize {
+        WRITE_QUEUE_FRAMES - self.queue.len()
+    }
+
+    fn discard_queued_audio(&mut self) {
+        self.queue.retain(|frame| !frame.is_audio());
     }
 
     async fn close(self) -> Result<(), TransportError> {
         Ok(())
     }
-}
-
-fn disconnected() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "memory device disconnected")
 }
