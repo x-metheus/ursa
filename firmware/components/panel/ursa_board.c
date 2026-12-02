@@ -6,9 +6,13 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "include/bsp/ursa_audio.h"
 typedef int esp_err_t;
+#include "include/bsp/ursa_audio.h"
+
 typedef unsigned TickType_t;
+typedef int BaseType_t;
+typedef bool StaticSemaphore_t;
+typedef StaticSemaphore_t *SemaphoreHandle_t;
 typedef int portMUX_TYPE;
 typedef void *i2s_chan_handle_t;
 typedef struct { void *dma_buf; size_t size; } i2s_event_data_t;
@@ -24,19 +28,46 @@ typedef struct { void *dma_buf; size_t size; } i2s_event_data_t;
 #define portEXIT_CRITICAL(lock) ((void) (lock))
 #define portENTER_CRITICAL_ISR(lock) ((void) (lock))
 #define portEXIT_CRITICAL_ISR(lock) ((void) (lock))
+#define configTICK_RATE_HZ 1000
 #define pdMS_TO_TICKS(ms) (ms)
+#define pdTRUE 1
+#define pdFALSE 0
+#define portMAX_DELAY UINT32_MAX
+#define portYIELD_FROM_ISR(woken) ((void) (woken))
 static bool test_speaker_enabled;
 static TickType_t test_ticks;
 static TickType_t xTaskGetTickCount(void) { return test_ticks; }
-static void (*test_delay_hook)(void);
-static void vTaskDelay(TickType_t ticks)
+static void (*test_wait_hook)(void);
+static SemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t *storage)
 {
-    test_ticks += ticks;
-    if (test_delay_hook) {
-        void (*hook)(void) = test_delay_hook;
-        test_delay_hook = NULL;
+    *storage = false;
+    return storage;
+}
+static BaseType_t xSemaphoreGive(SemaphoreHandle_t sem)
+{
+    bool already_pending = *sem;
+    *sem = true;
+    return already_pending ? pdFALSE : pdTRUE;
+}
+static BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t sem, BaseType_t *woken)
+{
+    BaseType_t given = xSemaphoreGive(sem);
+    *woken = given;
+    return given;
+}
+static BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
+{
+    if (!*sem && ticks != 0 && test_wait_hook) {
+        void (*hook)(void) = test_wait_hook;
+        test_wait_hook = NULL;
         hook();
     }
+    if (*sem) {
+        *sem = false;
+        return pdTRUE;
+    }
+    test_ticks += ticks;
+    return pdFALSE;
 }
 #else
 #include "esp_codec_dev.h"
@@ -52,6 +83,7 @@ static void vTaskDelay(TickType_t ticks)
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "bsp/display.h"
@@ -246,6 +278,8 @@ _Static_assert(URSA_AUDIO_DMA_DESCRIPTOR_BYTES >
                "描述符必须大于下游 FIFO 与串行帧的总字节数");
 
 static DRAM_ATTR portMUX_TYPE output_lock = portMUX_INITIALIZER_UNLOCKED;
+static DRAM_ATTR StaticSemaphore_t playback_event_storage;
+static DRAM_ATTR SemaphoreHandle_t playback_event;
 static DRAM_ATTR struct {
     int16_t pcm[URSA_PLAYBACK_BUF_SAMPLES];
     size_t head;
@@ -281,6 +315,7 @@ static bool IRAM_ATTR ursa_audio_on_sent(i2s_chan_handle_t channel,
 {
     (void) channel;
     (void) context;
+    bool notify = false;
     portENTER_CRITICAL_ISR(&output_lock);
     size_t index = 0;
     while (index < URSA_AUDIO_DMA_DESCRIPTORS &&
@@ -289,18 +324,22 @@ static bool IRAM_ATTR ursa_audio_on_sent(i2s_chan_handle_t channel,
     }
     if (index == URSA_AUDIO_DMA_DESCRIPTORS || event->dma_buf == NULL ||
         event->size != URSA_AUDIO_DMA_DESCRIPTOR_BYTES) {
+        notify = !output.fault;
         output.fault = true;
     }
     if (!output.fault) {
         output.dma[index].buffer = event->dma_buf;
-        if (output.mute_eofs != 0) {
-            output.mute_eofs--;
+        if (output.mute_eofs != 0 && --output.mute_eofs == 0) {
+            notify = true;
         }
         /* EOF advances the cyclic DMA ring to the next descriptor, not this refill. */
         size_t next = (index + 1) % URSA_AUDIO_DMA_DESCRIPTORS;
-        output.active = output.dma[next].buffer != NULL && output.dma[next].audible;
+        bool active = output.dma[next].buffer != NULL && output.dma[next].audible;
+        notify |= output.active != active;
+        output.active = active;
         if (output.deferred > output.completed) {
             output.completed = output.deferred;
+            notify = true;
         }
         /* 此 EOF 可能早于串行输出结束，等下一个描述符的 EOF 再确认排空。 */
         output.deferred = output.dma[index].endpoint;
@@ -325,9 +364,33 @@ static bool IRAM_ATTR ursa_audio_on_sent(i2s_chan_handle_t channel,
         /* Silence, including a clear's discarded range, proves no new endpoint. */
         output.dma[index].endpoint = count ? output.dequeued : 0;
         output.dma[index].audible = audible;
+        notify |= count != 0;
     }
     portEXIT_CRITICAL_ISR(&output_lock);
+    /* 空闲 EOF 不唤醒任务。二值信号量保留检查状态与休眠之间的通知。 */
+    if (notify) {
+        BaseType_t high_task_awoken = pdFALSE;
+        xSemaphoreGiveFromISR(playback_event, &high_task_awoken);
+        portYIELD_FROM_ISR(high_task_awoken);
+    }
     return false;
+}
+
+esp_err_t ursa_audio_wait_event(uint32_t timeout_ms)
+{
+    if (playback_event == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    TickType_t ticks = timeout_ms == UINT32_MAX ? portMAX_DELAY
+        : (TickType_t) (((uint64_t) timeout_ms * configTICK_RATE_HZ + 999) / 1000);
+    return xSemaphoreTake(playback_event, ticks) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+void ursa_audio_notify_playback(void)
+{
+    if (playback_event != NULL) {
+        xSemaphoreGive(playback_event);
+    }
 }
 
 uint64_t ursa_audio_output_position(void)
@@ -373,6 +436,7 @@ void ursa_audio_clear(void)
         output.mute_eofs = URSA_AUDIO_DMA_DESCRIPTORS + 1;
     }
     portEXIT_CRITICAL(&output_lock);
+    ursa_audio_notify_playback();
 }
 
 esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t generation,
@@ -423,10 +487,13 @@ esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t
         if (samples == 0) {
             return ESP_OK;
         }
-        if ((TickType_t) (xTaskGetTickCount() - started) >= pdMS_TO_TICKS(1000)) {
+        TickType_t elapsed = xTaskGetTickCount() - started;
+        TickType_t timeout = pdMS_TO_TICKS(1000);
+        if (elapsed >= timeout) {
             return ESP_ERR_TIMEOUT;
         }
-        vTaskDelay(1);
+        /* 只有播放任务会消费通知。唤醒后在锁下复查空间和写入代数。 */
+        xSemaphoreTake(playback_event, timeout - elapsed);
     }
     return ESP_OK;
 }
@@ -502,6 +569,7 @@ esp_err_t ursa_audio_start(int rate, int volume)
             },
         },
     };
+    playback_event = xSemaphoreCreateBinaryStatic(&playback_event_storage);
     const i2s_event_callbacks_t callbacks = { .on_sent = ursa_audio_on_sent };
     err = bsp_audio_init(&i2s, &callbacks);
     if (err != ESP_OK) {
@@ -602,6 +670,36 @@ static void test_eof(unsigned char *dma, size_t bytes)
     assert(!ursa_audio_on_sent(NULL, &event, NULL));
 }
 
+static void test_final_fifo_drain_notifies_playback(void)
+{
+    unsigned char dma[URSA_AUDIO_DMA_DESCRIPTORS][URSA_AUDIO_DMA_DESCRIPTOR_BYTES];
+    int16_t pcm[] = { 1 };
+    ursa_audio_range_t accepted;
+    output.ready = true;
+    assert(ursa_audio_wait_event(5) == ESP_ERR_TIMEOUT);
+    ursa_audio_notify_playback();
+    ursa_audio_notify_playback();
+    assert(ursa_audio_wait_event(0) == ESP_OK);
+    assert(ursa_audio_wait_event(0) == ESP_ERR_TIMEOUT);
+    assert(ursa_audio_write(pcm, 1, &accepted) == ESP_OK);
+    for (size_t i = 0; i < URSA_AUDIO_DMA_DESCRIPTORS; i++) {
+        test_eof(dma[i], sizeof(dma[i]));
+    }
+    assert(ursa_audio_wait_event(0) == ESP_OK);
+    test_eof(dma[0], sizeof(dma[0]));
+    assert(ursa_audio_output_position() == 0);
+    assert(ursa_audio_wait_event(0) == ESP_OK);
+    assert(ursa_audio_wait_event(0) == ESP_ERR_TIMEOUT);
+
+    /* 仅额外一次 EOF 证明 FIFO 排空，且这一事件必须自己唤醒播放任务。 */
+    test_eof(dma[1], sizeof(dma[1]));
+    assert(ursa_audio_output_position() == accepted.end);
+    assert(ursa_audio_wait_event(0) == ESP_OK);
+    test_eof(dma[2], sizeof(dma[2]));
+    assert(ursa_audio_wait_event(0) == ESP_ERR_TIMEOUT);
+    memset(&output, 0, sizeof(output));
+}
+
 static void test_short_audio_activity(void)
 {
     unsigned char dma[URSA_AUDIO_DMA_DESCRIPTORS][URSA_AUDIO_DMA_DESCRIPTOR_BYTES];
@@ -642,6 +740,7 @@ static void test_clear_mutes_loaded_dma_and_rejects_stale_writes(void)
     assert(test_speaker_enabled);
     uint64_t stale = ursa_audio_generation();
     ursa_audio_clear();
+    assert(ursa_audio_wait_event(0) == ESP_OK);
     assert(!test_speaker_enabled);
     assert(!ursa_audio_output_active());
     assert(ursa_audio_write_generation(pcm, 1, stale, &accepted) == ESP_ERR_INVALID_STATE);
@@ -649,10 +748,12 @@ static void test_clear_mutes_loaded_dma_and_rejects_stale_writes(void)
         test_eof(dma[i % URSA_AUDIO_DMA_DESCRIPTORS], sizeof(dma[0]));
         assert(ursa_audio_output_position() == 0);
         assert(!test_speaker_enabled);
+        assert(ursa_audio_wait_event(0) == ESP_ERR_TIMEOUT);
     }
     assert(ursa_audio_write(pcm, 1, &accepted) == ESP_ERR_TIMEOUT);
     assert(accepted.start == accepted.end);
     test_eof(dma[1], sizeof(dma[1]));
+    assert(ursa_audio_wait_event(0) == ESP_OK);
     int16_t silence = 0;
     assert(ursa_audio_write(&silence, 1, &accepted) == ESP_OK);
     assert(accepted.start == 1 && accepted.end == 2);
@@ -680,7 +781,7 @@ static void test_write_reports_one_range_across_refills(void)
     int16_t pcm[URSA_PLAYBACK_BUF_SAMPLES + 1] = { 0x1234 };
     ursa_audio_range_t accepted;
     output.ready = true;
-    test_delay_hook = test_eof_during_write;
+    test_wait_hook = test_eof_during_write;
     assert(ursa_audio_write(pcm, sizeof(pcm) / sizeof(*pcm), &accepted) == ESP_OK);
     assert(accepted.start == 0 && accepted.end == sizeof(pcm) / sizeof(*pcm));
     memset(&output, 0, sizeof(output));
@@ -702,7 +803,7 @@ static void test_write_reports_accepted_range(void)
 
     unsigned char dma[URSA_AUDIO_DMA_DESCRIPTORS][URSA_AUDIO_DMA_DESCRIPTOR_BYTES];
     test_eof(dma[0], sizeof(dma[0]));
-    test_delay_hook = ursa_audio_clear;
+    test_wait_hook = ursa_audio_clear;
     assert(ursa_audio_write_generation(pcm, sizeof(pcm) / sizeof(*pcm), generation, &accepted) == ESP_ERR_INVALID_STATE);
     assert(accepted.start == URSA_PLAYBACK_BUF_SAMPLES);
     assert(accepted.end == URSA_PLAYBACK_BUF_SAMPLES + URSA_AUDIO_DMA_FRAMES);
@@ -764,12 +865,14 @@ static void test_multiple_writes_require_each_drain(void)
 
 int main(void)
 {
+    playback_event = xSemaphoreCreateBinaryStatic(&playback_event_storage);
+    test_final_fifo_drain_notifies_playback();
     test_write_reports_one_range_across_refills();
     test_write_reports_accepted_range();
     test_clear_mutes_loaded_dma_and_rejects_stale_writes();
     test_short_audio_activity();
     test_multiple_writes_require_each_drain();
-    puts("Ursa audio output self-test passed (4 x 10 ms DMA, accepted ranges, mute and drain)");
+    puts("Ursa audio output self-test passed (4 x 10 ms DMA, accepted ranges, mute, drain and ISR wake)");
     return 0;
 }
 #endif

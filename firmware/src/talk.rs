@@ -36,6 +36,8 @@ unsafe extern "C" {
     fn ursa_audio_generation() -> u64;
     fn ursa_audio_output_position() -> u64;
     fn ursa_audio_output_active() -> bool;
+    fn ursa_audio_wait_event(timeout_ms: u32) -> i32;
+    fn ursa_audio_notify_playback();
     fn ursa_audio_clear();
     fn ursa_button_init() -> i32;
     fn ursa_button_pressed() -> i32;
@@ -101,6 +103,11 @@ fn mute() {
     unsafe { ursa_audio_clear() };
 }
 
+fn notify_playback() {
+    // SAFETY: WebSocket 回调运行在任务上下文。板级在通知设施未初始化时忽略唤醒。
+    unsafe { ursa_audio_notify_playback() };
+}
+
 fn button() {
     let mut raw_held = false;
     let mut held = false;
@@ -142,17 +149,27 @@ fn capture() {
 
 fn playback() {
     loop {
-        let (frame, generation) = {
-            let mut session = SESSION.lock().expect("voice session");
-            (session.playback_frame(), unsafe { ursa_audio_generation() })
+        let mut session = SESSION.lock().expect("voice session");
+        // SAFETY: 音频已初始化。会话锁保证复查硬件进度期间不会清空播放代数。
+        let (completed, audible) =
+            unsafe { (ursa_audio_output_position(), ursa_audio_output_active()) };
+        let Some(frame) = session.playback_frame(Instant::now(), completed, audible) else {
+            let deadline = session.playback_deadline();
+            drop(session);
+            wait_for_playback(deadline);
+            continue;
         };
+        // SAFETY: 音频已初始化，取帧与读取板级代数由会话锁一起保护。
+        let generation = unsafe { ursa_audio_generation() };
+        drop(session);
+
+        let samples = frame.samples();
         let mut accepted = AcceptedAudioRange::default();
-        // 板级写入在代数变化时取消等待，并返回该调用在原代数下已接受的区间。
-        // PCM 和区间结构在整个同步调用期间有效，板级只写入区间结构。
+        // SAFETY: PCM 和区间结构在同步调用期间有效。板级在代数变化时取消等待。
         let written = unsafe {
             ursa_audio_write_generation(
-                frame.samples.as_ptr(),
-                frame.samples.len() as i32,
+                samples.as_ptr(),
+                samples.len() as i32,
                 generation,
                 &mut accepted,
             )
@@ -161,18 +178,26 @@ fn playback() {
         if !session.frame_is_current(&frame) {
             continue;
         }
-        if written != 0 {
-            log::error!("喇叭写入失败 {written}");
+        if written != 0 || !session.output_written(frame, accepted.start..accepted.end) {
+            log::error!(
+                "喇叭写入失败 {written}，硬件写入区间 [{}, {})",
+                accepted.start,
+                accepted.end
+            );
             session.output_failed(mute);
             drop(session);
             std::thread::sleep(Duration::from_millis(200));
-            continue;
         }
-        debug_assert_eq!(accepted.end - accepted.start, frame.samples.len() as u64);
-        let drained = unsafe { ursa_audio_output_position() };
-        let audible = unsafe { ursa_audio_output_active() };
-        session.output_progress(&frame, accepted.start, drained, audible);
     }
+}
+
+fn wait_for_playback(deadline: Option<Instant>) {
+    let timeout_ms = deadline.map_or(u32::MAX, |deadline| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        u32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX - 1)
+    });
+    // SAFETY: 只有音频初始化成功后启动的播放任务会等待。信号量保留休眠前到达的通知。
+    unsafe { ursa_audio_wait_event(timeout_ms) };
 }
 
 fn link() {

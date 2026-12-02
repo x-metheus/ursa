@@ -6,7 +6,7 @@ use std::ffi::{c_void, CString};
 use esp_idf_svc::hal::delay::TickType;
 use esp_idf_svc::sys::{self, EspError};
 
-use super::{mute, SESSION};
+use super::{mute, notify_playback, SESSION};
 use crate::voice::{DownlinkMessage, MessageReassembly, Uplink};
 
 struct Callback {
@@ -126,10 +126,13 @@ unsafe extern "C" fn event(
                 if data.op_code == 8 {
                     disconnect(callback);
                 } else if let Some(event) = receive(&mut callback.message, data) {
-                    SESSION
+                    let playback_changed = SESSION
                         .lock()
                         .expect("voice session")
                         .receive(connection, event, mute);
+                    if playback_changed {
+                        notify_playback();
+                    }
                 }
             }
         }

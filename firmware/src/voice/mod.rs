@@ -1,12 +1,13 @@
 //! 设备端语音会话。按键事件、单声道采集、播放进度和 WebSocket 回调通过同一把锁排序。
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 
-use crate::audio::JitterBuffer;
+use crate::audio::{JitterBuffer, PlaybackFrame};
 
 mod text;
 pub use text::{DownlinkMessage, MessageReassembly};
@@ -41,12 +42,6 @@ impl SendTicket {
     }
 }
 
-pub struct PlaybackFrame {
-    generation: u64,
-    stream_start: u64,
-    pub samples: Vec<i16>,
-}
-
 pub struct Session {
     connection: u64,
     connecting: bool,
@@ -58,7 +53,6 @@ pub struct Session {
     awaiting_recording: usize,
     queue: VecDeque<Outgoing>,
     playback: JitterBuffer,
-    endpoints: VecDeque<(u64, u64)>,
     latest_segment: Option<u64>,
     receiving_segment: Option<u64>,
     audible: bool,
@@ -79,7 +73,6 @@ impl Session {
             awaiting_recording: 0,
             queue: VecDeque::new(),
             playback: JitterBuffer::new(),
-            endpoints: VecDeque::new(),
             latest_segment: None,
             receiving_segment: None,
             audible: false,
@@ -221,35 +214,41 @@ impl Session {
         self.audible = false;
         self.playback.clear();
         self.receiving_segment = None;
-        self.endpoints.clear();
         self.queue
             .retain(|item| !matches!(item, Outgoing::Event(DeviceEvent::PlaybackAck { .. })));
     }
 
-    pub fn receive(&mut self, connection: u64, message: DownlinkMessage, mute: impl FnOnce()) {
+    /// 返回是否有新 PCM 或 Spoken segment 的结束标记需要唤醒播放任务。
+    pub fn receive(
+        &mut self,
+        connection: u64,
+        message: DownlinkMessage,
+        mute: impl FnOnce(),
+    ) -> bool {
         if !self.linked || !self.is_current(connection) {
-            return;
+            return false;
         }
         if matches!(message, DownlinkMessage::Control(VoiceEvent::Recording)) {
             self.awaiting_recording = self.awaiting_recording.saturating_sub(1);
-            return;
+            return false;
         }
         // An earlier turn's frames may already be in the socket when we press.
         // Recording echoes each ButtonDown in wire order, even for rapid taps.
         if self.awaiting_recording != 0 {
-            return;
+            return false;
         }
         match message {
             DownlinkMessage::Audio(DownlinkAudio { segment, samples }) if !self.button_held => {
                 if self.latest_segment.is_none_or(|latest| segment > latest) {
                     if self.receiving_segment.is_some() {
-                        return;
+                        return false;
                     }
                     self.latest_segment = Some(segment);
                     self.receiving_segment = Some(segment);
                 }
                 if self.receiving_segment == Some(segment) {
                     self.playback.enqueue(&samples);
+                    return true;
                 }
             }
             DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment })
@@ -257,6 +256,7 @@ impl Session {
             {
                 self.playback.mark_end(segment);
                 self.receiving_segment = None;
+                return true;
             }
             DownlinkMessage::Control(VoiceEvent::TurnFailed) => {
                 self.clear_playback(mute);
@@ -265,51 +265,41 @@ impl Session {
             }
             _ => {}
         }
+        false
     }
 
-    pub fn playback_frame(&mut self) -> PlaybackFrame {
-        PlaybackFrame {
-            generation: self.playback.clear_serial(),
-            stream_start: self.playback.output_samples(),
-            samples: self.playback.pull_frame(SAMPLES_PER_FRAME),
-        }
-    }
-
-    /// Returns false for a frame taken before a clear. An unsuccessful current
-    /// write is handled by closing the connection, since its PCM cannot be ACKed.
-    pub fn frame_is_current(&self, frame: &PlaybackFrame) -> bool {
-        self.playback.clear_serial() == frame.generation
-    }
-
-    pub fn output_progress(
+    /// 检查硬件排空，即使没有下一帧也要发送到期的 Playback acknowledgment。
+    pub fn playback_frame(
         &mut self,
-        frame: &PlaybackFrame,
-        start: u64,
-        drained: u64,
+        now: Instant,
+        completed: u64,
         audible: bool,
-    ) {
-        if !self.frame_is_current(frame) {
-            return;
-        }
+    ) -> Option<PlaybackFrame> {
         self.audible = audible;
         if audible {
             self.waiting_since = None;
         }
-        let hardware_base = start - frame.stream_start;
-        while let Some((segment, stream_end)) = self.playback.poll_output_end() {
-            self.endpoints
-                .push_back((segment, hardware_base + stream_end));
-        }
-        while self
-            .endpoints
-            .front()
-            .is_some_and(|&(_, end)| end <= drained)
-        {
-            let (segment, _) = self.endpoints.pop_front().expect("drained segment");
+        while let Some(segment) = self.playback.poll_drained_end(completed) {
             self.waiting_since = None;
             self.queue
                 .push_back(Outgoing::Event(DeviceEvent::PlaybackAck { segment }));
         }
+        self.playback.pull_frame(now)
+    }
+
+    /// 只有预缓冲中的 PCM 需要限时唤醒。
+    pub fn playback_deadline(&self) -> Option<Instant> {
+        self.playback.playback_deadline()
+    }
+
+    /// 清空后，交给板级的旧帧和返回的硬件写入区间都作废。
+    pub fn frame_is_current(&self, frame: &PlaybackFrame) -> bool {
+        self.playback.frame_is_current(frame)
+    }
+
+    /// 记录已完整接收的硬件写入区间。返回 false 时不登记新的段尾。
+    pub fn output_written(&mut self, frame: PlaybackFrame, accepted: Range<u64>) -> bool {
+        self.playback.output_written(frame, accepted)
     }
 
     pub fn status(&self) -> BusinessState {
