@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 
-use crate::audio::{JitterBuffer, PlaybackFrame};
+use crate::audio::{EnqueueOutcome, JitterBuffer, PlaybackFrame};
 
 mod device;
 mod text;
@@ -67,7 +67,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             connection: 0,
             connecting: false,
@@ -225,6 +225,8 @@ impl Session {
         None
     }
 
+    /// 静音并作废缓冲、在途的播放帧和待发送的 Playback acknowledgment。
+    /// 保留最近的段号，使被清空的段不能继续接收音频或匹配段尾。
     fn clear_playback(&mut self, mute: impl FnOnce()) {
         mute();
         self.audible = false;
@@ -235,10 +237,12 @@ impl Session {
     }
 
     /// 应用当前连接的有效下行消息，返回是否改变了会话状态。
+    /// PCM 溢出视为整段失败，立刻清空播放，丢弃该段后续音频和段尾，且不发送播放确认。
     pub fn receive(
         &mut self,
         connection: u64,
         message: DownlinkMessage,
+        now: Instant,
         mute: impl FnOnce(),
     ) -> bool {
         if !self.linked || !self.is_current(connection) {
@@ -267,7 +271,12 @@ impl Session {
                 if self.receiving_segment != Some(segment) {
                     return false;
                 }
-                self.playback.enqueue(&samples);
+                if self.playback.enqueue(now, &samples) == EnqueueOutcome::Overflow {
+                    log::warn!("播放音频超出抖动缓冲容量，整段失败");
+                    self.clear_playback(mute);
+                    self.waiting_since = None;
+                    return true;
+                }
             }
             DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment })
                 if self.receiving_segment == Some(segment) =>
@@ -278,7 +287,7 @@ impl Session {
             DownlinkMessage::Control(VoiceEvent::TurnFailed) => {
                 self.clear_playback(mute);
                 self.waiting_since = None;
-                self.error_since = Some(Instant::now());
+                self.error_since = Some(now);
             }
             _ => return false,
         }

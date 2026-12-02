@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Device, DownlinkMessage, MessageReassembly, Session, Uplink};
+use crate::audio::{PlaybackFrame, CAPACITY_SAMPLES};
 use protocol::voice::{DownlinkAudio, VoiceEvent, MAX_DOWNLINK_AUDIO_BYTES};
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 
@@ -61,7 +62,7 @@ fn receive_wire(session: &mut Session, connection: u64, opcode: u8, bytes: &[u8]
     let message = MessageReassembly::default()
         .receive(opcode, true, 0, bytes.len(), bytes)
         .expect("complete downlink message");
-    session.receive(connection, message, || {});
+    session.receive(connection, message, Instant::now(), || {});
 }
 
 fn segment(session: &mut Session, connection: u64, segment: u64) {
@@ -214,6 +215,111 @@ fn idle_playback_has_no_frame_to_write() {
 }
 
 #[test]
+fn slow_packets_do_not_postpone_the_first_packet_open_deadline() {
+    let t0 = Instant::now();
+    let mut session = Session::new();
+    let connection = session.begin_connection(|| {});
+    assert!(session.connected(connection));
+    for ms in [0, 70] {
+        assert!(session.receive(
+            connection,
+            DownlinkMessage::Audio(DownlinkAudio {
+                segment: 7,
+                samples: vec![3000; SAMPLES_PER_FRAME],
+            }),
+            t0 + Duration::from_millis(ms),
+            || panic!("audio within capacity must not mute"),
+        ));
+    }
+    assert!(session
+        .playback_frame(t0 + Duration::from_millis(99), 0, false)
+        .is_none());
+    let deadline = t0 + Duration::from_millis(100);
+    assert_eq!(session.playback_deadline(), Some(deadline));
+    assert!(session.playback_frame(deadline, 0, false).is_some());
+}
+
+#[test]
+fn overflow_fails_the_whole_segment_and_never_acknowledges_it() {
+    let t0 = Instant::now();
+    let mut session = Session::new();
+    let connection = session.begin_connection(|| {});
+    assert!(session.connected(connection));
+    let audio = |segment| {
+        DownlinkMessage::Audio(DownlinkAudio {
+            segment,
+            samples: vec![3000; SAMPLES_PER_FRAME],
+        })
+    };
+    let end = |segment| DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment });
+    for _ in 0..(CAPACITY_SAMPLES / SAMPLES_PER_FRAME) {
+        assert!(session.receive(connection, audio(7), t0, || {
+            panic!("audio within capacity must not mute")
+        }));
+    }
+    let mut muted = false;
+    let overflow_at = t0 + Duration::from_millis(1);
+    assert!(session.receive(connection, audio(7), overflow_at, || muted = true));
+    assert!(muted);
+    assert_eq!(session.playback_deadline(), None);
+    assert!(!session.receive(connection, audio(7), overflow_at, || {
+        panic!("audio from the failed segment must be ignored")
+    }));
+    assert!(!session.receive(connection, end(7), overflow_at, || {
+        panic!("end of the failed segment must be ignored")
+    }));
+    assert!(session.playback_frame(overflow_at, 0, false).is_none());
+    eof(&mut session, 320);
+    assert!(session.begin_send(connection).is_none());
+
+    let next_at = t0 + Duration::from_millis(20);
+    assert!(session.receive(connection, audio(8), next_at, || {}));
+    assert!(session.receive(connection, end(8), next_at, || {}));
+    let frame = session
+        .playback_frame(next_at, 320, false)
+        .expect("next Spoken segment plays");
+    assert!(session.output_written(frame, 320..640));
+    assert!(session.begin_send(connection).is_none());
+    eof(&mut session, 639);
+    assert!(session.begin_send(connection).is_none());
+    eof(&mut session, 640);
+    assert_playback_ack(&mut session, connection, 8);
+    assert!(session.begin_send(connection).is_none());
+}
+
+#[test]
+fn stack_frame_playback_hot_path_reuses_fixed_buffers() {
+    let t0 = Instant::now();
+    // 帧只有内联 PCM 和计数，取帧热路径不另行分配 PCM 空间。
+    let frame_size_bound =
+        SAMPLES_PER_FRAME * size_of::<i16>() + 2 * size_of::<usize>() + size_of::<u64>();
+    assert!(!std::mem::needs_drop::<PlaybackFrame>());
+    let mut session = Session::new();
+    let connection = session.begin_connection(|| {});
+    assert!(session.connected(connection));
+    let audio = || {
+        DownlinkMessage::Audio(DownlinkAudio {
+            segment: 7,
+            samples: vec![1234; SAMPLES_PER_FRAME],
+        })
+    };
+    for _ in 0..4 {
+        assert!(session.receive(connection, audio(), t0, || {}));
+    }
+    for index in 0..64 {
+        let now = t0 + Duration::from_millis(index * 20);
+        let start = index * SAMPLES_PER_FRAME as u64;
+        let frame = session
+            .playback_frame(now, start, false)
+            .expect("one fixed frame per pull");
+        assert!(size_of_val(&frame) <= frame_size_bound);
+        assert_eq!(frame.samples().len(), SAMPLES_PER_FRAME);
+        assert!(session.output_written(frame, start..start + SAMPLES_PER_FRAME as u64));
+        assert!(session.receive(connection, audio(), now, || {}));
+    }
+}
+
+#[test]
 fn each_spoken_segment_waits_for_its_own_dma_drain_after_submit() {
     let mut session = Session::new();
     let connection = session.begin_connection(|| {});
@@ -245,11 +351,13 @@ fn two_spoken_segments_in_one_write_have_distinct_hardware_endpoints() {
                 segment,
                 samples: vec![3000; 160],
             }),
+            Instant::now(),
             || {},
         );
         session.receive(
             connection,
             DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment }),
+            Instant::now(),
             || {},
         );
     }
@@ -290,10 +398,9 @@ fn late_segment_end_still_waits_for_the_submitted_audio() {
     let connection = session.begin_connection(|| {});
     session.connected(connection);
     receive_audio(&mut session, connection, 7, vec![3000; SAMPLES_PER_FRAME]);
-    let before_deadline = Instant::now();
-    assert!(session.playback_frame(before_deadline, 0, false).is_none());
     let deadline = session.playback_deadline().expect("pending prebuffer");
-    assert!(deadline > before_deadline);
+    let before_deadline = deadline - Duration::from_millis(1);
+    assert!(session.playback_frame(before_deadline, 0, false).is_none());
     let pcm = session
         .playback_frame(deadline, 0, false)
         .expect("existing prebuffer deadline starts playback");
@@ -334,6 +441,7 @@ fn segment_end_after_fifo_drain_is_acknowledged_at_the_next_playback_check() {
             segment: 7,
             samples: vec![3000; 320],
         }),
+        Instant::now(),
         || {},
     );
     let deadline = session.playback_deadline().expect("pending prebuffer");
@@ -349,6 +457,7 @@ fn segment_end_after_fifo_drain_is_acknowledged_at_the_next_playback_check() {
     assert!(session.receive(
         connection,
         DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment: 7 }),
+        Instant::now(),
         || {},
     ));
     eof(&mut session, 560);
@@ -356,6 +465,7 @@ fn segment_end_after_fifo_drain_is_acknowledged_at_the_next_playback_check() {
     assert!(!session.receive(
         connection,
         DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment: 7 }),
+        Instant::now(),
         || {},
     ));
     eof(&mut session, 560);
@@ -379,6 +489,7 @@ fn partial_write_cleared_during_submission_cannot_acknowledge_a_spoken_segment()
     session.receive(
         connection,
         DownlinkMessage::Control(VoiceEvent::TurnFailed),
+        Instant::now(),
         || muted = true,
     );
     assert!(muted);
@@ -486,6 +597,7 @@ fn disconnect_clears_output_and_requires_a_fresh_press_even_if_held() {
     assert!(!session.receive(
         first,
         DownlinkMessage::Control(VoiceEvent::TurnFailed),
+        Instant::now(),
         || panic!("late old downlink muted new socket")
     ));
     assert_eq!(session.status(), BusinessState::Listening);
@@ -622,7 +734,12 @@ fn callbacks_from_a_paused_socket_cannot_use_the_replacement_connection() {
         assert!(!device.update(|session, _| session.connected(old)));
         assert!(!device.update(|session, mute| session.disconnect(old, mute)));
         assert!(!device.update(|session, mute| {
-            session.receive(old, DownlinkMessage::Control(VoiceEvent::Recording), mute)
+            session.receive(
+                old,
+                DownlinkMessage::Control(VoiceEvent::Recording),
+                Instant::now(),
+                mute,
+            )
         }));
         assert_eq!(device.with_session(|session| session.begin_send(old)), None);
         wire.resume.send(()).unwrap();

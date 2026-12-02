@@ -3,6 +3,7 @@
 
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
+use std::time::Instant;
 
 use esp_idf_svc::hal::delay::TickType;
 use esp_idf_svc::sys::{self, EspError};
@@ -135,10 +136,9 @@ unsafe extern "C" fn event(
                         DownlinkMessage::Audio(_)
                             | DownlinkMessage::Control(VoiceEvent::SegmentEnd { .. })
                     );
-                    if callback
-                        .device
-                        .update(|session, mute| session.receive(connection, event, mute))
-                        && wakes_playback
+                    if callback.device.update(|session, mute| {
+                        session.receive(connection, event, Instant::now(), mute)
+                    }) && wakes_playback
                     {
                         notify_playback();
                     }
