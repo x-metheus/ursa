@@ -57,3 +57,8 @@ The current user profile shared across Conversations.
 
 The bounded in-memory copies of a Conversation's Message History, Observational Memory and Working Memory that a foreground turn reuses while each stored file keeps its version.
 _Avoid_: session cache, prompt cache
+
+**Recording Preheat**
+
+The read-only snapshot of a Conversation's Message History, Observational Memory and Working Memory that the Voice Server reads while the device holds the button, without the turn lock and without writing. A submitted turn reuses it only while every stored version still matches, so a discarded or late snapshot never reaches a model, a file or the Turn Context Cache.
+_Avoid_: warm-up cache, speculative cache
