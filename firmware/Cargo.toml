@@ -50,10 +50,7 @@ embuild = { version = "0.33", features = ["espidf"] }
 slint-build = { version = "1.18", default-features = false, features = ["compat-1-18", "renderer-software"] }
 
 [[package.metadata.esp-idf-sys.extra_components]]
-component_dirs = ["components/panel", "components/afe"]
+component_dirs = ["components/panel"]
 
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/esp_websocket_client", version = "1.5" }
-
-[[package.metadata.esp-idf-sys.extra_components]]
-remote_component = { name = "espressif/esp-sr", version = "2.4.7" }
