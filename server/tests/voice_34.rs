@@ -7,6 +7,8 @@ mod fixture;
 mod history;
 #[path = "voice_34/relatedness.rs"]
 mod relatedness;
+#[path = "voice_34/scheduled_execution.rs"]
+mod scheduled_execution;
 
 use server::{
     config::{Endpoint, ProviderKind},
@@ -14,11 +16,14 @@ use server::{
     voice_server,
 };
 
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use fixture::{Device, Fixture, Request, ask, segment, tool};
 use serde_json::{Value, json};
-use server::agent::{Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState};
+use server::agent::{
+    Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState,
+    scheduled_tasks::ScheduleClock,
+};
 use tokio::{
     net::TcpListener,
     sync::{broadcast, mpsc},
@@ -264,6 +269,7 @@ struct System {
     completions: broadcast::Receiver<SubagentCompletion>,
     delivery_events: mpsc::UnboundedReceiver<String>,
     stages: mpsc::UnboundedReceiver<String>,
+    classification_events: mpsc::UnboundedReceiver<String>,
     address: String,
     server: JoinHandle<std::io::Result<()>>,
     _tracing: tracing::subscriber::DefaultGuard,
@@ -273,6 +279,7 @@ struct TraceWriter {
     output: Vec<u8>,
     delivery: mpsc::UnboundedSender<String>,
     stages: mpsc::UnboundedSender<String>,
+    classification: mpsc::UnboundedSender<String>,
 }
 
 impl io::Write for TraceWriter {
@@ -293,6 +300,10 @@ impl Drop for TraceWriter {
             || line.contains("Offered background result delivery")
         {
             let _ = self.stages.send(line.into_owned());
+        } else if line.contains("Passed through background result classification")
+            || line.contains("Scanning full Subagent records for active goals")
+        {
+            let _ = self.classification.send(line.into_owned());
         } else if line.contains("background result delivery") {
             let _ = self.delivery.send(line.into_owned());
         }
@@ -314,10 +325,19 @@ impl System {
         transcribe: Option<voice_server::Transcribe>,
         synthesize: impl FnOnce(voice_server::StreamingSynthesize) -> voice_server::StreamingSynthesize,
     ) -> Self {
+        Self::start_with(None, transcribe, synthesize).await
+    }
+
+    async fn start_with(
+        clock: Option<Arc<dyn ScheduleClock>>,
+        transcribe: Option<voice_server::Transcribe>,
+        synthesize: impl FnOnce(voice_server::StreamingSynthesize) -> voice_server::StreamingSynthesize,
+    ) -> Self {
         // These tests use Tokio's current-thread runtime, so the per-test
         // subscriber also sees the spawned Voice Server and Agent tasks.
         let (delivery, delivery_events) = mpsc::unbounded_channel();
         let (stage, stages) = mpsc::unbounded_channel();
+        let (classification, classification_events) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
@@ -326,11 +346,12 @@ impl System {
                 output: Vec::new(),
                 delivery: delivery.clone(),
                 stages: stage.clone(),
+                classification: classification.clone(),
             })
             .finish();
         let tracing = tracing::subscriber::set_default(subscriber);
         let fixture = Fixture::start().await;
-        let agent = fixture.agent().await;
+        let agent = fixture.start_agent(clock).await;
         let completions = agent.subagent_reports();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("ws://{}", listener.local_addr().unwrap());
@@ -361,6 +382,7 @@ impl System {
             completions,
             delivery_events,
             stages,
+            classification_events,
             address,
             server,
             _tracing: tracing,

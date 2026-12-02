@@ -246,6 +246,10 @@ impl ResultDelivery {
         observer: &RigAgent,
         cancel: &CancellationToken,
     ) -> Result<Vec<ResultSegment>, AgentError> {
+        if let Some(segments) = self.try_pass_through(input_version, &source, subagents, cancel) {
+            return Ok(segments);
+        }
+
         let earlier: Vec<_> = previous_messages
             .iter()
             .filter_map(|message| match message.as_ref() {
@@ -297,6 +301,35 @@ impl ResultDelivery {
         Ok(state.eligible(true).collect())
     }
 
+    fn try_pass_through(
+        &self,
+        input_version: u64,
+        source: &SourceRef,
+        subagents: &Subagents,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<ResultSegment>> {
+        let mut state = self.state.lock().expect("background results");
+        // With Scheduled Execution offers serialized by this lock, the index read
+        // sets the cutoff. Reports from Subagents already removed from the index
+        // are in the inbox or have been offered to this state.
+        if subagents.has_active_for_connection(&self.conversation, self.connection) {
+            return None;
+        }
+        self.drain_reports(&mut state);
+        if state.input != input_version || cancel.is_cancelled() {
+            return Some(Vec::new());
+        }
+        if !state.pending.is_empty() {
+            return None;
+        }
+        state.turn = Some(source.clone());
+        state.understood = true;
+        drop(state);
+        tracing::debug!(target: "ursa::voice", classification_requests = 0, active_scans = 0,
+            "Passed through background result classification");
+        Some(Vec::new())
+    }
+
     async fn active_goals(
         &self,
         subagents: &Subagents,
@@ -310,9 +343,12 @@ impl ResultDelivery {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Ok(None),
-            snapshot = tokio::task::spawn_blocking(move || {
-                subagents.active_goals_for_connection(&conversation, connection)
-            }) => Ok(Some(snapshot?)),
+            snapshot = async {
+                tracing::trace!("Scanning full Subagent records for active goals");
+                tokio::task::spawn_blocking(move || {
+                    subagents.active_goals_for_connection(&conversation, connection)
+                }).await
+            } => Ok(Some(snapshot?)),
         }
     }
 
