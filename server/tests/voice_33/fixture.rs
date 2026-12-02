@@ -15,6 +15,7 @@ use axum::{
     routing::post,
 };
 use futures::{SinkExt, StreamExt};
+use protocol::voice::DownlinkAudio;
 use rig::{
     AgentBuilder,
     http_client::ReqwestClient,
@@ -435,11 +436,18 @@ impl Device {
         self.send(json!({"type":"button_up"})).await;
     }
 
+    pub async fn receive_audio(&mut self) -> DownlinkAudio {
+        let wire = self.0.next().await.unwrap().unwrap();
+        let Message::Binary(bytes) = wire else {
+            panic!("expected binary PCM for the Spoken segment, got {wire:?}");
+        };
+        DownlinkAudio::decode(&bytes).unwrap()
+    }
+
     pub async fn segment_end(&mut self) -> u64 {
-        let audio = self.receive().await;
-        assert_eq!(audio["type"], "audio");
-        assert_eq!(audio["samples"].as_array().unwrap().len(), 2);
-        let segment = audio["segment"].as_u64().unwrap();
+        let audio = self.receive_audio().await;
+        assert_eq!(audio.samples, [1, 2]);
+        let segment = audio.segment;
         assert_eq!(
             self.receive().await,
             json!({"type":"segment_end","segment":segment})

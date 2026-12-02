@@ -1,22 +1,25 @@
-use super::{Session, TextMessage, Uplink};
-use protocol::voice::VoiceEvent;
+use super::{DownlinkMessage, MessageReassembly, Session, Uplink};
+use protocol::voice::{DownlinkAudio, VoiceEvent, MAX_DOWNLINK_AUDIO_BYTES};
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 
 fn receive(session: &mut Session, connection: u64, text: &str) {
-    let mut message = TextMessage::default();
-    let event = message
-        .receive(1, true, 0, text.len(), text.as_bytes())
-        .expect("complete server event");
-    session.receive(connection, event, || {});
+    receive_wire(session, connection, 1, text.as_bytes());
+}
+
+fn receive_audio(session: &mut Session, connection: u64, segment: u64, samples: Vec<i16>) {
+    let bytes = DownlinkAudio { segment, samples }.encode().unwrap();
+    receive_wire(session, connection, 2, &bytes);
+}
+
+fn receive_wire(session: &mut Session, connection: u64, opcode: u8, bytes: &[u8]) {
+    let message = MessageReassembly::default()
+        .receive(opcode, true, 0, bytes.len(), bytes)
+        .expect("complete downlink message");
+    session.receive(connection, message, || {});
 }
 
 fn segment(session: &mut Session, connection: u64, segment: u64) {
-    let audio = serde_json::to_string(&VoiceEvent::Audio {
-        segment,
-        samples: vec![1234; SAMPLES_PER_FRAME],
-    })
-    .unwrap();
-    receive(session, connection, &audio);
+    receive_audio(session, connection, segment, vec![1234; SAMPLES_PER_FRAME]);
     receive(
         session,
         connection,
@@ -33,32 +36,112 @@ fn drain(session: &mut Session, start: &mut u64, drained: u64) -> Vec<i16> {
 
 #[test]
 fn parses_json_only_after_all_tcp_chunks_and_websocket_fragments() {
-    let mut message = TextMessage::default();
-    let first = br#"{"type":"audio","segment":7,"samples":[-"#;
-    let last = b"123,456]}";
+    let mut message = MessageReassembly::default();
+    let first = br#"{"type":"segment_end","segment":1"#;
+    let last = b"23}";
     assert_eq!(message.receive(1, false, 0, first.len(), &first[..8]), None);
     assert_eq!(message.receive(1, false, 8, first.len(), &first[8..]), None);
     assert_eq!(message.receive(9, true, 0, 0, b""), None); // ping between fragments
     assert_eq!(
         message.receive(0, true, 0, last.len(), last),
-        Some(VoiceEvent::Audio {
-            segment: 7,
-            samples: vec![-123, 456],
-        })
+        Some(DownlinkMessage::Control(VoiceEvent::SegmentEnd {
+            segment: 123
+        }))
     );
-    assert_eq!(
-        message.receive(2, true, 0, 20, br#"{"type":"recording"}"#),
-        None
-    );
+    assert_eq!(message.receive(2, true, 0, 9, &[0; 9]), None);
     assert_eq!(message.receive(1, true, 0, 70_000, b""), None);
     assert_eq!(
         message.receive(1, true, 0, 20, br#"{"type":"recording"}"#),
-        Some(VoiceEvent::Recording)
+        Some(DownlinkMessage::Control(VoiceEvent::Recording))
+    );
+}
+
+const SHORT_SPOKEN_SEGMENT: [u8; 12] = [8, 7, 6, 5, 4, 3, 2, 1, 0x85, 0xff, 0xc8, 0x01];
+
+fn short_spoken_segment() -> Option<DownlinkMessage> {
+    Some(DownlinkMessage::Audio(DownlinkAudio {
+        segment: 0x0102_0304_0506_0708,
+        samples: vec![-123, 456],
+    }))
+}
+
+#[test]
+fn binary_spoken_segment_decodes_a_short_block() {
+    let mut message = MessageReassembly::default();
+    assert_eq!(
+        message.receive(
+            2,
+            true,
+            0,
+            SHORT_SPOKEN_SEGMENT.len(),
+            &SHORT_SPOKEN_SEGMENT
+        ),
+        short_spoken_segment()
     );
 }
 
 #[test]
-fn each_spoken_segment_waits_for_its_own_dma_drain_after_submit() {
+fn binary_spoken_segment_header_can_cross_callbacks_and_ping_between_fragments() {
+    let mut message = MessageReassembly::default();
+    let (first, last) = SHORT_SPOKEN_SEGMENT.split_at(6);
+    assert_eq!(message.receive(2, false, 0, first.len(), &first[..3]), None);
+    assert_eq!(message.receive(2, false, 3, first.len(), &first[3..]), None);
+    assert_eq!(message.receive(9, true, 0, 1, b"?"), None);
+    assert_eq!(
+        message.receive(0, true, 0, last.len(), last),
+        short_spoken_segment()
+    );
+}
+
+#[test]
+fn disconnect_discards_a_partial_binary_spoken_segment() {
+    let mut message = MessageReassembly::default();
+    let (first, last) = SHORT_SPOKEN_SEGMENT.split_at(6);
+    assert_eq!(message.receive(2, false, 0, first.len(), first), None);
+    message.reset();
+    assert_eq!(message.receive(0, true, 0, last.len(), last), None);
+    assert_eq!(
+        message.receive(2, true, first.len(), SHORT_SPOKEN_SEGMENT.len(), last),
+        None
+    );
+    assert_eq!(
+        message.receive(
+            2,
+            true,
+            0,
+            SHORT_SPOKEN_SEGMENT.len(),
+            &SHORT_SPOKEN_SEGMENT
+        ),
+        short_spoken_segment()
+    );
+}
+
+#[test]
+fn binary_reassembly_discards_oversized_messages_and_misaligned_offsets() {
+    let mut message = MessageReassembly::default();
+    let bytes = &SHORT_SPOKEN_SEGMENT;
+    assert_eq!(message.receive(2, false, 0, bytes.len(), bytes), None);
+    assert_eq!(
+        message.receive(0, true, 0, MAX_DOWNLINK_AUDIO_BYTES - bytes.len() + 1, b""),
+        None
+    );
+    assert_eq!(message.receive(0, true, 0, 0, b""), None);
+    for offset in [0, 3, 5] {
+        assert_eq!(message.receive(2, true, 0, bytes.len(), &bytes[..4]), None);
+        assert_eq!(
+            message.receive(2, true, offset, bytes.len(), &bytes[offset..]),
+            None
+        );
+        assert_eq!(message.receive(2, true, 4, bytes.len(), &bytes[4..]), None);
+    }
+    assert_eq!(
+        message.receive(2, true, 0, bytes.len(), bytes),
+        short_spoken_segment()
+    );
+}
+
+#[test]
+fn playback_acknowledgment_for_each_spoken_segment_waits_for_its_own_dma_drain() {
     let mut session = Session::new();
     let connection = session.begin_connection(|| {});
     session.connected(connection);
@@ -109,12 +192,7 @@ fn late_segment_end_still_waits_for_the_submitted_audio() {
     let mut session = Session::new();
     let connection = session.begin_connection(|| {});
     session.connected(connection);
-    let audio = serde_json::to_string(&VoiceEvent::Audio {
-        segment: 7,
-        samples: vec![3000; SAMPLES_PER_FRAME],
-    })
-    .unwrap();
-    receive(&mut session, connection, &audio);
+    receive_audio(&mut session, connection, 7, vec![3000; SAMPLES_PER_FRAME]);
     let mut written = 0;
     for _ in 0..15 {
         drain(&mut session, &mut written, 0);

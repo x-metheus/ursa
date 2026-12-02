@@ -7,11 +7,11 @@ use esp_idf_svc::hal::delay::TickType;
 use esp_idf_svc::sys::{self, EspError};
 
 use super::{mute, SESSION};
-use crate::voice::{TextMessage, Uplink};
+use crate::voice::{DownlinkMessage, MessageReassembly, Uplink};
 
 struct Callback {
     connection: u64,
-    message: TextMessage,
+    message: MessageReassembly,
 }
 
 pub struct Socket {
@@ -45,7 +45,7 @@ impl Socket {
             handle,
             _callback: Box::new(Callback {
                 connection,
-                message: TextMessage::default(),
+                message: MessageReassembly::default(),
             }),
         };
         sys::esp!(unsafe {
@@ -120,11 +120,11 @@ unsafe extern "C" fn event(
         sys::esp_websocket_event_id_t_WEBSOCKET_EVENT_DISCONNECTED
         | sys::esp_websocket_event_id_t_WEBSOCKET_EVENT_CLOSED
         | sys::esp_websocket_event_id_t_WEBSOCKET_EVENT_ERROR
-        | sys::esp_websocket_event_id_t_WEBSOCKET_EVENT_FINISH => disconnect(connection),
+        | sys::esp_websocket_event_id_t_WEBSOCKET_EVENT_FINISH => disconnect(callback),
         sys::esp_websocket_event_id_t_WEBSOCKET_EVENT_DATA => {
             if let Some(data) = unsafe { data.cast::<sys::esp_websocket_event_data_t>().as_ref() } {
                 if data.op_code == 8 {
-                    disconnect(connection);
+                    disconnect(callback);
                 } else if let Some(event) = receive(&mut callback.message, data) {
                     SESSION
                         .lock()
@@ -138,32 +138,38 @@ unsafe extern "C" fn event(
 }
 
 fn receive(
-    message: &mut TextMessage,
+    message: &mut MessageReassembly,
     data: &sys::esp_websocket_event_data_t,
-) -> Option<protocol::voice::VoiceEvent> {
-    let len = usize::try_from(data.data_len).ok()?;
+) -> Option<DownlinkMessage> {
+    if data.op_code >= 8 {
+        return None;
+    }
+    let (Ok(len), Ok(offset), Ok(frame_len)) = (
+        usize::try_from(data.data_len),
+        usize::try_from(data.payload_offset),
+        usize::try_from(data.payload_len),
+    ) else {
+        message.reset();
+        return None;
+    };
     let bytes = if len == 0 {
         &[]
     } else if data.data_ptr.is_null() {
+        message.reset();
         return None;
     } else {
-        // The native event owns these bytes until this callback returns.
+        // SAFETY: The native event owns data_len bytes until this callback returns.
         unsafe { std::slice::from_raw_parts(data.data_ptr.cast::<u8>(), len) }
     };
-    message.receive(
-        data.op_code,
-        data.fin,
-        data.payload_offset.try_into().ok()?,
-        data.payload_len.try_into().ok()?,
-        bytes,
-    )
+    message.receive(data.op_code, data.fin, offset, frame_len, bytes)
 }
 
-fn disconnect(connection: u64) {
+fn disconnect(callback: &mut Callback) {
+    callback.message.reset();
     if SESSION
         .lock()
         .expect("voice session")
-        .disconnect(connection, mute)
+        .disconnect(callback.connection, mute)
     {
         log::info!("语音会话断开");
     }

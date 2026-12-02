@@ -1,18 +1,52 @@
-use protocol::voice::VoiceEvent;
+use protocol::voice::{DownlinkAudio, VoiceEvent, MAX_DOWNLINK_AUDIO_BYTES};
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 
-/// ESP-IDF may report parts of one WebSocket frame in separate callbacks.
-/// Offsets are frame-relative, while opcodes 1 and 0 start and continue a
-/// text message respectively. Control frames may arrive between fragments.
-#[derive(Default)]
-pub struct TextMessage {
-    bytes: Vec<u8>,
-    in_message: bool,
-    frame_offset: usize,
+#[derive(Debug, PartialEq, Eq)]
+pub enum DownlinkMessage {
+    Control(VoiceEvent),
+    Audio(DownlinkAudio),
 }
 
-impl TextMessage {
+#[derive(Clone, Copy)]
+enum MessageKind {
+    Text,
+    Binary,
+}
+
+impl MessageKind {
+    fn byte_limit(self) -> usize {
+        match self {
+            Self::Text => MAX_TEXT_BYTES,
+            Self::Binary => MAX_DOWNLINK_AUDIO_BYTES,
+        }
+    }
+}
+
+struct FrameProgress {
+    opcode: u8,
+    fin: bool,
+    len: usize,
+    received: usize,
+}
+
+/// ESP-IDF may report parts of one WebSocket frame in separate callbacks.
+/// Offsets are frame-relative. Opcodes 1 and 2 start text and binary messages,
+/// and opcode 0 continues either kind. Control frames may arrive between fragments.
+#[derive(Default)]
+pub struct MessageReassembly {
+    bytes: Vec<u8>,
+    kind: Option<MessageKind>,
+    frame: Option<FrameProgress>,
+}
+
+impl MessageReassembly {
+    pub fn reset(&mut self) {
+        self.bytes.clear();
+        self.kind = None;
+        self.frame = None;
+    }
+
     pub fn receive(
         &mut self,
         opcode: u8,
@@ -20,35 +54,59 @@ impl TextMessage {
         offset: usize,
         frame_len: usize,
         bytes: &[u8],
-    ) -> Option<VoiceEvent> {
+    ) -> Option<DownlinkMessage> {
         if opcode >= 8 {
             return None;
         }
-        if opcode == 1 && offset == 0 {
-            self.bytes.clear();
-            self.in_message = true;
-            self.frame_offset = 0;
+        if self.frame.is_none() {
+            self.kind = match (self.kind, opcode) {
+                (None, 1) => Some(MessageKind::Text),
+                (None, 2) => Some(MessageKind::Binary),
+                (Some(kind), 0) => Some(kind),
+                _ => {
+                    self.reset();
+                    return None;
+                }
+            };
         }
-        if !matches!(opcode, 0 | 1)
-            || !self.in_message
-            || offset != self.frame_offset
+        let kind = self.kind?;
+        let frame = self.frame.get_or_insert(FrameProgress {
+            opcode,
+            fin,
+            len: frame_len,
+            received: 0,
+        });
+        if offset != frame.received
+            || opcode != frame.opcode
+            || fin != frame.fin
+            || frame_len != frame.len
             || offset > frame_len
             || bytes.len() > frame_len - offset
-            || frame_len - offset > MAX_TEXT_BYTES - self.bytes.len()
+            || frame_len - offset > kind.byte_limit() - self.bytes.len()
         {
-            self.in_message = false;
+            self.reset();
             return None;
         }
+
         self.bytes.extend_from_slice(bytes);
-        self.frame_offset += bytes.len();
-        if self.frame_offset != frame_len {
+        frame.received += bytes.len();
+        if frame.received != frame_len {
             return None;
         }
-        self.frame_offset = 0;
-        if fin {
-            self.in_message = false;
-            return serde_json::from_slice(&self.bytes).ok();
+        self.frame = None;
+        if !fin {
+            return None;
         }
-        None
+
+        let message = match kind {
+            MessageKind::Text => VoiceEvent::decode_text(&self.bytes)
+                .ok()
+                .map(DownlinkMessage::Control),
+            MessageKind::Binary => DownlinkAudio::decode(&self.bytes)
+                .ok()
+                .map(DownlinkMessage::Audio),
+        };
+        self.reset();
+        message
     }
 }

@@ -206,9 +206,9 @@ async fn button_discards_synthesis_prepared_for_the_next_segment() {
             fixture.synthesis.recv().await.as_deref(),
             Some(FOLLOW_REPLY)
         );
-        let frame = receive(&mut device, false).await;
-        assert_eq!(frame["type"], "audio");
-        assert!(frame["samples"][1].as_i64().unwrap() > 0, "{frame}");
+        let next = receive_audio(&mut device).await;
+        assert!(next.segment > first);
+        assert_eq!(next.samples, [16384, 16384]);
         server.kill().await.unwrap();
     })
     .await
@@ -484,14 +484,7 @@ async fn receive(device: &mut Device, report: bool) -> Value {
     let wire = device.next().await.unwrap().unwrap();
     let event: Value = serde_json::from_str(wire.to_text().unwrap()).unwrap();
     if report {
-        println!(
-            "{}",
-            if event["type"] == "audio" {
-                json!({"type":"audio","segment":event["segment"],"sample_count":event["samples"].as_array().unwrap().len()})
-            } else {
-                event.clone()
-            }
-        );
+        println!("{event}");
     }
     event
 }
@@ -500,11 +493,24 @@ async fn expect(device: &mut Device, expected: Value, report: bool) {
     assert_eq!(receive(device, report).await, expected);
 }
 
+async fn receive_audio(device: &mut Device) -> protocol::voice::DownlinkAudio {
+    let wire = device.next().await.unwrap().unwrap();
+    let Message::Binary(bytes) = wire else {
+        panic!("expected binary PCM for the Spoken segment, got {wire:?}");
+    };
+    protocol::voice::DownlinkAudio::decode(&bytes).unwrap()
+}
+
 async fn audio(device: &mut Device, report: bool) -> u64 {
-    let event = receive(device, report).await;
-    assert_eq!(event["type"], "audio", "{event}");
-    assert!(!event["samples"].as_array().unwrap().is_empty());
-    event["segment"].as_u64().unwrap()
+    let audio = receive_audio(device).await;
+    if report {
+        println!(
+            "Spoken segment {} with {} PCM samples",
+            audio.segment,
+            audio.samples.len()
+        );
+    }
+    audio.segment
 }
 
 #[derive(Default)]
