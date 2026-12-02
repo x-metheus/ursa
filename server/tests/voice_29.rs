@@ -495,6 +495,16 @@ async fn scenario(report: bool, fixture: &mut Fixture) {
         request_text.contains(&format!("Segment {second}: playback unconfirmed")),
         "{context}"
     );
+    for (segment, ordinal) in [(first, 1), (second, 2)] {
+        let (_, after_id) = request_text
+            .split_once(&format!("Segment {segment}:"))
+            .unwrap();
+        let (fact, _) = after_id.split_once(')').unwrap();
+        assert!(
+            fact.ends_with(&format!(", spoken reply {ordinal}")),
+            "{fact}"
+        );
+    }
     assert!(!request_text.contains("obsolete model tail"));
     if report {
         println!(
