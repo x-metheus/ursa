@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Notify, mpsc},
+    sync::Notify,
     task::{JoinHandle, JoinSet},
 };
 use tokio_tungstenite::{
@@ -29,7 +29,7 @@ pub struct Tail {
 
 impl Fixture {
     pub async fn start(
-        text_increments: mpsc::UnboundedSender<String>,
+        observe_text: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
         reply: impl Fn(&str) -> Reply + Send + Sync + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -38,17 +38,18 @@ impl Fixture {
             listener.local_addr().unwrap()
         );
         let reply = Arc::new(reply);
+        let observe_text = Arc::new(observe_text);
         let task = tokio::spawn(async move {
             let mut sessions = JoinSet::new();
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let (tcp, _) = accepted.unwrap();
-                        let text_increments = text_increments.clone();
+                        let observe_text = observe_text.clone();
                         let reply = reply.clone();
                         sessions.spawn(async move {
                             // Interruption can close the socket at any point in synthesis.
-                            let _ = serve(tcp, text_increments, &*reply).await;
+                            let _ = serve(tcp, &*observe_text, &*reply).await;
                         });
                     }
                     Some(result) = sessions.join_next(), if !sessions.is_empty() => {
@@ -72,7 +73,7 @@ type SocketResult<T> = Result<T, Box<tungstenite::Error>>;
 
 async fn serve(
     tcp: TcpStream,
-    text_increments: mpsc::UnboundedSender<String>,
+    observe_text: &impl Fn(&str, &str) -> bool,
     reply: &impl Fn(&str) -> Reply,
 ) -> SocketResult<()> {
     let mut socket = accept_async(tcp).await?;
@@ -88,41 +89,41 @@ async fn serve(
     let id = frame.id.expect("StartSession session ID");
     send(&mut socket, 150, &id, b"{}").await?;
 
-    let mut tails = Vec::new();
-    while let Some(frame) = next_request(&mut socket).await? {
-        assert_eq!(frame.id.as_deref(), Some(id.as_str()));
-        match frame.event {
-            200 => {
-                let text = frame.body["req_params"]["text"]
-                    .as_str()
-                    .expect("TaskRequest text");
-                let reply = reply(text);
-                if text_increments.send(text.to_owned()).is_err() {
-                    return Ok(());
-                }
-                send(&mut socket, 352, &id, &reply.pcm).await?;
-                tails.extend(reply.tail);
-            }
-            102 => {
-                for tail in tails {
-                    tokio::select! {
-                        () = tail.release.notified() => {}
-                        next = next_request(&mut socket) => {
-                            assert!(next?.is_none(), "unexpected request after FinishSession");
+    let mut tails: VecDeque<Tail> = VecDeque::new();
+    let mut finished = false;
+    while !finished || !tails.is_empty() {
+        // PCM can arrive while text input is open. A tail without PCM gates SessionFinished.
+        let tail = tails.front().filter(|tail| finished || tail.pcm.is_some());
+        tokio::select! {
+            frame = next_request(&mut socket) => {
+                let Some(frame) = frame? else { return Ok(()) };
+                assert!(!finished, "unexpected request after FinishSession");
+                assert_eq!(frame.id.as_deref(), Some(id.as_str()));
+                match frame.event {
+                    200 => {
+                        let text = frame.body["req_params"]["text"]
+                            .as_str()
+                            .expect("TaskRequest text");
+                        let reply = reply(text);
+                        send(&mut socket, 352, &id, &reply.pcm).await?;
+                        if !observe_text(&id, text) {
                             return Ok(());
                         }
+                        tails.extend(reply.tail);
                     }
-                    if let Some(pcm) = tail.pcm {
-                        send(&mut socket, 352, &id, &pcm).await?;
-                    }
+                    102 => finished = true,
+                    event => panic!("unexpected client TTS event {event}"),
                 }
-                send(&mut socket, 152, &id, b"{}").await?;
-                assert!(next_request(&mut socket).await?.is_none());
-                return Ok(());
             }
-            event => panic!("unexpected client TTS event {event}"),
+            () = async { tail.expect("queued TTS tail").release.notified().await }, if tail.is_some() => {
+                if let Some(pcm) = tails.pop_front().and_then(|tail| tail.pcm) {
+                    send(&mut socket, 352, &id, &pcm).await?;
+                }
+            }
         }
     }
+    send(&mut socket, 152, &id, b"{}").await?;
+    assert!(next_request(&mut socket).await?.is_none());
     Ok(())
 }
 

@@ -330,6 +330,7 @@ impl Fixture {
         let Some(Reply::Segment(text)) = reply.recv().await else {
             panic!("missing Agent response")
         };
+        assert!(matches!(reply.recv().await, Some(Reply::SegmentEnd)));
         assert!(reply.recv().await.is_none());
         serde_json::from_str(&text).unwrap()
     }

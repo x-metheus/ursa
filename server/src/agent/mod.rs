@@ -64,15 +64,14 @@ use working_memory::{ProfileRequest, ProfileSource, UpdateWorkingMemory, Working
 
 pub type AgentError = Box<dyn Error + Send + Sync>;
 
-const PREAMBLE: &str = "You are a voice assistant. Speak in short segments. End each spoken \
-    segment with a newline so it can be delivered immediately. Use tools when needed and keep \
-    the reply grounded in their results. Use recall to look up relevant original messages when \
-    the available conversation context lacks a detail.";
+const PREAMBLE: &str = "You are a voice assistant. Keep spoken replies concise. Use tools when \
+    needed and keep the reply grounded in their results. Use recall to look up relevant original \
+    messages when the available conversation context lacks a detail.";
 
 const SPOKEN_TOOL_INTRO: &str = "When an immediate answer or a quick lookup is enough, answer directly. \
     When a foreground request needs several lookups or a longer check, you may first say one short \
     sentence in the user's language about what you are checking, using the specifics of this request. \
-    Put that sentence and its newline before the tool calls in the same streamed response, then make \
+    Put that sentence before the tool calls in the same streamed response, then make \
     those calls without waiting for the user or playback. Give the result when ready. Avoid generic \
     waiting phrases, repeated progress updates, and claims about results you do not have yet. Use this \
     opening only for foreground work.";
@@ -89,7 +88,11 @@ pub struct Delivery {
 }
 
 pub enum Reply {
+    /// A readable text increment in the current Spoken segment.
     Segment(String),
+    /// The end of the current Spoken segment's text.
+    SegmentEnd,
+    /// A Report with its own Spoken segment and delivery claim.
     Background(ResultSegment),
     Failed,
 }
@@ -625,7 +628,7 @@ async fn run_turn(
         .add_hook(tools.clone())
         .stream();
     let mut partial = PartialHistory::default();
-    let mut spoken = String::new();
+    let mut spoken = SpokenReply::new(&turn.reply);
     let mut model_turn_finished = false;
     let mut has_model_text = false;
     let mut failed = false;
@@ -636,6 +639,7 @@ async fn run_turn(
             item = run.next() => item,
         };
         if handoff.accepted().is_some() {
+            spoken.end();
             break None;
         }
         match item {
@@ -649,19 +653,15 @@ async fn run_turn(
                         tracing::debug!(target: "ursa::voice", elapsed_ms = model_started.elapsed().as_millis(), "first model text received");
                     }
                     partial.text.push_str(&text);
-                    spoken.push_str(&text);
-                    while let Some(end) = spoken.find('\n') {
-                        let line: String = spoken.drain(..=end).collect();
-                        emit_segment(&turn.reply, &line);
-                    }
+                    spoken.publish(&text);
                 }
             }
             Some(Ok(MultiTurnStreamItem::CompletionCall(_))) => {
                 model_turn_finished = true;
-                emit_segment(&turn.reply, &std::mem::take(&mut spoken));
+                spoken.end();
             }
             Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
-                emit_segment(&turn.reply, &spoken);
+                spoken.end();
                 // Rig's transcript starts with the input already committed above.
                 break Some(response.messages.into_iter().skip(1).collect());
             }
@@ -704,7 +704,8 @@ async fn run_turn(
         .await;
     if let Some(text) = acknowledgment {
         if !turn.cancel.is_cancelled() {
-            emit_segment(&turn.reply, &text);
+            spoken.publish(&text);
+            spoken.end();
         }
         // Task acceptance is already durable when writing the transcript.
         if let Err(error) = saved {
@@ -762,10 +763,43 @@ fn without_recall(messages: Vec<Message>) -> Vec<Message> {
     }).collect()
 }
 
-fn emit_segment(reply: &mpsc::UnboundedSender<Reply>, text: &str) {
-    let text = text.trim();
-    if !text.is_empty() && reply.send(Reply::Segment(text.to_owned())).is_ok() {
-        tracing::debug!(target: "ursa::voice", "spoken segment queued");
+struct SpokenReply<'a> {
+    reply: &'a mpsc::UnboundedSender<Reply>,
+    trailing_whitespace: String,
+    open: bool,
+}
+
+impl<'a> SpokenReply<'a> {
+    fn new(reply: &'a mpsc::UnboundedSender<Reply>) -> Self {
+        Self {
+            reply,
+            trailing_whitespace: String::new(),
+            open: false,
+        }
+    }
+
+    fn publish(&mut self, text: &str) {
+        let text = if self.open { text } else { text.trim_start() };
+        let readable = text.trim_end();
+        if readable.is_empty() {
+            self.trailing_whitespace.push_str(text);
+            return;
+        }
+        // The previous suffix becomes a word separator if more text arrives.
+        let mut increment = std::mem::take(&mut self.trailing_whitespace);
+        increment.push_str(readable);
+        self.trailing_whitespace.push_str(&text[readable.len()..]);
+        if self.reply.send(Reply::Segment(increment)).is_ok() && !self.open {
+            tracing::debug!(target: "ursa::voice", "spoken segment queued");
+        }
+        self.open = true;
+    }
+
+    fn end(&mut self) {
+        self.trailing_whitespace.clear();
+        if std::mem::take(&mut self.open) {
+            let _ = self.reply.send(Reply::SegmentEnd);
+        }
     }
 }
 
