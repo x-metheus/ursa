@@ -1,5 +1,12 @@
 //! Voice Server owns push-to-talk, speech I/O and playback acknowledgment.
 
+#[cfg(test)]
+mod memory_transport;
+#[cfg(test)]
+mod session_tests;
+mod transport;
+mod websocket_transport;
+
 use std::{
     future::pending,
     pin::Pin,
@@ -7,16 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::{SinkExt, Stream, StreamExt, future::BoxFuture, stream};
-use protocol::voice::{DeviceEvent, DownlinkAudio, MAX_UPLINK_AUDIO_BYTES, VoiceEvent};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::mpsc,
-};
-use tokio_tungstenite::{
-    WebSocketStream, accept_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
-};
+use futures::{Stream, StreamExt, future::BoxFuture, stream};
+use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
+use tokio::{net::TcpListener, sync::mpsc};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, Span};
 
@@ -25,10 +25,13 @@ use crate::agent::{
     ResultSegment,
 };
 
+use self::{
+    transport::{DeviceTransport, DownlinkFrame, TransportError, UplinkFrame},
+    websocket_transport::WebSocketTransport,
+};
+
 const MAX_RECORDING_BYTES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize * size_of::<i16>();
 const RECORDING_QUEUE_FRAMES: usize = 256;
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
-type Socket = WebSocketStream<TcpStream>;
 
 /// Ordered little-endian PCM frames. Dropping the sender finishes the recording.
 pub type RecordingAudio = mpsc::Receiver<Vec<u8>>;
@@ -168,16 +171,11 @@ pub async fn serve(
     let mut next_segment = 1;
     loop {
         let (tcp, _) = listener.accept().await?;
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_UPLINK_AUDIO_BYTES))
-            .max_frame_size(Some(MAX_UPLINK_AUDIO_BYTES));
-        let Ok(Ok(socket)) =
-            tokio::time::timeout(SOCKET_TIMEOUT, accept_async_with_config(tcp, Some(config))).await
-        else {
+        let Some(transport) = WebSocketTransport::accept(tcp).await else {
             continue;
         };
         if let Err(error) = session(
-            socket,
+            transport,
             &agent,
             &conversation,
             &transcribe,
@@ -478,7 +476,7 @@ impl Phase {
 }
 
 async fn session(
-    mut socket: Socket,
+    mut transport: impl DeviceTransport,
     agent: &Agent,
     conversation: &ConversationId,
     transcribe: &Transcribe,
@@ -499,9 +497,9 @@ async fn session(
     loop {
         tokio::select! {
             biased;
-            wire = socket.next() => match wire.transpose()? {
-                Some(Message::Text(text)) => match DeviceEvent::decode_text(text.as_bytes()) {
-                    Ok(DeviceEvent::ButtonDown) if !matches!(phase, Phase::Recording(_)) => {
+            uplink = transport.recv() => match uplink? {
+                Some(UplinkFrame::Control(event)) => match event {
+                    DeviceEvent::ButtonDown if !matches!(phase, Phase::Recording(_)) => {
                         let pressed_at = Instant::now();
                         if matches!(phase, Phase::Transcribing(_)) && let Some(turn) = &timing {
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, since_button_up_ms = turn.since_submit_ms(), "transcription interrupted");
@@ -514,7 +512,7 @@ async fn session(
                             let unconfirmed: Vec<_> = previous_delivery.iter()
                                 .filter(|fact| !fact.confirmed).map(|fact| fact.segment).collect();
                             let unconfirmed_count = unconfirmed.len();
-                            send(&mut socket, VoiceEvent::Interrupted { unconfirmed }).await?;
+                            send_control(&mut transport, VoiceEvent::Interrupted { unconfirmed }).await?;
                             if let Some(turn) = &timing {
                                 tracing::debug!(target: "ursa::voice", parent: &turn.span, unconfirmed_count,
                                     signal_ms = pressed_at.elapsed().as_millis(), "playback interrupted");
@@ -525,11 +523,11 @@ async fn session(
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, "button down");
                         phase = Phase::Recording(Recording::start(transcribe, &turn.span));
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, "transcription started");
-                        send(&mut socket, VoiceEvent::Recording).await?;
+                        send_control(&mut transport, VoiceEvent::Recording).await?;
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, elapsed_ms = pressed_at.elapsed().as_millis(), "recording signal sent");
                         timing = Some(turn);
                     }
-                    Ok(DeviceEvent::ButtonUp) if matches!(phase, Phase::Recording(_)) => {
+                    DeviceEvent::ButtonUp if matches!(phase, Phase::Recording(_)) => {
                         let Phase::Recording(recording) = std::mem::replace(&mut phase, Phase::Idle) else {
                             unreachable!();
                         };
@@ -543,7 +541,7 @@ async fn session(
                             phase = Phase::Transcribing(recording.finish());
                         }
                     }
-                    Ok(DeviceEvent::PlaybackAck { segment }) => {
+                    DeviceEvent::PlaybackAck { segment } => {
                         let acknowledged_after = if let Phase::Reply(playback) = &mut phase {
                             playback.acknowledge(segment)
                         } else {
@@ -560,34 +558,28 @@ async fn session(
                             tracing::debug!(target: "ursa::voice", parent: span, segment, "playback acknowledgment ignored");
                             VoiceEvent::PlaybackAckIgnored { segment }
                         };
-                        send(&mut socket, event).await?;
+                        send_control(&mut transport, event).await?;
                     }
                     _ => {}
                 },
-                Some(Message::Binary(bytes)) => {
+                Some(UplinkFrame::Audio(bytes)) => {
                     let frame_bytes = bytes.len();
                     if let Phase::Recording(recording) = &mut phase
-                        && let Err(reason) = recording.push(bytes.into())
+                        && let Err(reason) = recording.push(bytes)
                     {
                         if let Some(turn) = &timing {
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, reason, frame_bytes, "recording failed");
                         }
                         results.await_input();
                         phase = Phase::Idle;
-                        send(&mut socket, VoiceEvent::TurnFailed).await?;
+                        send_control(&mut transport, VoiceEvent::TurnFailed).await?;
                     }
-                }
-                Some(Message::Ping(_)) => tokio::time::timeout(SOCKET_TIMEOUT, socket.flush()).await??,
-                Some(Message::Close(_)) => {
-                    tracing::debug!(target: "ursa::voice", parent: &connection_span, "device closed connection");
-                    tokio::time::timeout(SOCKET_TIMEOUT, socket.flush()).await??;
-                    return Ok(());
                 }
                 None => {
                     tracing::debug!(target: "ursa::voice", parent: &connection_span, "device connection ended");
+                    transport.close().await?;
                     return Ok(());
                 }
-                _ => {}
             },
             Some(()) = completions.next() => {},
             work = phase.next(&results) => match work {
@@ -619,7 +611,7 @@ async fn session(
                         Err(error) => {
                             tracing::warn!(parent: &turn.span, %error, "speech transcription failed");
                             phase = Phase::Idle;
-                            send(&mut socket, VoiceEvent::TurnFailed).await?;
+                            send_control(&mut transport, VoiceEvent::TurnFailed).await?;
                         }
                     }
                 }
@@ -684,8 +676,8 @@ async fn session(
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
                     let segment = playback.facts.last().expect("active segment").segment;
                     let first_audio = first_audio_after.map(|after| (after, Instant::now()));
-                    let audio = DownlinkAudio { segment, samples }.encode()?;
-                    send_frame(&mut socket, Message::Binary(audio.into())).await?;
+                    let audio = DownlinkAudio { segment, samples };
+                    transport.send(&mut Some(DownlinkFrame::Audio(audio))).await?;
                     if let Some((after, sending)) = first_audio {
                         let turn = timing.as_ref().expect("playback has timing");
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
@@ -700,7 +692,7 @@ async fn session(
                         unreachable!("audio ended for a segment that was not streaming");
                     };
                     let segment = segment.id;
-                    send(&mut socket, VoiceEvent::SegmentEnd { segment }).await?;
+                    send_control(&mut transport, VoiceEvent::SegmentEnd { segment }).await?;
                     playback.segment = SegmentPlayback::AwaitingAcknowledgment { segment, result: result.take(), sent_at: Instant::now() };
                     let turn = timing.as_ref().expect("playback has timing");
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
@@ -719,7 +711,7 @@ async fn session(
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, outcome,
                         since_button_up_ms = turn.since_submit_ms(), "voice turn finished");
                     if matches!(work, Work::Failed(_)) {
-                        send(&mut socket, VoiceEvent::TurnFailed).await?;
+                        send_control(&mut transport, VoiceEvent::TurnFailed).await?;
                     }
                 }
             }
@@ -727,19 +719,13 @@ async fn session(
     }
 }
 
-async fn send(
-    socket: &mut Socket,
+async fn send_control(
+    transport: &mut impl DeviceTransport,
     event: VoiceEvent,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    send_frame(socket, Message::Text(event.encode_text()?.into())).await
-}
-
-async fn send_frame(
-    socket: &mut Socket,
-    message: Message,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    tokio::time::timeout(SOCKET_TIMEOUT, socket.send(message)).await??;
-    Ok(())
+) -> Result<(), TransportError> {
+    transport
+        .send(&mut Some(DownlinkFrame::Control(event)))
+        .await
 }
 
 #[cfg(test)]

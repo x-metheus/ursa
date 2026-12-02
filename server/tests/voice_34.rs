@@ -268,7 +268,7 @@ struct System {
     agent: Agent,
     completions: broadcast::Receiver<SubagentCompletion>,
     delivery_events: mpsc::UnboundedReceiver<String>,
-    stages: mpsc::UnboundedReceiver<String>,
+    offered_events: mpsc::UnboundedReceiver<String>,
     classification_events: mpsc::UnboundedReceiver<String>,
     address: String,
     server: JoinHandle<std::io::Result<()>>,
@@ -278,7 +278,7 @@ struct System {
 struct TraceWriter {
     output: Vec<u8>,
     delivery: mpsc::UnboundedSender<String>,
-    stages: mpsc::UnboundedSender<String>,
+    offered_events: mpsc::UnboundedSender<String>,
     classification: mpsc::UnboundedSender<String>,
 }
 
@@ -296,10 +296,8 @@ impl io::Write for TraceWriter {
 impl Drop for TraceWriter {
     fn drop(&mut self) {
         let line = String::from_utf8_lossy(&self.output);
-        if line.contains("transcription finished")
-            || line.contains("Offered background result delivery")
-        {
-            let _ = self.stages.send(line.into_owned());
+        if line.contains("Offered background result delivery") {
+            let _ = self.offered_events.send(line.into_owned());
         } else if line.contains("Passed through background result classification")
             || line.contains("Scanning full Subagent records for active goals")
         {
@@ -336,7 +334,7 @@ impl System {
         // These tests use Tokio's current-thread runtime, so the per-test
         // subscriber also sees the spawned Voice Server and Agent tasks.
         let (delivery, delivery_events) = mpsc::unbounded_channel();
-        let (stage, stages) = mpsc::unbounded_channel();
+        let (offered, offered_events) = mpsc::unbounded_channel();
         let (classification, classification_events) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -345,7 +343,7 @@ impl System {
             .with_writer(move || TraceWriter {
                 output: Vec::new(),
                 delivery: delivery.clone(),
-                stages: stage.clone(),
+                offered_events: offered.clone(),
                 classification: classification.clone(),
             })
             .finish();
@@ -384,7 +382,7 @@ impl System {
             agent,
             completions,
             delivery_events,
-            stages,
+            offered_events,
             classification_events,
             address,
             server,
@@ -407,14 +405,6 @@ impl System {
         );
         assert!(observed.contains(result), "{observed}");
         eprint!("{observed}");
-    }
-
-    fn transcription_finished(&mut self) {
-        let observed = self
-            .stages
-            .try_recv()
-            .expect("transcription stage was already reported");
-        assert!(observed.contains("transcription finished"), "{observed}");
     }
 
     fn classification_event(&mut self, event: &str) {

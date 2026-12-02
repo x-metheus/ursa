@@ -66,7 +66,6 @@ async fn scheduled_execution_offered_during_classification_is_classified_and_spo
         system.classification_event("Passed through background result classification");
         let subagent = system.handoff(&mut device, 1, 1, FORECAST).await;
         system.classification_event("Passed through background result classification");
-        system.transcription_finished();
 
         begin(&mut device, 5).await;
         let first = system.model().await;
@@ -78,7 +77,6 @@ async fn scheduled_execution_offered_during_classification_is_classified_and_spo
             classification_goals(&first),
             json!([{"goal": FORECAST, "result_id": {"subagent_report": "subagent-1-result"}}])
         );
-        system.transcription_finished();
 
         // Keep the first snapshot in flight until the committed execution reaches the connection.
         advance.send_replace(now + TimeDelta::seconds(10));
@@ -146,7 +144,6 @@ async fn schedule_archive_announcement(system: &mut System, device: &mut Device)
     assert_eq!(reply.tool_reply("announce")["task_type"], "announce");
     reply.answer(text("I scheduled the announcement."));
     system.hear(device, "I scheduled the announcement.").await;
-    system.transcription_finished();
 }
 
 async fn complete_archive_announcement(
@@ -160,7 +157,7 @@ async fn complete_archive_announcement(
     ));
     let completed = completions.recv().await.unwrap();
     let result = BackgroundResultId::ScheduledExecution(completed.id);
-    let offered = system.stages.recv().await.unwrap();
+    let offered = system.offered_events.recv().await.unwrap();
     assert!(
         offered.contains("Offered") && offered.contains(&format!("{result:?}")),
         "{offered}"
