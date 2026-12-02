@@ -93,6 +93,69 @@ async fn report_published_to_the_inbox_before_the_voice_turn_cutoff_is_classifie
 }
 
 #[tokio::test]
+async fn report_offered_after_the_snapshot_is_delivered_once_by_its_active_goal_decision() {
+    timeout(TIMEOUT, async {
+        let mut system = System::start().await;
+        let mut device = system.connect().await;
+        let subagent = system.handoff(&mut device, 1, 1, ARCHIVE).await;
+        system.classification_event("Passed through background result classification");
+        system.transcription_finished();
+
+        begin(&mut device, 7).await;
+        let classification = system.model().await;
+        assert_ne!(
+            classification.body["stream"], true,
+            "the active goal should be classified"
+        );
+        let goals = classification_goals(&classification);
+        system.transcription_finished();
+
+        // The snapshot already keys the active goal by its eventual Report ID.
+        // Hold that decision until the completed Report has reached the connection.
+        let completed = system.finish(subagent, 1, ARCHIVED).await;
+        let offered = system.stages.recv().await.unwrap();
+        assert!(
+            offered.contains("Offered") && offered.contains(&completed.report.id.0),
+            "{offered}"
+        );
+        assert_eq!(
+            goals,
+            json!([{"goal": ARCHIVE, "result_id": {"subagent_report": completed.report.id}}])
+        );
+        classification.answer(text(r#"["unrelated"]"#));
+
+        let foreground = system.model().await;
+        assert_eq!(
+            foreground.body["stream"], true,
+            "the late Report was classified again"
+        );
+        assert!(
+            !foreground.body.to_string().contains(ARCHIVED),
+            "an unrelated Report reached the foreground prompt"
+        );
+        system.full_classification_events();
+        foreground.answer(text("Four."));
+        system.hear(&mut device, "Four.").await;
+        system.hear(&mut device, ARCHIVED).await;
+        system.delivery_event(&completed, "Confirmed");
+
+        begin(&mut device, 7).await;
+        let next = system.model().await;
+        assert_eq!(
+            next.body["stream"], true,
+            "already delivered Report was classified again"
+        );
+        system.classification_event("Passed through background result classification");
+        next.answer(text("Still four."));
+        system.hear(&mut device, "Still four.").await;
+        assert!(system.delivery_events.try_recv().is_err());
+        assert!(system.fixture.speech.try_recv().is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn report_arriving_after_the_voice_turn_passes_through_is_still_delivered() {
     timeout(TIMEOUT, async {
         let mut system = System::start().await;

@@ -390,6 +390,10 @@ impl System {
     }
 
     fn delivery_event(&mut self, completion: &SubagentCompletion, event: &str) {
+        self.result_delivery_event(&completion.report.id.0, event);
+    }
+
+    fn result_delivery_event(&mut self, result: &str, event: &str) {
         let observed = self
             .delivery_events
             .try_recv()
@@ -398,8 +402,32 @@ impl System {
             observed.contains(&format!("{event} background result delivery")),
             "{observed}"
         );
-        assert!(observed.contains(&completion.report.id.0), "{observed}");
+        assert!(observed.contains(result), "{observed}");
         eprint!("{observed}");
+    }
+
+    fn transcription_finished(&mut self) {
+        let observed = self
+            .stages
+            .try_recv()
+            .expect("transcription stage was already reported");
+        assert!(observed.contains("transcription finished"), "{observed}");
+    }
+
+    fn classification_event(&mut self, event: &str) {
+        let observed = self
+            .classification_events
+            .try_recv()
+            .expect("classification event was already reported");
+        assert!(observed.contains(event), "{observed}");
+    }
+
+    fn full_classification_events(&mut self) {
+        // The slow path scans active goals before and after classification.
+        for _ in 0..2 {
+            self.classification_event("Scanning full Subagent records for active goals");
+        }
+        assert!(self.classification_events.try_recv().is_err());
     }
 
     async fn connect(&self) -> Device {
@@ -580,4 +608,15 @@ fn station(name: &str) -> Value {
 
 fn text(content: &str) -> Value {
     json!({"content":content})
+}
+
+fn classification_goals(request: &Request) -> Value {
+    let message = request.body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["role"], "user");
+    let content = &message["content"];
+    let text = content
+        .as_str()
+        .unwrap_or_else(|| content[0]["text"].as_str().unwrap());
+    let data: Value = serde_json::from_str(text).unwrap();
+    data["goals"].clone()
 }

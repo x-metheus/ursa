@@ -593,13 +593,17 @@ impl Subagents {
                 .active_connections
                 .lock()
                 .expect("active Subagent connections");
-            let Entry::Occupied(mut count) = active.entry(key) else {
-                unreachable!("missing active connection for Subagent {id}");
-            };
-            if *count.get() == 1 {
-                count.remove();
-            } else {
-                *count.get_mut() -= 1;
+            match active.entry(key) {
+                Entry::Occupied(count) if *count.get() == 1 => {
+                    count.remove();
+                }
+                Entry::Occupied(mut count) if *count.get() > 1 => *count.get_mut() -= 1,
+                _ => {
+                    // A leftover entry can only make try_pass_through decline
+                    // the fast path and scan the authoritative Subagent records.
+                    tracing::error!(subagent = %id, connection = %connection.0,
+                        "Missing or zero active connection count on Report publication");
+                }
             }
         }
         let _ = self.0.completions.send(completion);
