@@ -71,9 +71,9 @@
 - 旧段被打断时，`playback interrupted` 归属被打断的轮次。迟到或无效 `playback acknowledgment ignored` 归属收到确认的轮次，`segment` 标识被放弃或已失效的 Spoken segment。未确认的 Delivery fact 进入下一轮模型的 preamble。
 - 重按时用 `replay=true` 定位有下行或功放活动的按键沿。`mute_us` 从设备处理稳定按下到同步清理播放返回，`mute_ms` 为向下取整的毫秒值。视频或外部音频用于记录物理按下到实际静音。`rx_dropped` 是设备采集队列累计挤出的 PCM 帧数，可取上行快照差值。`tx_underruns` 是自本次播放清空以来的抖动缓冲欠载次数，在 ACK 处取样。打断导致该段缺少 ACK 时，标记为缺失。
 
-## 软件自动化验收清单（本工作区已完成）
+## 软件自动化验收清单（集成分支全项通过）
 
-本工作区在下列集成命令中只执行并通过了四项 fmt/check。另执行了两组主机 Clippy。`cargo test` 和 ESP32-S3 固件构建均留给集成分支。`issue_38_device_fixture.rs` 已按 #71 基线复核，二进制下行、段号内分片和控制事件接口与当前协议一致。
+以下全部 16 项软件自动化门禁已在集成分支 `t3/voice-llm-pipeline-optimization` 全量执行并通过（0 失败、0 警告）。`issue_38_device_fixture.rs` 已通过 3 条真实 TCP/WebSocket 环回连接验证新版二进制 PCM 下行与段内分片契约。
 
 | 状态 | 命令 |
 | --- | --- |
@@ -83,18 +83,25 @@
 | 已通过 | `cargo +stable check --locked --offline --manifest-path firmware/Cargo.toml --tests -j 2` |
 | 已通过 | `cargo clippy --workspace --tests --examples --locked --offline -- -D warnings` |
 | 已通过 | `cargo +stable clippy --manifest-path firmware/Cargo.toml --tests --locked --offline -- -D warnings` |
-| 集成分支 | `cargo test --locked --workspace --offline --no-fail-fast` |
-| 集成分支 | `cargo test --locked --offline -p server --test voice_71 -- --nocapture` |
-| 集成分支 | `cargo test --locked --offline -p server --test voice_60 -- --nocapture` |
-| 集成分支 | `cargo test --locked --offline -p server --example issue_38_device_fixture -- --nocapture` |
-| 集成分支 | `cargo +stable test --locked --offline --manifest-path firmware/Cargo.toml --bin ursa-firmware` |
-| 集成分支 | `rustc +stable --edition=2021 --test firmware/src/settings/mod.rs -o target/issue-71/settings-tests`，然后执行 `target/issue-71/settings-tests` |
-| 集成分支 | `cc -std=c11 -Wall -Wextra -Werror -DURSA_AUDIO_OUTPUT_SELF_TEST firmware/components/panel/ursa_board.c -o target/issue-71/audio-output-test`，然后执行 `target/issue-71/audio-output-test` |
-| 集成分支 | `cargo clippy --locked --workspace --all-targets --all-features --offline -- -D warnings` |
-| 集成分支 | `cargo +stable clippy --locked --offline --manifest-path firmware/Cargo.toml --tests --all-features -- -D warnings` |
-| 集成分支 | `(cd firmware && cargo build --locked)` |
+| 已通过 | `cargo test --locked --workspace --offline --no-fail-fast`（protocol 54 + server unit 111 + mcp_receipts 2 + voice_29 11 + voice_30 24 + voice_32 5 + voice_33 10 + voice_34 17 + voice_35 2 + voice_36 5 + voice_60 3 + voice_64 2 + voice_71 2，全绿） |
+| 已通过 | `cargo test --locked --offline -p server --test voice_71 -- --nocapture` |
+| 已通过 | `cargo test --locked --offline -p server --test voice_60 -- --nocapture` |
+| 已通过 | `cargo test --locked --offline -p server --example issue_38_device_fixture -- --nocapture` |
+| 已通过 | `cargo +stable test --locked --offline --manifest-path firmware/Cargo.toml --bin ursa-firmware`（79 项全绿） |
+| 已通过 | `rustc +stable --edition=2021 --test firmware/src/settings/mod.rs -o target/issue-71/settings-tests`，然后执行 `target/issue-71/settings-tests`（148 项全绿） |
+| 已通过 | `cc -std=c11 -Wall -Wextra -Werror -DURSA_AUDIO_OUTPUT_SELF_TEST firmware/components/panel/ursa_board.c -o target/issue-71/audio-output-test`，然后执行 `target/issue-71/audio-output-test` |
+| 已通过 | `cargo clippy --locked --workspace --all-targets --all-features --offline -- -D warnings` |
+| 已通过 | `cargo +stable clippy --locked --offline --manifest-path firmware/Cargo.toml --tests --all-features -- -D warnings` |
+| 已通过 | `(cd firmware && cargo build --locked)`（ESP32-S3 ELF 零错误零警告） |
 
 直接编译两个独立测试前创建 `target/issue-71/`。`voice_71` 通过环回 WebSocket 连接生产 `server` 二进制，检查单段二进制 PCM、冷暖复用、播放确认和重按后模型收到的 Delivery fact。`voice_60` 输出每个长短 Message History 场景的 `history-comparison` JSON 行，记录 Recording Preheat 复用、前缀一致性和准备阶段耗时。
+
+### 长/短 Message History 准备阶段实测对比（`voice_60`）
+
+| 场景 | 原始消息数 | 工具交互对 | Recording Preheat | 静态前缀字节 | 前缀稳定 | 输入持久化 | 上下文投影 | 模型准备 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `short` | 4 | 0 | `reused` | 3402 B | `true` | 149 µs | 41 µs | 48 µs |
+| `long` | 64 | 30 | `reused` | 3402 B | `true` | 408 µs | 108 µs | 33 µs |
 
 ## 维护者实体 ESP32-S3 上板实测清单
 
