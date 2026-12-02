@@ -1,14 +1,18 @@
 use std::{collections::VecDeque, future::poll_fn, io, pin::Pin, time::Duration};
 
 use futures::{FutureExt, Sink, SinkExt, StreamExt};
-use protocol::voice::{DeviceEvent, MAX_UPLINK_AUDIO_BYTES};
+use protocol::voice::{CONNECTION_ID_HEADER, DeviceEvent, MAX_UPLINK_AUDIO_BYTES};
 use tokio::{
     net::TcpStream,
     time::{self, Instant},
 };
 use tokio_tungstenite::{
-    WebSocketStream, accept_async_with_config,
-    tungstenite::{Error as WebSocketError, Message, protocol::WebSocketConfig},
+    WebSocketStream, accept_hdr_async_with_config,
+    tungstenite::{
+        Error as WebSocketError, Message,
+        handshake::server::{Request, Response},
+        protocol::WebSocketConfig,
+    },
 };
 
 use super::transport::{
@@ -25,6 +29,7 @@ const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct WebSocketTransport {
     socket: WebSocketStream<TcpStream>,
+    correlation_id: Option<uuid::Uuid>,
     ping_at: Instant,
     read_idle_at: Instant,
     flush_deadline: Option<Instant>,
@@ -36,13 +41,31 @@ impl WebSocketTransport {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_UPLINK_AUDIO_BYTES))
             .max_frame_size(Some(MAX_UPLINK_AUDIO_BYTES));
-        let socket = time::timeout(SOCKET_TIMEOUT, accept_async_with_config(tcp, Some(config)))
-            .await
-            .ok()?
-            .ok()?;
+        let mut correlation_id = None;
+        #[allow(
+            clippy::result_large_err,
+            reason = "Tungstenite fixes the error type for upgrade callbacks"
+        )]
+        let capture_id = |request: &Request, response: Response| {
+            correlation_id = request
+                .headers()
+                .get(CONNECTION_ID_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                .filter(|id| id.get_version() == Some(uuid::Version::Random));
+            Ok(response)
+        };
+        let socket = time::timeout(
+            SOCKET_TIMEOUT,
+            accept_hdr_async_with_config(tcp, capture_id, Some(config)),
+        )
+        .await
+        .ok()?
+        .ok()?;
         let now = Instant::now();
         Some(Self {
             socket,
+            correlation_id,
             ping_at: now + KEEPALIVE_INTERVAL,
             read_idle_at: now + READ_IDLE_TIMEOUT,
             flush_deadline: None,
@@ -97,6 +120,10 @@ impl WebSocketTransport {
 }
 
 impl DeviceTransport for WebSocketTransport {
+    fn correlation_id(&self) -> Option<uuid::Uuid> {
+        self.correlation_id
+    }
+
     async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
         let mut writable = false;
         loop {

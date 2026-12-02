@@ -15,7 +15,7 @@ use std::{
 };
 
 use futures::{Stream, StreamExt, future::BoxFuture, stream};
-use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
+use protocol::voice::{DeviceEvent, DownlinkAudio, IDLE_TURN_BIT, VoiceEvent};
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, Span};
@@ -285,15 +285,20 @@ pub async fn serve(
 
 /// The live device connection one session speaks through.
 struct LiveConnection {
-    id: ConnectionId,
+    trace_id: ConnectionId,
     results: ResultDelivery,
 }
 
 impl LiveConnection {
-    fn open(agent: &Agent, conversation: &ConversationId) -> Self {
+    fn open(
+        agent: &Agent,
+        conversation: &ConversationId,
+        correlation_id: Option<uuid::Uuid>,
+    ) -> Self {
         let id = ConnectionId(uuid::Uuid::new_v4());
         Self {
-            id,
+            trace_id: correlation_id.map_or(id, ConnectionId),
+            // Result ownership uses a server-generated ID for each accepted socket.
             results: agent.result_delivery(conversation.clone(), id),
         }
     }
@@ -328,6 +333,7 @@ impl DeliveryLedger {
 }
 
 struct TurnTiming {
+    id: u64,
     span: Span,
     started_at: Instant,
     submitted_at: Option<Instant>,
@@ -336,6 +342,7 @@ struct TurnTiming {
 impl TurnTiming {
     fn new(parent: &Span, connection: ConnectionId, turn: u64, started_at: Instant) -> Self {
         Self {
+            id: turn,
             span: tracing::debug_span!(target: "ursa::voice", parent: parent, "voice_turn", connection = %connection.0, turn),
             started_at,
             submitted_at: None,
@@ -763,24 +770,31 @@ async fn session(
     open_synthesis: &OpenSynthesis,
     next_segment: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let connection = LiveConnection::open(agent, conversation);
-    let connection_span = tracing::debug_span!(target: "ursa::voice", "voice_connection", connection = %connection.id.0, conversation = %conversation);
+    let correlation_id = transport.correlation_id();
+    let connection = LiveConnection::open(agent, conversation, correlation_id);
+    let connection_span = tracing::debug_span!(target: "ursa::voice", "voice_connection", connection = %connection.trace_id.0, conversation = %conversation);
     tracing::debug!(target: "ursa::voice", parent: &connection_span, "device connected");
     let completions = agent.background_results(&connection.results).fuse();
     futures::pin_mut!(completions);
     let mut phase = Phase::Idle;
     let mut ledger = DeliveryLedger::default();
-    let mut turn_number = 0;
+    let mut press_ordinal = 0;
+    let mut idle_ordinal = 0;
     let mut timing: Option<TurnTiming> = None;
     loop {
         tokio::select! {
             biased;
             uplink = transport.recv() => match uplink? {
                 Some(UplinkEvent::Frame(UplinkFrame::Control(event))) => match event {
-                    DeviceEvent::ButtonDown if !matches!(phase, Phase::Recording(_)) => {
+                    DeviceEvent::ButtonDown => {
+                        press_ordinal += 1;
+                        if matches!(phase, Phase::Recording(_)) {
+                            continue;
+                        }
                         let pressed_at = Instant::now();
                         if matches!(phase, Phase::Transcribing { .. }) && let Some(turn) = &timing {
-                            tracing::debug!(target: "ursa::voice", parent: &turn.span, since_button_up_ms = turn.since_submit_ms(), "transcription interrupted");
+                            tracing::debug!(target: "ursa::voice", parent: &turn.span, interrupting_turn = press_ordinal,
+                                since_button_up_ms = turn.since_submit_ms(), "transcription interrupted");
                         }
                         if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
                             let span = timing.as_ref().map_or(&connection_span, |turn| &turn.span);
@@ -791,14 +805,14 @@ async fn session(
                             drop(playback);
                             transport.discard_queued_audio();
                             let unconfirmed_count = unconfirmed.len();
+                            let segment = unconfirmed.first().copied();
                             write_control(&mut transport, VoiceEvent::Interrupted { unconfirmed })?;
                             if let Some(turn) = &timing {
-                                tracing::debug!(target: "ursa::voice", parent: &turn.span, unconfirmed_count,
-                                    signal_ms = pressed_at.elapsed().as_millis(), "playback interrupted");
+                                tracing::debug!(target: "ursa::voice", parent: &turn.span, interrupting_turn = press_ordinal,
+                                    segment, unconfirmed_count, signal_ms = pressed_at.elapsed().as_millis(), "playback interrupted");
                             }
                         }
-                        turn_number += 1;
-                        let turn = TurnTiming::new(&connection_span, connection.id, turn_number, pressed_at);
+                        let turn = TurnTiming::new(&connection_span, connection.trace_id, press_ordinal, pressed_at);
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, "button down");
                         // Recording prewarms context without taking locks, writing or calling a model.
                         let preheat = agent.preheat(conversation.clone());
@@ -837,7 +851,7 @@ async fn session(
                             tracing::debug!(target: "ursa::voice", parent: span, segment, ack_ms = after.as_millis(), sent_audio_frames, "playback acknowledged");
                             VoiceEvent::PlaybackConfirmed { segment }
                         } else {
-                            tracing::debug!(target: "ursa::voice", parent: span, segment, "playback acknowledgment ignored");
+                            tracing::debug!(target: "ursa::voice", parent: &connection_span, segment, "playback acknowledgment ignored");
                             VoiceEvent::PlaybackAckIgnored { segment }
                         };
                         write_control(&mut transport, event)?;
@@ -918,8 +932,13 @@ async fn session(
                         playback.replies = replies;
                         playback._cancel_on_drop = cancel.drop_guard();
                     } else {
-                        turn_number += 1;
-                        let turn = TurnTiming::new(&connection_span, connection.id, turn_number, Instant::now());
+                        idle_ordinal += 1;
+                        let id = IDLE_TURN_BIT | idle_ordinal;
+                        let turn = TurnTiming::new(&connection_span, connection.trace_id, id, Instant::now());
+                        if correlation_id.is_some() {
+                            write_control(&mut transport, VoiceEvent::TurnStarted { turn: id })?;
+                        }
+                        tracing::debug!(target: "ursa::voice", parent: &turn.span, "idle announcement started");
                         let mut playback = Playback::new(replies, cancel, String::new(), turn.span.clone());
                         playback.announcement = true;
                         phase = Phase::Reply(Box::new(playback));
@@ -946,7 +965,7 @@ async fn session(
                                         since_button_up_ms = turn.since_submit_ms(), "{message}");
                                     let audio = match SegmentAudio::new(
                                         next_segment, text, DeliverySource::Reply(source), &playback.turn_text,
-                                        connection.id, turn_number, open_synthesis,
+                                        connection.trace_id, turn.id, open_synthesis,
                                     ) {
                                         Ok(audio) => audio,
                                         Err(error) => {
@@ -995,7 +1014,7 @@ async fn session(
                         ?result, since_button_up_ms = turn.since_submit_ms(), "synthesis started");
                     match SegmentAudio::new(
                         next_segment, text, DeliverySource::Result(result), &playback.turn_text,
-                        connection.id, turn_number, open_synthesis,
+                        connection.trace_id, turn.id, open_synthesis,
                     ) {
                         Ok(mut audio) => {
                             audio.end_input();

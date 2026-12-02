@@ -8,6 +8,12 @@
 //! acknowledgment (`playback_ack`) after playing all of it. Segment IDs increase
 //! strictly within a connection. A new press or disconnect invalidates unconfirmed
 //! playback and pending acknowledgments.
+//!
+//! A device can offer a fresh connection UUID in the WebSocket upgrade. On that
+//! connection, foreground turn IDs are the one-based ordinal of ButtonDown
+//! messages in socket order. Idle announcement turns use a separate ID range
+//! and are announced before their audio. Control messages and PCM otherwise keep
+//! their existing wire format.
 
 use std::{error::Error, fmt, mem::size_of};
 
@@ -23,6 +29,12 @@ pub const MAX_DOWNLINK_AUDIO_BYTES: usize = SEGMENT_HEADER_BYTES + MAX_DOWNLINK_
 
 /// Maximum size of an uplink PCM message, matching the server socket's limit.
 pub const MAX_UPLINK_AUDIO_BYTES: usize = 64 * 1024;
+
+/// WebSocket request header carrying a fresh device-generated UUID v4.
+pub const CONNECTION_ID_HEADER: &str = "x-ursa-connection-id";
+
+/// The high bit distinguishes idle announcement turns from foreground presses.
+pub const IDLE_TURN_BIT: u64 = 1 << 63;
 
 /// Text control events sent by the device.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -50,10 +62,22 @@ impl DeviceEvent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum VoiceEvent {
     Recording,
-    SegmentEnd { segment: u64 },
-    PlaybackConfirmed { segment: u64 },
-    PlaybackAckIgnored { segment: u64 },
-    Interrupted { unconfirmed: Vec<u64> },
+    /// Begins an idle announcement on a connection that offered a UUID.
+    TurnStarted {
+        turn: u64,
+    },
+    SegmentEnd {
+        segment: u64,
+    },
+    PlaybackConfirmed {
+        segment: u64,
+    },
+    PlaybackAckIgnored {
+        segment: u64,
+    },
+    Interrupted {
+        unconfirmed: Vec<u64>,
+    },
     TurnFailed,
 }
 
@@ -93,6 +117,11 @@ impl DownlinkAudio {
         bytes.extend_from_slice(&self.segment.to_le_bytes());
         bytes.extend_from_slice(&pcm);
         Ok(bytes)
+    }
+
+    /// Reads the segment ID even when the PCM payload is invalid.
+    pub fn segment_id(bytes: &[u8]) -> Option<u64> {
+        bytes.first_chunk().copied().map(u64::from_le_bytes)
     }
 
     /// Decodes a complete binary WebSocket message.
@@ -200,6 +229,27 @@ mod tests {
                 .samples,
             [-123, 456]
         );
+    }
+
+    #[test]
+    fn spoken_segment_id_can_be_read_from_malformed_pcm() {
+        assert_eq!(DownlinkAudio::segment_id(&SHORT_FRAME[..7]), None);
+        for length in [8, 9] {
+            assert_eq!(
+                DownlinkAudio::segment_id(&SHORT_FRAME[..length]),
+                Some(0x0102_0304_0506_0708)
+            );
+        }
+    }
+
+    #[test]
+    fn idle_turn_signal_round_trips_its_reserved_id() {
+        let event = VoiceEvent::TurnStarted {
+            turn: IDLE_TURN_BIT | 1,
+        };
+        let wire = r#"{"type":"turn_started","turn":9223372036854775809}"#;
+        assert_eq!(event.encode_text().unwrap(), wire);
+        assert_eq!(VoiceEvent::decode_text(wire.as_bytes()).unwrap(), event);
     }
 
     #[test]

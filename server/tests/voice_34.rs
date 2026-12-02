@@ -19,6 +19,7 @@ use server::{
 use std::{io, sync::Arc, time::Duration};
 
 use fixture::{Device, Fixture, Request, ask, segment, tool};
+use protocol::voice::{CONNECTION_ID_HEADER, IDLE_TURN_BIT};
 use serde_json::{Value, json};
 use server::agent::{
     Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState,
@@ -30,6 +31,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -160,7 +162,12 @@ async fn changed_goal_retires_both_pending_and_finished_reports_from_automatic_d
 async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_terminal() {
     timeout(TIMEOUT, async {
         let mut system = System::start().await;
-        let mut device = system.connect().await;
+        let mut request = system.address.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            CONNECTION_ID_HEADER,
+            uuid::Uuid::new_v4().to_string().parse().unwrap(),
+        );
+        let mut device = Device::connect_request(request).await;
         let (subagent, acceptance) = system.submit(&mut device, 1, 1, ARCHIVE).await;
         // Completion is durable while the acceptance segment still owns playback.
         // Press before acknowledging it to put both inputs on the same transition.
@@ -178,6 +185,10 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
         assert!(!unrelated.body.to_string().contains(ARCHIVED));
         unrelated.answer(text("Four."));
         system.hear(&mut device, "Four.").await;
+        assert_eq!(
+            device.receive().await,
+            json!({"type":"turn_started", "turn": IDLE_TURN_BIT | 1})
+        );
         let interrupted = system.spoken(&mut device, ARCHIVED).await;
         device.send(json!({"type":"button_down"})).await;
         assert_eq!(
@@ -198,6 +209,10 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
         let later = system.enter_subagent().await;
         system.hear(&mut device, "subagent-2").await;
         let later = system.finish(later, 2, FORECASTED).await;
+        assert_eq!(
+            device.receive().await,
+            json!({"type":"turn_started", "turn": IDLE_TURN_BIT | 2})
+        );
         let active = system.spoken(&mut device, FORECASTED).await;
         ack(&mut device, interrupted, false).await;
         assert!(system.delivery_events.try_recv().is_err());

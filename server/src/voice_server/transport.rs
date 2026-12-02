@@ -44,6 +44,11 @@ pub(super) const WRITE_CONTROL_HEADROOM: usize = 6;
 
 /// The device side of a Voice Server session, including connection liveness.
 pub(super) trait DeviceTransport: Send {
+    /// Device-offered trace ID for this socket, when correlation is supported.
+    fn correlation_id(&self) -> Option<uuid::Uuid> {
+        None
+    }
+
     /// Wait for the next device event, writing queued frames while it waits.
     /// `Writable` reports progress draining the write queue. `None` is a clean disconnect.
     /// Cancellation preserves any partially received frame and queued writes.

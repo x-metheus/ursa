@@ -8,14 +8,23 @@ use std::time::Instant;
 use esp_idf_svc::hal::delay::TickType;
 use esp_idf_svc::sys::{self, EspError};
 
-use protocol::voice::VoiceEvent;
+use protocol::voice::{VoiceEvent, CONNECTION_ID_HEADER};
+use uuid::{Builder, Uuid};
 
 use super::notify_playback;
 use crate::voice::{Device, DownlinkMessage, MessageReassembly, Uplink};
 
+pub(super) fn new_connection_id() -> Uuid {
+    let mut bytes = [0_u8; 16];
+    // SAFETY: ESP-IDF writes exactly the requested bytes into this buffer.
+    unsafe { sys::esp_fill_random(bytes.as_mut_ptr().cast(), bytes.len()) };
+    Builder::from_random_bytes(bytes).into_uuid()
+}
+
 struct Callback {
     device: Arc<Device>,
     connection: u64,
+    correlation_id: Uuid,
     message: MessageReassembly,
 }
 
@@ -25,11 +34,19 @@ pub struct Socket {
 }
 
 impl Socket {
-    pub fn connect(url: &str, device: Arc<Device>, connection: u64) -> Result<Self, EspError> {
+    pub fn connect(
+        url: &str,
+        device: Arc<Device>,
+        connection: u64,
+        correlation_id: Uuid,
+    ) -> Result<Self, EspError> {
         let url = CString::new(url)
             .map_err(|_| EspError::from_infallible::<{ sys::ESP_ERR_INVALID_ARG }>())?;
+        let headers = CString::new(format!("{CONNECTION_ID_HEADER}: {correlation_id}\r\n"))
+            .expect("WebSocket correlation header");
         let config = sys::esp_websocket_client_config_t {
             uri: url.as_ptr(),
+            headers: headers.as_ptr(),
             disable_auto_reconnect: true,
             task_prio: 5,
             task_stack: 10_240,
@@ -40,7 +57,7 @@ impl Socket {
             network_timeout_ms: 5_000,
             ..Default::default()
         };
-        // The client copies the URI on init. The callback allocation remains
+        // The client copies the URI and headers on init. The callback allocation remains
         // stable and is freed only after destroy has joined the ESP task.
         let handle = unsafe { sys::esp_websocket_client_init(&config) };
         if handle.is_null() {
@@ -51,6 +68,7 @@ impl Socket {
             _callback: Box::new(Callback {
                 device,
                 connection,
+                correlation_id,
                 message: MessageReassembly::default(),
             }),
         };
@@ -119,7 +137,7 @@ unsafe extern "C" fn event(
                 .device
                 .update(|session, _| session.connected(connection))
             {
-                log::info!("语音会话已连接");
+                log::info!("语音会话已连接 connection={}", callback.correlation_id);
             }
         }
         sys::esp_websocket_event_id_t_WEBSOCKET_EVENT_DISCONNECTED
@@ -134,6 +152,7 @@ unsafe extern "C" fn event(
                     let wakes_playback = matches!(
                         event,
                         DownlinkMessage::Audio(_)
+                            | DownlinkMessage::MalformedAudio { .. }
                             | DownlinkMessage::Control(VoiceEvent::SegmentEnd { .. })
                     );
                     if callback.device.update(|session, mute| {
@@ -182,6 +201,6 @@ fn disconnect(callback: &mut Callback) {
         .device
         .update(|session, mute| session.disconnect(callback.connection, mute))
     {
-        log::info!("语音会话断开");
+        log::info!("语音会话断开 connection={}", callback.correlation_id);
     }
 }

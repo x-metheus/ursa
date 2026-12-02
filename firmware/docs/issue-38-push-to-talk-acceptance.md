@@ -7,8 +7,8 @@
 ## 协议和板级入口
 
 - [板级适配](../src/talk.rs) 以 5 ms 间隔读取 BOOT GPIO，边沿稳定 10 ms 后处理。按下时 [会话](../src/voice/mod.rs) 同步调用板级静音，撤销旧播放和未开始发送的 ACK，并排入 `ButtonDown`。采集直接取四路 PCM 中的麦克风槽 1，以 16 kHz、有符号 16 位小端单声道二进制上行。麦克风读取在后台持续清空 RX，跨采集代数的读块丢弃。松开排入 `ButtonUp`。
-- [WebSocket 适配](../src/talk/socket.rs) 还原完整 JSON 消息后，按 [`protocol::voice`](../../protocol/src/voice.rs) 读取 `VoiceEvent`。旧轮在途下行由 `Recording` 隔开。按键仍按住时屏蔽播报。断线撤销播放、上行和录音，重连时若按键仍按住，需要松开再按。连接代数隔离旧回调和旧发送。
-- [播放缓冲](../src/audio/jitter.rs) 把每个 `SegmentEnd` 对应到该段的输出样本位置。[板级 I2S 驱动](../components/panel/ursa_board.c) 在描述符 EOF 之后再等一次 EOF，覆盖 DMA 到 I2S 的 FIFO 尾部。固件等该位置排空才上行 `PlaybackAck`。静音立即关闭功放 GPIO，丢弃软件 PCM，等待 DMA 环和 FIFO 排除旧 PCM 后才允许新音频打开功放。功放实际响应和单麦录音音质需板上验证。
+- [WebSocket 适配](../src/talk/socket.rs) 为每次连接生成 UUID 并随 Upgrade 请求发送。适配器重组 JSON 和 PCM 消息，按 [`protocol::voice`](../../protocol/src/voice.rs) 解码。旧轮在途下行由 `Recording` 隔开。按键仍按住时屏蔽播报。断线撤销播放、上行和录音，重连时若按键仍按住，需要松开再按。连接代数隔离旧回调和旧发送。
+- [播放缓冲](../src/audio/jitter.rs) 把每个 `SegmentEnd` 对应到该段的输出样本位置。[板级 I2S 驱动](../components/panel/ursa_board.c) 在描述符 EOF 之后再等一次 EOF，覆盖 DMA 到 I2S 的 FIFO 尾部。固件等该位置排空才上行 `PlaybackAck`。重组后发现当前段 PCM 格式错误时，设备静音、清空该段并忽略其段尾。旧段带段号的错误 PCM 不影响当前段。完整消息缺少段号时，设备断开连接并撤销未确认播放。静音立即关闭功放 GPIO，丢弃软件 PCM，等待 DMA 环和 FIFO 排除旧 PCM 后才允许新音频打开功放。功放实际响应和单麦录音音质需板上验证。
 - 屏幕设置的 `BOOT 键` 行是操作提示。配网和服务端地址通过现有管理页配置。
 
 ## 本地复现命令
