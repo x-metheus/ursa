@@ -1,6 +1,11 @@
 //! Protected Message History and prompt preparation for a foreground turn.
 
-use std::{fs::File, mem, sync::Arc, time::Instant};
+use std::{
+    fs::File,
+    mem,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use rig::{completion::Message, conversation::Conversation};
 use rig_memory::SessionError;
@@ -8,26 +13,29 @@ use tokio::task::spawn_blocking;
 use tracing::Span;
 
 use super::{
-    AgentError, Persona,
+    AgentError,
     background_results::ResultSegment,
     conversations::{ConversationId, Sessions, SourceRef},
-    observations::Observations,
-    working_memory::WorkingMemory,
+    turn_cache::{HistorySnapshot, TurnCache},
+    working_memory::{ProfilePrompt, WorkingMemory},
 };
 
 /// Owns the turn and visibility locks for a prepared turn through reply publication.
 pub(super) struct TurnContext {
     store: Arc<LockedStore>,
-    history: Conversation,
+    cache: Arc<TurnCache>,
+    history: HistorySnapshot,
     previous_len: usize,
 }
 
 /// The model input and its context, assembled from the protected snapshot.
 pub(super) struct TurnPrompt {
     pub(super) source: SourceRef,
-    pub(super) preamble: String,
+    pub(super) profile: Arc<ProfilePrompt>,
+    pub(super) observation_preamble: String,
     pub(super) messages: Vec<Message>,
-    pub(super) explicit_revision: Option<u64>,
+    pub(super) input_persistence: Duration,
+    pub(super) context_projection: Duration,
 }
 
 impl TurnContext {
@@ -36,39 +44,49 @@ impl TurnContext {
         sessions: &Sessions,
         id: &ConversationId,
         input: Message,
-        preamble: &str,
         working_memory: &WorkingMemory,
-        persona: &Persona,
+        cache: &Arc<TurnCache>,
         started_at: Instant,
     ) -> Result<(Self, TurnPrompt), AgentError> {
         let sessions = sessions.clone();
         let id = id.clone();
-        let mut preamble = preamble.to_owned();
         let working_memory = working_memory.clone();
-        let persona = persona.clone();
+        let cache = Arc::clone(cache);
         let span = Span::current();
         spawn_blocking(move || {
             let _span = span.enter();
             let store = LockedStore::acquire(sessions, id)?;
-            let mut history = store.sessions.load(&store.id)?;
-            let previous_len = history.messages().len();
-            let input_id = history.push(input);
-            store.sessions.save(&store.id, &mut history)?;
+            let persistence_started = Instant::now();
+            let mut history = cache.history(&store.sessions, &store.id)?;
+            let previous_len = history.conversation.messages().len();
+            let input_id = history.conversation.push(input);
+            store.sessions.save(&store.id, &mut history.conversation)?;
+            cache.history_appended(&store.sessions, &store.id, &mut history);
+            let input_persistence = persistence_started.elapsed();
             tracing::debug!(target: "ursa::voice", elapsed_ms = started_at.elapsed().as_millis(), "input saved to history");
 
             let observation_started = Instant::now();
-            let observations = Observations::load(&store.sessions, &store.id, &history)?;
+            let observations = cache.observations(&store.sessions, &store.id, &history)?;
             tracing::debug!(target: "ursa::voice", elapsed_ms = observation_started.elapsed().as_millis(), "saved observations loaded");
-            let explicit_revision = working_memory.add_prompt_context(&mut preamble, &persona)?;
-            let messages = observations.apply(&mut preamble, &history, previous_len);
+            let profile = cache.working_memory(&working_memory)?;
+            let projection_started = Instant::now();
+            let mut observation_preamble = String::new();
+            let messages = observations.observations.apply(
+                &mut observation_preamble,
+                &history.conversation,
+                previous_len,
+            );
             let prompt = TurnPrompt {
                 source: SourceRef::new(&store.id, input_id),
-                preamble,
+                profile,
+                observation_preamble,
                 messages,
-                explicit_revision,
+                input_persistence,
+                context_projection: projection_started.elapsed(),
             };
             let context = Self {
                 store: Arc::new(store),
+                cache,
                 history,
                 previous_len,
             };
@@ -79,7 +97,7 @@ impl TurnContext {
 
     /// The Message History preceding this turn's input, for background relatedness.
     pub(super) fn previous_messages(&self) -> &[Arc<Message>] {
-        &self.history.messages()[..self.previous_len]
+        &self.history.conversation.messages()[..self.previous_len]
     }
 
     /// Publish selected background segments under this turn's locks.
@@ -103,9 +121,9 @@ impl TurnContext {
         acknowledgment: Option<&str>,
         started_at: Instant,
     ) -> Result<(), AgentError> {
-        self.history.extend(messages);
+        self.history.conversation.extend(messages);
         if let Some(text) = acknowledgment {
-            self.history.push(Message::assistant(text));
+            self.history.conversation.push(Message::assistant(text));
         }
         let save_started = Instant::now();
         let saved = self
@@ -144,8 +162,12 @@ impl TurnContext {
         let mut history = mem::take(&mut self.history);
         // Keep both locks with a dispatched write even if its awaiting task is dropped.
         let store = Arc::clone(&self.store);
+        let cache = Arc::clone(&self.cache);
         let (history, saved) = spawn_blocking(move || {
-            let saved = write(&store, &mut history);
+            let saved = write(&store, &mut history.conversation);
+            if saved.is_ok() {
+                cache.history_appended(&store.sessions, &store.id, &mut history);
+            }
             (history, saved)
         })
         .await?;

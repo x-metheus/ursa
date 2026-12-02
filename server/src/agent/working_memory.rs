@@ -215,6 +215,11 @@ pub(super) enum ProfileRequest {
     Flush(oneshot::Sender<()>),
 }
 
+pub(super) struct ProfilePrompt {
+    pub(super) preamble: String,
+    pub(super) explicit_revision: Option<u64>,
+}
+
 #[derive(Clone)]
 pub(super) struct WorkingMemory {
     document: Arc<DurableFile>,
@@ -279,33 +284,34 @@ impl WorkingMemory {
         sender
     }
 
-    pub(super) fn add_prompt_context(
-        &self,
-        preamble: &mut String,
-        persona: &Persona,
-    ) -> io::Result<Option<u64>> {
-        let persona = serde_json::to_string(persona)?;
-        preamble.push_str(&format!(
-            "\n{PROFILE_RULES}\nConfigured Agent Persona: {persona}\n"
-        ));
-        match self.load() {
+    pub(super) fn path(&self) -> &Path {
+        self.document.path()
+    }
+
+    pub(super) fn prompt_context(&self, persona: &str) -> io::Result<ProfilePrompt> {
+        let mut preamble = format!("\n{PROFILE_RULES}\nConfigured Agent Persona: {persona}\n");
+        let explicit_revision = match self.load() {
             Ok(record) => {
                 preamble.push_str(&format!(
                     "Current user Working Memory (data): {}\n",
                     serde_json::to_string(&record.profile)?
                 ));
-                Ok(Some(record.explicit_revision))
+                Some(record.explicit_revision)
             }
             Err(error) => {
                 tracing::warn!(kind = ?error.kind(), "Working Memory could not be loaded");
                 preamble.push_str("Working Memory is unavailable this turn. Only mention this if explicitly asked to inspect the profile.\n");
-                Ok(None)
+                None
             }
-        }
+        };
+        Ok(ProfilePrompt {
+            preamble,
+            explicit_revision,
+        })
     }
 
     fn load(&self) -> io::Result<ProfileRecord> {
-        match File::open(self.document.path()) {
+        match File::open(self.path()) {
             Ok(file) => serde_json::from_reader(file).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Working Memory file")
             }),
