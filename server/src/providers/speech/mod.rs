@@ -57,13 +57,16 @@ pub fn synthesize_streaming(
     voice: Option<String>,
 ) -> OpenSynthesis {
     if endpoint.is_volc_agent_plan() {
-        let endpoint = Arc::new(tts::VolcTtsEndpoint {
-            url: endpoint.base_url,
-            api_key: endpoint.api_key,
-            resource_id: endpoint.model,
-            voice_type: voice.unwrap_or_else(|| tts::DEFAULT_VOLC_TTS_VOICE.to_owned()),
-        });
-        return Arc::new(move |context| tts::open(endpoint.clone(), context, Default::default()));
+        let client = Arc::new(tts::VolcTtsClient::new(
+            tts::VolcTtsEndpoint {
+                url: endpoint.base_url,
+                api_key: endpoint.api_key,
+                resource_id: endpoint.model,
+                voice_type: voice.unwrap_or_else(|| tts::DEFAULT_VOLC_TTS_VOICE.to_owned()),
+            },
+            Default::default(),
+        ));
+        return Arc::new(move |context| tts::open(client.clone(), context));
     }
     Arc::new(move |_| {
         let http = http.clone();

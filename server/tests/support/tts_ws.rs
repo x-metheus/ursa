@@ -81,46 +81,48 @@ async fn serve(
     };
     assert_eq!((frame.event, frame.id.as_deref()), (1, None));
     send(&mut socket, 50, "fixture-connection", b"{}").await?;
-    let Some(frame) = next_request(&mut socket).await? else {
-        return Ok(());
-    };
-    assert_eq!(frame.event, 100);
-    let id = frame.id.expect("StartSession session ID");
-    send(&mut socket, 150, &id, b"{}").await?;
-
-    let mut tails = Vec::new();
     while let Some(frame) = next_request(&mut socket).await? {
-        assert_eq!(frame.id.as_deref(), Some(id.as_str()));
-        match frame.event {
-            200 => {
-                let text = frame.body["req_params"]["text"]
-                    .as_str()
-                    .expect("TaskRequest text");
-                let reply = reply(text);
-                if text_increments.send(text.to_owned()).is_err() {
-                    return Ok(());
+        assert_eq!(frame.event, 100);
+        let id = frame.id.expect("StartSession session ID");
+        assert!(!id.is_empty(), "empty StartSession session ID");
+        send(&mut socket, 150, &id, b"{}").await?;
+
+        let mut tails = Vec::new();
+        loop {
+            let Some(frame) = next_request(&mut socket).await? else {
+                return Ok(());
+            };
+            assert_eq!(frame.id.as_deref(), Some(id.as_str()));
+            match frame.event {
+                200 => {
+                    let text = frame.body["req_params"]["text"]
+                        .as_str()
+                        .expect("TaskRequest text");
+                    let reply = reply(text);
+                    if text_increments.send(text.to_owned()).is_err() {
+                        return Ok(());
+                    }
+                    send(&mut socket, 352, &id, &reply.pcm).await?;
+                    tails.extend(reply.tail);
                 }
-                send(&mut socket, 352, &id, &reply.pcm).await?;
-                tails.extend(reply.tail);
-            }
-            102 => {
-                for tail in tails {
-                    tokio::select! {
-                        () = tail.release.notified() => {}
-                        next = next_request(&mut socket) => {
-                            assert!(next?.is_none(), "unexpected request after FinishSession");
-                            return Ok(());
+                102 => {
+                    for tail in tails {
+                        tokio::select! {
+                            () = tail.release.notified() => {}
+                            next = next_request(&mut socket) => {
+                                assert!(next?.is_none(), "unexpected request after FinishSession");
+                                return Ok(());
+                            }
+                        }
+                        if let Some(pcm) = tail.pcm {
+                            send(&mut socket, 352, &id, &pcm).await?;
                         }
                     }
-                    if let Some(pcm) = tail.pcm {
-                        send(&mut socket, 352, &id, &pcm).await?;
-                    }
+                    send(&mut socket, 152, &id, b"{}").await?;
+                    break;
                 }
-                send(&mut socket, 152, &id, b"{}").await?;
-                assert!(next_request(&mut socket).await?.is_none());
-                return Ok(());
+                event => panic!("unexpected client TTS event {event}"),
             }
-            event => panic!("unexpected client TTS event {event}"),
         }
     }
     Ok(())

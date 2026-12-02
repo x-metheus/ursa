@@ -1,8 +1,12 @@
 //! Volcengine Seed-TTS 2.0 bidirectional WebSocket synthesis.
 
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 use tokio::{
@@ -33,13 +37,14 @@ pub(in crate::providers::speech) struct VolcTtsEndpoint {
     pub voice_type: String,
 }
 
-/// Independent time budgets for a bidirectional synthesis session.
+/// Time budgets for synthesis and idle WebSocket reuse.
 #[derive(Clone, Debug)]
 pub(in crate::providers::speech) struct SynthesisTimeouts {
     pub connect: Duration,
     pub first_audio: Duration,
     pub stall: Duration,
     pub finish: Duration,
+    pub idle_ttl: Duration,
 }
 
 impl Default for SynthesisTimeouts {
@@ -49,7 +54,100 @@ impl Default for SynthesisTimeouts {
             first_audio: Duration::from_secs(10),
             stall: Duration::from_secs(10),
             finish: Duration::from_secs(10),
+            idle_ttl: Duration::from_secs(30),
         }
+    }
+}
+
+/// Shared Volcengine synthesis client with room for one idle WebSocket.
+pub(in crate::providers::speech) struct VolcTtsClient {
+    endpoint: VolcTtsEndpoint,
+    timeouts: SynthesisTimeouts,
+    idle: Mutex<Option<IdleConnection>>,
+}
+
+struct IdleConnection {
+    socket: Socket,
+    returned_at: Instant,
+}
+
+impl VolcTtsClient {
+    pub(in crate::providers::speech) fn new(
+        endpoint: VolcTtsEndpoint,
+        timeouts: SynthesisTimeouts,
+    ) -> Self {
+        Self {
+            endpoint,
+            timeouts,
+            idle: Mutex::new(None),
+        }
+    }
+
+    fn take_idle(&self) -> Option<Socket> {
+        let mut idle = self
+            .idle
+            .lock()
+            .expect("idle TTS connection lock poisoned")
+            .take()?;
+        // A frame or disconnect may have arrived since the last session returned the socket.
+        if idle.returned_at.elapsed() > self.timeouts.idle_ttl
+            || idle.socket.next().now_or_never().is_some()
+        {
+            return None;
+        }
+        Some(idle.socket)
+    }
+
+    fn return_idle(&self, mut socket: Socket, audio: &SynthesisOutput) {
+        // A ready read includes EOF, errors, and control frames as well as residual TTS frames.
+        if socket.next().now_or_never().is_some() {
+            return;
+        }
+        let mut idle = self.idle.lock().expect("idle TTS connection lock poisoned");
+        if idle.is_none() && !audio.is_closed() {
+            *idle = Some(IdleConnection {
+                socket,
+                returned_at: Instant::now(),
+            });
+        }
+    }
+
+    async fn begin_session(&self) -> Result<(Socket, String), SynthesisError> {
+        // Retry a failed hot handshake before taking ownership of any text or emitting PCM.
+        if let Some(mut socket) = self.take_idle()
+            && let Ok(id) = self.start_session(&mut socket).await
+        {
+            return Ok((socket, id));
+        }
+
+        let mut socket = timeout(self.timeouts.connect, connect(&self.endpoint))
+            .await
+            .map_err(|_| {
+                SynthesisError::new(
+                    SynthesisErrorKind::Connect,
+                    "timed out waiting for ConnectionStarted",
+                )
+            })??;
+        let id = self.start_session(&mut socket).await?;
+        Ok((socket, id))
+    }
+
+    async fn start_session(&self, socket: &mut Socket) -> Result<String, SynthesisError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let deadline = Deadline::new(SynthesisErrorKind::FirstAudio, self.timeouts.first_audio);
+        deadline
+            .run(async {
+                let event = TtsClientEvent::StartSession(&id);
+                send(
+                    socket,
+                    event,
+                    &synthesis_payload(event, &self.endpoint.voice_type, None),
+                )
+                .await?;
+                expect_event(socket, Some(&id), TtsServerEvent::SessionStarted).await
+            })
+            .await?;
+        Ok(id)
     }
 }
 
@@ -69,55 +167,29 @@ fn build_volc_headers(api_key: &str, resource_id: &str) -> Result<HeaderMap, Syn
     Ok(headers)
 }
 
+/// Open a logical synthesis session on the shared Volcengine client.
 pub(in crate::providers::speech) fn open(
-    endpoint: Arc<VolcTtsEndpoint>,
+    client: Arc<VolcTtsClient>,
     context: SynthesisContext,
-    timeouts: SynthesisTimeouts,
 ) -> SynthesisSession {
     SynthesisSession::spawn(move |input, audio| async move {
         tracing::debug!(
             segment = context.segment,
             "opening Volcengine synthesis session"
         );
-        // Each spoken segment opens a fresh connection until #65 adds reuse.
-        let mut socket = timeout(timeouts.connect, connect(&endpoint))
-            .await
-            .map_err(|_| {
-                SynthesisError::new(
-                    SynthesisErrorKind::Connect,
-                    "timed out waiting for ConnectionStarted",
-                )
-            })??;
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let deadline = Deadline::new(SynthesisErrorKind::FirstAudio, timeouts.first_audio);
-        deadline
-            .run(async {
-                let event = TtsClientEvent::StartSession(&session_id);
-                send(
-                    &mut socket,
-                    event,
-                    &synthesis_payload(event, &endpoint.voice_type, None),
-                )
-                .await?;
-                expect_event(
-                    &mut socket,
-                    Some(&session_id),
-                    TtsServerEvent::SessionStarted,
-                )
-                .await
-            })
-            .await?;
-        stream_session(
+        let (mut socket, session_id) = client.begin_session().await?;
+        let end = stream_session(
             &mut socket,
             &session_id,
-            &endpoint.voice_type,
+            &client.endpoint.voice_type,
             input,
             &audio,
-            &timeouts,
+            &client.timeouts,
         )
         .await?;
-        // SessionFinished is already confirmed, so closing the physical socket is best effort.
-        let _ = timeout(timeouts.finish, socket.close(None)).await;
+        if let SessionEnd::Finished = end {
+            client.return_idle(socket, &audio);
+        }
         Ok(())
     })
 }
@@ -229,6 +301,11 @@ fn synthesis_payload(event: TtsClientEvent<'_>, voice: &str, text: Option<String
     payload
 }
 
+enum SessionEnd {
+    Finished,
+    Cancelled,
+}
+
 async fn stream_session(
     socket: &mut Socket,
     id: &str,
@@ -236,7 +313,7 @@ async fn stream_session(
     mut input: mpsc::UnboundedReceiver<SynthesisInput>,
     audio: &SynthesisOutput,
     timeouts: &SynthesisTimeouts,
-) -> Result<(), SynthesisError> {
+) -> Result<SessionEnd, SynthesisError> {
     let mut input_finished = false;
     let mut heard_audio = false;
     let mut deadline = None;
@@ -266,7 +343,7 @@ async fn stream_session(
             event = receive_event(socket, Some(id)) => match event? {
                 TtsServerEvent::Audio(pcm) => {
                     if audio.send(Ok(pcm)).await.is_err() {
-                        return Ok(());
+                        return Ok(SessionEnd::Cancelled);
                     }
                     heard_audio = true;
                     deadline = Some(if input_finished {
@@ -276,7 +353,7 @@ async fn stream_session(
                     });
                 }
                 TtsServerEvent::SentenceBoundary => {}
-                TtsServerEvent::SessionFinished if input_finished => return Ok(()),
+                TtsServerEvent::SessionFinished if input_finished => return Ok(SessionEnd::Finished),
                 _ => return Err(SynthesisError::new(SynthesisErrorKind::Protocol, "unexpected synthesis event before session completion")),
             }
         }
