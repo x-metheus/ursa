@@ -87,7 +87,7 @@
 | 已通过 | `cargo test --locked --offline -p server --test voice_71 -- --nocapture` |
 | 已通过 | `cargo test --locked --offline -p server --test voice_60 -- --nocapture` |
 | 已通过 | `cargo test --locked --offline -p server --example issue_38_device_fixture -- --nocapture` |
-| 已通过 | `cargo +stable test --locked --offline --manifest-path firmware/Cargo.toml --bin ursa-firmware`（79 项全绿） |
+| 已通过 | `cargo +stable test --locked --offline --manifest-path firmware/Cargo.toml --bin ursa-firmware`（80 项全绿） |
 | 已通过 | `rustc +stable --edition=2021 --test firmware/src/settings/mod.rs -o target/issue-71/settings-tests`，然后执行 `target/issue-71/settings-tests`（148 项全绿） |
 | 已通过 | `cc -std=c11 -Wall -Wextra -Werror -DURSA_AUDIO_OUTPUT_SELF_TEST firmware/components/panel/ursa_board.c -o target/issue-71/audio-output-test`，然后执行 `target/issue-71/audio-output-test` |
 | 已通过 | `cargo clippy --locked --workspace --all-targets --all-features --offline -- -D warnings` |

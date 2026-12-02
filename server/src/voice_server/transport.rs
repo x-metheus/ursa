@@ -14,6 +14,7 @@ pub(super) enum DownlinkFrame {
     Audio(DownlinkAudio),
 }
 
+#[cfg(test)]
 impl DownlinkFrame {
     /// Audio can be discarded before the device accepts it.
     pub(super) fn is_audio(&self) -> bool {

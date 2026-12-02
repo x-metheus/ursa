@@ -343,6 +343,26 @@ impl Session {
             .retain(|item| item.is_current(self.turn_generation, self.playback.clear_serial()));
     }
 
+    /// 抖动缓冲溢出视为当前段整段失败：静音并清空缓冲与当前段，
+    /// 但保留此前已从硬件排空、尚在发送队列中的更早段 Playback acknowledgment。
+    fn fail_overflowing_segment(&mut self, failed_segment: u64, mute: impl FnOnce()) {
+        mute();
+        self.audible = false;
+        self.playback.clear();
+        self.receiving_segment = None;
+        self.reset_playback_milestones();
+        let next_playback = self.playback.clear_serial();
+        for item in &mut self.queue {
+            if let Outgoing::PlaybackAck { playback, segment } = item {
+                if *segment < failed_segment {
+                    *playback = next_playback;
+                }
+            }
+        }
+        self.queue
+            .retain(|item| item.is_current(self.turn_generation, next_playback));
+    }
+
     fn reset_playback_milestones(&mut self) {
         self.first_pcm_reported = false;
         #[cfg(target_os = "espidf")]
@@ -390,7 +410,7 @@ impl Session {
                 }
                 if self.playback.enqueue(now, &samples) == EnqueueOutcome::Overflow {
                     log::warn!("播放音频超出抖动缓冲容量，整段失败");
-                    self.clear_playback(mute);
+                    self.fail_overflowing_segment(segment, mute);
                     self.waiting_since = None;
                     return true;
                 }

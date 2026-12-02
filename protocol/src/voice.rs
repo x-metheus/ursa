@@ -135,10 +135,13 @@ impl Error for AudioFrameError {}
 
 /// Validates the device's raw PCM message without allocating or decoding samples.
 ///
+/// Shares the single uplink PCM frame bound ([`crate::MAX_UPLINK_PCM_BYTES`]) with
+/// [`crate::validate_uplink_pcm`].
+///
 /// # Errors
 /// Returns an error for an empty, odd-length, or oversized PCM payload.
 pub fn validate_uplink_audio(bytes: &[u8]) -> Result<(), AudioFrameError> {
-    validate_pcm(bytes, MAX_UPLINK_AUDIO_BYTES)
+    validate_pcm(bytes, crate::MAX_UPLINK_PCM_BYTES)
 }
 
 fn validate_pcm(bytes: &[u8], limit: usize) -> Result<(), AudioFrameError> {
@@ -243,9 +246,12 @@ mod tests {
             validate_uplink_audio(&[0]),
             Err(AudioFrameError::OddPayloadLength)
         );
-        assert_eq!(validate_uplink_audio(&[0; 64 * 1024]), Ok(()));
         assert_eq!(
-            validate_uplink_audio(&[0; 64 * 1024 + 2]),
+            validate_uplink_audio(&[0; crate::MAX_UPLINK_PCM_BYTES]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_uplink_audio(&[0; crate::MAX_UPLINK_PCM_BYTES + 2]),
             Err(AudioFrameError::PayloadTooLong)
         );
     }

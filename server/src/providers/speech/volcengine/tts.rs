@@ -299,6 +299,9 @@ async fn stream_session(
                         let write_deadline = deadline.unwrap_or_else(|| Deadline::new(SynthesisErrorKind::FirstAudio, timeouts.first_audio));
                         let event = TtsClientEvent::TaskRequest(id);
                         write_deadline.run(send(socket, event, &synthesis_payload(event, voice, Some(text)))).await?;
+                        if deadline.is_none() {
+                            deadline = Some(write_deadline);
+                        }
                     }
                     Some(SynthesisInput::Finish) => {
                         let finish = Deadline::new(SynthesisErrorKind::Finish, timeouts.finish);

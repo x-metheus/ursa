@@ -843,3 +843,39 @@ fn only_physical_press_sends_little_endian_mono_between_down_and_up() {
     );
     assert!(session.begin_send(connection).is_none());
 }
+
+#[test]
+fn overflow_of_next_segment_preserves_prior_drained_segment_ack() {
+    let mut session = Session::new();
+    let connection = session.begin_connection(|| {});
+    session.connected(connection);
+    let t0 = Instant::now();
+    segment(&mut session, connection, 7);
+    drain(&mut session, 0..320);
+    eof(&mut session, 320);
+
+    // Segment 7's ACK is queued in uplink, not sent yet; segment 8 then overflows.
+    let mut muted = false;
+    let chunks = crate::audio::CAPACITY_SAMPLES / SAMPLES_PER_FRAME + 1;
+    for _ in 0..chunks {
+        session.receive(
+            connection,
+            DownlinkMessage::Audio(DownlinkAudio {
+                segment: 8,
+                samples: vec![1000; SAMPLES_PER_FRAME],
+            }),
+            t0,
+            || muted = true,
+        );
+    }
+    assert!(muted);
+    session.receive(
+        connection,
+        DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment: 8 }),
+        t0,
+        || {},
+    );
+    eof(&mut session, 10_000);
+    assert_playback_ack(&mut session, connection, 7);
+    assert!(session.begin_send(connection).is_none());
+}

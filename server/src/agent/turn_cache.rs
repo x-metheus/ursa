@@ -284,7 +284,7 @@ impl TurnCache {
     ) -> Result<TurnCandidate, AgentError> {
         let path = sessions.log_path(id);
         let file = FileVersion::read(&path).ok();
-        let history = match self.cached_history(sessions, id, file) {
+        let history = match self.peek_history(sessions, id, file) {
             Some((version, conversation)) => HistorySnapshot {
                 conversation: (*conversation).clone(),
                 version: Some(version),
@@ -297,7 +297,7 @@ impl TurnCache {
         let observations = (|| {
             let path = sessions.file_path(&observations::file(id));
             let before = FileVersion::read(&path).ok();
-            let (file, validated) = match self.cached_observations(sessions, id, before, &history) {
+            let (file, validated) = match self.peek_observations(sessions, id, before, &history) {
                 Some(validated) => (before?, validated),
                 None => {
                     let validated = self
@@ -366,6 +366,22 @@ impl TurnCache {
             self.preheat_discards.fetch_add(1, Relaxed);
         }
         self.read_history(sessions, id, &path, file)
+    }
+
+    fn peek_history(
+        &self,
+        sessions: &Sessions,
+        id: &ConversationId,
+        file: Option<FileVersion>,
+    ) -> Option<(HistoryVersion, Arc<Conversation>)> {
+        let key = conversation_key(sessions, id);
+        let cached = self
+            .entries()
+            .history
+            .peek(&key, |entry| Some(entry.version.file) == file)
+            .map(|entry| (entry.version, Arc::clone(&entry.conversation)))?;
+        self.hits.fetch_add(1, Relaxed);
+        Some(cached)
     }
 
     fn cached_history(
@@ -488,6 +504,25 @@ impl TurnCache {
             self.evictions.fetch_add(1, Relaxed);
         }
         Ok(validated)
+    }
+
+    fn peek_observations(
+        &self,
+        sessions: &Sessions,
+        id: &ConversationId,
+        file: Option<FileVersion>,
+        history: &HistorySnapshot,
+    ) -> Option<Arc<ValidatedObservations>> {
+        let key = conversation_key(sessions, id);
+        let cached = self
+            .entries()
+            .observations
+            .peek(&key, |entry| {
+                Some(entry.file) == file && Some(entry.history) == history.version
+            })
+            .map(|entry| Arc::clone(&entry.validated))?;
+        self.hits.fetch_add(1, Relaxed);
+        Some(cached)
     }
 
     fn cached_observations(
@@ -642,6 +677,12 @@ impl<K: Eq, V> Lru<K, V> {
             entries: VecDeque::with_capacity(capacity),
             capacity,
         }
+    }
+
+    /// Read-only lookup used by Recording Preheat so it neither reorders nor evicts entries.
+    fn peek(&self, key: &K, valid: impl FnOnce(&V) -> bool) -> Option<&V> {
+        let (_, value) = self.entries.iter().find(|(stored, _)| stored == key)?;
+        valid(value).then_some(value)
     }
 
     fn get(&mut self, key: &K, valid: impl FnOnce(&V) -> bool) -> Option<&V> {

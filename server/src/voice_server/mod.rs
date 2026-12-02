@@ -791,7 +791,7 @@ async fn session(
                             drop(playback);
                             transport.discard_queued_audio();
                             let unconfirmed_count = unconfirmed.len();
-                            write_frame(&mut transport, DownlinkFrame::Control(VoiceEvent::Interrupted { unconfirmed }))?;
+                            write_control(&mut transport, VoiceEvent::Interrupted { unconfirmed })?;
                             if let Some(turn) = &timing {
                                 tracing::debug!(target: "ursa::voice", parent: &turn.span, unconfirmed_count,
                                     signal_ms = pressed_at.elapsed().as_millis(), "playback interrupted");
@@ -804,7 +804,7 @@ async fn session(
                         let preheat = agent.preheat(conversation.clone());
                         phase = Phase::Recording(Recording::start(transcribe, &turn.span, preheat));
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, "transcription started");
-                        write_frame(&mut transport, DownlinkFrame::Control(VoiceEvent::Recording))?;
+                        write_control(&mut transport, VoiceEvent::Recording)?;
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, elapsed_ms = pressed_at.elapsed().as_millis(), "recording signal sent");
                         timing = Some(turn);
                     }
@@ -840,7 +840,7 @@ async fn session(
                             tracing::debug!(target: "ursa::voice", parent: span, segment, "playback acknowledgment ignored");
                             VoiceEvent::PlaybackAckIgnored { segment }
                         };
-                        write_frame(&mut transport, DownlinkFrame::Control(event))?;
+                        write_control(&mut transport, event)?;
                     }
                     _ => {}
                 },
@@ -854,7 +854,7 @@ async fn session(
                         }
                         connection.results.await_input();
                         phase = Phase::Idle;
-                        write_frame(&mut transport, DownlinkFrame::Control(VoiceEvent::TurnFailed))?;
+                        write_control(&mut transport, VoiceEvent::TurnFailed)?;
                     }
                 }
                 Some(UplinkEvent::Writable) => {},
@@ -907,7 +907,7 @@ async fn session(
                             drop(preheat);
                             tracing::warn!(parent: &turn.span, %error, kind = ?error.kind,
                                 retryable = error.is_retryable(), "speech transcription failed");
-                            write_frame(&mut transport, DownlinkFrame::Control(VoiceEvent::TurnFailed))?;
+                            write_control(&mut transport, VoiceEvent::TurnFailed)?;
                         }
                     }
                 }
@@ -1032,13 +1032,17 @@ async fn session(
                     }
                 }
                 Work::AudioEnded(after) => {
+                    let turn = timing.as_ref().expect("playback has timing");
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
                     let Some(segment) = playback.streaming_segment() else {
                         unreachable!("audio ended for a segment that was not streaming");
                     };
-                    write_frame(&mut transport, DownlinkFrame::Control(VoiceEvent::SegmentEnd { segment }))?;
+                    if let Err(error) = write_control(&mut transport, VoiceEvent::SegmentEnd { segment }) {
+                        tracing::warn!(target: "ursa::voice", parent: &turn.span, segment, %error, "segment end write failed");
+                        fail_playback(&mut transport, &mut phase, &mut ledger, &turn.span, "segment_end_write")?;
+                        continue;
+                    }
                     playback.end_segment();
-                    let turn = timing.as_ref().expect("playback has timing");
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
                         stream_ms = after.as_millis(), "segment end sent");
                 }
@@ -1060,17 +1064,13 @@ async fn session(
     }
 }
 
-/// Queue a control frame, reclaiming space from queued audio if the first write fails.
-fn write_frame(
+/// Queue a control event without silently dropping queued PCM from an active segment.
+/// Callers that interrupt or fail playback discard queued audio explicitly first.
+fn write_control(
     transport: &mut impl DeviceTransport,
-    frame: DownlinkFrame,
+    event: VoiceEvent,
 ) -> Result<(), TransportError> {
-    debug_assert!(!frame.is_audio());
-    if transport.write(frame.clone()).is_err() {
-        transport.discard_queued_audio();
-        transport.write(frame)?;
-    }
-    Ok(())
+    transport.write(DownlinkFrame::Control(event))
 }
 
 /// Abandon playback with the segment unconfirmed and no further segment end or
@@ -1089,7 +1089,7 @@ fn fail_playback(
     }
     tracing::debug!(target: "ursa::voice", parent: span, outcome = stage, "voice turn failed");
     transport.discard_queued_audio();
-    write_frame(transport, DownlinkFrame::Control(VoiceEvent::TurnFailed))
+    write_control(transport, VoiceEvent::TurnFailed)
 }
 
 #[cfg(test)]
