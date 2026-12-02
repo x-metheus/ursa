@@ -382,11 +382,7 @@ fn transcribe(pcm: &[u8]) -> &'static str {
     }
 }
 
-pub async fn ask(
-    agent: &Agent,
-    text: &str,
-    cancel: CancellationToken,
-) -> mpsc::UnboundedReceiver<Reply> {
+pub async fn ask(agent: &Agent, text: &str, cancel: CancellationToken) -> mpsc::Receiver<Reply> {
     agent
         .ask(SpokenTurn::new(
             ConversationId::default(),
@@ -398,7 +394,7 @@ pub async fn ask(
         .unwrap()
 }
 
-pub async fn segment(replies: &mut mpsc::UnboundedReceiver<Reply>) -> String {
+pub async fn segment(replies: &mut mpsc::Receiver<Reply>) -> String {
     let mut segment = String::new();
     loop {
         match replies.recv().await {

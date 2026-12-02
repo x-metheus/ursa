@@ -215,11 +215,7 @@ async fn wait_for(cond: impl Fn() -> bool) {
     }
 }
 
-async fn submit(
-    agent: &Agent,
-    id: &ConversationId,
-    preheat: Preheat,
-) -> mpsc::UnboundedReceiver<Reply> {
+async fn submit(agent: &Agent, id: &ConversationId, preheat: Preheat) -> mpsc::Receiver<Reply> {
     let results = agent.result_delivery(id.clone(), ConnectionId(uuid::Uuid::new_v4()));
     results.await_input();
     agent
@@ -253,10 +249,7 @@ async fn rebuild_observation(
     deleted
 }
 
-async fn complete_foreground(
-    fixture: &mut Fixture,
-    mut replies: mpsc::UnboundedReceiver<Reply>,
-) -> Value {
+async fn complete_foreground(fixture: &mut Fixture, mut replies: mpsc::Receiver<Reply>) -> Value {
     let request = fixture.models.recv().await.unwrap();
     assert_eq!(request.body["stream"], true);
     let body = request.body.clone();

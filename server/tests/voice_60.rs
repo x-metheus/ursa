@@ -293,7 +293,7 @@ async fn foreground(
     complete(fixture.models.recv().await.unwrap(), replies).await
 }
 
-async fn complete(request: Request, mut replies: mpsc::UnboundedReceiver<Reply>) -> Value {
+async fn complete(request: Request, mut replies: mpsc::Receiver<Reply>) -> Value {
     let body = request.body.clone();
     request.answer(json!({"content": FOREGROUND_REPLY}));
     assert!(

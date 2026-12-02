@@ -253,7 +253,7 @@ async fn stream_session(
     socket: &mut Socket,
     id: &str,
     voice: &str,
-    mut input: mpsc::UnboundedReceiver<SynthesisInput>,
+    mut input: mpsc::Receiver<SynthesisInput>,
     audio: &SynthesisOutput,
     timeouts: &SynthesisTimeouts,
 ) -> Result<SessionEnd, SynthesisError> {
