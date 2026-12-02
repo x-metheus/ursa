@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use futures::{SinkExt, StreamExt, stream};
+use futures::{FutureExt, SinkExt, StreamExt, stream};
 use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
 use rig::{
     AgentBuilder,
@@ -33,13 +33,13 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ACK_DRAIN_MARGIN, OpenSynthesis, Playback, SegmentAudio, SegmentPlayback, SpeechError,
-    SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput, SynthesisSession,
-    Transcribe, Work,
+    ACK_DRAIN_MARGIN, OpenSynthesis, PLAYBACK_HEADROOM, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES,
+    SegmentAudio, SpeechError, SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput,
+    SynthesisSession, Transcribe, TurnTiming, Work,
     memory_transport::{MemoryDevice, pair},
     serve, session,
     transport::{
-        DeviceTransport, DownlinkFrame, TransportError, UplinkEvent, UplinkFrame,
+        DeviceTransport, DownlinkFrame, PlaybackWrite, TransportError, UplinkEvent, UplinkFrame,
         WRITE_QUEUE_FRAMES,
     },
 };
@@ -620,6 +620,82 @@ async fn read_silent_websocket_releases_the_listener_for_the_next_device() {
 }
 
 #[tokio::test]
+async fn websocket_paces_a_provider_burst_and_preserves_a_short_tail() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
+    let total = 30 * protocol::SAMPLES_PER_FRAME + 2;
+    let (started, mut burst) = mpsc::channel(1);
+    let synthesis: OpenSynthesis = Arc::new(move |_| {
+        let started = started.clone();
+        SynthesisSession::spawn(move |mut input, output| async move {
+            while let Some(SynthesisInput::Text(_)) = input.recv().await {}
+            started.send(time::Instant::now()).await.unwrap();
+            output.send(Ok(vec![42; total])).await.unwrap();
+            Ok(())
+        })
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve(
+        listener,
+        agent,
+        ConversationId::default(),
+        reading_transcription(),
+        synthesis,
+    ));
+
+    let outcome = time::timeout(Duration::from_secs(5), async {
+        let (mut device, _) = connect_async(address).await.unwrap();
+        let control = |event: DeviceEvent| Message::Text(event.encode_text().unwrap().into());
+        device.send(control(DeviceEvent::ButtonDown)).await.unwrap();
+        let recording = device.next().await.unwrap().unwrap();
+        assert_eq!(
+            VoiceEvent::decode_text(recording.to_text().unwrap().as_bytes()).unwrap(),
+            VoiceEvent::Recording
+        );
+        device
+            .send(Message::Binary(vec![0x34, 0x12].into()))
+            .await
+            .unwrap();
+        device.send(control(DeviceEvent::ButtonUp)).await.unwrap();
+        let started = burst.recv().await.unwrap();
+
+        let mut remaining = total;
+        while remaining != 0 {
+            let message = device.next().await.unwrap().unwrap();
+            let Message::Binary(pcm) = message else {
+                panic!("expected audio, got {message:?}")
+            };
+            let audio = DownlinkAudio::decode(&pcm).unwrap();
+            assert_eq!(audio.segment, 1);
+            assert_eq!(
+                audio.samples,
+                vec![42; remaining.min(protocol::SAMPLES_PER_FRAME)]
+            );
+            remaining -= audio.samples.len();
+        }
+        assert!(started.elapsed() >= Duration::from_millis(600) - PLAYBACK_HEADROOM);
+        let end = device.next().await.unwrap().unwrap();
+        assert_eq!(
+            VoiceEvent::decode_text(end.to_text().unwrap().as_bytes()).unwrap(),
+            VoiceEvent::SegmentEnd { segment: 1 }
+        );
+        device
+            .send(control(DeviceEvent::PlaybackAck { segment: 1 }))
+            .await
+            .unwrap();
+        let confirmed = device.next().await.unwrap().unwrap();
+        assert_eq!(
+            VoiceEvent::decode_text(confirmed.to_text().unwrap().as_bytes()).unwrap(),
+            VoiceEvent::PlaybackConfirmed { segment: 1 }
+        );
+    })
+    .await;
+    server.abort();
+    outcome.expect("WebSocket turn completes within the test timeout");
+}
+
+#[tokio::test]
 async fn a_paused_device_still_consumes_a_press_a_recording_and_a_disconnect() {
     // The recording runs and reads PCM before the device can accept its signal.
     let directory = tempfile::tempdir().unwrap();
@@ -768,7 +844,21 @@ async fn a_stalled_write_queue_cancels_synthesis_and_never_plays_the_abandoned_a
 
 #[tokio::test]
 async fn a_synthesis_failure_mid_segment_sends_no_segment_end_and_never_confirms() {
-    // Even after PCM reaches the device, provider failure leaves the segment unconfirmed.
+    assert_mid_segment_failure(|| {
+        Err(SynthesisError::new(
+            SynthesisErrorKind::Stall,
+            "fixture stalled after PCM",
+        ))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_provider_panic_after_audio_fails_the_segment() {
+    assert_mid_segment_failure(|| panic!("fixture panicked after PCM")).await;
+}
+
+async fn assert_mid_segment_failure(fail_synthesis: fn() -> Result<(), SynthesisError>) {
     let directory = tempfile::tempdir().unwrap();
     let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
     let fail = Arc::new(Notify::new());
@@ -781,10 +871,7 @@ async fn a_synthesis_failure_mid_segment_sends_no_segment_end_and_never_confirms
                 assert!(matches!(input.recv().await, Some(SynthesisInput::Finish)));
                 output.send(Ok(reading_frame())).await.unwrap();
                 fail.notified().await;
-                Err(SynthesisError::new(
-                    SynthesisErrorKind::Stall,
-                    "fixture stalled after PCM",
-                ))
+                fail_synthesis()
             })
         })
     };
@@ -848,9 +935,109 @@ async fn a_segment_that_never_acks_times_out_and_the_session_stays_usable() {
     .await;
 }
 
+#[tokio::test]
+async fn provider_pcm_reserves_samples_before_queueing_a_large_block() {
+    let started = Arc::new(Notify::new());
+    let (sent, mut finished) = mpsc::channel(1);
+    let samples: Vec<_> = (0..SYNTHESIS_AUDIO_QUEUE_SAMPLES + protocol::SAMPLES_PER_FRAME)
+        .map(|sample| sample as i16)
+        .collect();
+    let session = SynthesisSession::spawn({
+        let started = started.clone();
+        let samples = samples.clone();
+        move |_, output| async move {
+            started.notify_one();
+            output.send(Ok(samples)).await.unwrap();
+            sent.send(()).await.unwrap();
+            Ok(())
+        }
+    });
+    let mut audio = session.finish();
+    started.notified().await;
+    assert_eq!(finished.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    let mut chunks = samples.chunks(protocol::SAMPLES_PER_FRAME);
+    let first = chunks.next().unwrap();
+    assert_eq!(audio.next().await, Some(Ok(first.to_vec())));
+    assert_eq!(finished.recv().await, Some(()));
+    for chunk in chunks {
+        assert_eq!(audio.next().await, Some(Ok(chunk.to_vec())));
+    }
+    assert_eq!(audio.next().await, None);
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_segment_acknowledgment_budget_counts_its_audio_and_a_drain_margin() {
-    // Each queued frame contributes one nominal PCM frame of playback time.
+async fn a_delayed_audio_write_resumes_with_only_a_sample_duration_of_headroom() {
+    let samples_per_block = protocol::SAMPLES_PER_FRAME / 2;
+    let block_ms = u64::from(protocol::FRAME_MS) / 2;
+    let source = DeliverySource::reply(&SourceRef {
+        conversation: ConversationId::default(),
+        message_id: "m1".parse().unwrap(),
+    });
+    let synthesis: OpenSynthesis = Arc::new(move |_| {
+        SynthesisSession::spawn(move |_, output| async move {
+            for _ in 0..40 {
+                output.send(Ok(vec![1; samples_per_block])).await.unwrap();
+            }
+            Ok(())
+        })
+    });
+    let mut next_segment = 1;
+    let turn = test_turn_timing();
+    let mut audio = SegmentAudio::new(
+        &mut next_segment,
+        "Reading".into(),
+        source,
+        "turn",
+        ConnectionId(uuid::Uuid::nil()),
+        1,
+        &synthesis,
+    )
+    .unwrap();
+    audio.end_input();
+    let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
+    let mut playback = Playback::new(
+        replies,
+        CancellationToken::new(),
+        String::new(),
+        tracing::Span::none(),
+    );
+    playback.play(audio);
+
+    assert!(matches!(
+        playback.segment.next(&turn.span).await,
+        Work::Audio(_)
+    ));
+    playback.audio_queued(std::time::Instant::now());
+    time::advance(Duration::from_secs(1)).await;
+    assert!(playback.segment.next(&turn.span).now_or_never().is_none());
+    let resumed = time::Instant::now();
+    let written = PlaybackWrite::Audio {
+        segment: 1,
+        samples: samples_per_block,
+    };
+    playback.written(written, &turn);
+
+    for _ in 0..PLAYBACK_HEADROOM.as_millis() / u128::from(block_ms) - 1 {
+        assert!(matches!(
+            playback.segment.next(&turn.span).await,
+            Work::Audio(_)
+        ));
+        playback.audio_queued(std::time::Instant::now());
+        playback.written(written, &turn);
+    }
+    assert_eq!(time::Instant::now(), resumed);
+    assert!(playback.segment.next(&turn.span).now_or_never().is_none());
+    time::advance(Duration::from_millis(block_ms)).await;
+    assert!(matches!(
+        playback.segment.next(&turn.span).await,
+        Work::Audio(_)
+    ));
+    assert!(resumed.elapsed() < Duration::from_millis(block_ms + 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_segment_acknowledgment_budget_counts_its_written_samples_and_a_drain_margin() {
     let source = DeliverySource::reply(&SourceRef {
         conversation: ConversationId::default(),
         message_id: "m1".parse().unwrap(),
@@ -874,18 +1061,33 @@ async fn a_segment_acknowledgment_budget_counts_its_audio_and_a_drain_margin() {
         tracing::Span::none(),
     );
     playback.play(audio);
-    for _ in 0..3 {
-        playback.count_audio_frame();
+    let turn = test_turn_timing();
+    for samples in [80, 160, 1] {
+        playback.audio_queued(std::time::Instant::now());
+        playback.written(
+            PlaybackWrite::Audio {
+                segment: 1,
+                samples,
+            },
+            &turn,
+        );
     }
     playback.end_segment();
+    time::advance(ACK_DRAIN_MARGIN + Duration::from_secs(1)).await;
+    assert!(playback.segment.next(&turn.span).now_or_never().is_none());
+    playback.written(PlaybackWrite::SegmentEnd { segment: 1 }, &turn);
 
-    let SegmentPlayback::AwaitingAcknowledgment { deadline, .. } = playback.segment else {
-        panic!("expected the segment to wait for acknowledgment");
-    };
-    assert_eq!(
-        deadline,
-        time::Instant::now() + Duration::from_millis(60) + ACK_DRAIN_MARGIN
-    );
+    // 241 samples at 16 kHz take 15.0625 ms. Allow for the timer's millisecond resolution.
+    let timeout = playback.segment.next(&turn.span);
+    tokio::pin!(timeout);
+    assert!(futures::poll!(&mut timeout).is_pending());
+    time::advance(ACK_DRAIN_MARGIN + Duration::from_millis(15)).await;
+    assert!(futures::poll!(&mut timeout).is_pending());
+    time::advance(Duration::from_millis(2)).await;
+    assert!(matches!(
+        futures::poll!(&mut timeout),
+        std::task::Poll::Ready(Work::Failed("playback_ack_timeout"))
+    ));
 }
 
 #[tokio::test]
@@ -1108,7 +1310,12 @@ async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
         String::new(),
         tracing::Span::none(),
     );
-    playback.first_audio_written();
+    let turn = test_turn_timing();
+    let written = PlaybackWrite::Audio {
+        segment: 1,
+        samples: 2,
+    };
+    playback.written(written, &turn);
     assert!(playback.facts.is_empty());
     playback.play(audio);
     assert_eq!(
@@ -1119,14 +1326,24 @@ async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
             point: DeliveryPoint::Delivering,
         }]
     );
-    playback.first_audio_written();
-    playback.first_audio_written();
+    playback.audio_queued(std::time::Instant::now());
+    playback.written(
+        PlaybackWrite::Audio {
+            segment: 99,
+            samples: 2,
+        },
+        &turn,
+    );
+    assert_eq!(playback.facts[0].point, DeliveryPoint::Delivering);
+    playback.written(written, &turn);
     assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
     assert!(playback.acknowledge(1).is_none());
     assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
     assert_eq!(playback.streaming_segment(), Some(1));
     playback.end_segment();
-    assert!(matches!(playback.acknowledge(1), Some((_, 0, None))));
+    assert!(playback.acknowledge(1).is_none());
+    playback.written(PlaybackWrite::SegmentEnd { segment: 1 }, &turn);
+    assert!(matches!(playback.acknowledge(1), Some((_, 1, None))));
     assert_eq!(playback.facts[0].point, DeliveryPoint::Acknowledged);
     assert!(playback.acknowledge(1).is_none());
 }
@@ -1396,6 +1613,15 @@ fn reading_transcription() -> Transcribe {
     })
 }
 
+fn test_turn_timing() -> TurnTiming {
+    TurnTiming::new(
+        &tracing::Span::none(),
+        ConnectionId(uuid::Uuid::nil()),
+        1,
+        std::time::Instant::now(),
+    )
+}
+
 fn stub_open_synthesis() -> OpenSynthesis {
     Arc::new(|_| SynthesisSession::spawn(|_, _| pending()))
 }
@@ -1543,8 +1769,6 @@ impl HttpClientExt for ModelHttp {
 
 #[tokio::test]
 async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_audio_is_dropped() {
-    use futures::FutureExt;
-
     // A stalled device stops audio at the queue limit, and discarding it preserves controls.
     let (mut transport, mut device) = pair(1, 1);
     device.pause_writes();
@@ -1562,7 +1786,7 @@ async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_a
     ));
     assert!(transport.recv().now_or_never().is_none());
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    transport.discard_queued_audio();
+    transport.discard_queued_playback();
     assert_eq!(transport.write_room(), WRITE_QUEUE_FRAMES);
 
     let controls = [
@@ -1571,8 +1795,13 @@ async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_a
     ];
     transport.write(controls[0].clone()).unwrap();
     transport.write(audio).unwrap();
+    transport
+        .write(DownlinkFrame::Control(VoiceEvent::SegmentEnd {
+            segment: 1,
+        }))
+        .unwrap();
     transport.write(controls[1].clone()).unwrap();
-    transport.discard_queued_audio();
+    transport.discard_queued_playback();
     control(&device, DeviceEvent::ButtonUp).await;
     device.resume_writes();
 
