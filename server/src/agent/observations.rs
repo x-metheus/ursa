@@ -114,16 +114,45 @@ async fn refresh(
 
 pub(super) struct Observations(Vec<StoredObservation>);
 
+pub(super) struct ValidatedObservations {
+    pub(super) observations: Observations,
+    pub(super) reusable_after_append: bool,
+}
+
 impl Observations {
     pub(super) fn load(
         sessions: &Sessions,
         id: &ConversationId,
         history: &Conversation,
     ) -> Result<Self, AgentError> {
+        Ok(Self::load_validated(sessions, id, history, || {})?.observations)
+    }
+
+    pub(super) fn load_validated(
+        sessions: &Sessions,
+        id: &ConversationId,
+        history: &Conversation,
+        mut on_source_hash: impl FnMut(),
+    ) -> Result<ValidatedObservations, AgentError> {
         let mut observations = Self::read(sessions, id)?;
-        let entries = history.entries().map(|entry| (entry.id, entry)).collect();
-        observations.0.retain(|record| record.matches(id, &entries));
-        Ok(observations)
+        let mut reusable_after_append = true;
+        if !observations.0.is_empty() {
+            let entries: HashMap<_, _> = history.entries().map(|entry| (entry.id, entry)).collect();
+            observations.0.retain(|record| {
+                let matches = record.matches_counted(id, &entries, &mut on_source_hash);
+                // An append can make a previously missing source available.
+                if !matches {
+                    reusable_after_append &= !record.observation.sources.iter().any(|source| {
+                        source.conversation == *id && !entries.contains_key(&source.message_id)
+                    });
+                }
+                matches
+            });
+        }
+        Ok(ValidatedObservations {
+            observations,
+            reusable_after_append,
+        })
     }
 
     pub(super) fn read(sessions: &Sessions, id: &ConversationId) -> Result<Self, AgentError> {
@@ -406,7 +435,16 @@ fn blank_user_text(part: &UserContent) -> bool {
 
 impl StoredObservation {
     fn matches(&self, id: &ConversationId, entries: &HashMap<MessageId, EntryRef<'_>>) -> bool {
-        source_digest(id, entries, &self.observation.sources)
+        self.matches_counted(id, entries, || {})
+    }
+
+    fn matches_counted(
+        &self,
+        id: &ConversationId,
+        entries: &HashMap<MessageId, EntryRef<'_>>,
+        on_source_hash: impl FnMut(),
+    ) -> bool {
+        source_digest(id, entries, &self.observation.sources, on_source_hash)
             .is_some_and(|digest| digest == self.source_digest)
     }
 
@@ -415,7 +453,7 @@ impl StoredObservation {
         entries: &HashMap<MessageId, EntryRef<'_>>,
         observation: Observation,
     ) -> Result<Self, AgentError> {
-        let source_digest = source_digest(id, entries, &observation.sources)
+        let source_digest = source_digest(id, entries, &observation.sources, || {})
             .ok_or_else(|| io::Error::other("observation has an invalid source"))?;
         Ok(Self {
             observation,
@@ -514,6 +552,7 @@ fn source_digest(
     id: &ConversationId,
     entries: &HashMap<MessageId, EntryRef<'_>>,
     sources: &[SourceRef],
+    mut on_source_hash: impl FnMut(),
 ) -> Option<String> {
     if sources.is_empty() {
         return None;
@@ -526,7 +565,9 @@ fn source_digest(
         let entry = entries.get(&source.message_id)?;
         hash.update(&entry.id.get().to_le_bytes());
         hash.update(&entry.made.to_le_bytes());
-        hash.update(blake3::hash(&serde_json::to_vec(entry.message).ok()?).as_bytes());
+        let message = serde_json::to_vec(entry.message).ok()?;
+        on_source_hash();
+        hash.update(blake3::hash(&message).as_bytes());
     }
     Some(hash.finalize().to_hex().to_string())
 }

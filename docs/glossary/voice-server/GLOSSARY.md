@@ -44,3 +44,8 @@ A condensed note drawn from one or more original messages in a Conversation.
 **Working Memory**
 
 The current user profile shared across Conversations.
+
+**Turn Context Cache**
+
+The bounded in-memory copies of a Conversation's Message History, Observational Memory and Working Memory that a foreground turn reuses while each stored file keeps its version.
+_Avoid_: session cache, prompt cache

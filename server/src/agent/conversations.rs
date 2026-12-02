@@ -20,6 +20,7 @@ use super::{
 };
 
 const LOG_PREFIX: &str = "conversation-";
+const LOG_SUFFIX: &str = ".jsonl";
 const SUBAGENT_REPORT_AUTHOR: &str = "ursa-subagent-report";
 const SCHEDULED_EXECUTION_AUTHOR: &str = "ursa-scheduled-execution";
 
@@ -162,6 +163,28 @@ impl Sessions {
 
     pub(super) fn turn_locks(&self) -> PathBuf {
         self.root.join("turn-locks")
+    }
+
+    /// The store directory, which identifies this deployment's sessions to a cache.
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The log file Rig keeps a session's Message History in.
+    ///
+    /// Only a cache version stamp reads this layout; every read and write still
+    /// goes through [`Sessions::load`] and [`Sessions::save`].
+    pub(super) fn log_path(&self, id: &ConversationId) -> PathBuf {
+        // Rig's directory store keeps logs in `logs/{name}.jsonl`.
+        self.root
+            .join("logs")
+            .join(format!("{}{LOG_SUFFIX}", id.log_name()))
+    }
+
+    /// The path of a name passed to [`Sessions::store`] file reads and writes.
+    pub(super) fn file_path(&self, name: &str) -> PathBuf {
+        // Rig's directory store keeps other files in `files/{name}`.
+        self.root.join("files").join(name)
     }
 
     fn observation_locks(&self) -> PathBuf {
