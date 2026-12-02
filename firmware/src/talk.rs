@@ -1,11 +1,10 @@
 //! ESP32-S3 adapters for the push-to-talk session.
 
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use protocol::BusinessState;
-
-use crate::voice::Session;
+use crate::voice::Device;
+use crate::wake::NOTIFY;
 use crate::{screen, settings, wifi};
 
 mod capture;
@@ -13,9 +12,9 @@ mod socket;
 use capture::{select_mic_slot, CAPTURE_SAMPLES, MIC_CHANNELS};
 use socket::Socket;
 
-static SESSION: Mutex<Session> = Mutex::new(Session::new());
 const BUTTON_POLL: Duration = Duration::from_millis(5);
 const BUTTON_DEBOUNCE: Duration = Duration::from_millis(10);
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 #[repr(C)]
 #[derive(Default)]
@@ -41,7 +40,7 @@ unsafe extern "C" {
     fn ursa_button_pressed() -> i32;
 }
 
-pub fn start() {
+pub fn start(device: &Arc<Device>) {
     let button_ready = unsafe { ursa_button_init() } == 0;
     if !button_ready {
         log::error!("BOOT 按键初始化失败");
@@ -65,43 +64,31 @@ pub fn start() {
         }
     }
     if started == 0 {
-        spawn("talk-playback", 16_384, playback);
+        spawn("talk-playback", 16_384, device, playback);
         if button_ready {
-            spawn("talk-capture", 12_288, capture);
-            spawn("talk-button", 8_192, button);
+            spawn("talk-capture", 12_288, device, capture);
+            spawn("talk-button", 8_192, device, button);
         }
     }
-    spawn("talk-link", 12_288, link);
+    spawn("talk-link", 12_288, device, link);
 }
 
-fn spawn(name: &str, stack: usize, run: fn()) {
+fn spawn(name: &str, stack: usize, device: &Arc<Device>, run: fn(Arc<Device>)) {
+    let device = Arc::clone(device);
     if let Err(error) = std::thread::Builder::new()
         .name(name.into())
         .stack_size(stack)
-        .spawn(run)
+        .spawn(move || run(device))
     {
         log::error!("{name} 线程没有起来 {error}");
     }
 }
 
-pub fn status() -> BusinessState {
-    SESSION.lock().expect("voice session").status()
-}
-
-pub fn is_active() -> bool {
-    SESSION.lock().expect("voice session").is_active()
-}
-
-#[cfg(feature = "face-debug")]
-pub fn debug_facts() -> (BusinessState, bool, bool, bool) {
-    SESSION.lock().expect("voice session").debug_facts()
-}
-
-fn mute() {
+pub(crate) fn mute() {
     unsafe { ursa_audio_clear() };
 }
 
-fn button() {
+fn button(device: Arc<Device>) {
     let mut raw_held = false;
     let mut held = false;
     let mut changed_at = Instant::now();
@@ -112,7 +99,7 @@ fn button() {
             changed_at = Instant::now();
         } else if raw != held && changed_at.elapsed() >= BUTTON_DEBOUNCE {
             held = raw;
-            SESSION.lock().expect("voice session").button(held, mute);
+            device.update(|session, mute| session.button(held, mute));
             screen::note_activity();
             log::info!("BOOT 按键{}", if raw { "按下" } else { "松开" });
         }
@@ -120,10 +107,10 @@ fn button() {
     }
 }
 
-fn capture() {
+fn capture(device: Arc<Device>) {
     let mut pcm = [0i16; CAPTURE_SAMPLES * MIC_CHANNELS];
     loop {
-        let token = SESSION.lock().expect("voice session").capture_token();
+        let token = device.with_session(|session| session.capture_token());
         // 持续排空 RX。按键按下时功放已静音，只需提取物理麦克风的槽位。
         let read =
             unsafe { ursa_audio_read(pcm.as_mut_ptr().cast(), std::mem::size_of_val(&pcm) as i32) };
@@ -132,20 +119,15 @@ fn capture() {
             std::thread::sleep(Duration::from_millis(20));
         } else if let Some(token) = token {
             let mono = select_mic_slot(&mut pcm);
-            SESSION
-                .lock()
-                .expect("voice session")
-                .push_capture(token, mono);
+            device.update(|session, _| session.push_capture(token, mono));
         }
     }
 }
 
-fn playback() {
+fn playback(device: Arc<Device>) {
     loop {
-        let (frame, generation) = {
-            let mut session = SESSION.lock().expect("voice session");
-            (session.playback_frame(), unsafe { ursa_audio_generation() })
-        };
+        let (frame, generation) = device
+            .with_session(|session| (session.playback_frame(), unsafe { ursa_audio_generation() }));
         let mut accepted = AcceptedAudioRange::default();
         // 板级写入在代数变化时取消等待，并返回该调用在原代数下已接受的区间。
         // PCM 和区间结构在整个同步调用期间有效，板级只写入区间结构。
@@ -157,79 +139,81 @@ fn playback() {
                 &mut accepted,
             )
         };
-        let mut session = SESSION.lock().expect("voice session");
-        if !session.frame_is_current(&frame) {
-            continue;
-        }
         if written != 0 {
-            log::error!("喇叭写入失败 {written}");
-            session.output_failed(mute);
-            drop(session);
-            std::thread::sleep(Duration::from_millis(200));
+            let failed = device.update(|session, mute| {
+                if !session.frame_is_current(&frame) {
+                    return false;
+                }
+                session.output_failed(mute);
+                true
+            });
+            if failed {
+                log::error!("喇叭写入失败 {written}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
             continue;
         }
-        debug_assert_eq!(accepted.end - accepted.start, frame.samples.len() as u64);
-        let drained = unsafe { ursa_audio_output_position() };
-        let audible = unsafe { ursa_audio_output_active() };
-        session.output_progress(&frame, accepted.start, drained, audible);
+        device.update(|session, _| {
+            if !session.frame_is_current(&frame) {
+                return false;
+            }
+            debug_assert_eq!(accepted.end - accepted.start, frame.samples.len() as u64);
+            let drained = unsafe { ursa_audio_output_position() };
+            let audible = unsafe { ursa_audio_output_active() };
+            session.output_progress(&frame, accepted.start, drained, audible)
+        });
     }
 }
 
-fn link() {
+fn link(device: Arc<Device>) {
+    let mut retry_at = Instant::now();
     loop {
-        let url = wifi::station_ready().then(settings::server_url).flatten();
-        if let Some(url) = url {
-            let connection = SESSION
-                .lock()
-                .expect("voice session")
-                .begin_connection(mute);
-            log::info!("连接 {url}");
-            match Socket::connect(&url, connection) {
-                Ok(mut socket) => {
-                    let started = Instant::now();
-                    while SESSION
-                        .lock()
-                        .expect("voice session")
-                        .is_current(connection)
-                        && wifi::station_ready()
-                        && settings::server_url().as_deref() == Some(url.as_str())
-                    {
-                        if socket.is_connected() {
-                            let ticket = SESSION
-                                .lock()
-                                .expect("voice session")
-                                .next_uplink(connection);
-                            if let Some(ticket) = ticket {
-                                let can_send =
-                                    SESSION.lock().expect("voice session").can_send(&ticket);
-                                if can_send && !socket.send(ticket.wire()) {
-                                    log::error!("语音上行发送失败");
-                                    break;
-                                }
-                                continue;
-                            }
-                        } else if started.elapsed() >= Duration::from_secs(8) {
-                            break;
+        // 先读版本再检查 Wi-Fi 和地址。发布者在同一把会话锁下更新快照并通知。
+        let (seen, url) = device.with_session(|_| {
+            let seen = NOTIFY.version();
+            let url = wifi::station_ready()
+                .then(settings::server_url_snapshot)
+                .flatten();
+            (seen, url)
+        });
+        let delay = retry_at.saturating_duration_since(Instant::now());
+        let Some(url) = url.filter(|_| delay.is_zero()) else {
+            let timeout = if delay.is_zero() {
+                Device::IDLE_WAIT
+            } else {
+                delay
+            };
+            NOTIFY.wait(seen, timeout);
+            continue;
+        };
+
+        let connection = device.begin_connection();
+        let started = Instant::now();
+        log::info!("连接 {url}");
+        match Socket::connect(&url, Arc::clone(&device), connection) {
+            Ok(mut socket) => {
+                device.run_link(
+                    connection,
+                    started,
+                    || {
+                        wifi::station_ready()
+                            && settings::server_url_snapshot().as_deref() == Some(url.as_ref())
+                    },
+                    |frame| {
+                        let sent = socket.send(frame);
+                        if !sent {
+                            log::error!("语音上行发送失败");
                         }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    SESSION
-                        .lock()
-                        .expect("voice session")
-                        .disconnect(connection, mute);
-                    drop(socket);
-                }
-                Err(error) => {
-                    SESSION
-                        .lock()
-                        .expect("voice session")
-                        .disconnect(connection, mute);
-                    log::error!("连接失败 {error}");
-                }
+                        sent
+                    },
+                );
+                device.update(|session, mute| session.disconnect(connection, mute));
             }
-            std::thread::sleep(Duration::from_secs(1));
-        } else {
-            std::thread::sleep(Duration::from_millis(200));
+            Err(error) => {
+                device.update(|session, mute| session.disconnect(connection, mute));
+                log::error!("连接失败 {error}");
+            }
         }
+        retry_at = Instant::now() + RECONNECT_DELAY;
     }
 }

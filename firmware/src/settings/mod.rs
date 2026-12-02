@@ -15,4 +15,9 @@ pub use preferences::{
 #[cfg(target_os = "espidf")]
 pub use controls::{brightness, note_audio_ready, step_brightness, step_volume, volume};
 #[cfg(target_os = "espidf")]
-pub use nvs::{load_network_settings, save_server, server_settings_json, server_url, NvsWifiStore};
+#[expect(unused_imports, reason = "保留原有的设备设置读取入口")]
+pub use nvs::server_url;
+#[cfg(target_os = "espidf")]
+pub use nvs::{
+    load_network_settings, save_server, server_settings_json, server_url_snapshot, NvsWifiStore,
+};

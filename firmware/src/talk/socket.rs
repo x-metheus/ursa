@@ -2,14 +2,15 @@
 //! chunks as text and omits payload offsets and FIN from its events.
 
 use std::ffi::{c_void, CString};
+use std::sync::Arc;
 
 use esp_idf_svc::hal::delay::TickType;
 use esp_idf_svc::sys::{self, EspError};
 
-use super::{mute, SESSION};
-use crate::voice::{DownlinkMessage, MessageReassembly, Uplink};
+use crate::voice::{Device, DownlinkMessage, MessageReassembly, Uplink};
 
 struct Callback {
+    device: Arc<Device>,
     connection: u64,
     message: MessageReassembly,
 }
@@ -20,7 +21,7 @@ pub struct Socket {
 }
 
 impl Socket {
-    pub fn connect(url: &str, connection: u64) -> Result<Self, EspError> {
+    pub fn connect(url: &str, device: Arc<Device>, connection: u64) -> Result<Self, EspError> {
         let url = CString::new(url)
             .map_err(|_| EspError::from_infallible::<{ sys::ESP_ERR_INVALID_ARG }>())?;
         let config = sys::esp_websocket_client_config_t {
@@ -44,6 +45,7 @@ impl Socket {
         let mut socket = Self {
             handle,
             _callback: Box::new(Callback {
+                device,
                 connection,
                 message: MessageReassembly::default(),
             }),
@@ -58,10 +60,6 @@ impl Socket {
         })?;
         sys::esp!(unsafe { sys::esp_websocket_client_start(handle) })?;
         Ok(socket)
-    }
-
-    pub fn is_connected(&self) -> bool {
-        unsafe { sys::esp_websocket_client_is_connected(self.handle) }
     }
 
     pub fn send(&mut self, uplink: Uplink) -> bool {
@@ -113,7 +111,10 @@ unsafe extern "C" fn event(
     let connection = callback.connection;
     match id as EventId {
         sys::esp_websocket_event_id_t_WEBSOCKET_EVENT_CONNECTED => {
-            if SESSION.lock().expect("voice session").connected(connection) {
+            if callback
+                .device
+                .update(|session, _| session.connected(connection))
+            {
                 log::info!("语音会话已连接");
             }
         }
@@ -126,10 +127,9 @@ unsafe extern "C" fn event(
                 if data.op_code == 8 {
                     disconnect(callback);
                 } else if let Some(event) = receive(&mut callback.message, data) {
-                    SESSION
-                        .lock()
-                        .expect("voice session")
-                        .receive(connection, event, mute);
+                    callback
+                        .device
+                        .update(|session, mute| session.receive(connection, event, mute));
                 }
             }
         }
@@ -166,10 +166,9 @@ fn receive(
 
 fn disconnect(callback: &mut Callback) {
     callback.message.reset();
-    if SESSION
-        .lock()
-        .expect("voice session")
-        .disconnect(callback.connection, mute)
+    if callback
+        .device
+        .update(|session, mute| session.disconnect(callback.connection, mute))
     {
         log::info!("语音会话断开");
     }

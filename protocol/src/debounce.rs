@@ -31,6 +31,11 @@ impl StateDebouncer {
                 return self.output;
             }
         }
+        self.settle(raw, now_ms)
+    }
+
+    /// 立即采用显式输入产生的状态，并从这一刻重新计时。
+    pub fn settle(&mut self, raw: BusinessState, now_ms: u64) -> BusinessState {
         self.output = raw;
         self.entered_ms = now_ms;
         self.left_ms = None;
@@ -155,6 +160,19 @@ mod tests {
             }
             assert_eq!(debouncer.update(Thinking, 363), Thinking);
         }
+    }
+
+    #[test]
+    fn explicit_state_takes_effect_immediately_and_restarts_the_hold() {
+        let mut debouncer = StateDebouncer::new();
+        assert_eq!(debouncer.update(Speaking, 0), Speaking);
+        assert_eq!(debouncer.update(Listening, 33), Speaking);
+        assert_eq!(debouncer.settle(Listening, 66), Listening);
+        assert_eq!(debouncer.settle(Thinking, 99), Thinking);
+        assert_eq!(debouncer.settle(Listening, 132), Listening);
+        assert_eq!(debouncer.update(Speaking, 165), Listening);
+        assert_eq!(debouncer.update(Speaking, 431), Listening);
+        assert_eq!(debouncer.update(Speaking, 432), Speaking);
     }
 
     #[test]
