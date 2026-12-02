@@ -4,7 +4,7 @@ use rig::{
     message::{CallId, UserContent},
 };
 use rig_memory::DirStore;
-use server::agent::{BackgroundResultId, ConnectionId, Reply};
+use server::agent::{BackgroundResultId, ConnectionId, Reply, SpokenTurn};
 
 use super::*;
 
@@ -51,12 +51,12 @@ async fn check_report_relatedness(fragments: &[&str], expected: &[&str]) {
 
         results.await_input();
         let mut submission = agent
-            .ask_with_result_delivery(
-                &results,
-                fixture::HANDOFF.into(),
+            .ask(SpokenTurn::delivering(
+                results.clone(),
+                fixture::HANDOFF,
                 vec![],
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
         fixture
@@ -74,7 +74,12 @@ async fn check_report_relatedness(fragments: &[&str], expected: &[&str]) {
         ));
         let completion = reports.recv().await.unwrap();
         let mut reply = agent
-            .ask_with_result_delivery(&results, CONTINUE.into(), vec![], CancellationToken::new())
+            .ask(SpokenTurn::delivering(
+                results.clone(),
+                CONTINUE,
+                vec![],
+                CancellationToken::new(),
+            ))
             .await
             .unwrap();
         let classifier = fixture.models.recv().await.unwrap();

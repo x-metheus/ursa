@@ -101,6 +101,17 @@ pub struct ResultSegment {
     pub(super) history_saved: bool,
 }
 
+#[cfg(test)]
+impl ResultSegment {
+    pub(crate) fn for_test(id: BackgroundResultId, text: &str) -> Self {
+        Self {
+            id,
+            text: text.into(),
+            history_saved: true,
+        }
+    }
+}
+
 /// Pending result delivery and relatedness policy for one live connection.
 /// The transport takes ownership of each result when its Spoken segment starts.
 #[derive(Clone)]
@@ -372,6 +383,20 @@ impl ResultDelivery {
             }
         }
         candidates
+    }
+}
+
+#[cfg(test)]
+impl ResultDelivery {
+    pub(crate) fn offer_for_test(&self, segment: &ResultSegment) {
+        self.offer(BackgroundResult {
+            id: segment.id.clone(),
+            turn: SourceRef::new(&self.conversation, rig::conversation::MessageId::default()),
+            connection: self.connection,
+            goal: segment.text.clone(),
+            speech: segment.text.clone(),
+            history_saved: true,
+        });
     }
 }
 

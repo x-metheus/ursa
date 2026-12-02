@@ -6,7 +6,7 @@ use rig::{
     providers::openai::wire::OpenAIConfig,
 };
 use serde_json::{Value, json};
-use server::agent::{Agent, ConversationId, Reply};
+use server::agent::{Agent, ConversationId, Reply, SpokenTurn};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify},
@@ -263,12 +263,12 @@ async fn automatic_profile_does_not_delay_replies_or_explicit_updates() {
         assert!(!profile.exists());
         assert_eq!(ask(&agent, &room, PROBE).await, "资料中没有这项偏好");
         assert_eq!(ask(&agent, &room, AUTOMATIC_NOTE).await, "收到");
-        let mut replies = agent.ask(room.clone(), CLEAR_INTERESTS.into(), vec![], CancellationToken::new()).await.unwrap();
+        let mut replies = agent.ask(SpokenTurn::new(room.clone(), CLEAR_INTERESTS, vec![], CancellationToken::new())).await.unwrap();
         explicit.started.notified().await;
         assert!(matches!(replies.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
         assert!(!profile.exists());
         explicit.release.notify_one();
-        assert!(matches!(replies.recv().await, Some(Reply::Segment(text)) if text == "资料已是所请求的状态"));
+        assert!(matches!(replies.recv().await, Some(Reply::Segment { text, .. }) if text == "资料已是所请求的状态"));
         assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
         assert!(replies.recv().await.is_none());
 
@@ -309,18 +309,18 @@ fn public_profile(bytes: &[u8]) -> Value {
 
 async fn ask(agent: &Agent, conversation: &ConversationId, input: &str) -> String {
     let mut receiver = agent
-        .ask(
+        .ask(SpokenTurn::new(
             conversation.clone(),
-            input.into(),
+            input,
             vec![],
             CancellationToken::new(),
-        )
+        ))
         .await
         .unwrap();
     let mut reply = String::new();
     while let Some(event) = receiver.recv().await {
         match event {
-            Reply::Segment(text) => reply.push_str(&text),
+            Reply::Segment { text, .. } => reply.push_str(&text),
             Reply::SegmentEnd => reply.push('\n'),
             Reply::Background(_) => panic!("Standalone Agent emitted an automatic result"),
             Reply::Failed => panic!("Agent failed on {input}"),

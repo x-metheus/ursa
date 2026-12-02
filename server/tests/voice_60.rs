@@ -6,7 +6,10 @@ use rig::{
 };
 use rig_memory::{DirStore, Files};
 use serde_json::{Value, json};
-use server::agent::{Agent, ConnectionId, ConversationId, Delivery, Reply};
+use server::agent::{
+    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, DeliveryPoint,
+    DeliverySource, Reply, SpokenTurn,
+};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -37,12 +40,20 @@ async fn foreground_request_keeps_static_prefix_ahead_of_playback_state() {
         for (segment, confirmed) in [(1, false), (2, true)] {
             results.await_input();
             let mut replies = agent
-                .ask_with_result_delivery(
-                    &results,
+                .ask(SpokenTurn::delivering(
+                    results.clone(),
                     format!("Answer question {segment}"),
-                    vec![Delivery { segment, confirmed }],
+                    vec![Delivery {
+                        segment,
+                        source: DeliverySource::Result(BackgroundResultId::ScheduledExecution(1)),
+                        point: if confirmed {
+                            DeliveryPoint::Acknowledged
+                        } else {
+                            DeliveryPoint::FirstAudioWritten
+                        },
+                    }],
                     CancellationToken::new(),
-                )
+                ))
                 .await
                 .unwrap();
             let request = fixture.models.recv().await.unwrap();
@@ -68,7 +79,7 @@ async fn foreground_request_keeps_static_prefix_ahead_of_playback_state() {
             assert!(prompt.contains(&format!("Segment {segment}: playback {state}")));
             prefixes.push(prompt[..positions[5]].to_owned());
             request.answer(json!({"content":"A short answer."}));
-            assert!(matches!(replies.recv().await, Some(Reply::Segment(_))));
+            assert!(matches!(replies.recv().await, Some(Reply::Segment { .. })));
             assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
             assert!(replies.recv().await.is_none());
         }
@@ -271,12 +282,12 @@ async fn foreground(
     input: &str,
 ) -> Value {
     let replies = agent
-        .ask(
+        .ask(SpokenTurn::new(
             id.clone(),
             input.to_owned(),
             vec![],
             CancellationToken::new(),
-        )
+        ))
         .await
         .unwrap();
     complete(fixture.models.recv().await.unwrap(), replies).await
@@ -285,7 +296,9 @@ async fn foreground(
 async fn complete(request: Request, mut replies: mpsc::UnboundedReceiver<Reply>) -> Value {
     let body = request.body.clone();
     request.answer(json!({"content": FOREGROUND_REPLY}));
-    assert!(matches!(replies.recv().await, Some(Reply::Segment(text)) if text == FOREGROUND_REPLY));
+    assert!(
+        matches!(replies.recv().await, Some(Reply::Segment { text, .. }) if text == FOREGROUND_REPLY)
+    );
     assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
     assert!(replies.recv().await.is_none());
     body

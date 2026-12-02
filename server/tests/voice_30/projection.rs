@@ -40,10 +40,10 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
         let results = agent.result_delivery(id.clone(), connection);
         let mut reports = agent.subagent_reports();
         let mut handoff = agent
-            .ask_with_connection(id.clone(), HANDOFF.into(), Vec::new(), CancellationToken::new(), Some(connection))
+            .ask(SpokenTurn::delivering(results.clone(), HANDOFF, Vec::new(), CancellationToken::new()))
             .await
             .unwrap();
-        assert!(matches!(handoff.recv().await, Some(Reply::Segment(_))), "handoff must be acknowledged");
+        assert!(matches!(handoff.recv().await, Some(Reply::Segment { .. })), "handoff must be acknowledged");
         assert!(matches!(handoff.recv().await, Some(Reply::SegmentEnd)));
         assert!(handoff.recv().await.is_none());
         assert_eq!(reports.recv().await.unwrap().goal, GOAL);
@@ -54,12 +54,12 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
             }
         }
         let mut replies = agent
-            .ask(
+            .ask(SpokenTurn::new(
                 id.clone(),
-                UNANSWERED.into(),
+                UNANSWERED,
                 Vec::new(),
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
         assert!(matches!(replies.recv().await, Some(Reply::Failed)));
@@ -91,7 +91,7 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
 
         results.await_input();
         let mut replies = agent
-            .ask_with_result_delivery(&results, FOLLOW_UP.into(), Vec::new(), CancellationToken::new())
+            .ask(SpokenTurn::delivering(results.clone(), FOLLOW_UP, Vec::new(), CancellationToken::new()))
             .await
             .unwrap();
         let reply = replies.recv().await;
@@ -102,7 +102,7 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
         });
         assert!(matches!(reply, Some(Reply::Background(segment)) if segment.text == REPORT), "the classifier must match the result using the four most recent historical user texts: {classifier_input:?}");
         drop(requests);
-        assert!(matches!(replies.recv().await, Some(Reply::Segment(_))));
+        assert!(matches!(replies.recv().await, Some(Reply::Segment { .. })));
         assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
         assert!(replies.recv().await.is_none());
         let request = streamed_request(&provider, FOLLOW_UP).await;

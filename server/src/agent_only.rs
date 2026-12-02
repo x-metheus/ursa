@@ -1,6 +1,6 @@
 //! Run the Agent from the command line without a Voice Server.
 
-use server::agent::{Agent, AgentError, ConversationId, Reply};
+use server::agent::{Agent, AgentError, ConversationId, Reply, SpokenTurn};
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn run_agent_only(
@@ -13,11 +13,16 @@ pub(super) async fn run_agent_only(
         return Ok(());
     };
     let mut replies = agent
-        .ask(conversation, text, Vec::new(), CancellationToken::new())
+        .ask(SpokenTurn::new(
+            conversation,
+            text,
+            Vec::new(),
+            CancellationToken::new(),
+        ))
         .await?;
     while let Some(reply) = replies.recv().await {
         match reply {
-            Reply::Segment(text) => print!("{text}"),
+            Reply::Segment { text, .. } => print!("{text}"),
             Reply::SegmentEnd => println!(),
             Reply::Background(segment) => println!("{}", segment.text),
             Reply::Failed => return Err("Agent turn failed".into()),

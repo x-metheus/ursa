@@ -8,6 +8,14 @@ The voice server manages conversations, generates responses, and carries out wor
 
 One interaction from the start of speech or a button press through the device's acknowledgment that the response has finished playing. An interruption can end the turn early.
 
+**Delivery fact**
+
+What one Spoken segment spoke, named by its source message or stable result ID, and how far it advanced toward device acknowledgment.
+
+**Segment lifecycle point**
+
+One of four ordered points a Spoken segment advances through: text selected with its saved source, delivery claim taken, first PCM frame written, and playback acknowledged.
+
 **Task request**
 
 A request from the foreground agent for a subagent to carry out work. The work can outlive the Voice turn that initiated it.

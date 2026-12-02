@@ -10,7 +10,7 @@ use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post
 use rig::{AgentBuilder, http_client::ReqwestClient, providers::openai::wire::OpenAIConfig};
 use rig_memory::{DirStore, Store};
 use serde_json::{Value, json};
-use server::agent::{Agent, ConversationId, Observation, Reply};
+use server::agent::{Agent, ConversationId, Observation, Reply, SpokenTurn};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify},
@@ -223,12 +223,12 @@ async fn failed_input_save_stops_before_calling_the_provider() {
     let path = directory.path().join("voice-sessions/.rig-memory.lock");
     std::fs::create_dir_all(&path).unwrap();
     let mut replies = agent
-        .ask(
+        .ask(SpokenTurn::new(
             conversation.clone(),
-            TARGET.into(),
+            TARGET,
             Vec::new(),
             CancellationToken::new(),
-        )
+        ))
         .await
         .unwrap();
     assert!(matches!(replies.recv().await, Some(Reply::Failed)));
@@ -270,18 +270,18 @@ fn contains(message: &rig::completion::Message, text: &str) -> bool {
 
 async fn ask(agent: &Agent, conversation: &ConversationId, text: &str) {
     let mut replies = agent
-        .ask(
+        .ask(SpokenTurn::new(
             conversation.clone(),
-            text.into(),
+            text,
             Vec::new(),
             CancellationToken::new(),
-        )
+        ))
         .await
         .unwrap();
     let mut spoke = false;
     while let Some(reply) = replies.recv().await {
         match reply {
-            Reply::Segment(_) => spoke = true,
+            Reply::Segment { .. } => spoke = true,
             Reply::SegmentEnd => {}
             Reply::Background(_) => panic!("Standalone Agent emitted an automatic result"),
             Reply::Failed => panic!("Agent turn failed for {text}"),
