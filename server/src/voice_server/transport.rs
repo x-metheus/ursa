@@ -14,26 +14,38 @@ pub(super) enum DownlinkFrame {
     Audio(DownlinkAudio),
 }
 
-#[cfg(test)]
 impl DownlinkFrame {
-    /// Audio can be discarded before the device accepts it.
-    pub(super) fn is_audio(&self) -> bool {
-        matches!(self, Self::Audio(_))
+    pub(super) fn playback_write(&self) -> Option<PlaybackWrite> {
+        match self {
+            Self::Audio(audio) => Some(PlaybackWrite::Audio {
+                segment: audio.segment,
+                samples: audio.samples.len(),
+            }),
+            Self::Control(VoiceEvent::SegmentEnd { segment }) => {
+                Some(PlaybackWrite::SegmentEnd { segment: *segment })
+            }
+            Self::Control(_) => None,
+        }
     }
 }
 
-/// A device event or a wake-up that the bounded write queue has room again.
+/// Segment frames whose completed writes advance playback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlaybackWrite {
+    Audio { segment: u64, samples: usize },
+    SegmentEnd { segment: u64 },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum UplinkEvent {
     Frame(UplinkFrame),
-    /// The device accepted queued frames, so a producer throttled on `write_room`
-    /// may continue.
+    Written(PlaybackWrite),
+    /// A control frame was written and the queue may have room again.
     Writable,
 }
 
-/// Frames the transport may hold for a device that is not draining.
-/// An audio frame is `protocol::FRAME_MS` (20 ms) of PCM, so this is
-/// 50 frames (1 s) of audio plus `WRITE_CONTROL_HEADROOM` control frames.
+/// Maximum number of frames queued for a device that is not draining.
+/// A session waits for each PCM write to complete before queuing another.
 pub(super) const WRITE_QUEUE_FRAMES: usize = 56;
 
 /// Room kept for the control frames one turn needs (Interrupted, Recording,
@@ -45,7 +57,8 @@ pub(super) const WRITE_CONTROL_HEADROOM: usize = 6;
 /// The device side of a Voice Server session, including connection liveness.
 pub(super) trait DeviceTransport: Send {
     /// Wait for the next device event, writing queued frames while it waits.
-    /// `Writable` reports progress draining the write queue. `None` is a clean disconnect.
+    /// `Written` reports a playback frame flushed to the connection, before any
+    /// uplink that follows that write. `None` is a clean disconnect.
     /// Cancellation preserves any partially received frame and queued writes.
     fn recv(&mut self) -> impl Future<Output = Result<Option<UplinkEvent>, TransportError>> + Send;
 
@@ -56,10 +69,9 @@ pub(super) trait DeviceTransport: Send {
     /// Frames the queue still accepts.
     fn write_room(&self) -> usize;
 
-    /// Drop queued audio frames the device has not accepted yet, keeping queued
-    /// control frames in order. Used when a turn is interrupted or failed so the
-    /// device never plays audio from a segment the server gave up on.
-    fn discard_queued_audio(&mut self);
+    /// Drop PCM and segment end frames that have not started writing. Keep other
+    /// control frames in order. A frame already writing must finish in wire order.
+    fn discard_queued_playback(&mut self);
 
     /// Finish closing the connection. Cancellation drops the connection.
     fn close(self) -> impl Future<Output = Result<(), TransportError>> + Send;

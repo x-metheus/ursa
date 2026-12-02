@@ -66,45 +66,23 @@ impl MemoryDevice {
 
 impl DeviceTransport for MemoryTransport {
     async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
-        let mut paused = *self.paused.borrow();
-        let mut watch_pause = true;
         loop {
-            if !paused {
-                let mut delivered = false;
-                while let Some(frame) = self.queue.pop_front() {
-                    match self.downlink.try_send(frame) {
-                        Ok(()) => delivered = true,
-                        Err(mpsc::error::TrySendError::Full(frame)) => {
-                            self.queue.push_front(frame);
-                            break;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
-                    }
-                }
-                if delivered {
-                    return Ok(Some(UplinkEvent::Writable));
-                }
-            }
-            let mut pause_changed = false;
+            let paused = *self.paused.borrow_and_update();
             tokio::select! {
                 biased;
-                change = self.paused.changed(), if watch_pause => match change {
-                    Ok(()) => pause_changed = true,
-                    Err(_) => watch_pause = false,
-                },
-                permit = self.downlink.reserve(), if !paused && !self.queue.is_empty() => {
-                    match permit {
-                        Ok(permit) => {
-                            permit.send(self.queue.pop_front().expect("queued frame"));
-                            return Ok(Some(UplinkEvent::Writable));
-                        }
-                        Err(_) => return Ok(None),
+                change = self.paused.changed() => {
+                    if change.is_err() {
+                        return Ok(None);
                     }
                 }
+                permit = self.downlink.reserve(), if !paused && !self.queue.is_empty() => {
+                    let Ok(permit) = permit else { return Ok(None) };
+                    let frame = self.queue.pop_front().expect("queued frame");
+                    let event = frame.playback_write().map_or(UplinkEvent::Writable, UplinkEvent::Written);
+                    permit.send(frame);
+                    return Ok(Some(event));
+                }
                 uplink = self.uplink.recv() => return Ok(uplink.map(UplinkEvent::Frame)),
-            }
-            if pause_changed {
-                paused = *self.paused.borrow();
             }
         }
     }
@@ -121,8 +99,8 @@ impl DeviceTransport for MemoryTransport {
         WRITE_QUEUE_FRAMES - self.queue.len()
     }
 
-    fn discard_queued_audio(&mut self) {
-        self.queue.retain(|frame| !frame.is_audio());
+    fn discard_queued_playback(&mut self) {
+        self.queue.retain(|frame| frame.playback_write().is_none());
     }
 
     async fn close(self) -> Result<(), TransportError> {

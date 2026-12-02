@@ -11,12 +11,17 @@ use std::{
     future::pending,
     pin::Pin,
     sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use futures::{Stream, StreamExt, future::BoxFuture, stream};
 use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time,
+};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, Span};
 
@@ -27,7 +32,7 @@ use crate::agent::{
 
 use self::{
     transport::{
-        DeviceTransport, DownlinkFrame, TransportError, UplinkEvent, UplinkFrame,
+        DeviceTransport, DownlinkFrame, PlaybackWrite, TransportError, UplinkEvent, UplinkFrame,
         WRITE_CONTROL_HEADROOM,
     },
     websocket_transport::WebSocketTransport,
@@ -35,10 +40,18 @@ use self::{
 
 const MAX_RECORDING_BYTES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize * size_of::<i16>();
 
-/// Provider PCM blocks queued ahead of playback. The provider awaits this
-/// queue, so eight blocks bound a stalled consumer to a few hundred ms while
-/// still absorbing network jitter from the synthesis socket.
-const SYNTHESIS_AUDIO_QUEUE_BLOCKS: usize = 8;
+/// Allow 160 ms of provider PCM per segment and bound the number of tiny blocks.
+const SYNTHESIS_AUDIO_QUEUE_SAMPLES: usize = 8 * protocol::SAMPLES_PER_FRAME;
+const SYNTHESIS_AUDIO_QUEUE_BLOCKS: usize = 32;
+
+/// Leave room in the device's 500 ms playback buffer for prebuffering and jitter.
+const PLAYBACK_HEADROOM: Duration = Duration::from_millis(200);
+
+fn pcm_duration(samples: u64) -> Duration {
+    let rate = u64::from(protocol::SAMPLE_RATE_HZ);
+    let nanos = (samples % rate) * 1_000_000_000 / rate;
+    Duration::new(samples / rate, nanos as u32)
+}
 
 /// Text increments queued for one synthesis session. The provider sends one
 /// protocol frame per increment and drains this queue as it writes, so 256
@@ -167,8 +180,50 @@ pub enum SynthesisInput {
     Finish,
 }
 
-/// Provider output for one synthesis session.
-pub type SynthesisOutput = mpsc::Sender<Result<Vec<i16>, SynthesisError>>;
+type PcmBlock = Result<Vec<i16>, SynthesisError>;
+
+/// Provider output for one synthesis session. PCM reserves capacity by sample
+/// count before enqueueing, and large blocks are sent in downlink-sized pieces.
+#[derive(Clone)]
+pub struct SynthesisOutput {
+    audio: mpsc::Sender<(PcmBlock, OwnedSemaphorePermit)>,
+    samples: Arc<Semaphore>,
+}
+
+impl SynthesisOutput {
+    pub async fn send(&self, block: PcmBlock) -> Result<(), mpsc::error::SendError<PcmBlock>> {
+        if let Ok(pcm) = &block
+            && pcm.len() > protocol::SAMPLES_PER_FRAME
+        {
+            for samples in pcm.chunks(protocol::SAMPLES_PER_FRAME) {
+                if self.send_block(Ok(samples.to_vec())).await.is_err() {
+                    return Err(mpsc::error::SendError(block));
+                }
+            }
+            return Ok(());
+        }
+        self.send_block(block).await
+    }
+
+    async fn send_block(&self, block: PcmBlock) -> Result<(), mpsc::error::SendError<PcmBlock>> {
+        let samples = block.as_ref().map_or(0, Vec::len) as u32;
+        let permit = tokio::select! {
+            biased;
+            () = self.audio.closed() => return Err(mpsc::error::SendError(block)),
+            permit = self.samples.clone().acquire_many_owned(samples) => {
+                permit.expect("synthesis sample budget remains open")
+            }
+        };
+        self.audio
+            .send((block, permit))
+            .await
+            .map_err(|mpsc::error::SendError((block, _))| mpsc::error::SendError(block))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.audio.is_closed()
+    }
+}
 
 /// One logical spoken segment with independently streaming text and audio.
 #[must_use]
@@ -215,22 +270,40 @@ impl SynthesisSession {
     {
         let (input, text) = mpsc::channel(SYNTHESIS_TEXT_QUEUE_INCREMENTS);
         let (output, mut audio) = mpsc::channel(SYNTHESIS_AUDIO_QUEUE_BLOCKS);
+        let output = SynthesisOutput {
+            audio: output,
+            samples: Arc::new(Semaphore::new(SYNTHESIS_AUDIO_QUEUE_SAMPLES)),
+        };
         let cancel = CancellationToken::new();
         let cancel_on_drop = cancel.clone().drop_guard();
-        tokio::spawn(async move {
+        let mut task = Some(tokio::spawn(async move {
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => {}
-                () = async {
-                    if let Err(error) = run(text, output.clone()).await {
-                        let _ = output.send(Err(error)).await;
-                    }
-                } => {}
+                () = cancel.cancelled() => Ok(()),
+                result = async { run(text, output).await } => result,
             }
-        });
+        }));
+        let mut failure = None;
         let audio = Box::pin(stream::poll_fn(move |cx| {
             let _guard = &cancel_on_drop;
-            audio.poll_recv(cx)
+            if let Some(running) = &mut task
+                && let Poll::Ready(result) = Pin::new(running).poll(cx)
+            {
+                task = None;
+                audio.close();
+                failure = match result {
+                    Ok(result) => result.err(),
+                    Err(error) => Some(SynthesisError::new(
+                        SynthesisErrorKind::Finish,
+                        format!("synthesis task ended abnormally: {error}"),
+                    )),
+                };
+            }
+            match audio.poll_recv(cx) {
+                Poll::Ready(Some((block, _))) => Poll::Ready(Some(block)),
+                Poll::Ready(None) if task.is_none() => Poll::Ready(failure.take().map(Err)),
+                _ => Poll::Pending,
+            }
         }));
         Self {
             input: SynthesisText(input),
@@ -313,17 +386,24 @@ impl DeliveryLedger {
         self.pending.clone()
     }
 
-    /// Record facts from a finished playback. Foreground turns replace the ledger once
-    /// they speak; idle announcements append so the prior foreground turn's facts survive.
-    fn record(&mut self, facts: Vec<Delivery>, announcement: bool) {
-        if facts.is_empty() {
-            return;
+    /// End the current phase and retain its playback facts for the next foreground turn.
+    fn finish_playback(&mut self, phase: &mut Phase, span: &Span) -> Option<Vec<u64>> {
+        let Phase::Reply(playback) = std::mem::replace(phase, Phase::Idle) else {
+            return None;
+        };
+        playback.log_abandoned_result(span);
+        let unconfirmed = playback
+            .facts
+            .iter()
+            .filter(|fact| !fact.is_confirmed())
+            .map(|fact| fact.segment)
+            .collect();
+        if playback.announcement {
+            self.pending.extend(playback.facts);
+        } else if !playback.facts.is_empty() {
+            self.pending = playback.facts;
         }
-        if announcement {
-            self.pending.extend(facts);
-        } else {
-            self.pending = facts;
-        }
+        Some(unconfirmed)
     }
 }
 
@@ -420,8 +500,10 @@ struct SegmentAudio {
     audio: stream::Peekable<SynthesisStream>,
     started_at: Instant,
     prefetched_at: Option<Duration>,
-    /// PCM frames handed to the transport for this segment.
-    audio_frames: u32,
+    write_started: Option<Instant>,
+    playback_tail: Option<time::Instant>,
+    audio_frames: u64,
+    audio_samples: u64,
 }
 
 impl SegmentAudio {
@@ -446,17 +528,6 @@ impl SegmentAudio {
         });
         session.speak(text)?;
         let SynthesisSession { input, audio } = session;
-        let audio: SynthesisStream = Box::pin(audio.flat_map(|block| {
-            // Preserve empty blocks so playback fails on missing samples.
-            stream::iter(match block {
-                Ok(pcm) if pcm.is_empty() => vec![Ok(pcm)],
-                Ok(pcm) => pcm
-                    .chunks(protocol::SAMPLES_PER_FRAME)
-                    .map(|samples| Ok(samples.to_vec()))
-                    .collect(),
-                Err(error) => vec![Err(error)],
-            })
-        }));
         Ok(Self {
             id,
             source,
@@ -465,13 +536,28 @@ impl SegmentAudio {
             audio: audio.peekable(),
             started_at,
             prefetched_at: None,
+            write_started: None,
+            playback_tail: None,
             audio_frames: 0,
+            audio_samples: 0,
         })
     }
 
-    /// Budget one nominal PCM frame duration for each frame queued for playback.
-    fn audio_duration(&self) -> Duration {
-        Duration::from_millis(u64::from(protocol::FRAME_MS) * u64::from(self.audio_frames))
+    async fn next_audio(&mut self) -> Option<PcmBlock> {
+        if self.write_started.is_some() {
+            return pending().await;
+        }
+        if let Some(tail) = self.playback_tail
+            && let Some(Ok(samples)) = Pin::new(&mut self.audio).peek().await
+        {
+            let wait_until = tail + pcm_duration(samples.len() as u64);
+            if let Some(ready_at) = wait_until.checked_sub(PLAYBACK_HEADROOM)
+                && ready_at > time::Instant::now()
+            {
+                time::sleep_until(ready_at).await;
+            }
+        }
+        self.audio.next().await
     }
 
     fn end_input(&mut self) {
@@ -486,14 +572,14 @@ enum SegmentPlayback {
     Streaming {
         segment: SegmentAudio,
     },
-    /// The segment's audio finished after its first PCM frame was written, so only
-    /// a matching acknowledgment (point 4) can advance it.
+    /// Synthesis finished. A matching acknowledgment is valid once SegmentEnd is written.
     AwaitingAcknowledgment {
         segment: u64,
         source: DeliverySource,
-        sent_at: Instant,
-        deadline: tokio::time::Instant,
-        audio_frames: u32,
+        started_at: Instant,
+        sent_at: Option<time::Instant>,
+        audio_frames: u64,
+        audio_samples: u64,
     },
 }
 
@@ -503,36 +589,26 @@ impl SegmentPlayback {
             Self::Idle => return pending().await,
             Self::AwaitingAcknowledgment {
                 segment,
-                sent_at,
-                deadline,
+                sent_at: Some(sent_at),
+                audio_samples,
                 ..
             } => {
-                tokio::time::sleep_until(*deadline).await;
+                time::sleep_until(*sent_at + pcm_duration(*audio_samples) + ACK_DRAIN_MARGIN).await;
                 tracing::warn!(target: "ursa::voice", parent: span, segment,
                     waited_ms = sent_at.elapsed().as_millis(), "playback acknowledgment timed out");
                 return Work::Failed("playback_ack_timeout");
             }
+            Self::AwaitingAcknowledgment { sent_at: None, .. } => return pending().await,
             Self::Streaming { segment } => segment,
         };
-        let wrote_audio = segment.point >= DeliveryPoint::FirstAudioWritten;
-        match segment.audio.next().await {
-            Some(Ok(samples)) => {
-                let first_audio_after = (!wrote_audio).then(|| {
-                    segment
-                        .prefetched_at
-                        .unwrap_or_else(|| segment.started_at.elapsed())
-                });
-                Work::Audio {
-                    samples,
-                    first_audio_after,
-                }
-            }
+        match segment.next_audio().await {
+            Some(Ok(samples)) => Work::Audio(samples),
             Some(Err(error)) => {
                 tracing::warn!(target: "ursa::voice", parent: span, segment = segment.id, %error, "speech synthesis failed");
                 Work::Failed("synthesis")
             }
             None if segment.input.is_some() => Work::Failed("synthesis_truncated"),
-            None if wrote_audio => Work::AudioEnded(segment.started_at.elapsed()),
+            None if segment.audio_samples != 0 => Work::AudioEnded,
             None => Work::Failed("synthesis_empty"),
         }
     }
@@ -619,22 +695,62 @@ impl Playback {
         self.segment = SegmentPlayback::Streaming { segment: audio };
     }
 
-    fn first_audio_written(&mut self) {
-        if let SegmentPlayback::Streaming { segment } = &mut self.segment
-            && segment.point < DeliveryPoint::FirstAudioWritten
-        {
-            segment.point = DeliveryPoint::FirstAudioWritten;
-            self.facts
-                .last_mut()
-                .expect("active segment has delivery facts")
-                .point = segment.point;
-        }
+    fn audio_queued(&mut self, started: Instant) {
+        let SegmentPlayback::Streaming { segment } = &mut self.segment else {
+            unreachable!("PCM is queued only while streaming");
+        };
+        debug_assert!(segment.write_started.is_none());
+        segment.write_started = Some(started);
     }
 
-    /// Count a PCM frame queued to the transport toward the acknowledgment budget.
-    fn count_audio_frame(&mut self) {
-        if let SegmentPlayback::Streaming { segment } = &mut self.segment {
-            segment.audio_frames += 1;
+    fn written(&mut self, write: PlaybackWrite, turn: &TurnTiming) {
+        let now = time::Instant::now();
+        match (&mut self.segment, write) {
+            (
+                SegmentPlayback::Streaming { segment },
+                PlaybackWrite::Audio {
+                    segment: id,
+                    samples,
+                },
+            ) if segment.id == id => {
+                let Some(started) = segment.write_started.take() else {
+                    return;
+                };
+                // A delayed write drains the previous lead. Only completed writes
+                // contribute, so stalls cannot accumulate a backlog of ready PCM.
+                let tail = segment.playback_tail.map_or(now, |tail| tail.max(now));
+                segment.playback_tail = Some(tail + pcm_duration(samples as u64));
+                segment.audio_frames += 1;
+                segment.audio_samples += samples as u64;
+                if segment.point < DeliveryPoint::FirstAudioWritten {
+                    segment.point = DeliveryPoint::FirstAudioWritten;
+                    self.facts
+                        .last_mut()
+                        .expect("active segment has delivery facts")
+                        .point = segment.point;
+                    let after = segment
+                        .prefetched_at
+                        .unwrap_or(started - segment.started_at);
+                    tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = id,
+                        first_segment = self.facts.len() == 1, pcm_samples = samples,
+                        ttfa_ms = after.as_millis(), send_ms = started.elapsed().as_millis(),
+                        since_button_up_ms = turn.since_submit_ms(), "first audio sent");
+                }
+            }
+            (
+                SegmentPlayback::AwaitingAcknowledgment {
+                    segment,
+                    started_at,
+                    sent_at,
+                    ..
+                },
+                PlaybackWrite::SegmentEnd { segment: id },
+            ) if *segment == id && sent_at.is_none() => {
+                *sent_at = Some(now);
+                tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = id,
+                    stream_ms = started_at.elapsed().as_millis(), "segment end sent");
+            }
+            _ => {} // A write that was already in flight can finish after interruption.
         }
     }
 
@@ -646,18 +762,18 @@ impl Playback {
         }
     }
 
-    /// Stop accepting synthesis for the current segment and time its acknowledgment
-    /// from the `SegmentEnd` write.
     fn end_segment(&mut self) {
         let SegmentPlayback::Streaming { segment } = &self.segment else {
-            return;
+            unreachable!("SegmentEnd is queued only after streaming");
         };
+        debug_assert!(segment.write_started.is_none());
         self.segment = SegmentPlayback::AwaitingAcknowledgment {
             segment: segment.id,
             source: segment.source.clone(),
-            sent_at: Instant::now(),
-            deadline: tokio::time::Instant::now() + segment.audio_duration() + ACK_DRAIN_MARGIN,
+            started_at: segment.started_at,
+            sent_at: None,
             audio_frames: segment.audio_frames,
+            audio_samples: segment.audio_samples,
         };
     }
 
@@ -680,11 +796,11 @@ impl Playback {
         pending().await
     }
 
-    fn acknowledge(&mut self, id: u64) -> Option<(Duration, u32, Option<BackgroundResultId>)> {
+    fn acknowledge(&mut self, id: u64) -> Option<(Duration, u64, Option<BackgroundResultId>)> {
         let SegmentPlayback::AwaitingAcknowledgment {
             segment,
             source,
-            sent_at,
+            sent_at: Some(sent_at),
             audio_frames,
             ..
         } = &self.segment
@@ -732,11 +848,8 @@ enum Work {
         ready: bool,
     },
     Announce(ResultSegment),
-    Audio {
-        samples: Vec<i16>,
-        first_audio_after: Option<Duration>,
-    },
-    AudioEnded(Duration),
+    Audio(Vec<i16>),
+    AudioEnded,
     Done,
     Failed(&'static str),
 }
@@ -782,14 +895,9 @@ async fn session(
                         if matches!(phase, Phase::Transcribing { .. }) && let Some(turn) = &timing {
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, since_button_up_ms = turn.since_submit_ms(), "transcription interrupted");
                         }
-                        if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
-                            let span = timing.as_ref().map_or(&connection_span, |turn| &turn.span);
-                            playback.log_abandoned_result(span);
-                            let unconfirmed: Vec<_> = playback.facts.iter()
-                                .filter(|fact| !fact.is_confirmed()).map(|fact| fact.segment).collect();
-                            ledger.record(std::mem::take(&mut playback.facts), playback.announcement);
-                            drop(playback);
-                            transport.discard_queued_audio();
+                        let span = timing.as_ref().map_or(&connection_span, |turn| &turn.span);
+                        if let Some(unconfirmed) = ledger.finish_playback(&mut phase, span) {
+                            transport.discard_queued_playback();
                             let unconfirmed_count = unconfirmed.len();
                             write_control(&mut transport, VoiceEvent::Interrupted { unconfirmed })?;
                             if let Some(turn) = &timing {
@@ -855,6 +963,11 @@ async fn session(
                         connection.results.await_input();
                         phase = Phase::Idle;
                         write_control(&mut transport, VoiceEvent::TurnFailed)?;
+                    }
+                }
+                Some(UplinkEvent::Written(write)) => {
+                    if let Phase::Reply(playback) = &mut phase {
+                        playback.written(write, timing.as_ref().expect("playback has timing"));
                     }
                 }
                 Some(UplinkEvent::Writable) => {},
@@ -1007,31 +1120,24 @@ async fn session(
                         }
                     }
                 }
-                Work::Audio { samples, first_audio_after } => {
+                Work::Audio(samples) => {
                     let turn = timing.as_ref().expect("playback has timing");
                     if samples.is_empty() {
                         fail_playback(&mut transport, &mut phase, &mut ledger, &turn.span, "missing_samples")?;
                         continue;
                     }
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    let segment = playback.facts.last().expect("active segment").segment;
-                    let first_audio = first_audio_after.map(|after| (after, Instant::now(), samples.len()));
+                    let segment = playback.streaming_segment().expect("active segment");
+                    let started = Instant::now();
                     let audio = DownlinkAudio { segment, samples };
                     if let Err(error) = transport.write(DownlinkFrame::Audio(audio)) {
                         tracing::warn!(target: "ursa::voice", parent: &turn.span, segment, %error, "audio write failed");
                         fail_playback(&mut transport, &mut phase, &mut ledger, &turn.span, "audio_write")?;
                         continue;
                     }
-                    playback.first_audio_written();
-                    playback.count_audio_frame();
-                    if let Some((after, sending, pcm_samples)) = first_audio {
-                        tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
-                            first_segment = playback.facts.len() == 1, pcm_samples,
-                            ttfa_ms = after.as_millis(), send_ms = sending.elapsed().as_millis(),
-                            since_button_up_ms = turn.since_submit_ms(), "first audio sent");
-                    }
+                    playback.audio_queued(started);
                 }
-                Work::AudioEnded(after) => {
+                Work::AudioEnded => {
                     let turn = timing.as_ref().expect("playback has timing");
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
                     let Some(segment) = playback.streaming_segment() else {
@@ -1043,15 +1149,10 @@ async fn session(
                         continue;
                     }
                     playback.end_segment();
-                    tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
-                        stream_ms = after.as_millis(), "segment end sent");
                 }
                 Work::Done => {
                     let turn = timing.as_ref().expect("playback has timing");
-                    if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
-                        playback.log_abandoned_result(&turn.span);
-                        ledger.record(std::mem::take(&mut playback.facts), playback.announcement);
-                    }
+                    ledger.finish_playback(&mut phase, &turn.span);
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, outcome = "ok",
                         since_button_up_ms = turn.since_submit_ms(), "voice turn finished");
                 }
@@ -1082,13 +1183,9 @@ fn fail_playback(
     span: &Span,
     stage: &'static str,
 ) -> Result<(), TransportError> {
-    if let Phase::Reply(mut playback) = std::mem::replace(phase, Phase::Idle) {
-        playback.log_abandoned_result(span);
-        ledger.record(std::mem::take(&mut playback.facts), playback.announcement);
-        drop(playback);
-    }
+    ledger.finish_playback(phase, span);
     tracing::debug!(target: "ursa::voice", parent: span, outcome = stage, "voice turn failed");
-    transport.discard_queued_audio();
+    transport.discard_queued_playback();
     write_control(transport, VoiceEvent::TurnFailed)
 }
 
