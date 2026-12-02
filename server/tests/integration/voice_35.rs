@@ -443,8 +443,7 @@ async fn receive(device: &mut Device) -> Value {
     serde_json::from_str(device.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
 }
 
-#[path = "support/profile.rs"]
-mod profile;
+use crate::support::profile;
 
 async fn model(Json(body): Json<Value>) -> Response {
     if let Some(response) = profile::no_profile_edits(&body) {

@@ -21,7 +21,7 @@ pub use codec::SavedEncodeError;
 pub use codec::{decode_saved, encode_saved};
 pub use credentials::{
     CredentialStore, Credentials, InvalidCredentials, NetworkId, SavedNetwork, SavedNetworkInfo,
-    StoredCredentials, MAX_SAVED_BYTES, MAX_SAVED_NETWORKS, PASSWORD_MAX_BYTES, SSID_MAX_BYTES,
+    MAX_SAVED_BYTES, MAX_SAVED_NETWORKS, PASSWORD_MAX_BYTES, SSID_MAX_BYTES,
 };
 pub use state::{ForgetError, ForgottenNetwork, Provision, RequestError, SavedError};
 pub use status::{

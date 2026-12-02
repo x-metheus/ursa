@@ -25,7 +25,6 @@ struct Board {
     online: bool,
     manual: bool,
     current: Option<NetworkId>,
-    legacy: Option<Credentials>,
     ap_up: bool,
 }
 
@@ -38,7 +37,6 @@ impl Board {
             online: false,
             manual: false,
             current: None,
-            legacy: None,
             ap_up: false,
         }
     }
@@ -49,7 +47,6 @@ impl Board {
             manual: self.manual,
             visible: &self.visible,
             networks: &self.networks,
-            legacy: self.legacy.as_ref(),
             current: self.current.as_ref(),
             ap_up: self.ap_up,
         };
@@ -342,38 +339,6 @@ fn a_failed_manual_switch_restores_the_previous_network_first() {
 fn only_hidden_candidates_need_no_scan() {
     let mut board = Board::new(vec![network("Hidden", true, true, 1)], &[]);
     assert!(matches!(board.step(Duration::ZERO), Action::Connect(_)));
-}
-
-#[test]
-fn a_legacy_credential_participates_until_it_is_migrated() {
-    let mut board = Board::new(Vec::new(), &["Home"]);
-    board.legacy = Some(Credentials::new("Home", "old-pass"));
-    board.scan();
-    assert_eq!(
-        board.step(Duration::ZERO),
-        Action::Connect(Credentials::new("Home", "old-pass"))
-    );
-    board.legacy = None;
-    assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
-    board.ap_started();
-}
-
-// 板上复现：旧版凭据按密码推断成 wpa2，接入点报 wpa-wpa2。同一族必须
-// 能试，否则旧配置永远连不上，只能开热点。
-#[test]
-fn a_legacy_wpa2_credential_tries_a_wpa_wpa2_access_point() {
-    let mut board = Board::new(Vec::new(), &[]);
-    board.visible.push(VisibleNetwork {
-        ssid: "Home".to_string(),
-        security: Security::WpaWpa2Personal,
-        signal: -60,
-    });
-    board.legacy = Some(Credentials::new("Home", "old-pass"));
-    board.scan();
-    assert_eq!(
-        board.step(Duration::ZERO),
-        Action::Connect(Credentials::new("Home", "old-pass"))
-    );
 }
 
 #[test]

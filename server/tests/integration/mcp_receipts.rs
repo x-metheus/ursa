@@ -1,7 +1,3 @@
-#[allow(dead_code)]
-#[path = "voice_33/fixture.rs"]
-mod fixture;
-
 use std::{future::Future, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -11,7 +7,7 @@ use server::agent::{Agent, scheduled_tasks::ScheduleClock};
 use tokio::{runtime, sync::watch, time::timeout};
 use tokio_util::sync::CancellationToken;
 
-use fixture::{Fixture, HANDOFF, LOOKUP, Request, ask, handoff, segment, tool};
+use crate::support::fixture::{Fixture, HANDOFF, LOOKUP, Request, ask, handoff, segment, tool};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const STATION_TOOL: &str = "station_reading";

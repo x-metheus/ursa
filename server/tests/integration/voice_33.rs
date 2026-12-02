@@ -1,9 +1,8 @@
-#[path = "voice_33/fixture.rs"]
-mod fixture;
-
 use std::{fs, time::Duration};
 
-use fixture::{CANCEL, Device, Fixture, HANDOFF, LOOKUP, ask, handoff, segment, tool};
+use crate::support::fixture::{
+    CANCEL, Device, Fixture, HANDOFF, LOOKUP, ask, handoff, segment, tool,
+};
 use serde_json::{Value, json};
 use server::agent::{ConversationId, Subagent, SubagentId, SubagentOutcome, SubagentState};
 use tokio::{
@@ -15,43 +14,6 @@ use tokio_util::sync::CancellationToken;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const SERVER_BINARY: &str = env!("CARGO_BIN_EXE_server");
 const ACK: &str = "I’ve handed this task to subagent-1 to continue in the background.";
-
-#[tokio::test]
-async fn agent_reads_rig_0_46_conversation_and_report_with_stable_ids() {
-    timeout(TIMEOUT, async {
-        let fixture = Fixture::start().await;
-        let logs = fixture.data().join("voice-sessions/logs");
-        fs::create_dir_all(&logs).unwrap();
-        fs::write(
-            logs.join("conversation-default.jsonl"),
-            include_bytes!("voice_33/rig_0_46_0/conversation-default.jsonl"),
-        )
-        .unwrap();
-        fs::write(
-            fixture.data().join("voice-jobs.json"),
-            include_bytes!("voice_33/rig_0_46_0/voice-jobs.json"),
-        )
-        .unwrap();
-
-        let agent = fixture.agent().await;
-        let history = agent.history(&ConversationId::default()).await.unwrap();
-        let expected_history: Value =
-            serde_json::from_str(include_str!("voice_33/rig_0_46_0/expected-history.json"))
-                .unwrap();
-        assert_eq!(json!(history), expected_history);
-
-        let subagent = agent.lookup_subagent(&SubagentId("job-1".into())).unwrap();
-        assert_eq!(subagent.origin.turn, history[0].source);
-        let SubagentState::Finished { report } = subagent.state else {
-            panic!("the saved subagent should have a finished Report");
-        };
-        let expected_report: Value =
-            serde_json::from_str(include_str!("voice_33/rig_0_46_0/expected-report.json")).unwrap();
-        assert_eq!(json!(report), expected_report);
-    })
-    .await
-    .unwrap();
-}
 
 #[tokio::test]
 async fn short_query_keeps_multiple_real_calls_and_spoken_segments() {

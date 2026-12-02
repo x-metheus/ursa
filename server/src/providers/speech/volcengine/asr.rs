@@ -838,14 +838,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn test_endpoint_struct() {
-        let ep = VolcAsrEndpoint {
-            url: "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async".into(),
-            api_key: "k".into(),
-            resource_id: DEFAULT_VOLC_ASR_RESOURCE_ID.into(),
-        };
-        assert_eq!(ep.resource_id, "volc.seedasr.sauc.duration");
-    }
 }

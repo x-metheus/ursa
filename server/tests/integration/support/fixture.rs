@@ -248,8 +248,7 @@ async fn exchange(events: mpsc::UnboundedSender<Request>, body: Value) -> Option
     reply.await.ok()
 }
 
-#[path = "../support/profile.rs"]
-mod profile;
+use super::profile;
 
 async fn model(events: mpsc::UnboundedSender<Request>, request: Value) -> Response {
     if let Some(response) = profile::no_profile_edits(&request) {

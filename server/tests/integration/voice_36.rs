@@ -14,18 +14,14 @@ use tokio::{
     time::timeout,
 };
 
-#[allow(dead_code)]
-#[path = "voice_33/fixture.rs"]
-mod fixture;
+use crate::support::fixture::{
+    self, ANNOUNCE, ANNOUNCE_INTERVAL, ANNOUNCE_SECOND, ANNOUNCE_THIRD, Device, Fixture, RECORD,
+    Request, tool,
+};
 use server::{
     config::{Endpoint, ProviderKind},
     providers::speech,
     voice_server,
-};
-
-use fixture::{
-    ANNOUNCE, ANNOUNCE_INTERVAL, ANNOUNCE_SECOND, ANNOUNCE_THIRD, Device, Fixture, RECORD, Request,
-    tool,
 };
 
 use tokio_util::sync::CancellationToken;

@@ -3,7 +3,16 @@ resolver = "2"
 members = ["protocol", "server"]
 exclude = ["firmware"]
 
-# Development keeps full debug info; release artifacts must not include it.
+# Development keeps workspace line tables for panic backtraces without
+# dependency DWARF or incremental cache write amplification across worktrees.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+# Release artifacts must not include debug info or symbols.
 [profile.release]
 debug = 0
 incremental = false

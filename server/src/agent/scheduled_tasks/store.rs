@@ -112,17 +112,6 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS execution_recent ON execution(task_id, scheduled_at DESC, id DESC);",
         ).map_err(io::Error::other)?;
-        let has_announcement = store.db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('execution') WHERE name = 'announcement')",
-            [],
-            |row| row.get::<_, bool>(0),
-        ).map_err(io::Error::other)?;
-        if !has_announcement {
-            store
-                .db
-                .execute("ALTER TABLE execution ADD COLUMN announcement TEXT", [])
-                .map_err(io::Error::other)?;
-        }
         store.recover(now)?;
         Ok(store)
     }

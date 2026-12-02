@@ -12,5 +12,6 @@ build-std = ["std", "panic_abort"]
 [env]
 MCU = "esp32s3"
 ESP_IDF_VERSION = "v5.5.3"
+ESP_IDF_TOOLS_INSTALL_DIR = "global"
 ESP_IDF_GLOB_BASE = { value = ".", relative = true }
 ESP_IDF_GLOB_PARTITIONS = "partitions.csv"

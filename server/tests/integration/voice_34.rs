@@ -1,13 +1,8 @@
-#[path = "voice_34/delivery.rs"]
 mod delivery;
-#[allow(dead_code)]
-#[path = "voice_33/fixture.rs"]
-mod fixture;
-#[path = "voice_34/history.rs"]
 mod history;
-#[path = "voice_34/relatedness.rs"]
 mod relatedness;
 
+use crate::support::fixture::{self, Device, Fixture, Request, ask, segment, tool};
 use server::{
     config::{Endpoint, ProviderKind},
     providers::speech,
@@ -16,7 +11,6 @@ use server::{
 
 use std::{io, time::Duration};
 
-use fixture::{Device, Fixture, Request, ask, segment, tool};
 use serde_json::{Value, json};
 use server::agent::{Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState};
 use tokio::{

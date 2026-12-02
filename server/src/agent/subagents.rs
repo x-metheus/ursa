@@ -6,8 +6,11 @@ mod rig_run;
 mod acceptance_tests;
 #[cfg(test)]
 #[allow(dead_code)] // Shared with the voice integration tests.
-#[path = "../../tests/voice_33/fixture.rs"]
+#[path = "../../tests/integration/support/fixture.rs"]
 mod fixture;
+#[cfg(test)]
+#[path = "../../tests/integration/support/profile.rs"]
+mod profile;
 #[cfg(test)]
 mod report_recovery_tests;
 
@@ -108,10 +111,7 @@ pub struct SubagentCompletion {
 pub enum SubagentState {
     Accepted,
     Running,
-    Finished {
-        #[serde(alias = "result")]
-        report: SubagentReport,
-    },
+    Finished { report: SubagentReport },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -119,7 +119,6 @@ pub struct Subagent {
     pub id: SubagentId,
     pub origin: TaskOrigin,
     pub accepted_at_ms: i64,
-    #[serde(alias = "handoff")]
     pub request: TaskRequest,
     #[serde(flatten)]
     pub state: SubagentState,
@@ -705,62 +704,4 @@ fn ensure_data_dir(path: &Path) -> io::Result<()> {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rig::{completion::Message, conversation::Conversation};
-    use serde_json::json;
-
-    #[test]
-    fn legacy_request_and_report_keep_their_ids() {
-        let data = tempfile::tempdir().unwrap();
-        let message_id = Conversation::default().push(Message::user("Check the archive"));
-        let origin = TaskOrigin {
-            turn: SourceRef::new(&ConversationId::default(), message_id),
-            connection: None,
-        };
-        let legacy_id = SubagentId("job-1".into());
-        let records = json!([{
-            "id": legacy_id,
-            "origin": origin,
-            "accepted_at_ms": 100,
-            "handoff": {
-                "goal": "Check the archive",
-                "verified_facts": [],
-                "remaining_work": "Read the station history",
-                "unknown_operations": []
-            },
-            "status": "finished",
-            "result": {
-                "id": "job-1-result",
-                "finished_at_ms": 200,
-                "outcome": {"kind": "success", "summary": "Archived reading: 12"},
-                "unknown_operations": []
-            }
-        }]);
-        fs::write(data.path().join("voice-jobs.json"), records.to_string()).unwrap();
-
-        let subagents = Subagents::open(data.path()).unwrap();
-        let legacy = subagents.lookup(&legacy_id).unwrap();
-        assert_eq!(legacy.request.goal, "Check the archive");
-        let SubagentState::Finished { report } = &legacy.state else {
-            panic!("expected a saved report");
-        };
-        assert_eq!(report.id.0, "job-1-result");
-        assert_eq!(
-            report.outcome,
-            SubagentOutcome::Success {
-                summary: "Archived reading: 12".into()
-            }
-        );
-
-        let (new, _) = subagents.accept(origin, legacy.request.clone()).unwrap();
-        assert_eq!(new.id.0, "subagent-2");
-        subagents.stop(&new.id).unwrap();
-        drop(subagents);
-        let reopened = Subagents::open(data.path()).unwrap();
-        assert_eq!(reopened.lookup(&legacy_id), Some(legacy));
-    }
 }

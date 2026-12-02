@@ -293,12 +293,9 @@ pub fn poll() -> Refresh {
         .unwrap_or_default();
     // 等一次新连接时，只有重启之后真的收到「拿到地址」事件才算它的地址；
     // 还没等到时用 `None`，旧地址不能结算成这次连接的成功。
-    // 自动接入：拿到可用地址后由状态机纳入已保存列表（含旧版迁移）。
+    // 自动接入：拿到可用地址后由状态机纳入已保存列表。
     if has_ip {
         if let Some(credentials) = state.auto_attempt.take() {
-            state
-                .provision
-                .note_negotiated_security(Some(negotiated_security(&state.wifi)));
             state.provision.note_connected(&credentials);
         }
     }
@@ -357,7 +354,6 @@ pub fn poll() -> Refresh {
     } else {
         &state.networks
     };
-    let legacy = state.provision.legacy_credentials().cloned();
     let current = state.provision.current_id();
     let ap_up = ap_enabled(&state.wifi);
     // 驱动里实际的热点状态：重配 Wi-Fi 可能已经把 AP 停掉，恢复要按事实来。
@@ -367,7 +363,6 @@ pub fn poll() -> Refresh {
         manual,
         visible,
         networks: state.provision.saved_networks(),
-        legacy: legacy.as_ref(),
         current: current.as_ref(),
         ap_up,
     };
@@ -1117,14 +1112,6 @@ fn recovery_scan_done(state: &mut WifiState) {
     state.recovery_scan_waiting = false;
     state.scan.recovery_finished();
     state.recovery.scanned();
-}
-
-/// 驱动当前关联的接入点认证方式。站点没连上时是 `Unknown`，迁移不会拿它
-/// 覆盖推断出的类型。
-fn negotiated_security(wifi: &EspWifi<'static>) -> Security {
-    wifi.get_ap_info()
-        .map(|ap| ap_security(&ap))
-        .unwrap_or(Security::Unknown)
 }
 
 fn qr_image(payload: &str) -> Option<slint::Image> {

@@ -18,7 +18,11 @@ codegen-units = 1
 
 [profile.dev]
 opt-level = "z"
-debug = 2
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
 
 # Pixel blending is a hot loop; optimize it for speed rather than firmware size.
 [profile.dev.package.i-slint-renderer-software]
@@ -31,12 +35,12 @@ opt-level = 3
 [dependencies]
 log = "0.4"
 protocol = { path = "../protocol" }
-serde_json = "1"
+serde_json = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "espidf")'.dependencies]
-esp-idf-svc = { version = "0.53", features = ["critical-section"] }
-heapless = "0.9"
-qrcode = "0.14"
+esp-idf-svc = { version = "0.53", default-features = false, features = ["binstart", "critical-section", "std"] }
+heapless = { version = "0.9", default-features = false }
+qrcode = { version = "0.14", default-features = false }
 slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software", "software-renderer-path"] }
 
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
@@ -50,10 +54,7 @@ embuild = { version = "0.33", features = ["espidf"] }
 slint-build = { version = "1.18", default-features = false, features = ["compat-1-18", "renderer-software"] }
 
 [[package.metadata.esp-idf-sys.extra_components]]
-component_dirs = ["components/panel", "components/afe"]
+component_dirs = ["components/panel"]
 
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/esp_websocket_client", version = "1.5" }
-
-[[package.metadata.esp-idf-sys.extra_components]]
-remote_component = { name = "espressif/esp-sr", version = "2.4.7" }

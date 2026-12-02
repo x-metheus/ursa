@@ -91,8 +91,6 @@ pub struct RecoveryInput<'a> {
     pub visible: &'a [VisibleNetwork],
     /// 已保存网络，按最近成功连接从近到远。
     pub networks: &'a [SavedNetwork],
-    /// 还没迁移的旧版单条凭据。
-    pub legacy: Option<&'a Credentials>,
     /// 当前链路的身份。掉线后先给它一次恢复机会。
     pub current: Option<&'a NetworkId>,
     /// 驱动里实际开着的热点。重配 Wi-Fi 失败会把已有的 AP 停掉，必须按这个
@@ -414,25 +412,16 @@ impl Recovery {
         }
     }
 
-    /// 有没有任何还能试的候选：已保存的自动加入记录或旧版凭据。
+    /// 有没有任何还能试的候选：已保存的自动加入记录。
     fn has_candidates(&self, input: &RecoveryInput<'_>) -> bool {
-        input.networks.iter().any(|network| network.autojoin()) || input.legacy.is_some()
+        input.networks.iter().any(|network| network.autojoin())
     }
 
     /// 还有没试过的普通候选时，这一轮要先拿到扫描结果。只有隐藏候选时不用扫。
     fn needs_scan(&self, input: &RecoveryInput<'_>) -> bool {
-        let saved = input.networks.iter().any(|network| {
+        input.networks.iter().any(|network| {
             network.autojoin() && !network.hidden() && !self.tried.contains(&network.id())
-        });
-        let legacy = input.legacy.is_some_and(|legacy| {
-            !legacy.hidden
-                && !self.tried.contains(&legacy.id())
-                && !input
-                    .networks
-                    .iter()
-                    .any(|network| network.ssid() == legacy.ssid)
-        });
-        saved || legacy
+        })
     }
 
     fn next_candidate(&mut self, input: &RecoveryInput<'_>) -> Option<Credentials> {
@@ -446,28 +435,11 @@ impl Recovery {
                 }
             }
         }
-        if let Some(network) = input
+        input
             .networks
             .iter()
             .find(|network| network.autojoin() && self.eligible(network, input))
-        {
-            return Some(network.credentials());
-        }
-        if let Some(legacy) = input.legacy {
-            let duplicate = input
-                .networks
-                .iter()
-                .any(|network| network.ssid() == legacy.ssid);
-            let tried = self.tried.contains(&legacy.id());
-            let visible = legacy.hidden
-                || input.visible.iter().any(|seen| {
-                    seen.ssid == legacy.ssid && compatible_security(legacy.security, seen.security)
-                });
-            if !duplicate && !tried && visible {
-                return Some(legacy.clone());
-            }
-        }
-        None
+            .map(SavedNetwork::credentials)
     }
 
     /// 这一轮里没试过、而且扫描可见（隐藏记录不要求可见）。

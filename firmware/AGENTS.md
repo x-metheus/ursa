@@ -9,8 +9,8 @@
 | 文件 | 当前配置 |
 | --- | --- |
 | [rust-toolchain.toml](rust-toolchain.toml) | 工具链 `esp` |
-| [.cargo/config.toml](.cargo/config.toml) | 目标 `xtensa-esp32s3-espidf`，链接器 `ldproxy`，MCU `esp32s3`，ESP-IDF `v5.5.3` |
-| [Cargo.toml](Cargo.toml) | Rust 依赖、板级组件和 ESP-SR `2.4.7` |
+| [.cargo/config.toml](.cargo/config.toml) | 目标 `xtensa-esp32s3-espidf`，链接器 `ldproxy`，MCU `esp32s3`，ESP-IDF `v5.5.3`（全局工具目录 `~/.espressif`） |
+| [Cargo.toml](Cargo.toml) | Rust 依赖、板级组件和 `esp_websocket_client` |
 
 需要可用的 ESP Rust 工具链、`ldproxy` 和 ESP-IDF 构建环境；烧录另需 `espflash`。工具链失败时报告具体命令和原因。
 
@@ -42,7 +42,7 @@
 
 ## 配网与持久化约束
 
-- 设备保留 `ursa` NVS 命名空间中的已保存网络、旧版凭据和服务端地址键。修改网络设置时同时检查管理页请求、固件读写和升级兼容。
+- 设备保留 `ursa` NVS 命名空间中的已保存网络和服务端地址键。修改网络设置时同时检查管理页请求和固件读写。
 - 保留当前原生 NVS 写入路径。`EspNvs::set_str`、`set_blob` 会先删除旧值，不能满足写入失败保留旧配置的要求；读取失败也应与键不存在区分。
 - 热点是否启动以 `is_ap_started` 生命周期为准；配置模式和残留地址不能代替实际状态。重配失败后仍应恢复管理入口。
 - 扫描取消或失败后释放驱动的接入点记录。保留 `apply_pmf` 对驱动配置的补写，认证模式是否可用需板上验证。
@@ -52,7 +52,7 @@
 `esp-idf-sys` 不会自动跟踪本地 C 组件的所有改动。修改 `components/` 后，确认 C 侧确实重新编译：
 
 - 仅修改 C 源码时，在本目录执行 `ninja -C target/xtensa-esp32s3-espidf/debug/build/esp-idf-sys-*/out/build`。
-- 修改组件目录、`extra_components` 或 `partitions.csv` 时，删除 `target/xtensa-esp32s3-espidf/debug/build/esp-idf-sys-*/output` 后再执行 `cargo build`。
+- 修改组件目录、`extra_components` 或 `partitions.csv` 时，删除 `target/xtensa-esp32s3-espidf/debug/build/esp-idf-sys-*/output` 后再执行 `cargo build`；移除板级能力时同步清理未引用的 `components/`、`extra_components` 与 `components_esp32s3.lock`。
 - 修改 `sdkconfig.defaults` 后执行 `cargo build`，并核对构建输出。
 
 ## 验证
@@ -61,10 +61,11 @@
 
   ```sh
   settings_test_dir="$(mktemp -d)" &&
-    rustc +stable --edition=2021 --test firmware/src/settings/mod.rs -o "$settings_test_dir/settings-tests" &&
+    rustc +stable --edition=2021 -D warnings --test firmware/src/settings/mod.rs -o "$settings_test_dir/settings-tests" &&
     "$settings_test_dir/settings-tests"
   ```
 
 - 修改界面后，从仓库根目录运行 `cargo +stable test --manifest-path firmware/Cargo.toml --bin ursa-firmware` 验证 Slint 界面，再构建 ESP32-S3 固件。
+- 仅在 `#[cfg(target_os = "espidf")]` 下编译的文件（如 `src/settings/nvs.rs`、`src/wifi.rs`）不会被主机测试覆盖；改动这些文件时须执行 ESP32-S3 交叉检查，或逐行核对导入、trait 签名与未用符号。
 - 管理页变化先通过类型检查和前端构建，再构建固件。
 - 编译成功不能代替板上测试。涉及采集、播放、回声、认证模式、屏幕或触摸时，分别报告构建结果与实际板级验证。

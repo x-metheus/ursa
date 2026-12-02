@@ -11,8 +11,7 @@ pub use autojoin::{Action, Recovery, RecoveryInput};
 pub use manage::{
     decode_saved, encode_saved, management_status_json, saved_network_json, saved_networks_json,
     CredentialStore, Credentials, ForgetError, ForgottenNetwork, InvalidCredentials, NetworkId,
-    Provision, RequestError, SavedError, SavedNetwork, SavedNetworkInfo, StoredCredentials,
-    MAX_SAVED_BYTES,
+    Provision, RequestError, SavedError, SavedNetwork, SavedNetworkInfo, MAX_SAVED_BYTES,
 };
 pub use scan::{
     merge, networks_json, AccessPoint, Presence, ScanSchedule, Security, VisibleNetwork,

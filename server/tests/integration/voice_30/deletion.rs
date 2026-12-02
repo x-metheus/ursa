@@ -5,7 +5,7 @@ use rig::{
     message::{AssistantContent, AssistantMessage, CallId, ToolName},
 };
 use rig_memory::{Files, LogRecord};
-use server::agent::{Original, SourceRef};
+use server::agent::Original;
 
 use super::*;
 
@@ -16,20 +16,10 @@ const TIMEOUT: Duration = Duration::from_secs(25);
 
 #[tokio::test]
 async fn deletes_exact_source_from_history_observations_recall_and_rig_recovery() {
-    tokio::time::timeout(TIMEOUT, scenario("ordinary_regression"))
-        .await
-        .unwrap();
+    tokio::time::timeout(TIMEOUT, scenario()).await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "formal #31 acceptance run by the maintainer"]
-async fn maintainer_acceptance_31() {
-    tokio::time::timeout(TIMEOUT, scenario("formal_maintainer_acceptance"))
-        .await
-        .unwrap();
-}
-
-async fn scenario(run: &str) {
+async fn scenario() {
     let provider = Provider::start().await;
     let data = tempfile::tempdir().unwrap();
     let root = data.path().join("voice-sessions");
@@ -58,15 +48,9 @@ async fn scenario(run: &str) {
         .find(|name| name.starts_with("recovered/"))
         .unwrap();
     assert!(bytes_contain(&store.read_file(&recovered).unwrap(), TARGET));
-    let recovery_part = root.join("files").join(format!("{recovered}.rig-part"));
-    fs::write(&recovery_part, &tail).unwrap();
-    let log_part = root.join(format!("logs/{LOG}.jsonl.rig-part"));
-    fs::write(&log_part, &tail).unwrap();
     let other_recovery = format!("recovered/{LOG}-archive-{}.part", "a".repeat(64));
     let other_tail = b"another conversation's recovery";
     store.write_file(&other_recovery, other_tail).unwrap();
-    let observation_part = root.join("files/observations/field-notes.json.rig-part");
-    fs::write(&observation_part, TARGET).unwrap();
     let numbered_parts = ["logs", "files/observations", "files/recovered"]
         .map(|directory| root.join(directory).join("42.rig-part"));
     for part in &numbered_parts {
@@ -123,17 +107,6 @@ async fn scenario(run: &str) {
         &fs::read(root.join("files/observations/field-notes.json")).unwrap(),
         "Falcon observation"
     ));
-    println!(
-        "{}",
-        json!({"issue":31, "run":run, "phase":"before", "runtime":"Rig 0.47.1", "store":"rig-memory 0.47.1 DirStore",
-            "target":target.source, "control":control.source, "history_entries":before.len(),
-            "target_in_history":true, "control_in_history":true,
-            "shared_reflection_sources":mixed.sources.len(), "observation_text":mixed.text,
-            "target_query":QUERY, "control_query":CONTROL_QUERY,
-            "target_recall_hits":sources(&target_hits.hits), "control_recall_hits":sources(&control_hits.hits),
-            "target_in_log_bytes":true, "target_in_audit_records":true, "target_recovered_as_of":true,
-        "target_in_torn_tail_sidecar":true})
-    );
 
     assert!(agent.delete_message(&target.source).await.unwrap());
     assert!(agent.original(&target.source).await.unwrap().is_none());
@@ -165,12 +138,9 @@ async fn scenario(run: &str) {
             .all(|item| !item.sources.contains(&target.source)
                 && !item.text.contains("Falcon observation"))
     );
-    let control_observation = observations
-        .iter()
-        .find(|item| {
-            item.sources.contains(&control.source) && item.text.contains("Blue jar observation")
-        })
-        .unwrap();
+    assert!(observations.iter().any(|item| {
+        item.sources.contains(&control.source) && item.text.contains("Blue jar observation")
+    }));
     let target_hits = restarted.recall(QUERY).await.unwrap();
     let control_hits = restarted.recall(CONTROL_QUERY).await.unwrap();
     assert!(target_hits.hits.is_empty());
@@ -214,10 +184,7 @@ async fn scenario(run: &str) {
         .collect();
     assert_eq!(recovery_files, [other_recovery.as_str()]);
     assert_eq!(store.read_file(&other_recovery).unwrap(), other_tail);
-    for part in [recovery_part, observation_part, log_part]
-        .into_iter()
-        .chain(numbered_parts)
-    {
+    for part in numbered_parts {
         assert!(!part.exists(), "deletion left {}", part.display());
     }
     assert!(!bytes_contain(
@@ -235,18 +202,6 @@ async fn scenario(run: &str) {
     let context = request["messages"].to_string();
     assert!(context.contains("Blue jar observation"));
     assert!(!context.contains(TARGET) && !context.contains("Falcon observation"));
-    println!(
-        "{}",
-        json!({"issue":31, "run":run, "phase":"after_restart", "target":target.source, "control":control.source,
-            "history_entries":after.len(), "control_in_history":true, "target_in_history":false,
-            "control_observation_text":control_observation.text, "target_in_observations":false,
-            "target_recall_hits":sources(&target_hits.hits), "control_recall_hits":sources(&control_hits.hits),
-            "reset_audit_records":audit.len(), "target_in_log_bytes":false, "target_in_audit_records":false,
-        "target_recovered_as_of":false, "target_log_torn_tail_sidecars_remaining":0,
-        "other_conversation_sidecar_retained":true, "target_log_and_observation_temp_files_removed":true,
-        "numbered_temp_files_removed":true, "retained_ids_and_tool_pair":true,
-        "append_after_restart":true, "result":"passed"})
-    );
 }
 
 #[tokio::test]
@@ -630,10 +585,6 @@ fn find<'a>(history: &'a [Original], text: &str) -> &'a Original {
         .iter()
         .find(|entry| contains(&entry.message, text))
         .unwrap()
-}
-
-fn sources(history: &[Original]) -> Vec<&SourceRef> {
-    history.iter().map(|entry| &entry.source).collect()
 }
 
 fn audit_contains(history: &[(rig_memory::Stamp, LogRecord)], text: &str) -> bool {

@@ -1,11 +1,4 @@
-use rig::{
-    conversation::Conversation,
-    message::{
-        AssistantContent, AssistantMessage, CallId, Message, ToolName, ToolResultContent,
-        UserContent,
-    },
-};
-use rig_memory::Files;
+use rig::message::{Message, ToolResultContent, UserContent};
 use server::agent::{ConnectionId, Original, SourceRef};
 
 use super::*;
@@ -259,103 +252,6 @@ async fn overlapping_background_observation_cannot_hide_required_tool_exchange_a
     })
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn selecting_an_observation_does_not_reassign_an_orphaned_tool_result() {
-    let provider = Provider::start().await;
-    let data = tempfile::tempdir().unwrap();
-    let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
-    store
-        .append_log(
-            "conversation-default",
-            0,
-            include_bytes!("fixtures/legacy-orphan.jsonl"),
-        )
-        .unwrap();
-    store
-        .write_file(
-            "observations/default.json",
-            include_bytes!("fixtures/legacy-orphan-observations.json"),
-        )
-        .unwrap();
-    let note = "Observation of the intervening reply.";
-    let agent = provider.agent(data.path());
-    let id = ConversationId::default();
-    assert_eq!(agent.observations(&id).await.unwrap()[0].text, note);
-    ask(&agent, &id, FOLLOW_UP).await;
-    let request = streamed_request(&provider, FOLLOW_UP).await;
-    assert_eq!(system_count(&request, note), 1);
-    let output = request["messages"].to_string();
-    assert!(output.contains(REUSED_CALL));
-    assert!(!output.contains("Orphaned legacy result"));
-    assert!(
-        agent
-            .history(&id)
-            .await
-            .unwrap()
-            .iter()
-            .any(|entry| contains(&entry.message, "Orphaned legacy result"))
-    );
-}
-
-#[tokio::test]
-async fn unmatched_result_group_closes_the_pending_call_before_later_results() {
-    let request = replay_legacy_exchange([
-        Message::tool_result(
-            CallId::from_wire("unrelated-call"),
-            ToolName::new("station_reading").unwrap(),
-            "Orphaned first result",
-        ),
-        Message::system("A boundary between result groups"),
-    ])
-    .await;
-    assert_eq!(legacy_tool_result(&request), "No result provided");
-}
-
-#[tokio::test]
-async fn blank_messages_do_not_end_an_exchange_before_its_result() {
-    let request = replay_legacy_exchange([Message::user("  \t"), Message::system("  \n")]).await;
-    assert_eq!(legacy_tool_result(&request), "The original station result");
-}
-
-async fn replay_legacy_exchange(between: [Message; 2]) -> Value {
-    let provider = Provider::start().await;
-    let data = tempfile::tempdir().unwrap();
-    let tool = ToolName::new("station_reading").unwrap();
-    let [first, second] = between;
-    let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
-    let mut history = Conversation::from_messages([
-        Message::user("Read the station."),
-        Message::Assistant(AssistantMessage::new(vec![AssistantContent::tool_call(
-            REUSED_CALL,
-            tool.clone(),
-            json!({}),
-        )])),
-        first,
-        second,
-        Message::tool_result(
-            CallId::from_wire(REUSED_CALL),
-            tool,
-            "The original station result",
-        ),
-    ]);
-    rig_memory::save(&store, "conversation-default", &mut history).unwrap();
-    let agent = provider.agent(data.path());
-    ask(&agent, &ConversationId::default(), FOLLOW_UP).await;
-    streamed_request(&provider, FOLLOW_UP).await
-}
-
-fn legacy_tool_result(request: &Value) -> &str {
-    let results: Vec<_> = messages(request)
-        .iter()
-        .filter(|message| message["role"] == "tool")
-        .collect();
-    let [result] = results.as_slice() else {
-        panic!("expected one result for the station call: {results:?}");
-    };
-    assert_eq!(result["tool_call_id"], REUSED_CALL);
-    result["content"].as_str().unwrap()
 }
 
 #[tokio::test]

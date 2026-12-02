@@ -116,12 +116,10 @@ impl Deletion {
         let files = root.join("files");
         let observation = observations::file(id);
         sync_if_present(&files.join(&observation))?;
-        remove_if_present(&files.join(format!("{observation}.rig-part")))?;
         purge_parts(&files.join("observations"), |_| false)?;
 
         let log = id.log_name();
-        let log_part = format!("{log}.jsonl.rig-part");
-        purge_parts(&root.join("logs"), |name| name == log_part)?;
+        purge_parts(&root.join("logs"), |_| false)?;
         let recovery_prefix = format!("{log}-");
         purge_parts(&files.join("recovered"), |name| {
             is_recovery_file(name, &recovery_prefix)
@@ -327,19 +325,17 @@ fn purge_parts(directory: &Path, matches_conversation: impl Fn(&str) -> bool) ->
 }
 
 // Torn tails have no reliable MessageId. Match this log's committed sidecars
-// (recovered/<log>-<sha256>.part) and their destination-named Rig 0.46 temporaries.
+// (recovered/<log>-<sha256>.part).
 fn is_recovery_file(name: &str, log_prefix: &str) -> bool {
     let Some(tail) = name.strip_prefix(log_prefix) else {
         return false;
     };
-    tail.strip_suffix(".part")
-        .or_else(|| tail.strip_suffix(".part.rig-part"))
-        .is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
+    tail.strip_suffix(".part").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {

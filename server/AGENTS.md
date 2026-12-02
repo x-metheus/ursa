@@ -10,10 +10,8 @@
 | --- | --- |
 | 测试服务端 | `cargo test -p server` |
 | 测试定时任务 | `cargo test -p server --lib scheduled_tasks` |
-| 测试模拟设备 | `cargo test -p server --test voice_29` |
+| 测试模拟设备 | `cargo test -p server --test integration voice_29::` |
 | 检查服务端 lint | `cargo clippy -p server --all-targets -- -D warnings` |
-
-[#29](docs/issue-29-voice-acceptance.md) 和 [#31](docs/issue-31-memory-deletion-acceptance.md) 的正式验收命令由维护者执行。普通测试自动跳过这两项。
 
 ## 代码入口
 
@@ -28,4 +26,9 @@
 
 [结构走读](docs/issue-37-cutover.md) 标明事件入口、状态所有者和失败处理。生成文本、合成结束和 Playback acknowledgment 是三个独立事件。打断 Voice turn 后，subagent 继续执行已接纳的委派任务。持久化、恢复和删除的变更应覆盖写入失败和重启。真实模型样例使用隔离数据和合成输入，MCP 副作用测试使用本地测试服务。
 
-核对委派、定时执行或取消所用的上游接口时，查阅 [Rig 0.46.0 能力核对](docs/rig-agent-audit.md)。
+## 测试约定
+
+- 新增服务端集成测试一律作为子模块挂入 [tests/integration/main.rs](tests/integration/main.rs) 并复用 `tests/integration/support/` 夹具，避免在 `server/tests/` 根下新增独立测试 crate 增加重复链接。
+- 集成测试优先进程内装配 `Agent` 与 `voice_server::serve`，仅在验证 CLI 启动或环境变量解析时拉起 `CARGO_BIN_EXE_server`。测试聚焦可观察行为与故障恢复，删除纯常量自证和重复的 `#[ignore]` 包装用例。
+
+核对委派、定时执行或取消所用的上游接口时，查阅 [Rig 能力核对](docs/rig-agent-audit.md)。

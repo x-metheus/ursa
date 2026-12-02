@@ -24,14 +24,11 @@ const QUERY: &str = "Where did the raptor build its home?";
 const FOLLOW_UP: &str = "Continue from the recent and earlier context.";
 const TOOL_QUERY: &str = "Use recall to find the raptor's home.";
 
-#[path = "voice_30/deletion.rs"]
 mod deletion;
-#[path = "voice_30/observation_storage.rs"]
 mod observation_storage;
-#[path = "support/profile.rs"]
-mod profile;
-#[path = "voice_30/projection.rs"]
 mod projection;
+
+use crate::support::profile;
 
 #[tokio::test]
 async fn long_conversation_preserves_originals_and_recalls_sources_after_restart() {

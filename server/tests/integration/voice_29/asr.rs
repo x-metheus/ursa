@@ -41,7 +41,7 @@ async fn sends_audio_to_asr_before_button_up_and_only_submits_final_text() {
     let (mut server, url) = voice_with_asr(&fixture, asr_address).await;
     let (mut device, _) = connect_async(url).await.unwrap();
     send(&mut device, json!({"type":"button_down"})).await;
-    expect(&mut device, json!({"type":"recording"}), false).await;
+    expect(&mut device, json!({"type":"recording"})).await;
     let pcm: Vec<_> = std::iter::repeat_n([21, 0], 1_600)
         .flatten()
         .chain([42, 0])
@@ -68,13 +68,8 @@ async fn sends_audio_to_asr_before_button_up_and_only_submits_final_text() {
         .unwrap();
     assert!(has_message(&request["model"], "user", FOLLOW_UP));
     assert!(!request.to_string().contains("partial transcript"));
-    let segment = audio(&mut device, false).await;
-    expect(
-        &mut device,
-        json!({"type":"segment_end","segment":segment}),
-        false,
-    )
-    .await;
+    let segment = audio(&mut device).await;
+    expect(&mut device, json!({"type":"segment_end","segment":segment})).await;
     server.kill().await.unwrap();
     asr.await.unwrap();
 }
@@ -115,17 +110,17 @@ async fn repressing_boot_discards_the_pending_final_transcript() {
         let (mut server, url) = voice_with_asr(&fixture, asr_address).await;
         let (mut device, _) = connect_async(url).await.unwrap();
         send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"}), false).await;
+        expect(&mut device, json!({"type":"recording"})).await;
         record(&mut device, 21).await;
         first_finished.await.unwrap();
 
         send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"}), false).await;
+        expect(&mut device, json!({"type":"recording"})).await;
         record(&mut device, 22).await;
         let request = fixture.events.recv().await.unwrap();
         assert!(has_message(&request["model"], "user", FOLLOW_UP));
         assert!(!request.to_string().contains("obsolete ASR result"));
-        let _ = audio(&mut device, false).await;
+        let _ = audio(&mut device).await;
         server.kill().await.unwrap();
         asr.await.unwrap();
     })

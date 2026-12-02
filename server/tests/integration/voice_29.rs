@@ -32,23 +32,9 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-#[path = "voice_29/asr.rs"]
 mod asr;
-#[path = "support/profile.rs"]
-mod profile;
 
-#[tokio::test]
-async fn button_voice_retains_generated_facts_after_interrupt() {
-    tokio::time::timeout(TIMEOUT, async {
-        let mut fixture = Fixture::start().await;
-        let data = fixture.directory.path().join("data");
-        assert!(!data.exists());
-        scenario(false, &mut fixture).await;
-        assert!(data.join("voice-sessions").is_dir());
-    })
-    .await
-    .unwrap();
-}
+use crate::support::profile;
 
 #[tokio::test]
 async fn button_preserves_completed_tool_while_its_batch_is_pending() {
@@ -57,7 +43,7 @@ async fn button_preserves_completed_tool_while_its_batch_is_pending() {
         let (mut server, url) = fixture.voice().await;
         let (mut device, _) = connect_async(url).await.unwrap();
         send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"}), false).await;
+        expect(&mut device, json!({"type":"recording"})).await;
         record(&mut device, 23).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":23}));
         assert!(has_message(
@@ -73,13 +59,8 @@ async fn button_preserves_completed_tool_while_its_batch_is_pending() {
         }
 
         send(&mut device, json!({"type":"button_down"})).await;
-        expect(
-            &mut device,
-            json!({"type":"interrupted","unconfirmed":[]}),
-            false,
-        )
-        .await;
-        expect(&mut device, json!({"type":"recording"}), false).await;
+        expect(&mut device, json!({"type":"interrupted","unconfirmed":[]})).await;
+        expect(&mut device, json!({"type":"recording"})).await;
         record(&mut device, 22).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
         let request = fixture.events.recv().await.unwrap();
@@ -103,7 +84,7 @@ async fn model_opens_before_tool_and_result_synthesis_overlaps_playback() {
         let (mut server, url) = fixture.voice().await;
         let (mut device, _) = connect_async(url).await.unwrap();
         send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"}), false).await;
+        expect(&mut device, json!({"type":"recording"})).await;
         record(&mut device, 24).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":24}));
         let first_request = fixture.events.recv().await.unwrap();
@@ -112,16 +93,11 @@ async fn model_opens_before_tool_and_result_synthesis_overlaps_playback() {
             fixture.synthesis.recv().await.as_deref(),
             Some(SLOW_OPENING)
         );
-        let opening = audio(&mut device, false).await;
+        let opening = audio(&mut device).await;
         fixture.gates.slow_opening.notify_one();
         let tool = fixture.events.recv().await.unwrap();
         assert_eq!(tool["mcp"]["arguments"]["station"], "slow");
-        expect(
-            &mut device,
-            json!({"type":"segment_end","segment":opening}),
-            false,
-        )
-        .await;
+        expect(&mut device, json!({"type":"segment_end","segment":opening})).await;
         fixture.gates.mcp_tail.notify_one();
         let completed_tool_context = fixture.events.recv().await.unwrap();
         assert!(has_message(
@@ -141,22 +117,15 @@ async fn model_opens_before_tool_and_result_synthesis_overlaps_playback() {
         expect(
             &mut device,
             json!({"type":"playback_confirmed","segment":opening}),
-            false,
         )
         .await;
-        let result = audio(&mut device, false).await;
+        let result = audio(&mut device).await;
         assert_ne!(result, opening);
-        expect(
-            &mut device,
-            json!({"type":"segment_end","segment":result}),
-            false,
-        )
-        .await;
+        expect(&mut device, json!({"type":"segment_end","segment":result})).await;
         ack(&mut device, result).await;
         expect(
             &mut device,
             json!({"type":"playback_confirmed","segment":result}),
-            false,
         )
         .await;
         server.kill().await.unwrap();
@@ -172,32 +141,25 @@ async fn button_discards_synthesis_prepared_for_the_next_segment() {
         let (mut server, url) = fixture.voice().await;
         let (mut device, _) = connect_async(url).await.unwrap();
         send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"}), false).await;
+        expect(&mut device, json!({"type":"recording"})).await;
         record(&mut device, 21).await;
         assert_eq!(fixture.synthesis.recv().await.as_deref(), Some(FIRST));
-        let first = audio(&mut device, false).await;
-        expect(
-            &mut device,
-            json!({"type":"segment_end","segment":first}),
-            false,
-        )
-        .await;
+        let first = audio(&mut device).await;
+        expect(&mut device, json!({"type":"segment_end","segment":first})).await;
         assert_eq!(fixture.synthesis.recv().await.as_deref(), Some(SECOND));
 
         send(&mut device, json!({"type":"button_down"})).await;
         expect(
             &mut device,
             json!({"type":"interrupted","unconfirmed":[first]}),
-            false,
         )
         .await;
-        expect(&mut device, json!({"type":"recording"}), false).await;
+        expect(&mut device, json!({"type":"recording"})).await;
         fixture.gates.tts_tail.notify_one();
         ack(&mut device, first).await;
         expect(
             &mut device,
             json!({"type":"playback_ack_ignored","segment":first}),
-            false,
         )
         .await;
         record(&mut device, 22).await;
@@ -205,7 +167,7 @@ async fn button_discards_synthesis_prepared_for_the_next_segment() {
             fixture.synthesis.recv().await.as_deref(),
             Some(FOLLOW_REPLY)
         );
-        let frame = receive(&mut device, false).await;
+        let frame = receive(&mut device).await;
         assert_eq!(frame["type"], "audio");
         assert!(frame["samples"][1].as_i64().unwrap() > 0, "{frame}");
         server.kill().await.unwrap();
@@ -250,26 +212,19 @@ async fn agent_starts_without_voice_configuration() {
 }
 
 #[tokio::test]
-#[ignore = "formal #29 acceptance run by the maintainer"]
-async fn maintainer_acceptance_29() {
-    tokio::time::timeout(TIMEOUT, async {
-        scenario(true, &mut Fixture::start().await).await;
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
 async fn interrupted_history_survives_voice_server_restart_and_device_reconnect() {
     tokio::time::timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
-        scenario(false, &mut fixture).await;
+        let data = fixture.directory.path().join("data");
+        assert!(!data.exists());
+        scenario(&mut fixture).await;
+        assert!(data.join("voice-sessions").is_dir());
 
         let (mut server, url) = fixture.voice().await;
         for connection in 1..=2 {
             let (mut device, _) = connect_async(&url).await.unwrap();
             send(&mut device, json!({"type":"button_down"})).await;
-            expect(&mut device, json!({"type":"recording"}), false).await;
+            expect(&mut device, json!({"type":"recording"})).await;
             record(&mut device, 22).await;
             assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
             let request = fixture.events.recv().await.unwrap();
@@ -278,7 +233,10 @@ async fn interrupted_history_survives_voice_server_restart_and_device_reconnect(
             assert!(has_message(messages, "assistant", FIRST));
             assert!(has_message(messages, "assistant", SECOND));
             assert_tool_exchange(messages);
-            let follow_ups: usize = messages.as_array().unwrap().iter()
+            let follow_ups: usize = messages
+                .as_array()
+                .unwrap()
+                .iter()
                 .filter(|message| message["role"] == "user")
                 .map(|message| message["content"].to_string().matches(FOLLOW_UP).count())
                 .sum();
@@ -287,13 +245,12 @@ async fn interrupted_history_survives_voice_server_restart_and_device_reconnect(
             device.close(None).await.unwrap();
         }
         server.kill().await.unwrap();
-        println!("{}", json!({"voice_process_restarted":true,"device_connections_after_restart":2,"persisted": ["accepted input", "both generated segments", "paired MCP call and result"]}));
     })
     .await
     .unwrap();
 }
 
-async fn scenario(report: bool, fixture: &mut Fixture) {
+async fn scenario(fixture: &mut Fixture) {
     let (mut server, url) = fixture.voice().await;
     let (mut device, _) = connect_async(url).await.unwrap();
 
@@ -303,14 +260,11 @@ async fn scenario(report: bool, fixture: &mut Fixture) {
         .unwrap();
     send(&mut device, json!({"type":"button_up"})).await;
     send(&mut device, json!({"type":"button_down"})).await;
-    expect(&mut device, json!({"type":"recording"}), report).await;
+    expect(&mut device, json!({"type":"recording"})).await;
     record(&mut device, 21).await;
 
     let first_recording = fixture.events.recv().await.unwrap();
     assert_eq!(first_recording, json!({"asr":21}));
-    if report {
-        println!("{first_recording}");
-    }
     let first_request = fixture.events.recv().await.unwrap();
     assert!(has_message(&first_request["model"], "user", INPUT));
     assert!(
@@ -324,58 +278,38 @@ async fn scenario(report: bool, fixture: &mut Fixture) {
     assert_eq!(tool["mcp"]["name"], "station_reading");
     assert_eq!(tool["mcp"]["arguments"], json!({"station":"test"}));
     let tool_context = fixture.events.recv().await.unwrap();
-    let result = assert_tool_exchange(&tool_context["model"]);
-    if report {
-        println!(
-            "{}",
-            json!({"wire_tool_call":tool["mcp"], "tool_result":result})
-        );
-    }
+    assert_tool_exchange(&tool_context["model"]);
 
-    let first = audio(&mut device, report).await;
-    expect(
-        &mut device,
-        json!({"type":"segment_end","segment":first}),
-        report,
-    )
-    .await;
+    let first = audio(&mut device).await;
+    expect(&mut device, json!({"type":"segment_end","segment":first})).await;
     ack(&mut device, first).await;
     expect(
         &mut device,
         json!({"type":"playback_confirmed","segment":first}),
-        report,
     )
     .await;
-    let second = audio(&mut device, report).await;
+    let second = audio(&mut device).await;
     assert_ne!(first, second);
 
     send(&mut device, json!({"type":"button_down"})).await;
     expect(
         &mut device,
         json!({"type":"interrupted","unconfirmed":[second]}),
-        report,
     )
     .await;
-    expect(&mut device, json!({"type":"recording"}), report).await;
+    expect(&mut device, json!({"type":"recording"})).await;
     // Deliver the old ack after interruption, while the earlier audio and model tails are gated.
     ack(&mut device, second).await;
     expect(
         &mut device,
         json!({"type":"playback_ack_ignored","segment":second}),
-        report,
     )
     .await;
     fixture.gates.tts_tail.notify_one();
-    if report {
-        println!("{}", json!({"released_obsolete_audio_tail":second}));
-    }
     record(&mut device, 22).await;
 
     let next_recording = fixture.events.recv().await.unwrap();
     assert_eq!(next_recording, json!({"asr":22}));
-    if report {
-        println!("{next_recording}");
-    }
     // The previous Rig SSE response is still open and gated when this request arrives.
     let follow_request = fixture.events.recv().await.unwrap();
     let context = &follow_request["model"];
@@ -394,42 +328,26 @@ async fn scenario(report: bool, fixture: &mut Fixture) {
         "{context}"
     );
     assert!(!request_text.contains("obsolete model tail"));
-    if report {
-        println!(
-            "{}",
-            json!({"follow_up_model_messages":context,"old_model_tail_still_gated":true})
-        );
-    }
     fixture.gates.model_tail.notify_one();
 
-    let next = audio(&mut device, report).await;
+    let next = audio(&mut device).await;
     assert_ne!(first, next);
     assert_ne!(second, next);
-    expect(
-        &mut device,
-        json!({"type":"segment_end","segment":next}),
-        report,
-    )
-    .await;
+    expect(&mut device, json!({"type":"segment_end","segment":next})).await;
     // Replay the old ack again while a new segment is eligible for acknowledgment.
     ack(&mut device, second).await;
     expect(
         &mut device,
         json!({"type":"playback_ack_ignored","segment":second}),
-        report,
     )
     .await;
     ack(&mut device, next).await;
     expect(
         &mut device,
         json!({"type":"playback_confirmed","segment":next}),
-        report,
     )
     .await;
     server.kill().await.unwrap();
-    if report {
-        println!("{}", json!({"issue":29,"result":"passed"}));
-    }
 }
 
 fn has_message(messages: &Value, role: &str, text: &str) -> bool {
@@ -479,28 +397,17 @@ async fn ack(device: &mut Device, segment: u64) {
     send(device, json!({"type":"playback_ack","segment":segment})).await;
 }
 
-async fn receive(device: &mut Device, report: bool) -> Value {
+async fn receive(device: &mut Device) -> Value {
     let wire = device.next().await.unwrap().unwrap();
-    let event: Value = serde_json::from_str(wire.to_text().unwrap()).unwrap();
-    if report {
-        println!(
-            "{}",
-            if event["type"] == "audio" {
-                json!({"type":"audio","segment":event["segment"],"sample_count":event["samples"].as_array().unwrap().len()})
-            } else {
-                event.clone()
-            }
-        );
-    }
-    event
+    serde_json::from_str(wire.to_text().unwrap()).unwrap()
 }
 
-async fn expect(device: &mut Device, expected: Value, report: bool) {
-    assert_eq!(receive(device, report).await, expected);
+async fn expect(device: &mut Device, expected: Value) {
+    assert_eq!(receive(device).await, expected);
 }
 
-async fn audio(device: &mut Device, report: bool) -> u64 {
-    let event = receive(device, report).await;
+async fn audio(device: &mut Device) -> u64 {
+    let event = receive(device).await;
     assert_eq!(event["type"], "audio", "{event}");
     assert!(!event["samples"].as_array().unwrap().is_empty());
     event["segment"].as_u64().unwrap()
