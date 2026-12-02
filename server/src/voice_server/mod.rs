@@ -313,10 +313,15 @@ impl DeliveryLedger {
         self.pending.clone()
     }
 
-    /// Replace the facts with those of the playback that just ended. A playback
-    /// that spoke nothing leaves the facts of the last one in place.
-    fn supersede(&mut self, facts: Vec<Delivery>) {
-        if !facts.is_empty() {
+    /// Record facts from a finished playback. Foreground turns replace the ledger once
+    /// they speak; idle announcements append so the prior foreground turn's facts survive.
+    fn record(&mut self, facts: Vec<Delivery>, announcement: bool) {
+        if facts.is_empty() {
+            return;
+        }
+        if announcement {
+            self.pending.extend(facts);
+        } else {
             self.pending = facts;
         }
     }
@@ -395,6 +400,7 @@ struct Playback {
     replies: mpsc::Receiver<Reply>,
     _cancel_on_drop: DropGuard,
     turn_text: String,
+    announcement: bool,
     facts: Vec<Delivery>,
     segment: SegmentPlayback,
     queued: Option<QueuedReply>,
@@ -544,6 +550,7 @@ impl Playback {
             replies,
             _cancel_on_drop: cancel.drop_guard(),
             turn_text,
+            announcement: false,
             facts: Vec::new(),
             segment: SegmentPlayback::Idle,
             queued: None,
@@ -780,7 +787,7 @@ async fn session(
                             playback.log_abandoned_result(span);
                             let unconfirmed: Vec<_> = playback.facts.iter()
                                 .filter(|fact| !fact.is_confirmed()).map(|fact| fact.segment).collect();
-                            ledger.supersede(std::mem::take(&mut playback.facts));
+                            ledger.record(std::mem::take(&mut playback.facts), playback.announcement);
                             drop(playback);
                             transport.discard_queued_audio();
                             let unconfirmed_count = unconfirmed.len();
@@ -913,7 +920,9 @@ async fn session(
                     } else {
                         turn_number += 1;
                         let turn = TurnTiming::new(&connection_span, connection.id, turn_number, Instant::now());
-                        phase = Phase::Reply(Box::new(Playback::new(replies, cancel, String::new(), turn.span.clone())));
+                        let mut playback = Playback::new(replies, cancel, String::new(), turn.span.clone());
+                        playback.announcement = true;
+                        phase = Phase::Reply(Box::new(playback));
                         timing = Some(turn);
                     }
                 }
@@ -1037,7 +1046,7 @@ async fn session(
                     let turn = timing.as_ref().expect("playback has timing");
                     if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
                         playback.log_abandoned_result(&turn.span);
-                        ledger.supersede(std::mem::take(&mut playback.facts));
+                        ledger.record(std::mem::take(&mut playback.facts), playback.announcement);
                     }
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, outcome = "ok",
                         since_button_up_ms = turn.since_submit_ms(), "voice turn finished");
@@ -1075,7 +1084,7 @@ fn fail_playback(
 ) -> Result<(), TransportError> {
     if let Phase::Reply(mut playback) = std::mem::replace(phase, Phase::Idle) {
         playback.log_abandoned_result(span);
-        ledger.supersede(std::mem::take(&mut playback.facts));
+        ledger.record(std::mem::take(&mut playback.facts), playback.announcement);
         drop(playback);
     }
     tracing::debug!(target: "ursa::voice", parent: span, outcome = stage, "voice turn failed");

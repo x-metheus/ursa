@@ -327,7 +327,7 @@ async fn device_reconnects_can_look_up_and_stop_an_in_flight_subagent() {
 async fn subagent_finishes_after_button_interrupt_and_reports_to_the_next_voice_turn() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
-        let (mut voice, address) = fixture.voice(SERVER_BINARY).await;
+        let (mut voice, address) = fixture.voice_with_stderr(SERVER_BINARY).await;
         let mut process_events = BufReader::new(voice.stderr.take().unwrap()).lines();
         let mut device = Device::connect(&address).await;
         device.ask(1).await;
@@ -368,7 +368,7 @@ async fn subagent_finishes_after_button_interrupt_and_reports_to_the_next_voice_
 async fn subagent_can_complete_offline_and_be_queried_on_a_new_connection() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
-        let (mut voice, address) = fixture.voice(SERVER_BINARY).await;
+        let (mut voice, address) = fixture.voice_with_stderr(SERVER_BINARY).await;
         let mut process_events = BufReader::new(voice.stderr.take().unwrap()).lines();
         let mut device = Device::connect(&address).await;
         device.ask(1).await;

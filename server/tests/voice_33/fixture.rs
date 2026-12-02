@@ -182,6 +182,15 @@ impl Fixture {
     }
 
     pub async fn voice(&self, binary: &str) -> (Child, String) {
+        self.spawn_voice(binary, Stdio::null()).await
+    }
+
+    #[allow(dead_code)] // Used by #33 tests that inspect server stderr logs.
+    pub async fn voice_with_stderr(&self, binary: &str) -> (Child, String) {
+        self.spawn_voice(binary, Stdio::piped()).await
+    }
+
+    async fn spawn_voice(&self, binary: &str, stderr: Stdio) -> (Child, String) {
         let mut cmd = Command::new(binary);
         cmd.current_dir(self.data())
             .env_clear()
@@ -203,7 +212,7 @@ impl Fixture {
             .env("URSA_BIND_ADDR", "127.0.0.1:0")
             .env("URSA_DATA_DIR", self.data())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr)
             .kill_on_drop(true);
         let mut child = cmd.spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
