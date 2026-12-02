@@ -15,6 +15,7 @@ use axum::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{SinkExt, StreamExt, future::BoxFuture, stream};
+use protocol::voice::DownlinkAudio;
 use rig::{
     AgentBuilder,
     http_client::ReqwestClient,
@@ -414,12 +415,13 @@ async fn voice_ask(device: &mut Device, speech: &Mutex<Vec<String>>, sample: i16
         .await
         .unwrap();
     send(device, json!({"type":"button_up"})).await;
-    let audio = receive(device).await;
-    let segment = &audio["segment"];
-    assert_eq!(
-        audio,
-        json!({"type":"audio", "segment":segment, "samples":[1,2]})
-    );
+    let wire = device.next().await.unwrap().unwrap();
+    let Message::Binary(bytes) = wire else {
+        panic!("expected binary PCM for the Spoken segment, got {wire:?}");
+    };
+    let audio = DownlinkAudio::decode(&bytes).unwrap();
+    assert_eq!(audio.samples, [1, 2]);
+    let segment = audio.segment;
     assert_eq!(
         receive(device).await,
         json!({"type":"segment_end", "segment":segment})

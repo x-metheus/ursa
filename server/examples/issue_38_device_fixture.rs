@@ -4,7 +4,7 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
-use protocol::voice::{DeviceEvent, VoiceEvent};
+use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent, validate_uplink_audio};
 use protocol::{SAMPLE_RATE_HZ, SAMPLES_PER_FRAME};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -45,9 +45,9 @@ async fn run(listener: TcpListener) -> Result<()> {
     tone(&mut socket, 3, 330.0, 3500).await?;
     expect(&mut socket, DeviceEvent::ButtonDown).await?;
     // Old frames already sent by a server may arrive after a local press.
-    send(
+    send_audio(
         &mut socket,
-        VoiceEvent::Audio {
+        DownlinkAudio {
             segment: 3,
             samples: vec![1200; SAMPLES_PER_FRAME],
         },
@@ -157,7 +157,7 @@ async fn expect(socket: &mut Socket, expected: DeviceEvent) -> Result<()> {
     let Message::Text(json) = input(socket).await? else {
         return Err(format!("binary PCM outside capture while expecting {expected:?}").into());
     };
-    let actual: DeviceEvent = serde_json::from_str(&json)?;
+    let actual = DeviceEvent::decode_text(json.as_bytes())?;
     if actual != expected {
         return Err(format!("expected {expected:?}, got {actual:?}").into());
     }
@@ -166,8 +166,9 @@ async fn expect(socket: &mut Socket, expected: DeviceEvent) -> Result<()> {
 }
 
 fn pcm(bytes: &[u8]) -> Result<Vec<i16>> {
+    validate_uplink_audio(bytes)?;
     protocol::decode_pcm(bytes)
-        .filter(|samples| !samples.is_empty() && samples.len() <= SAMPLES_PER_FRAME)
+        .filter(|samples| samples.len() <= SAMPLES_PER_FRAME)
         .ok_or_else(|| format!("invalid binary PCM batch of {} bytes", bytes.len()).into())
 }
 
@@ -184,7 +185,8 @@ async fn capture(socket: &mut Socket) -> Result<()> {
                 peak = peak.max(mono.into_iter().map(i16::unsigned_abs).max().unwrap_or(0));
             }
             Message::Text(json)
-                if serde_json::from_str(&json).ok() == Some(DeviceEvent::ButtonUp) =>
+                if DeviceEvent::decode_text(json.as_bytes()).ok()
+                    == Some(DeviceEvent::ButtonUp) =>
             {
                 if frames == 0 || peak == 0 {
                     return Err("release did not submit any nonzero microphone PCM".into());
@@ -198,9 +200,12 @@ async fn capture(socket: &mut Socket) -> Result<()> {
 }
 
 async fn send(socket: &mut Socket, event: VoiceEvent) -> Result<()> {
-    socket
-        .send(Message::text(serde_json::to_string(&event)?))
-        .await?;
+    socket.send(Message::text(event.encode_text()?)).await?;
+    Ok(())
+}
+
+async fn send_audio(socket: &mut Socket, audio: DownlinkAudio) -> Result<()> {
+    socket.send(Message::binary(audio.encode()?)).await?;
     Ok(())
 }
 
@@ -216,11 +221,13 @@ async fn tone(socket: &mut Socket, segment: u64, hz: f32, millis: u64) -> Result
                 (phase.sin() * 3600.0 * ramp) as i16
             })
             .collect();
-        let audio = VoiceEvent::Audio { segment, samples };
+        let audio = DownlinkAudio { segment, samples };
         if block == 0 {
-            let json = serde_json::to_vec(&audio)?;
-            let (first, last) = json.split_at(json.len() / 2);
-            for (bytes, opcode, fin) in [(first, Data::Text, false), (last, Data::Continue, true)] {
+            let bytes = audio.encode()?;
+            // Split inside the segment ID to exercise device reassembly.
+            let (first, last) = bytes.split_at(4);
+            for (bytes, opcode, fin) in [(first, Data::Binary, false), (last, Data::Continue, true)]
+            {
                 socket
                     .send(Message::Frame(Frame::message(
                         bytes.to_vec(),
@@ -230,7 +237,7 @@ async fn tone(socket: &mut Socket, segment: u64, hz: f32, millis: u64) -> Result
                     .await?;
             }
         } else {
-            send(socket, audio).await?;
+            send_audio(socket, audio).await?;
         }
     }
     send(socket, VoiceEvent::SegmentEnd { segment }).await?;

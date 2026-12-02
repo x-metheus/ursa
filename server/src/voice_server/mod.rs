@@ -8,7 +8,9 @@ use std::{
 };
 
 use futures::{SinkExt, Stream, StreamExt, future::BoxFuture, stream};
-use protocol::voice::{DeviceEvent, VoiceEvent};
+use protocol::voice::{
+    DeviceEvent, DownlinkAudio, MAX_UPLINK_AUDIO_BYTES, VoiceEvent, validate_uplink_audio,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
@@ -56,8 +58,8 @@ pub async fn serve(
     loop {
         let (tcp, _) = listener.accept().await?;
         let config = WebSocketConfig::default()
-            .max_message_size(Some(64 * 1024))
-            .max_frame_size(Some(64 * 1024));
+            .max_message_size(Some(MAX_UPLINK_AUDIO_BYTES))
+            .max_frame_size(Some(MAX_UPLINK_AUDIO_BYTES));
         let Ok(Ok(socket)) =
             tokio::time::timeout(SOCKET_TIMEOUT, accept_async_with_config(tcp, Some(config))).await
         else {
@@ -388,7 +390,7 @@ async fn session(
         tokio::select! {
             biased;
             wire = socket.next() => match wire.transpose()? {
-                Some(Message::Text(text)) => match serde_json::from_str(&text) {
+                Some(Message::Text(text)) => match DeviceEvent::decode_text(text.as_bytes()) {
                     Ok(DeviceEvent::ButtonDown) if !matches!(phase, Phase::Recording(_)) => {
                         let pressed_at = Instant::now();
                         if matches!(phase, Phase::Transcribing(_)) && let Some(turn) = &timing {
@@ -454,8 +456,8 @@ async fn session(
                 },
                 Some(Message::Binary(bytes)) => {
                     if let Phase::Recording(recording) = &mut phase
+                        && validate_uplink_audio(&bytes).is_ok()
                         && let Some(audio) = protocol::decode_pcm(&bytes)
-                        && !audio.is_empty()
                         && let Err(reason) = recording.push(audio)
                     {
                         if let Some(turn) = &timing {
@@ -575,7 +577,8 @@ async fn session(
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
                     let segment = playback.facts.last().expect("active segment").segment;
                     let first_audio = first_audio_after.map(|after| (after, Instant::now()));
-                    send(&mut socket, VoiceEvent::Audio { segment, samples }).await?;
+                    let audio = DownlinkAudio { segment, samples }.encode()?;
+                    send_frame(&mut socket, Message::Binary(audio.into())).await?;
                     if let Some((after, sending)) = first_audio {
                         let turn = timing.as_ref().expect("playback has timing");
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
@@ -621,7 +624,13 @@ async fn send(
     socket: &mut Socket,
     event: VoiceEvent,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let text = serde_json::to_string(&event)?;
-    tokio::time::timeout(SOCKET_TIMEOUT, socket.send(Message::Text(text.into()))).await??;
+    send_frame(socket, Message::Text(event.encode_text()?.into())).await
+}
+
+async fn send_frame(
+    socket: &mut Socket,
+    message: Message,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    tokio::time::timeout(SOCKET_TIMEOUT, socket.send(message)).await??;
     Ok(())
 }

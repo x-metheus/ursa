@@ -4,13 +4,13 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use protocol::voice::{DeviceEvent, VoiceEvent};
+use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 
 use crate::audio::JitterBuffer;
 
 mod text;
-pub use text::TextMessage;
+pub use text::{DownlinkMessage, MessageReassembly};
 
 #[cfg(test)]
 mod tests;
@@ -205,9 +205,7 @@ impl Session {
         let playback_generation = matches!(item, Outgoing::Event(DeviceEvent::PlaybackAck { .. }))
             .then(|| self.playback.clear_serial());
         let wire = match item {
-            Outgoing::Event(event) => {
-                Uplink::Text(serde_json::to_string(&event).expect("device event"))
-            }
+            Outgoing::Event(event) => Uplink::Text(event.encode_text().expect("device event")),
             Outgoing::Audio(bytes) => Uplink::Binary(bytes),
         };
         Some(SendTicket {
@@ -237,11 +235,11 @@ impl Session {
             .retain(|item| !matches!(item, Outgoing::Event(DeviceEvent::PlaybackAck { .. })));
     }
 
-    pub fn receive(&mut self, connection: u64, event: VoiceEvent, mute: impl FnOnce()) {
+    pub fn receive(&mut self, connection: u64, message: DownlinkMessage, mute: impl FnOnce()) {
         if !self.linked || !self.is_current(connection) {
             return;
         }
-        if event == VoiceEvent::Recording {
+        if matches!(message, DownlinkMessage::Control(VoiceEvent::Recording)) {
             self.awaiting_recording = self.awaiting_recording.saturating_sub(1);
             return;
         }
@@ -250,12 +248,8 @@ impl Session {
         if self.awaiting_recording != 0 {
             return;
         }
-        match event {
-            VoiceEvent::Audio { segment, samples }
-                if !self.button_held
-                    && !samples.is_empty()
-                    && samples.len() <= SAMPLES_PER_FRAME =>
-            {
+        match message {
+            DownlinkMessage::Audio(DownlinkAudio { segment, samples }) if !self.button_held => {
                 if self.latest_segment.is_none_or(|latest| segment > latest) {
                     if self.receiving_segment.is_some() {
                         return;
@@ -267,11 +261,13 @@ impl Session {
                     self.playback.enqueue(&samples);
                 }
             }
-            VoiceEvent::SegmentEnd { segment } if self.receiving_segment == Some(segment) => {
+            DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment })
+                if self.receiving_segment == Some(segment) =>
+            {
                 self.playback.mark_end(segment);
                 self.receiving_segment = None;
             }
-            VoiceEvent::TurnFailed => {
+            DownlinkMessage::Control(VoiceEvent::TurnFailed) => {
                 self.clear_playback(mute);
                 self.waiting_since = None;
                 self.error_since = Some(Instant::now());

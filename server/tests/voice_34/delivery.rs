@@ -52,9 +52,9 @@ async fn interrupting_the_first_related_segment_leaves_the_second_report_pending
         assert!(prompt.contains(ARCHIVED) && prompt.contains(FORECASTED));
         foreground.answer(text("Both stations were checked."));
 
-        let audio = device.receive().await;
-        assert_eq!(audio["type"], "audio");
-        let first = audio["segment"].as_u64().unwrap();
+        let audio = device.receive_audio().await;
+        assert_eq!(audio.samples, [0, 51]);
+        let first = audio.segment;
         assert_eq!(system.fixture.speech.recv().await.unwrap(), ARCHIVED);
         ack(&mut device, first, false).await;
         assert!(system.delivery_events.try_recv().is_err());

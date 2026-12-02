@@ -16,6 +16,7 @@ use axum::{
 };
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
+use protocol::voice::DownlinkAudio;
 use rig::{
     AgentBuilder,
     http_client::ReqwestClient,
@@ -368,7 +369,7 @@ async fn synthesize(events: mpsc::UnboundedSender<String>, body: Value) -> Body 
     events
         .send(body["req_params"]["text"].as_str().unwrap().into())
         .unwrap();
-    let pcm = base64::engine::general_purpose::STANDARD.encode([1, 0, 2, 0]);
+    let pcm = base64::engine::general_purpose::STANDARD.encode([0, 0, 0, 64]);
     Body::from(format!(
         "{}\n{}\n",
         json!({"code":0,"data":pcm}),
@@ -429,11 +430,18 @@ impl Device {
         self.send(json!({"type":"button_up"})).await;
     }
 
+    pub async fn receive_audio(&mut self) -> DownlinkAudio {
+        let wire = self.0.next().await.unwrap().unwrap();
+        let Message::Binary(bytes) = wire else {
+            panic!("expected binary PCM for the Spoken segment, got {wire:?}");
+        };
+        DownlinkAudio::decode(&bytes).unwrap()
+    }
+
     pub async fn segment_end(&mut self) -> u64 {
-        let audio = self.receive().await;
-        assert_eq!(audio["type"], "audio");
-        assert_eq!(audio["samples"].as_array().unwrap().len(), 2);
-        let segment = audio["segment"].as_u64().unwrap();
+        let audio = self.receive_audio().await;
+        assert_eq!(audio.samples, [0, 51]);
+        let segment = audio.segment;
         assert_eq!(
             self.receive().await,
             json!({"type":"segment_end","segment":segment})
