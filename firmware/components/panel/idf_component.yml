@@ -6,8 +6,6 @@ dependencies:
   espressif/esp_lcd_touch_cst816s: ^1.1.0
   idf: '>=5.3'
   espressif/esp_lcd_st77916: ^2.0.1
-  espressif/bq27220: ^0.1.1
-  waveshare/pcf85063a: ^1.0.1
   waveshare/qmi8658: ^1.0.1
 description: Board Support Package (BSP) for Waveshare ESP32-S3-CAM-OVxxxx
 repository: git://github.com/waveshareteam/Waveshare-ESP32-components.git

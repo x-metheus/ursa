@@ -11,13 +11,18 @@ use rig::{
     conversation::{Author, AuthorKind, Conversation, Entry, EntryRef, MessageId, RequestId},
     message::{AssistantContent, UserContent},
 };
-use rig_memory::{DirStore, SessionError, Store};
+use rig_memory::{DirStore, Files, SessionError, Store};
 use serde::{Deserialize, Serialize};
 
 use super::{
+    AgentError,
     background_results::{BackgroundResultId, ResultSegment},
+    message_history,
+    observations::{self, Observation, Observations},
     subagents::SubagentReportId,
 };
+
+mod deletion;
 
 const LOG_PREFIX: &str = "conversation-";
 const SUBAGENT_REPORT_AUTHOR: &str = "ursa-subagent-report";
@@ -74,7 +79,7 @@ impl fmt::Display for ConversationId {
 }
 
 impl ConversationId {
-    pub(super) fn log_name(&self) -> String {
+    fn log_name(&self) -> String {
         format!("{LOG_PREFIX}{self}")
     }
 }
@@ -143,8 +148,22 @@ fn background_result_id(author: &Author) -> Option<BackgroundResultId> {
 /// Message History lives solely in Rig's logs. The Agent owns its mutations.
 #[derive(Clone)]
 pub(super) struct Sessions {
-    pub(super) store: DirStore,
-    pub(super) root: PathBuf,
+    store: DirStore,
+    root: PathBuf,
+}
+
+/// Keeps visible originals stable across work that depends on them.
+pub(super) struct VisibleConversations {
+    sessions: Sessions,
+    _visibility: File,
+}
+
+/// Holds one Conversation's write ownership and the visibility of all its inputs.
+pub(super) struct ConversationWriter<'a> {
+    id: &'a ConversationId,
+    visible: VisibleConversations,
+    _writer: File,
+    history: Conversation,
 }
 
 impl Sessions {
@@ -156,12 +175,12 @@ impl Sessions {
         })
     }
 
-    pub(super) fn turn_locks(&self) -> PathBuf {
+    fn turn_locks(&self) -> PathBuf {
         self.root.join("turn-locks")
     }
 
     // Rig guards individual writes. Hold ownership across the whole turn or deletion.
-    pub(super) fn lock_turn(&self, id: &ConversationId) -> io::Result<File> {
+    fn lock_turn(&self, id: &ConversationId) -> io::Result<File> {
         lock_file(&self.turn_locks().join(format!("{id}.lock")), false)
     }
 
@@ -176,65 +195,80 @@ impl Sessions {
     }
 
     // Separate from writer ownership so a turn may call Recall while holding its turn lock.
-    pub(super) fn lock_visibility(&self, shared: bool) -> io::Result<File> {
+    fn lock_visibility(&self, shared: bool) -> io::Result<File> {
         lock_file(&self.root.join("visibility.lock"), shared)
     }
 
-    pub(super) fn load(&self, id: &ConversationId) -> Result<Conversation, SessionError> {
-        rig_memory::load(&self.store, &id.log_name())
+    pub(super) fn visible(&self) -> io::Result<VisibleConversations> {
+        Ok(VisibleConversations {
+            sessions: self.clone(),
+            _visibility: self.lock_visibility(true)?,
+        })
     }
 
-    pub(super) fn save(
+    pub(super) fn writer<'a>(
         &self,
-        id: &ConversationId,
-        history: &mut Conversation,
-    ) -> Result<(), SessionError> {
-        rig_memory::save(&self.store, &id.log_name(), history)
+        id: &'a ConversationId,
+    ) -> Result<ConversationWriter<'a>, AgentError> {
+        let writer = self.lock_turn(id)?;
+        let visible = self.visible()?;
+        let history = visible.required(id)?;
+        Ok(ConversationWriter {
+            id,
+            visible,
+            _writer: writer,
+            history,
+        })
     }
 
-    /// Save each generated result once, under the caller's Conversation writer lock.
-    pub(super) fn append_background_segments(
+    pub(super) fn history(&self, id: &ConversationId) -> Result<Vec<Original>, AgentError> {
+        Ok(originals(id, &self.visible()?.required(id)?).collect())
+    }
+
+    pub(super) fn original(&self, source: &SourceRef) -> Result<Option<Original>, AgentError> {
+        let visible = self.visible()?;
+        let history = visible.required(&source.conversation)?;
+        Ok(original(&history, source))
+    }
+
+    pub(super) fn observations(&self, id: &ConversationId) -> Result<Vec<Observation>, AgentError> {
+        let visible = self.visible()?;
+        let history = visible.required(id)?;
+        Ok(Observations::load(self, id, &history)?.into_public())
+    }
+
+    pub(super) async fn delete_message(
         &self,
-        id: &ConversationId,
-        history: &mut Conversation,
-        segments: &[ResultSegment],
-    ) -> Result<(), SessionError> {
-        let mut appended = false;
-        for segment in segments.iter().filter(|segment| !segment.history_saved) {
-            let author = background_result_author(&segment.id);
-            let already_saved = history.entries().any(|entry| {
-                entry.author.is_some_and(|saved| {
-                    saved.kind == author.kind && saved.request == author.request
-                })
-            });
-            if !already_saved {
-                history.push(Entry::new(Message::assistant(segment.text.clone())).by(author));
-                appended = true;
-            }
-        }
-        if appended {
-            self.save(id, history)?;
-        }
-        Ok(())
+        source: SourceRef,
+        observer: &rig::Agent,
+    ) -> Result<bool, AgentError> {
+        let sessions = self.clone();
+        let deletion =
+            tokio::task::spawn_blocking(move || deletion::Deletion::begin(sessions, source))
+                .await??;
+        let Some(mut deletion) = deletion else {
+            return Ok(false);
+        };
+        deletion.rebuild_observations(observer).await?;
+        tokio::task::spawn_blocking(move || deletion.finish()).await??;
+        Ok(true)
     }
 
-    pub(super) fn history(&self, id: &ConversationId) -> Result<Vec<Original>, SessionError> {
-        Ok(self
-            .load(id)?
-            .entries()
-            .map(|entry| Original::from_entry(id, entry))
-            .collect())
+    pub(super) fn read_observations(&self, id: &ConversationId) -> io::Result<Vec<u8>> {
+        self.store.read_file(&observations::file(id))
     }
 
-    pub(super) fn original(&self, source: &SourceRef) -> Result<Option<Original>, SessionError> {
-        let history = self.load(&source.conversation)?;
-        Ok(history
-            .entries()
-            .find(|entry| entry.id == source.message_id)
-            .map(|entry| Original::from_entry(&source.conversation, entry)))
+    pub(super) fn write_observations(&self, id: &ConversationId, bytes: &[u8]) -> io::Result<()> {
+        self.store.write_file(&observations::file(id), bytes)
     }
 
-    pub(super) fn conversations(&self) -> io::Result<Vec<ConversationId>> {
+    fn load(&self, id: &ConversationId) -> Result<Conversation, AgentError> {
+        let history = rig_memory::load(&self.store, &id.log_name())?;
+        message_history::validate(&history)?;
+        Ok(history)
+    }
+
+    fn conversations(&self) -> io::Result<Vec<ConversationId>> {
         self.store
             .logs()?
             .iter()
@@ -242,6 +276,121 @@ impl Sessions {
             .map(str::parse)
             .collect()
     }
+}
+
+impl VisibleConversations {
+    fn required(&self, id: &ConversationId) -> Result<Conversation, AgentError> {
+        self.snapshot(id)?.ok_or_else(|| {
+            io::Error::other("this conversation has an unfinished message deletion").into()
+        })
+    }
+
+    pub(super) fn snapshot(&self, id: &ConversationId) -> Result<Option<Conversation>, AgentError> {
+        if self.sessions.pending_deletion(id)?.is_some() {
+            return Ok(None);
+        }
+        self.sessions.load(id).map(Some)
+    }
+
+    pub(super) fn includes(
+        &self,
+        id: &ConversationId,
+        history: &Conversation,
+    ) -> Result<bool, AgentError> {
+        Ok(self
+            .snapshot(id)?
+            .is_some_and(|current| current.lineage() == history.lineage()))
+    }
+
+    pub(super) fn original(&self, source: &SourceRef) -> Result<Option<Original>, AgentError> {
+        Ok(self
+            .snapshot(&source.conversation)?
+            .and_then(|history| original(&history, source)))
+    }
+
+    pub(super) fn originals(&self) -> Result<Vec<Original>, AgentError> {
+        let mut result = Vec::new();
+        for id in self.sessions.conversations()? {
+            if let Some(history) = self.snapshot(&id)? {
+                result.extend(originals(&id, &history));
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl ConversationWriter<'_> {
+    pub(super) fn history(&self) -> &Conversation {
+        &self.history
+    }
+
+    pub(super) fn save_input(&mut self, input: Message) -> Result<SourceRef, AgentError> {
+        let id = self.history.push(input);
+        self.save()?;
+        Ok(SourceRef::new(self.id, id))
+    }
+
+    pub(super) fn save_reply(
+        &mut self,
+        messages: Vec<Message>,
+        acknowledgment: Option<&str>,
+    ) -> Result<(), AgentError> {
+        self.history.extend(messages);
+        if let Some(text) = acknowledgment {
+            self.history.push(Message::assistant(text));
+        }
+        message_history::validate(&self.history)?;
+        self.save()
+    }
+
+    /// Store each generated result once per Conversation using its stable origin ID.
+    pub(super) fn save_background<'a>(
+        &mut self,
+        segments: impl IntoIterator<Item = &'a ResultSegment>,
+    ) -> Result<(), AgentError> {
+        let mut appended = false;
+        for segment in segments {
+            let author = background_result_author(&segment.id);
+            let already_saved = self.history.entries().any(|entry| {
+                entry.author.is_some_and(|saved| {
+                    saved.kind == author.kind && saved.request == author.request
+                })
+            });
+            if !already_saved {
+                self.history
+                    .push(Entry::new(Message::assistant(segment.text.clone())).by(author));
+                appended = true;
+            }
+        }
+        if appended {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<(), AgentError> {
+        Ok(rig_memory::save(
+            &self.visible.sessions.store,
+            &self.id.log_name(),
+            &mut self.history,
+        )?)
+    }
+}
+
+fn originals<'a>(
+    id: &'a ConversationId,
+    history: &'a Conversation,
+) -> impl Iterator<Item = Original> + 'a {
+    history
+        .entries()
+        .map(|entry| Original::from_entry(id, entry))
+}
+
+fn original(history: &Conversation, source: &SourceRef) -> Option<Original> {
+    history
+        .entries()
+        .find(|entry| entry.id == source.message_id)
+        .map(|entry| Original::from_entry(&source.conversation, entry))
 }
 
 fn lock_file(path: &Path, shared: bool) -> io::Result<File> {

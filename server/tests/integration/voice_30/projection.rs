@@ -1,4 +1,10 @@
-use rig::message::{Message, ToolResultContent, UserContent};
+use rig::{
+    conversation::Conversation,
+    message::{
+        AssistantContent, AssistantMessage, CallId, Message, ToolName, ToolResultContent,
+        UserContent,
+    },
+};
 use server::agent::{ConnectionId, Original, SourceRef};
 
 use super::*;
@@ -252,6 +258,80 @@ async fn overlapping_background_observation_cannot_hide_required_tool_exchange_a
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn unpaired_result_stops_the_turn_before_calling_the_provider() {
+    let provider = Provider::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
+    let mut history = Conversation::from_messages([Message::tool_result(
+        CallId::from_wire(REUSED_CALL),
+        ToolName::new("station_reading").unwrap(),
+        "An answer with no original call.",
+    )]);
+    rig_memory::save(&store, "conversation-default", &mut history).unwrap();
+    let agent = provider.agent(data.path());
+    let id = ConversationId::default();
+    assert!(
+        agent
+            .history(&id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unpaired tool result")
+    );
+    let mut reply = agent
+        .ask(id, FOLLOW_UP.into(), vec![], CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(reply.recv().await, Some(Reply::Failed)));
+    assert!(provider.requests.lock().await.is_empty());
+    assert_eq!(
+        rig_memory::load(&store, "conversation-default").unwrap(),
+        history
+    );
+}
+
+#[tokio::test]
+async fn replay_and_deletion_pair_the_same_result_across_blank_messages() {
+    let provider = Provider::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
+    let tool = ToolName::new("station_reading").unwrap();
+    let mut history = Conversation::from_messages([
+        Message::user("Read the station."),
+        Message::Assistant(AssistantMessage::new(vec![AssistantContent::tool_call(
+            REUSED_CALL,
+            tool.clone(),
+            json!({}),
+        )])),
+        Message::user("  \t"),
+        Message::system("  \n"),
+        Message::tool_result(
+            CallId::from_wire(REUSED_CALL),
+            tool,
+            "The original station result",
+        ),
+    ]);
+    rig_memory::save(&store, "conversation-default", &mut history).unwrap();
+    let agent = provider.agent(data.path());
+    let id = ConversationId::default();
+    let call = SourceRef {
+        conversation: id.clone(),
+        message_id: history.id(1).unwrap(),
+    };
+    let answer = SourceRef {
+        conversation: id.clone(),
+        message_id: history.id(4).unwrap(),
+    };
+    ask(&agent, &id, FOLLOW_UP).await;
+    let request = streamed_request(&provider, FOLLOW_UP).await;
+    assert!(messages(&request).iter().any(|message| {
+        message["role"] == "tool" && message["content"] == "The original station result"
+    }));
+    assert!(agent.delete_message(&call).await.unwrap());
+    assert!(agent.original(&answer).await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -56,7 +56,7 @@ impl Board {
     /// 驱动接受了开热点的动作：AP 真的起来了。
     fn ap_started(&mut self) {
         self.ap_up = true;
-        self.recovery.note_hotspot(true);
+        self.recovery.hotspot_started();
     }
 
     /// 这一轮先扫一次，再拿结果。
@@ -72,7 +72,6 @@ fn a_fresh_board_without_candidates_opens_the_hotspot() {
     assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
     assert!(board.recovery.wants_hotspot());
     board.ap_started();
-    assert!(board.recovery.hotspot_up());
     // 热点留着：下一轮没有候选也不会重复要求开。
     assert_eq!(board.step(RETRY_INTERVAL), Action::None);
     assert!(board.recovery.wants_hotspot());
@@ -91,7 +90,6 @@ fn a_hotspot_that_vanished_is_restored() {
     // 恢复成功之后不再重复要求。
     board.ap_started();
     assert_eq!(board.step(HOTSPOT_RETRY * 2), Action::None);
-    assert!(board.recovery.hotspot_up());
 }
 
 // 恢复热点本身失败：意图要保留，不能等 60 秒或等站点连上之后永远不补。
@@ -102,13 +100,10 @@ fn a_failed_hotspot_restore_keeps_the_intent_and_retries() {
     board.ap_started();
     // 重配失败：AP 不在了，热点也没开起来。
     board.ap_up = false;
-    board.recovery.hotspot_failed();
     assert!(board.recovery.wants_hotspot());
-    assert!(!board.recovery.hotspot_up());
     assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
     // 这次开成了。
     board.ap_started();
-    assert!(board.recovery.hotspot_up());
 }
 
 // 恢复热点连续失败：每次都要再等更久，避免每 5 秒把一条在线链路连同
@@ -121,10 +116,8 @@ fn repeated_hotspot_failures_wait_longer_each_time() {
     // 第一次丢失：5 秒后要求恢复，没成。
     board.ap_up = false;
     assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
-    board.recovery.hotspot_failed();
     // 第二次丢失也失败：下一次要等 10 秒。
     assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
-    board.recovery.hotspot_failed();
     assert_eq!(board.step(HOTSPOT_RETRY), Action::None);
     assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
     // 起来了：间隔回到最短，下一次丢失仍能很快补上。
@@ -140,7 +133,8 @@ fn an_online_link_still_restores_a_missing_required_hotspot() {
     assert_eq!(board.step(Duration::ZERO), Action::Scan);
     board.recovery.scanned();
     assert!(matches!(board.step(Duration::ZERO), Action::Connect(_)));
-    assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
+    board.recovery.attempt_failed();
+    assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
     board.ap_started();
     board.online = true;
     assert_eq!(board.step(Duration::ZERO), Action::None);
@@ -148,7 +142,6 @@ fn an_online_link_still_restores_a_missing_required_hotspot() {
     board.ap_up = false;
     assert_eq!(board.step(HOTSPOT_RETRY), Action::Hotspot);
     board.ap_started();
-    assert!(board.recovery.hotspot_up());
     assert_eq!(board.recovery.status().phase, AutoPhase::Online);
 }
 
@@ -171,10 +164,11 @@ fn candidates_are_tried_most_recent_first_and_each_only_once() {
             false
         ))
     );
-    // 每次最多等 30 秒；还没到就继续等同一个候选。
-    assert_eq!(board.step(CONNECT_WAIT / 2), Action::None);
+    // 当前候选结算前不尝试下一条。
+    assert_eq!(board.step(Duration::from_secs(30)), Action::None);
+    board.recovery.attempt_failed();
     assert_eq!(
-        board.step(CONNECT_WAIT / 2),
+        board.step(Duration::ZERO),
         Action::Connect(Credentials::with_security(
             "Home",
             "pass",
@@ -182,10 +176,10 @@ fn candidates_are_tried_most_recent_first_and_each_only_once() {
             false
         ))
     );
-    assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
+    board.recovery.attempt_failed();
+    assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
     assert!(board.recovery.wants_hotspot());
     board.ap_started();
-    assert!(board.recovery.hotspot_up());
 }
 
 #[test]
@@ -207,7 +201,8 @@ fn an_invisible_regular_network_is_skipped_but_a_hidden_one_is_tried() {
             true
         ))
     );
-    assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
+    board.recovery.attempt_failed();
+    assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
     board.ap_started();
 }
 
@@ -231,7 +226,7 @@ fn an_online_link_is_never_roamed_for_a_stronger_network() {
     board.online = true;
     board.current = Some(NetworkId::new("Home", Security::Wpa2Personal));
     for _ in 0..3 {
-        assert_eq!(board.step(CONNECT_WAIT), Action::None);
+        assert_eq!(board.step(Duration::ZERO), Action::None);
     }
     assert_eq!(board.recovery.status().phase, AutoPhase::Online);
 }
@@ -266,7 +261,8 @@ fn a_failed_round_waits_sixty_seconds_before_trying_again() {
     let mut board = Board::new(vec![network("Home", false, true, 1)], &["Home"]);
     board.scan();
     assert!(matches!(board.step(Duration::ZERO), Action::Connect(_)));
-    assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
+    board.recovery.attempt_failed();
+    assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
     board.ap_started();
     assert_eq!(board.recovery.status().phase, AutoPhase::Waiting);
     assert_eq!(board.recovery.status().retry_in, Some(60));
@@ -278,7 +274,6 @@ fn a_failed_round_waits_sixty_seconds_before_trying_again() {
     assert!(matches!(board.step(Duration::ZERO), Action::Connect(_)));
     // 热点在恢复成功后也不会被要求关掉。
     assert!(board.recovery.wants_hotspot());
-    assert!(board.recovery.hotspot_up());
 }
 
 #[test]
@@ -286,7 +281,7 @@ fn a_manual_operation_holds_back_automatic_selection() {
     let mut board = Board::new(vec![network("Home", false, true, 1)], &["Home"]);
     board.scan();
     board.manual = true;
-    assert_eq!(board.step(CONNECT_WAIT), Action::None);
+    assert_eq!(board.step(Duration::ZERO), Action::None);
     board.manual = false;
     assert_eq!(board.step(Duration::ZERO), Action::Scan);
     board.recovery.scanned();
@@ -320,10 +315,11 @@ fn a_failed_manual_switch_restores_the_previous_network_first() {
         ))
     );
     // 恢复也失败：之后要扫描，再按普通规则只试允许自动加入的 Cafe。
-    assert_eq!(board.step(CONNECT_WAIT), Action::Scan);
+    board.recovery.attempt_failed();
+    assert_eq!(board.step(Duration::ZERO), Action::Scan);
     board.recovery.scanned();
     assert_eq!(
-        board.step(CONNECT_WAIT),
+        board.step(Duration::ZERO),
         Action::Connect(Credentials::with_security(
             "Cafe",
             "pass",
@@ -331,7 +327,8 @@ fn a_failed_manual_switch_restores_the_previous_network_first() {
             false
         ))
     );
-    assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
+    board.recovery.attempt_failed();
+    assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
     board.ap_started();
 }
 
@@ -364,7 +361,8 @@ fn a_late_drop_opens_the_hotspot_and_recovery_keeps_it() {
     board.online = false;
     board.scan();
     assert!(matches!(board.step(Duration::ZERO), Action::Connect(_)));
-    assert_eq!(board.step(CONNECT_WAIT), Action::Hotspot);
+    board.recovery.attempt_failed();
+    assert_eq!(board.step(Duration::ZERO), Action::Hotspot);
     board.ap_started();
     assert!(board.recovery.wants_hotspot());
     // 60 秒后下一轮连上：热点不被要求关掉。
@@ -374,12 +372,10 @@ fn a_late_drop_opens_the_hotspot_and_recovery_keeps_it() {
     board.online = true;
     assert_eq!(board.step(Duration::ZERO), Action::None);
     assert!(board.recovery.wants_hotspot());
-    assert!(board.recovery.hotspot_up());
     assert_eq!(board.recovery.status().phase, AutoPhase::Online);
 }
 
-// 撤回目标还没用上就被忘记：这一轮不能再把它交给驱动。撤回凭据可能
-// 带着迁移前的安全类型，身份对不上也要按同名丢掉。
+// 撤回目标还没用上就被忘记：这一轮不能再把它交给驱动。
 #[test]
 fn a_forgotten_restore_target_is_not_tried() {
     let mut board = Board::new(vec![network("Cafe", false, true, 9)], &["Cafe"]);
@@ -391,7 +387,7 @@ fn a_forgotten_restore_target_is_not_tried() {
     ));
     board
         .recovery
-        .forget(&NetworkId::new("Home", Security::WpaWpa2Personal), false);
+        .forget(&NetworkId::new("Home", Security::Wpa2Personal), false);
     // 这一轮先扫一次，然后只按普通规则试 Cafe。
     assert_eq!(board.step(Duration::ZERO), Action::Scan);
     board.recovery.scanned();

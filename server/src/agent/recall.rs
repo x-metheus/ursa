@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs::File, io, sync::Arc};
+use std::{collections::HashMap, io, sync::Arc};
 
 use rig::{
     DynModel,
@@ -18,7 +18,9 @@ use tokio::sync::Mutex;
 
 use super::{
     AgentError,
-    conversations::{Original, Sessions, SourceRef, searchable_text, text_chunks},
+    conversations::{
+        Original, Sessions, SourceRef, VisibleConversations, searchable_text, text_chunks,
+    },
 };
 
 const CHUNK_BYTES: usize = 4096;
@@ -59,7 +61,7 @@ impl Recall {
         &self,
         query: &str,
         exclude: Option<&SourceRef>,
-    ) -> Result<(File, RecallResult), AgentError> {
+    ) -> Result<(VisibleConversations, RecallResult), AgentError> {
         let query = query.trim();
         if query.is_empty() || query.len() > CHUNK_BYTES {
             return Err(io::Error::new(
@@ -71,14 +73,9 @@ impl Recall {
         let mut vectors = self.vectors.lock().await;
         let sessions = self.sessions.clone();
         let (visibility, snapshot) = tokio::task::spawn_blocking(move || {
-            let visibility = sessions.lock_visibility(true)?;
-            let mut originals = Vec::new();
-            for conversation in sessions.conversations()? {
-                if sessions.pending_deletion(&conversation)?.is_none() {
-                    originals.extend(sessions.history(&conversation)?);
-                }
-            }
-            Ok::<_, AgentError>((visibility, originals))
+            let visible = sessions.visible()?;
+            let originals = visible.originals()?;
+            Ok::<_, AgentError>((visible, originals))
         })
         .await??;
         let mut originals = HashMap::new();

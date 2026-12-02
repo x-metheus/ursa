@@ -1,6 +1,9 @@
+use super::autojoin::{Action, Recovery, RecoveryInput};
 use super::manage::{
-    LastAttempt, Link, Outcome, Status, MAX_SAVED_NETWORKS, PASSWORD_MAX_BYTES, SSID_MAX_BYTES,
+    ForgottenNetwork, LastAttempt, Link, Outcome, Status, MAX_SAVED_NETWORKS, PASSWORD_MAX_BYTES,
+    SSID_MAX_BYTES,
 };
+use super::scan::VisibleNetwork;
 use super::*;
 
 #[derive(Clone, Default)]
@@ -461,13 +464,15 @@ fn the_restore_ignores_the_previous_autojoin_then_normal_rules_resume() {
         Action::Connect(Credentials::new("Home", "home-pass"))
     );
     // 撤回也失败：之后只按普通规则试允许自动加入的 Cafe。
-    assert_eq!(recovery.advance(CONNECT_WAIT, &input), Action::Scan);
+    recovery.attempt_failed();
+    assert_eq!(recovery.advance(Duration::ZERO, &input), Action::Scan);
     recovery.scanned();
     assert_eq!(
         recovery.advance(Duration::ZERO, &input),
         Action::Connect(Credentials::new("Cafe", "cafe-pass"))
     );
-    assert_eq!(recovery.advance(CONNECT_WAIT, &input), Action::Hotspot);
+    recovery.attempt_failed();
+    assert_eq!(recovery.advance(Duration::ZERO, &input), Action::Hotspot);
     assert!(recovery.wants_hotspot());
 }
 
@@ -723,7 +728,7 @@ fn the_hotspot_address_is_reported_while_it_is_up() {
     assert!(json.contains(r#""portal":"192.168.71.1""#));
 }
 
-// ---- 已保存网络：身份、容量、自动加入、顺序与迁移 ----
+// ---- 已保存网络：身份、容量、自动加入与顺序 ----
 
 fn succeed(board: &mut Board, ssid: &str, password: &str) {
     board.start(ssid, password);
@@ -874,13 +879,6 @@ fn the_most_recent_success_comes_first_and_drives_autojoin() {
             .collect::<Vec<_>>(),
         vec!["Cafe", "Home"]
     );
-    assert_eq!(
-        board
-            .provision
-            .startup_credentials()
-            .map(|saved| saved.ssid),
-        Some("Cafe".to_string())
-    );
 }
 
 // 自动加入默认开启；关闭后仍可手动连接，且当前链路不因此断开。
@@ -1022,7 +1020,6 @@ fn the_saved_json_lists_metadata_and_never_the_password() {
     );
 }
 
-// 已保存列表跨重启保留：记录、自动加入和最近成功顺序都读回来。
 #[test]
 fn saved_records_reload_in_recent_success_order() {
     let records = vec![
@@ -1112,8 +1109,6 @@ fn an_auto_attempt_reports_the_candidate_it_is_trying_and_clears_on_failure() {
     assert_eq!(board.status().attempt_id, 0);
 }
 
-// 接受 B 的请求但还没下发给驱动时，A 仍是当前网络：排队中的目标不算
-// 当前链路。忘记 A 会删记录并请求断开；B 的排队请求仍照常下发。
 #[test]
 fn a_queued_target_does_not_replace_the_active_network() {
     let mut board = Board::new();
@@ -1234,7 +1229,6 @@ fn redirect_and_caption_use_the_hotspot_address() {
 fn signal_stays_connecting_until_the_station_has_an_ip() {
     let phase = link_phase(false, Duration::from_secs(1));
     assert_eq!(phase, LinkPhase::Connecting);
-    assert!(!reads_signal(phase));
     assert_eq!(signal_line(phase, Some(-40)), "连接中");
     assert_eq!(name_line(phase, "Home"), "Home");
     assert_eq!(
@@ -1310,7 +1304,7 @@ fn the_line_goes_back_to_the_placeholder_when_the_address_is_gone() {
     assert_eq!(portal_line(Hotspot::Down, None), PORTAL_PLACEHOLDER);
 }
 
-// ---- 07 忘记当前网络：删除、断开、恢复与旧凭据 ----
+// ---- 07 忘记当前网络：删除、断开与恢复 ----
 
 fn recovery_input<'a>(
     board: &'a Board,
@@ -1367,9 +1361,10 @@ fn forgetting_the_current_network_never_offers_its_credentials_again() {
         Action::Connect(Credentials::new("Home", "home-pass"))
     );
     // Home 也失败：没有别的候选，热点照常开启。
-    assert_eq!(recovery.advance(CONNECT_WAIT, &input), Action::Hotspot);
+    recovery.attempt_failed();
+    assert_eq!(recovery.advance(Duration::ZERO, &input), Action::Hotspot);
     assert!(recovery.wants_hotspot());
-    // 重启后读回列表：删掉的网络不在，也不会从旧版键回来。
+    // 重启后读回列表：删掉的网络不在。
     let store = board.provision.store_mut().clone();
     let reloaded = Provision::new(store);
     assert_eq!(
@@ -1377,8 +1372,11 @@ fn forgetting_the_current_network_never_offers_its_credentials_again() {
         vec![NetworkId::new("Home", Security::Wpa2Personal)]
     );
     assert_eq!(
-        reloaded.startup_credentials().map(|saved| saved.ssid),
-        Some("Home".to_string())
+        reloaded
+            .autojoin_candidates()
+            .next()
+            .map(SavedNetwork::ssid),
+        Some("Home")
     );
 }
 
@@ -1574,7 +1572,6 @@ fn turning_autojoin_off_for_the_current_network_keeps_the_link() {
 fn giving_up_does_not_invent_a_signal() {
     let phase = link_phase(false, Duration::from_secs(30));
     assert_eq!(phase, LinkPhase::Failed);
-    assert!(!reads_signal(phase));
     assert_eq!(signal_line(phase, Some(-63)), "未接上");
     assert_eq!(name_line(phase, "Home"), "没连上");
 }

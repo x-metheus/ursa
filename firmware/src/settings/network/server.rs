@@ -73,7 +73,7 @@ pub struct ServerAddress {
 ///
 /// 主机为空不是地址；端口为空（只有空白）用 [`DEFAULT_PORT`]。拼出来的
 /// `host:port[/path]` 还要过 [`session_url`]：那里才是「什么算地址」
-/// 的唯一约定。存放里的形式和旧版一致——同一条地址去掉 `ws://`。
+/// 的唯一约定。存放里的形式是同一条地址去掉 `ws://`。
 pub fn parse_server(
     host: &str,
     port: &str,
@@ -101,10 +101,7 @@ fn stored_address(raw: &str) -> Option<ServerAddress> {
     address_from_url(&session_url(raw)?)
 }
 
-/// 从一条连接地址里拆出回显用的主机、端口和可选路径，以及存放里要写的形式。
-///
-/// 路径是旧版就允许的（`host:port/session`），读取、保存和重新加载都保留它，
-/// 不会把一条能用的旧配置读成「没有设置」。
+/// 从连接地址拆出回显用的主机、端口、可选路径和存放形式。
 fn address_from_url(url: &str) -> Option<ServerAddress> {
     let rest = url.strip_prefix("ws://")?;
     let (authority, path) = match rest.split_once('/') {

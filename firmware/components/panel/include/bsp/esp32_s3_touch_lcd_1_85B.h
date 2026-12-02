@@ -17,9 +17,7 @@
 #include "driver/sdmmc_host.h"
 #include "driver/sdspi_host.h"
 #include "driver/i2c_master.h"
-#include "i2c_bus.h"
 #include "esp_vfs_fat.h"
-#include "driver/i2c_master.h"
 #include "iot_button.h"
 #include "esp_codec_dev.h"
 #include "bsp/config.h"
@@ -283,13 +281,6 @@ esp_err_t bsp_i2c_deinit(void);
  */
 i2c_master_bus_handle_t bsp_i2c_get_handle(void);
 
-/**
- * @brief Get I2C driver handle
- *
- * @return
- *      - I2C bus
- */
-i2c_bus_handle_t bsp_i2c_bus_get_handle(void);
 /** @} */ // end of i2c
 
 /** \addtogroup g02_storage

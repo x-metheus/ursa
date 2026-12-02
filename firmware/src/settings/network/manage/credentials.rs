@@ -212,13 +212,9 @@ pub struct SavedNetworkInfo {
 
 /// 已保存网络的存放。固件写 NVS，主机测试写内存。
 pub trait CredentialStore {
-    /// 读回全部记录。键不存在是 `Ok` 的空列表；
-    /// 读失败或内容损坏是 `Err`——调用方必须保留原来的字节，不能当成空。
+    /// 键不存在是 `Ok` 的空列表；读失败或内容损坏时返回 `Err`，保留原来的字节。
     fn load(&self) -> Result<Vec<SavedNetwork>, String>;
 
-    /// 一次写入整份记录。只在取得可用地址之后调用。
-    ///
-    /// 实现必须把整份记录当成一次提交：写失败时旧记录仍然可用。固件用单个
-    /// NVS blob 做到这一点。
+    /// 一次提交整份记录。写失败时旧记录仍然可用。
     fn save(&mut self, networks: &[SavedNetwork]) -> Result<(), String>;
 }

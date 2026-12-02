@@ -20,6 +20,8 @@ codegen-units = 1
 opt-level = "z"
 debug = "line-tables-only"
 incremental = false
+# Keep unused HAL drivers out of the firmware link, as in the release profile.
+lto = "thin"
 
 [profile.dev.package."*"]
 debug = 0
@@ -39,7 +41,6 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-svc = { version = "0.53", default-features = false, features = ["binstart", "critical-section", "std"] }
-heapless = { version = "0.9", default-features = false }
 qrcode = { version = "0.14", default-features = false }
 slint = { version = "1.18", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software", "software-renderer-path"] }
 

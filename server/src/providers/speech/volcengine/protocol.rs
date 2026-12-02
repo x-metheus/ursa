@@ -64,8 +64,6 @@ pub enum VolcInboundFrame {
         flags: u8,
         payload: Vec<u8>,
     },
-    /// Audio-only chunk returned from TTS
-    Audio { seq: i32, pcm: Vec<u8> },
     /// Server error message
     Error { code: Option<i32>, message: String },
     /// Other / Ignored
@@ -127,101 +125,84 @@ pub fn parse_asr_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> {
     })
 }
 
-/// Parse a server response binary packet according to Volcengine V3 protocol.
-pub fn parse_volc_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> {
-    if data.len() < 8 {
-        return Err("火山协议帧长度不足 8 字节".into());
-    }
-    let msg_type = data[1] >> 4;
-    let flags = data[1] & 0x0f;
-    let _serialization = data[2] >> 4;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TtsFrame<'a> {
+    Audio { payload: &'a [u8], last: bool },
+    Control { payload: &'a [u8], last: bool },
+    Error { code: u32, payload: &'a [u8] },
+}
 
-    match msg_type {
-        MSG_TYPE_SERVER_ERROR => {
-            let error_text = if data.len() > 12 {
-                String::from_utf8_lossy(&data[12..]).to_string()
-            } else if data.len() > 8 {
-                String::from_utf8_lossy(&data[8..]).to_string()
-            } else {
-                "未知错误".to_string()
-            };
-            Ok(VolcInboundFrame::Error {
-                code: None,
-                message: error_text,
-            })
-        }
-        MSG_TYPE_FULL_SERVER_RESPONSE => {
-            let seq = if data.len() >= 8 {
-                i32::from_be_bytes([data[4], data[5], data[6], data[7]])
-            } else {
-                0
-            };
-            // 1. Direct JSON starting at byte 8 (ASR response format)
-            if data.len() >= 9 && data[8] == b'{' {
-                return Ok(VolcInboundFrame::Json {
-                    seq,
-                    flags,
-                    payload: data[8..].to_vec(),
-                });
-            }
-            // 2. TTS format with 4-byte session_id length prefix at byte 8
-            if data.len() >= 12 {
-                let session_len =
-                    u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
-                let payload_start = 12 + session_len;
-                if data.len() > payload_start && data[payload_start] == b'{' {
-                    return Ok(VolcInboundFrame::Json {
-                        seq,
-                        flags,
-                        payload: data[payload_start..].to_vec(),
-                    });
-                }
-            }
-            // 3. Fallback: find first '{'
-            if let Some(pos) = data.iter().position(|&b| b == b'{') {
-                return Ok(VolcInboundFrame::Json {
-                    seq,
-                    flags,
-                    payload: data[pos..].to_vec(),
-                });
-            }
-            Ok(VolcInboundFrame::Json {
-                seq,
-                flags,
-                payload: data[8..].to_vec(),
-            })
-        }
-        MSG_TYPE_AUDIO_SERVER_RESPONSE => {
-            let seq = i32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-            // Structure: [4-byte header][4-byte seq][4-byte session_id_len][session_id][4-byte audio_len][audio_data]
-            if data.len() >= 12 {
-                let session_id_len =
-                    u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
-                let audio_len_start = 12 + session_id_len;
-                if data.len() >= audio_len_start + 4 {
-                    let audio_len = u32::from_be_bytes([
-                        data[audio_len_start],
-                        data[audio_len_start + 1],
-                        data[audio_len_start + 2],
-                        data[audio_len_start + 3],
-                    ]) as usize;
-                    let audio_data_start = audio_len_start + 4;
-                    if data.len() >= audio_data_start + audio_len {
-                        return Ok(VolcInboundFrame::Audio {
-                            seq,
-                            pcm: data[audio_data_start..audio_data_start + audio_len].to_vec(),
-                        });
-                    }
-                }
-            }
-            // Fallback if no session_id wrapper
-            Ok(VolcInboundFrame::Audio {
-                seq,
-                pcm: data[8..].to_vec(),
-            })
-        }
-        _ => Ok(VolcInboundFrame::Other),
+/// Decode the declared fields of the Agent Plan WebSocket response.
+/// The provider documents the event and sequence envelope in its `protocols.py` sample.
+pub(super) fn parse_tts_frame(data: &[u8]) -> Result<TtsFrame<'_>, String> {
+    const WITH_SEQUENCE: u8 = 0b0001;
+    const LAST_WITHOUT_SEQUENCE: u8 = 0b0010;
+    const LAST_WITH_SEQUENCE: u8 = 0b0011;
+    const WITH_EVENT: u8 = 0b0100;
+    const CONNECTION_FAILED: u32 = 51;
+    const SESSION_CANCELED: u32 = 151;
+    const SESSION_FINISHED: u32 = 152;
+    const SESSION_FAILED: u32 = 153;
+
+    let (header, _) = data.split_first_chunk::<4>().ok_or("火山 TTS 协议头截断")?;
+    if header[0] >> 4 != PROTOCOL_VERSION_1 || header[2] & 0x0f != COMPRESSION_NONE {
+        return Err("火山 TTS 协议版本或压缩方式无效".into());
     }
+    let header_size = usize::from(header[0] & 0x0f) * 4;
+    let mut body = data
+        .get(header_size..)
+        .filter(|_| header_size >= 4)
+        .ok_or("火山 TTS 协议头长度无效")?;
+    let kind = header[1] >> 4;
+    let flags = header[1] & 0x0f;
+    let code = (kind == MSG_TYPE_SERVER_ERROR)
+        .then(|| tts_number(&mut body))
+        .transpose()?;
+    let event = if flags == WITH_EVENT {
+        let event = tts_number(&mut body)?;
+        // Connection and session events both carry one length-prefixed identifier.
+        tts_field(&mut body)?;
+        Some(event)
+    } else {
+        match flags {
+            FLAG_NONE | LAST_WITHOUT_SEQUENCE => (),
+            WITH_SEQUENCE | LAST_WITH_SEQUENCE if code.is_none() => {
+                tts_number(&mut body)?;
+            }
+            _ => return Err("火山 TTS 协议标志无效".into()),
+        }
+        None
+    };
+    let payload = tts_field(&mut body)?;
+    if !body.is_empty() {
+        return Err("火山 TTS 响应长度不符".into());
+    }
+    let last = matches!(flags, LAST_WITHOUT_SEQUENCE | LAST_WITH_SEQUENCE)
+        || event == Some(SESSION_FINISHED);
+    match (kind, code, event) {
+        (_, Some(code), _) => Ok(TtsFrame::Error { code, payload }),
+        (MSG_TYPE_AUDIO_SERVER_RESPONSE, _, _) => Ok(TtsFrame::Audio { payload, last }),
+        (
+            MSG_TYPE_FULL_SERVER_RESPONSE,
+            _,
+            Some(code @ (CONNECTION_FAILED | SESSION_CANCELED | SESSION_FAILED)),
+        ) => Ok(TtsFrame::Error { code, payload }),
+        (MSG_TYPE_FULL_SERVER_RESPONSE, _, _) => Ok(TtsFrame::Control { payload, last }),
+        _ => Err("火山 TTS 响应消息类型无效".into()),
+    }
+}
+
+fn tts_number(body: &mut &[u8]) -> Result<u32, String> {
+    let (bytes, rest) = body.split_first_chunk().ok_or("火山 TTS 协议字段截断")?;
+    *body = rest;
+    Ok(u32::from_be_bytes(*bytes))
+}
+
+fn tts_field<'a>(body: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    let len = tts_number(body)? as usize;
+    let (field, rest) = body.split_at_checked(len).ok_or("火山 TTS 响应长度不符")?;
+    *body = rest;
+    Ok(field)
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use crate::voice_server::SynthesisStream;
 
 use super::super::{audio, errors};
 use super::asr::{http_error, websocket_closed, websocket_error};
-use super::protocol::{VolcInboundFrame, build_client_full_request, parse_volc_server_frame};
+use super::protocol::{TtsFrame, build_client_full_request, parse_tts_frame};
 
 pub const DEFAULT_VOLC_TTS_VOICE: &str = "zh_female_vv_uranus_bigtts";
 
@@ -177,40 +177,28 @@ async fn synthesize_volc_ws(
         let msg = msg_res.map_err(|e| websocket_error("读取火山 TTS 响应失败", e))?;
         match msg {
             Message::Binary(bytes) => {
-                let frame = parse_volc_server_frame(&bytes)?;
-                match frame {
-                    VolcInboundFrame::Audio { seq, pcm } => {
-                        all_pcm_bytes.extend_from_slice(&pcm);
-                        if seq < 0 {
-                            completed = true;
-                            break;
+                completed = match parse_tts_frame(&bytes)? {
+                    TtsFrame::Audio { payload, last } => {
+                        if payload.len() > STREAM_MAX_AUDIO_BYTES - all_pcm_bytes.len() {
+                            return Err("火山 TTS 音频超过单段大小限制".into());
                         }
+                        all_pcm_bytes.extend_from_slice(payload);
+                        last
                     }
-                    VolcInboundFrame::Error { message, code } => {
-                        return Err(format!("火山 TTS 报错: code={code:?}, message={message}"));
+                    TtsFrame::Error { code, payload } => {
+                        let message = String::from_utf8_lossy(payload);
+                        return Err(format!("火山 TTS 报错: code={code}, message={message}"));
                     }
-                    VolcInboundFrame::Json { seq, payload, .. } => {
-                        let val: Value = serde_json::from_slice(&payload)
-                            .map_err(|error| format!("火山 TTS 响应非 JSON: {error}"))?;
-                        if let Some(code) = val.get("code").and_then(Value::as_i64)
-                            && code != 0
-                            && code != 3000
-                        {
-                            let err_msg = val.get("message").and_then(Value::as_str).unwrap_or("");
-                            return Err(format!("火山 TTS 响应错误: {err_msg}"));
+                    TtsFrame::Control { payload, last } => {
+                        if !payload.is_empty() {
+                            serde_json::from_slice::<Value>(payload)
+                                .map_err(|error| format!("火山 TTS 响应非 JSON: {error}"))?;
                         }
-                        // Retain the existing terminal JSON markers.
-                        let payload_trimmed = payload.as_slice();
-                        if seq < 0
-                            || seq == 152
-                            || payload_trimmed == b"{}"
-                            || payload_trimmed == b"{\n}"
-                        {
-                            completed = true;
-                            break;
-                        }
+                        last
                     }
-                    _ => {}
+                };
+                if completed {
+                    break;
                 }
             }
             Message::Close(frame) => {

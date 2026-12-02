@@ -33,7 +33,7 @@ use super::{
     ConnectionId,
     conversations::{ConversationId, SourceRef},
 };
-use crate::durable::{DurableFile, RecoveryFailure, UncertainWrite, WriteFailure};
+use crate::durable::{RecoveryFailure, ReplacementFile, UncertainWrite, WriteFailure};
 
 pub(super) use rig_run::{ForegroundDelegation, TaskToolOrigin, VOICE_TASK_INSTRUCTIONS};
 
@@ -174,7 +174,7 @@ struct State {
     records: Vec<Record>,
     active: HashMap<SubagentId, CancellationToken>,
     connection_reports: HashMap<ConnectionId, Weak<mpsc::UnboundedSender<SubagentCompletion>>>,
-    report_commit: ReportCommit,
+    commit: CommitState,
 }
 
 pub(super) struct ConnectionReports {
@@ -188,13 +188,30 @@ struct PreparedReport {
     completion: SubagentCompletion,
 }
 
+struct PendingReport {
+    records: Vec<Record>,
+    completion: SubagentCompletion,
+    bytes: Vec<u8>,
+}
+
 #[derive(Default)]
-enum ReportCommit {
+enum CommitState {
     #[default]
     Idle,
-    // The DurableFile owns the verified replacement bytes until they are synced.
-    PendingNatural(Box<PreparedReport>),
+    PendingReport(Box<PendingReport>),
     Failed(Arc<io::Error>),
+}
+
+enum Publication {
+    RecordsOnly,
+    Accepted {
+        id: SubagentId,
+        token: CancellationToken,
+    },
+    Report {
+        completion: SubagentCompletion,
+        cancel: bool,
+    },
 }
 
 enum ReportAttempt {
@@ -204,7 +221,7 @@ enum ReportAttempt {
 }
 
 struct Owner {
-    file: DurableFile,
+    file: ReplacementFile,
     _lock: File,
     state: Mutex<State>,
     completions: broadcast::Sender<SubagentCompletion>,
@@ -212,6 +229,134 @@ struct Owner {
 }
 
 impl Owner {
+    fn replace_or_reject(
+        &self,
+        state: &mut State,
+        records: Vec<Record>,
+        publication: Publication,
+    ) -> io::Result<()> {
+        match &state.commit {
+            CommitState::Idle => (),
+            CommitState::PendingReport(_) => {
+                return Err(io::Error::other("a Report still needs directory sync"));
+            }
+            CommitState::Failed(error) => return Err(io::Error::other(error.clone())),
+        }
+        let bytes = serde_json::to_vec(&records)?;
+        if let Err(error) = self.file.replace_or_restore(&bytes) {
+            if UncertainWrite::is(&error) {
+                self.fail_commit(state, io::Error::other(error.to_string()));
+            }
+            return Err(error);
+        }
+        self.commit(state, records, publication);
+        Ok(())
+    }
+
+    fn try_commit_report(
+        &self,
+        state: &mut State,
+        id: &SubagentId,
+        outcome: &SubagentOutcome,
+        prepared: &mut Option<PreparedReport>,
+    ) -> io::Result<ReportAttempt> {
+        if !state.active.contains_key(id) {
+            return Ok(ReportAttempt::Done);
+        }
+        match &state.commit {
+            CommitState::Failed(_) => return Ok(ReportAttempt::Done),
+            CommitState::PendingReport(pending) => {
+                if &pending.completion.subagent_id != id {
+                    return Ok(ReportAttempt::WaitForOwner);
+                }
+                return match self.file.retry(&pending.bytes) {
+                    Ok(()) => {
+                        let CommitState::PendingReport(pending) = std::mem::take(&mut state.commit)
+                        else {
+                            unreachable!("the owner holds the pending Report");
+                        };
+                        self.commit(
+                            state,
+                            pending.records,
+                            Publication::Report {
+                                completion: pending.completion,
+                                cancel: false,
+                            },
+                        );
+                        Ok(ReportAttempt::Done)
+                    }
+                    Err(RecoveryFailure::DirectorySync(error)) => Ok(ReportAttempt::Retry(error)),
+                    Err(RecoveryFailure::Unverified(error)) => Err(error),
+                };
+            }
+            CommitState::Idle => (),
+        }
+        let index = state
+            .records
+            .iter()
+            .position(|record| &record.subagent.id == id)
+            .expect("active Subagent record");
+        let staged = prepared.get_or_insert_with(|| {
+            let mut record = state.records[index].clone();
+            let completion = record.finish(outcome.clone());
+            PreparedReport { record, completion }
+        });
+        // Rebase a Report that failed before rename on the latest sibling records.
+        let mut records = state.records.clone();
+        records[index].clone_from(&staged.record);
+        let bytes = serde_json::to_vec(&records)?;
+        match self.file.replace(&bytes) {
+            Ok(()) => {
+                let prepared = prepared.take().expect("prepared Report");
+                self.commit(
+                    state,
+                    records,
+                    Publication::Report {
+                        completion: prepared.completion,
+                        cancel: false,
+                    },
+                );
+                Ok(ReportAttempt::Done)
+            }
+            Err(WriteFailure::BeforeRename(error)) => Ok(ReportAttempt::Retry(error)),
+            Err(WriteFailure::DirectorySync(error)) => {
+                let prepared = prepared.take().expect("prepared Report");
+                state.commit = CommitState::PendingReport(Box::new(PendingReport {
+                    records,
+                    completion: prepared.completion,
+                    bytes,
+                }));
+                Ok(ReportAttempt::Retry(error))
+            }
+            Err(failure @ WriteFailure::Blocked(_)) => Err(failure.into_io()),
+        }
+    }
+
+    fn fail_commit(&self, state: &mut State, error: io::Error) {
+        state.commit = CommitState::Failed(Arc::new(error));
+        self.state_changed.send_replace(());
+    }
+
+    fn commit(&self, state: &mut State, records: Vec<Record>, publication: Publication) {
+        state.records = records;
+        match publication {
+            Publication::RecordsOnly => (),
+            Publication::Accepted { id, token } => {
+                state.active.insert(id, token);
+            }
+            Publication::Report { completion, cancel } => {
+                let id = &completion.subagent_id;
+                let token = state.active.remove(id).expect("active Subagent token");
+                if cancel {
+                    token.cancel();
+                }
+                tracing::info!(subagent = %id, report = %completion.report.id.0, "Subagent finished");
+                self.publish_completion(state, completion);
+                self.state_changed.send_replace(());
+            }
+        }
+    }
+
     fn publish_completion(&self, state: &State, completion: SubagentCompletion) {
         // A Report leaves the active snapshot and enters the inbox under the same lock.
         if let Some(connection) = completion.origin.connection
@@ -250,7 +395,6 @@ impl Subagents {
         if let Some(owner) = owners.get(&data).and_then(Weak::upgrade) {
             return Ok(Self(owner));
         }
-        // Keep the existing data and lock paths so prior records remain queryable.
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -258,12 +402,13 @@ impl Subagents {
             .truncate(false)
             .open(data.join("voice-jobs.lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
-        let file = DurableFile::new(
+        let file = ReplacementFile::new(
             data.join("voice-jobs.json"),
             data.join("voice-jobs.json.tmp"),
         );
         let mut records: Vec<Record> = match fs::read(file.path()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
@@ -277,7 +422,7 @@ impl Subagents {
             }
         }
         if recovered {
-            save(&file, &records)?;
+            file.replace_or_restore(&serde_json::to_vec(&records)?)?;
         }
         let owner = Arc::new(Owner {
             file,
@@ -378,7 +523,7 @@ impl Subagents {
         loop {
             {
                 let state = self.0.state.lock().expect("Subagent state");
-                if let ReportCommit::Failed(error) = &state.report_commit {
+                if let CommitState::Failed(error) = &state.commit {
                     return Err(io::Error::other(error.clone()));
                 }
                 if state.active.is_empty() {
@@ -427,10 +572,15 @@ impl Subagents {
             subagent: subagent.clone(),
             unconfirmed: BTreeMap::new(),
         });
-        self.save(&mut state, &next)?;
-        state.records = next;
         let token = CancellationToken::new();
-        state.active.insert(subagent.id.clone(), token.clone());
+        self.0.replace_or_reject(
+            &mut state,
+            next,
+            Publication::Accepted {
+                id: subagent.id.clone(),
+                token: token.clone(),
+            },
+        )?;
         tracing::info!(subagent = %subagent.id, conversation = %subagent.origin.turn.conversation, "Task accepted");
         Ok((subagent, token))
     }
@@ -485,7 +635,7 @@ impl Subagents {
                 if !state.active.contains_key(id) {
                     return Ok(None);
                 }
-                if !matches!(state.report_commit, ReportCommit::PendingNatural(_)) {
+                if !matches!(state.commit, CommitState::PendingReport(_)) {
                     let mut next = state.records.clone();
                     let record = next
                         .iter_mut()
@@ -494,8 +644,8 @@ impl Subagents {
                     let Some(result) = change(record) else {
                         return Ok(None);
                     };
-                    self.save(&mut state, &next)?;
-                    state.records = next;
+                    self.0
+                        .replace_or_reject(&mut state, next, Publication::RecordsOnly)?;
                     return Ok(Some(result));
                 }
             }
@@ -504,15 +654,6 @@ impl Subagents {
     }
 
     pub(super) fn stop(&self, id: &SubagentId) -> io::Result<Option<Subagent>> {
-        self.finish(
-            id,
-            SubagentOutcome::Cancelled {
-                summary: "Local subagent execution stopped.".into(),
-            },
-        )
-    }
-
-    fn finish(&self, id: &SubagentId, outcome: SubagentOutcome) -> io::Result<Option<Subagent>> {
         let mut state = self.0.state.lock().expect("Subagent state");
         let Some(index) = state
             .records
@@ -527,46 +668,19 @@ impl Subagents {
         ) {
             return Ok(Some(state.records[index].subagent.clone()));
         }
-        let cancelled = matches!(outcome, SubagentOutcome::Cancelled { .. });
         let mut next = state.records.clone();
-        let completion = next[index].finish(outcome);
-        self.save(&mut state, &next)?;
-        state.records = next;
-        self.publish_report(&mut state, completion, cancelled);
+        let completion = next[index].finish(SubagentOutcome::Cancelled {
+            summary: "Local subagent execution stopped.".into(),
+        });
+        self.0.replace_or_reject(
+            &mut state,
+            next,
+            Publication::Report {
+                completion,
+                cancel: true,
+            },
+        )?;
         Ok(Some(state.records[index].subagent.clone()))
-    }
-
-    fn save(&self, state: &mut State, next: &[Record]) -> io::Result<()> {
-        match &state.report_commit {
-            ReportCommit::Idle => (),
-            ReportCommit::PendingNatural(_) => {
-                return Err(io::Error::other("a Report still needs directory sync"));
-            }
-            ReportCommit::Failed(error) => return Err(io::Error::other(error.clone())),
-        }
-        let result = save(&self.0.file, next);
-        if let Err(error) = &result
-            && UncertainWrite::is(error)
-        {
-            self.fail_commit(state, io::Error::other(error.to_string()));
-        }
-        result
-    }
-
-    fn fail_commit(&self, state: &mut State, error: io::Error) {
-        state.report_commit = ReportCommit::Failed(Arc::new(error));
-        self.0.state_changed.send_replace(());
-    }
-
-    fn publish_report(&self, state: &mut State, completion: SubagentCompletion, cancelled: bool) {
-        let id = &completion.subagent_id;
-        let token = state.active.remove(id).expect("active Subagent token");
-        if cancelled {
-            token.cancel();
-        }
-        tracing::info!(subagent = %id, report = %completion.report.id.0, "Subagent finished");
-        self.0.publish_completion(state, completion);
-        self.0.state_changed.send_replace(());
     }
 
     async fn persist_report(
@@ -581,13 +695,16 @@ impl Subagents {
         loop {
             let attempt = {
                 let mut state = self.0.state.lock().expect("Subagent state");
-                match self.try_commit_report(&mut state, id, &outcome, &mut prepared) {
+                match self
+                    .0
+                    .try_commit_report(&mut state, id, &outcome, &mut prepared)
+                {
                     Ok(attempt) => attempt,
                     Err(error) => {
                         tracing::error!(subagent = %id, %error, "Subagent report could not be committed");
                         let error =
                             io::Error::other(format!("Could not commit Report for {id}: {error}"));
-                        self.fail_commit(&mut state, error);
+                        self.0.fail_commit(&mut state, error);
                         return;
                     }
                 }
@@ -609,67 +726,6 @@ impl Subagents {
             }
         }
     }
-
-    fn try_commit_report(
-        &self,
-        state: &mut State,
-        id: &SubagentId,
-        outcome: &SubagentOutcome,
-        prepared: &mut Option<PreparedReport>,
-    ) -> io::Result<ReportAttempt> {
-        if matches!(state.report_commit, ReportCommit::Failed(_)) || !state.active.contains_key(id)
-        {
-            return Ok(ReportAttempt::Done);
-        }
-        let index = state
-            .records
-            .iter()
-            .position(|record| &record.subagent.id == id)
-            .expect("active Subagent record");
-        if let ReportCommit::PendingNatural(pending) = &state.report_commit {
-            if &pending.completion.subagent_id != id {
-                return Ok(ReportAttempt::WaitForOwner);
-            }
-            return match self.0.file.retry_pending() {
-                Ok(()) => {
-                    let ReportCommit::PendingNatural(pending) =
-                        std::mem::take(&mut state.report_commit)
-                    else {
-                        unreachable!("owned pending Report");
-                    };
-                    state.records[index] = pending.record;
-                    self.publish_report(state, pending.completion, false);
-                    Ok(ReportAttempt::Done)
-                }
-                Err(RecoveryFailure::DirectorySync(error)) => Ok(ReportAttempt::Retry(error)),
-                Err(RecoveryFailure::Frozen(error)) => Err(error),
-            };
-        }
-        let staged = prepared.get_or_insert_with(|| {
-            let mut record = state.records[index].clone();
-            let completion = record.finish(outcome.clone());
-            PreparedReport { record, completion }
-        });
-        // Rebuild from current records if the last attempt failed before renaming.
-        let mut next = state.records.clone();
-        next[index].clone_from(&staged.record);
-        let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
-        match self.0.file.replace(&bytes) {
-            Ok(()) => {
-                let prepared = prepared.take().expect("prepared Report");
-                state.records[index] = prepared.record;
-                self.publish_report(state, prepared.completion, false);
-                Ok(ReportAttempt::Done)
-            }
-            Err(WriteFailure::BeforeRename(error)) => Ok(ReportAttempt::Retry(error)),
-            Err(WriteFailure::DirectorySync(error)) => {
-                let prepared = prepared.take().expect("prepared Report");
-                state.report_commit = ReportCommit::PendingNatural(Box::new(prepared));
-                Ok(ReportAttempt::Retry(error))
-            }
-            Err(failure @ WriteFailure::Blocked(_)) => Err(failure.into_io()),
-        }
-    }
 }
 
 async fn wait_for_state_change(state_changed: &mut watch::Receiver<()>) {
@@ -677,11 +733,6 @@ async fn wait_for_state_change(state_changed: &mut watch::Receiver<()>) {
         .changed()
         .await
         .expect("Subagent owner is alive");
-}
-
-fn save(file: &DurableFile, records: &[Record]) -> io::Result<()> {
-    let bytes = serde_json::to_vec(records).map_err(io::Error::other)?;
-    file.replace_or_restore(&bytes)
 }
 
 fn ensure_data_dir(path: &Path) -> io::Result<()> {

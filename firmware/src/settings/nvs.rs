@@ -25,8 +25,7 @@ pub struct NvsWifiStore(EspNvs<NvsDefault>);
 
 impl CredentialStore for NvsWifiStore {
     fn load(&self) -> Result<Vec<SavedNetwork>, String> {
-        // 键不存在是空的已保存列表；读失败或内容损坏是错误。后者必须让
-        // 状态机停止写入，否则一条新记录会盖掉读不出来的旧列表。
+        // 读失败或内容损坏时停止写入，避免盖掉读不出来的列表。
         let mut buf = [0u8; MAX_SAVED_BYTES];
         match self.0.get_blob(SAVED_KEY, &mut buf) {
             Ok(None) => Ok(Vec::new()),
@@ -53,7 +52,7 @@ impl CredentialStore for NvsWifiStore {
     }
 }
 
-/// 服务端地址的 NVS 存放。键为 `server`，存 `host:port[/path]`。
+/// 服务端地址的 NVS 键是 `server`，值是 `host:port[/path]`。
 ///
 /// `EspNvs::set_str` 会先删键再写：写到一半失败（比如空间不够）旧值就没了，
 /// 和「失败时保留原来的地址」冲突。这里直接调 SDK 的 `nvs_set_str`——它按

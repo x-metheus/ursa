@@ -103,7 +103,6 @@ fn serve(
     for chunk in asset.bytes.chunks(CHUNK) {
         response.write_all(chunk)?;
     }
-    drop(response);
     let free_after = unsafe { esp_idf_svc::sys::esp_get_free_heap_size() };
     let minimum = unsafe { esp_idf_svc::sys::esp_get_minimum_free_heap_size() };
     // 实测的空闲堆与最低空闲堆，用于报告管理页的传输占用。

@@ -300,12 +300,11 @@ async fn deleting_one_side_of_a_tool_exchange_preserves_unrelated_call_occurrenc
 }
 
 #[tokio::test]
-async fn deletes_from_history_with_consecutive_assistant_entries_left_by_filtered_recall() {
+async fn deletion_keeps_independent_ids_for_consecutive_assistant_entries() {
     let provider = Provider::start().await;
     let data = tempfile::tempdir().unwrap();
     let store = DirStore::open(data.path().join("voice-sessions")).unwrap();
     let id: ConversationId = "field-notes".parse().unwrap();
-    // #30 can retain both text messages when it filters the Recall tool exchange between them.
     let mut stored = rig_memory::load(&store, LOG).unwrap();
     stored.extend([
         Message::user(CONTROL),

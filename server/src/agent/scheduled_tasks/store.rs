@@ -1,7 +1,7 @@
 use std::{fs::File, io, path::Path};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 
@@ -84,14 +84,13 @@ impl Store {
             .write(true)
             .open(root.join("scheduled-tasks.lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
-        let mut store = Self {
-            db: Connection::open(root.join("scheduled-tasks.sqlite3")).map_err(io::Error::other)?,
-            _lock: lock,
-        };
-        store.db.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = EXTRA;
-             CREATE TABLE IF NOT EXISTS task (
+        let mut db =
+            Connection::open(root.join("scheduled-tasks.sqlite3")).map_err(io::Error::other)?;
+        db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = EXTRA;")
+            .map_err(io::Error::other)?;
+        let startup = db.transaction().map_err(io::Error::other)?;
+        startup.execute_batch(
+            "CREATE TABLE IF NOT EXISTS task (
                  id INTEGER PRIMARY KEY,
                  revision INTEGER NOT NULL DEFAULT 1,
                  spec TEXT NOT NULL,
@@ -112,14 +111,25 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS execution_recent ON execution(task_id, scheduled_at DESC, id DESC);",
         ).map_err(io::Error::other)?;
-        store.recover(now)?;
-        Ok(store)
+        startup
+            .prepare(
+                "SELECT id, task_id, revision, scheduled_at, task_type, completed_at, outcome, announcement
+                 FROM execution LIMIT 0",
+            )
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("incompatible Scheduled Execution schema: {error}"),
+                )
+            })?;
+        Self::recover(&startup, now)?;
+        startup.commit().map_err(io::Error::other)?;
+        Ok(Self { db, _lock: lock })
     }
 
-    fn recover(&mut self, now: DateTime<Utc>) -> io::Result<()> {
-        let tx = self.db.transaction().map_err(io::Error::other)?;
+    fn recover(tx: &Transaction<'_>, now: DateTime<Utc>) -> io::Result<()> {
         let missed = tasks(
-            &tx,
+            tx,
             &format!("SELECT {TASK_FIELDS} FROM task WHERE next_due < ?1"),
             [now.timestamp_millis()],
         )?;
@@ -149,7 +159,7 @@ impl Store {
             params![now.timestamp_millis(), encode(&outcome)?],
         )
         .map_err(io::Error::other)?;
-        tx.commit().map_err(io::Error::other)
+        Ok(())
     }
 
     pub(super) fn next(&self) -> io::Result<Option<Trigger>> {
