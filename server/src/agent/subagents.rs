@@ -12,7 +12,7 @@ mod fixture;
 mod report_recovery_tests;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -208,23 +208,10 @@ struct Owner {
     file: DurableFile,
     _lock: File,
     state: Mutex<State>,
+    // Writers take the Subagent store lock before this index. Readers take only the index.
+    active_connections: Mutex<HashMap<(ConversationId, ConnectionId), usize>>,
     completions: broadcast::Sender<SubagentCompletion>,
     state_changed: watch::Sender<()>,
-}
-
-impl Owner {
-    fn publish_completion(&self, state: &State, completion: SubagentCompletion) {
-        // A Report leaves the active snapshot and enters the inbox under the same lock.
-        if let Some(connection) = completion.origin.connection
-            && let Some(sender) = state
-                .connection_reports
-                .get(&connection)
-                .and_then(Weak::upgrade)
-        {
-            let _ = sender.send(completion.clone());
-        }
-        let _ = self.completions.send(completion);
-    }
 }
 
 #[derive(Clone)]
@@ -287,6 +274,7 @@ impl Subagents {
                 records,
                 ..State::default()
             }),
+            active_connections: Mutex::default(),
             completions: broadcast::channel(32).0,
             state_changed: watch::channel(()).0,
         });
@@ -317,6 +305,20 @@ impl Subagents {
             .iter()
             .find(|record| &record.subagent.id == id)
             .map(|record| record.subagent.clone())
+    }
+
+    /// Check a connection's active Subagents without taking the store lock or scanning records.
+    pub(super) fn has_active_for_connection(
+        &self,
+        conversation: &ConversationId,
+        connection: ConnectionId,
+    ) -> bool {
+        let key = (conversation.clone(), connection);
+        self.0
+            .active_connections
+            .lock()
+            .expect("active Subagent connections")
+            .contains_key(&key)
     }
 
     /// Include active subagents so a changed goal can retire their eventual Report.
@@ -432,6 +434,15 @@ impl Subagents {
         state.records = next;
         let token = CancellationToken::new();
         state.active.insert(subagent.id.clone(), token.clone());
+        if let Some(connection) = subagent.origin.connection {
+            let key = (subagent.origin.turn.conversation.clone(), connection);
+            let mut active = self
+                .0
+                .active_connections
+                .lock()
+                .expect("active Subagent connections");
+            *active.entry(key).or_default() += 1;
+        }
         tracing::info!(subagent = %subagent.id, conversation = %subagent.origin.turn.conversation, "Task accepted");
         Ok((subagent, token))
     }
@@ -566,7 +577,36 @@ impl Subagents {
             token.cancel();
         }
         tracing::info!(subagent = %id, report = %completion.report.id.0, "Subagent finished");
-        self.0.publish_completion(state, completion);
+        if let Some(connection) = completion.origin.connection {
+            // Publish to the inbox before deactivating the connection entry so a
+            // Voice turn that sees no active Subagent can already drain the Report.
+            if let Some(sender) = state
+                .connection_reports
+                .get(&connection)
+                .and_then(Weak::upgrade)
+            {
+                let _ = sender.send(completion.clone());
+            }
+            let key = (completion.origin.turn.conversation.clone(), connection);
+            let mut active = self
+                .0
+                .active_connections
+                .lock()
+                .expect("active Subagent connections");
+            match active.entry(key) {
+                Entry::Occupied(count) if *count.get() == 1 => {
+                    count.remove();
+                }
+                Entry::Occupied(mut count) if *count.get() > 1 => *count.get_mut() -= 1,
+                _ => {
+                    // A leftover entry can only make try_pass_through decline
+                    // the fast path and scan the authoritative Subagent records.
+                    tracing::error!(subagent = %id, connection = %connection.0,
+                        "Missing or zero active connection count on Report publication");
+                }
+            }
+        }
+        let _ = self.0.completions.send(completion);
         self.0.state_changed.send_replace(());
     }
 

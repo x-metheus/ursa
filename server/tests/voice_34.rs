@@ -7,6 +7,8 @@ mod fixture;
 mod history;
 #[path = "voice_34/relatedness.rs"]
 mod relatedness;
+#[path = "voice_34/scheduled_execution.rs"]
+mod scheduled_execution;
 
 use server::{
     config::{Endpoint, ProviderKind},
@@ -18,7 +20,10 @@ use std::{io, sync::Arc, time::Duration};
 
 use fixture::{Device, Fixture, Request, ask, segment, tool};
 use serde_json::{Value, json};
-use server::agent::{Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState};
+use server::agent::{
+    Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState,
+    scheduled_tasks::ScheduleClock,
+};
 use tokio::{
     net::TcpListener,
     sync::{Notify, broadcast, mpsc},
@@ -264,6 +269,7 @@ struct System {
     completions: broadcast::Receiver<SubagentCompletion>,
     delivery_events: mpsc::UnboundedReceiver<String>,
     stages: mpsc::UnboundedReceiver<String>,
+    classification_events: mpsc::UnboundedReceiver<String>,
     address: String,
     server: JoinHandle<std::io::Result<()>>,
     _tracing: tracing::subscriber::DefaultGuard,
@@ -273,6 +279,7 @@ struct TraceWriter {
     output: Vec<u8>,
     delivery: mpsc::UnboundedSender<String>,
     stages: mpsc::UnboundedSender<String>,
+    classification: mpsc::UnboundedSender<String>,
 }
 
 impl io::Write for TraceWriter {
@@ -293,6 +300,10 @@ impl Drop for TraceWriter {
             || line.contains("Offered background result delivery")
         {
             let _ = self.stages.send(line.into_owned());
+        } else if line.contains("Passed through background result classification")
+            || line.contains("Scanning full Subagent records for active goals")
+        {
+            let _ = self.classification.send(line.into_owned());
         } else if line.contains("background result delivery") {
             let _ = self.delivery.send(line.into_owned());
         }
@@ -314,10 +325,19 @@ impl System {
         transcribe: Option<voice_server::Transcribe>,
         speech_gate: Option<(&'static str, Arc<Notify>)>,
     ) -> Self {
+        Self::start_with(None, transcribe, speech_gate).await
+    }
+
+    async fn start_with(
+        clock: Option<Arc<dyn ScheduleClock>>,
+        transcribe: Option<voice_server::Transcribe>,
+        speech_gate: Option<(&'static str, Arc<Notify>)>,
+    ) -> Self {
         // These tests use Tokio's current-thread runtime, so the per-test
         // subscriber also sees the spawned Voice Server and Agent tasks.
         let (delivery, delivery_events) = mpsc::unbounded_channel();
         let (stage, stages) = mpsc::unbounded_channel();
+        let (classification, classification_events) = mpsc::unbounded_channel();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
@@ -326,11 +346,12 @@ impl System {
                 output: Vec::new(),
                 delivery: delivery.clone(),
                 stages: stage.clone(),
+                classification: classification.clone(),
             })
             .finish();
         let tracing = tracing::subscriber::set_default(subscriber);
         let fixture = Fixture::start_with_speech_gate(speech_gate).await;
-        let agent = fixture.agent().await;
+        let agent = fixture.start_agent(clock).await;
         let completions = agent.subagent_reports();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("ws://{}", listener.local_addr().unwrap());
@@ -364,6 +385,7 @@ impl System {
             completions,
             delivery_events,
             stages,
+            classification_events,
             address,
             server,
             _tracing: tracing,
@@ -371,6 +393,10 @@ impl System {
     }
 
     fn delivery_event(&mut self, completion: &SubagentCompletion, event: &str) {
+        self.result_delivery_event(&completion.report.id.0, event);
+    }
+
+    fn result_delivery_event(&mut self, result: &str, event: &str) {
         let observed = self
             .delivery_events
             .try_recv()
@@ -379,8 +405,32 @@ impl System {
             observed.contains(&format!("{event} background result delivery")),
             "{observed}"
         );
-        assert!(observed.contains(&completion.report.id.0), "{observed}");
+        assert!(observed.contains(result), "{observed}");
         eprint!("{observed}");
+    }
+
+    fn transcription_finished(&mut self) {
+        let observed = self
+            .stages
+            .try_recv()
+            .expect("transcription stage was already reported");
+        assert!(observed.contains("transcription finished"), "{observed}");
+    }
+
+    fn classification_event(&mut self, event: &str) {
+        let observed = self
+            .classification_events
+            .try_recv()
+            .expect("classification event was already reported");
+        assert!(observed.contains(event), "{observed}");
+    }
+
+    fn full_classification_events(&mut self) {
+        // The slow path scans active goals before and after classification.
+        for _ in 0..2 {
+            self.classification_event("Scanning full Subagent records for active goals");
+        }
+        assert!(self.classification_events.try_recv().is_err());
     }
 
     async fn connect(&self) -> Device {
@@ -561,4 +611,15 @@ fn station(name: &str) -> Value {
 
 fn text(content: &str) -> Value {
     json!({"content":content})
+}
+
+fn classification_goals(request: &Request) -> Value {
+    let message = request.body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["role"], "user");
+    let content = &message["content"];
+    let text = content
+        .as_str()
+        .unwrap_or_else(|| content[0]["text"].as_str().unwrap());
+    let data: Value = serde_json::from_str(text).unwrap();
+    data["goals"].clone()
 }
