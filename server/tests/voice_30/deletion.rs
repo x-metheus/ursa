@@ -521,12 +521,12 @@ async fn failed_cleanup_fences_reads_and_writers_across_restart_until_same_sourc
         assert!(restarted.delete_message(control).await.is_err());
         let fenced_log = store.read_log(LOG).unwrap();
         let mut rejected = restarted
-            .ask(
+            .ask(SpokenTurn::new(
                 id.clone(),
-                FOLLOW_UP.into(),
+                FOLLOW_UP,
                 Vec::new(),
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
         assert!(matches!(rejected.recv().await, Some(Reply::Failed)));
@@ -635,12 +635,12 @@ async fn foreground_recall_keeps_deletion_busy_until_reply_history_is_saved() {
             .unwrap();
         exclusive.try_lock().unwrap();
         let mut blocked = turn_agent
-            .ask(
+            .ask(SpokenTurn::new(
                 turn_id.clone(),
-                TOOL_QUERY.into(),
+                TOOL_QUERY,
                 vec![],
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
         assert!(matches!(blocked.recv().await, Some(Reply::Failed)));
@@ -658,12 +658,12 @@ async fn foreground_recall_keeps_deletion_busy_until_reply_history_is_saved() {
             .armed
             .store(true, Ordering::Relaxed);
         let mut replies = turn_agent
-            .ask(
+            .ask(SpokenTurn::new(
                 turn_id.clone(),
-                TOOL_QUERY.into(),
+                TOOL_QUERY,
                 vec![],
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
         provider.query_gate.entered.notified().await;
@@ -687,7 +687,7 @@ async fn foreground_recall_keeps_deletion_busy_until_reply_history_is_saved() {
             .unwrap();
         writer.lock().unwrap();
         provider.recall_reply_gate.release.notify_one();
-        assert!(matches!(replies.recv().await, Some(Reply::Segment(_))));
+        assert!(matches!(replies.recv().await, Some(Reply::Segment { .. })));
         assert_deletion_busy(&management, &input).await;
         assert_deletion_busy(&management, &target).await;
         assert!(!root.join("turn-locks/field-notes.deleting").exists());
@@ -749,7 +749,12 @@ async fn foreground_input_save_allows_the_runtime_to_release_a_contended_store_l
     });
 
     let mut replies = agent
-        .ask(id.clone(), TARGET.into(), vec![], CancellationToken::new())
+        .ask(SpokenTurn::new(
+            id.clone(),
+            TARGET,
+            vec![],
+            CancellationToken::new(),
+        ))
         .await
         .unwrap();
     let turn_lock = root.join("turn-locks/default.lock");
@@ -771,7 +776,7 @@ async fn foreground_input_save_allows_the_runtime_to_release_a_contended_store_l
         released_by_runtime,
         "foreground input save stalled the Tokio worker"
     );
-    assert!(matches!(replies.recv().await, Some(Reply::Segment(_))));
+    assert!(matches!(replies.recv().await, Some(Reply::Segment { .. })));
     assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
     assert!(replies.recv().await.is_none());
     assert_eq!(agent.history(&id).await.unwrap().len(), 2);

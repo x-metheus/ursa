@@ -34,6 +34,7 @@ use scheduled_tasks::{
 mod background_results;
 mod conversations;
 mod deletion;
+mod delivery;
 mod mcp_receipt;
 mod observations;
 mod recall;
@@ -46,6 +47,7 @@ mod working_memory;
 
 pub use background_results::{BackgroundResult, BackgroundResultId, ResultDelivery, ResultSegment};
 pub use conversations::{ConversationId, Original, SourceRef};
+pub use delivery::{Delivery, DeliveryPoint, DeliverySource};
 pub use observations::Observation;
 pub use recall::RecallResult;
 pub use subagents::{
@@ -90,15 +92,12 @@ const BACKGROUND_FACTS: &str = "\nThe Agent is already providing these backgroun
 #[serde(transparent)]
 pub struct ConnectionId(pub uuid::Uuid);
 
-#[derive(Clone, Copy)]
-pub struct Delivery {
-    pub segment: u64,
-    pub confirmed: bool,
-}
-
 pub enum Reply {
     /// A readable text increment in the current Spoken segment.
-    Segment(String),
+    Segment {
+        text: String,
+        source: SourceRef,
+    },
     /// The end of the current Spoken segment's text.
     SegmentEnd,
     /// A Report with its own Spoken segment and delivery claim.
@@ -119,7 +118,7 @@ pub struct Agent {
 }
 
 enum Request {
-    Turn(Turn),
+    Turn(QueuedTurn),
     Background {
         results: ResultDelivery,
         segment: ResultSegment,
@@ -128,16 +127,58 @@ enum Request {
     },
 }
 
-struct Turn {
+struct QueuedTurn {
+    request: SpokenTurn,
     span: Span,
     queued_at: Instant,
+    reply: mpsc::UnboundedSender<Reply>,
+}
+
+/// One foreground request with the context known to the Voice Server session.
+pub struct SpokenTurn {
     conversation: ConversationId,
     connection: Option<ConnectionId>,
     results: Option<(ResultDelivery, u64)>,
     input: String,
     delivery: Vec<Delivery>,
     cancel: CancellationToken,
-    reply: mpsc::UnboundedSender<Reply>,
+}
+
+impl SpokenTurn {
+    /// A turn for a conversation with no live device connection.
+    pub fn new(
+        conversation: ConversationId,
+        input: impl Into<String>,
+        delivery: Vec<Delivery>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            conversation,
+            connection: None,
+            results: None,
+            input: input.into(),
+            delivery,
+            cancel,
+        }
+    }
+
+    /// A turn whose conversation and live connection come from its result coordinator.
+    pub fn delivering(
+        results: ResultDelivery,
+        input: impl Into<String>,
+        delivery: Vec<Delivery>,
+        cancel: CancellationToken,
+    ) -> Self {
+        let input_version = results.input_version();
+        Self {
+            conversation: results.conversation.clone(),
+            connection: Some(results.connection),
+            results: Some((results, input_version)),
+            input: input.into(),
+            delivery,
+            cancel,
+        }
+    }
 }
 
 impl Agent {
@@ -246,7 +287,7 @@ impl Agent {
                                 &turn,
                             ).await {
                                 Ok(profile_source) => {
-                                    observation_maintenance.schedule(&turn.conversation);
+                                    observation_maintenance.schedule(&turn.request.conversation);
                                     if let Some(source) = profile_source
                                         && profile_queue.try_send(ProfileRequest::Remember(source)).is_err()
                                     {
@@ -254,7 +295,7 @@ impl Agent {
                                     }
                                 }
                                 Err(error) => {
-                                    tracing::warn!(%error, conversation = %turn.conversation, "Agent turn failed");
+                                    tracing::warn!(%error, conversation = %turn.request.conversation, "Agent turn failed");
                                     let _ = turn.reply.send(Reply::Failed);
                                 }
                             }
@@ -360,28 +401,22 @@ impl Agent {
         Ok(result)
     }
 
+    /// Queue a foreground request and receive its streamed reply.
     pub async fn ask(
         &self,
-        conversation: ConversationId,
-        input: String,
-        delivery: Vec<Delivery>,
-        cancel: CancellationToken,
+        turn: SpokenTurn,
     ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
-        self.ask_with_connection(conversation, input, delivery, cancel, None)
+        let (reply, receive) = mpsc::unbounded_channel();
+        self.turns
+            .send(Request::Turn(QueuedTurn {
+                request: turn,
+                span: Span::current(),
+                queued_at: Instant::now(),
+                reply,
+            }))
             .await
-    }
-
-    /// Associate a turn with its originating live connection for later result delivery.
-    pub async fn ask_with_connection(
-        &self,
-        conversation: ConversationId,
-        input: String,
-        delivery: Vec<Delivery>,
-        cancel: CancellationToken,
-        connection: Option<ConnectionId>,
-    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
-        self.ask_turn(conversation, input, delivery, cancel, connection, None)
-            .await
+            .map_err(|_| "Agent is unavailable")?;
+        Ok(receive)
     }
 
     pub fn result_delivery(
@@ -427,51 +462,6 @@ impl Agent {
             },
         );
         stream::select(reports, scheduled_results)
-    }
-
-    pub async fn ask_with_result_delivery(
-        &self,
-        results: &ResultDelivery,
-        input: String,
-        delivery: Vec<Delivery>,
-        cancel: CancellationToken,
-    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
-        self.ask_turn(
-            results.conversation.clone(),
-            input,
-            delivery,
-            cancel,
-            Some(results.connection),
-            Some((results.clone(), results.input_version())),
-        )
-        .await
-    }
-
-    async fn ask_turn(
-        &self,
-        conversation: ConversationId,
-        input: String,
-        delivery: Vec<Delivery>,
-        cancel: CancellationToken,
-        connection: Option<ConnectionId>,
-        results: Option<(ResultDelivery, u64)>,
-    ) -> Result<mpsc::UnboundedReceiver<Reply>, &'static str> {
-        let (reply, receive) = mpsc::unbounded_channel();
-        self.turns
-            .send(Request::Turn(Turn {
-                span: Span::current(),
-                queued_at: Instant::now(),
-                conversation,
-                connection,
-                results,
-                input,
-                delivery,
-                cancel,
-                reply,
-            }))
-            .await
-            .map_err(|_| "Agent is unavailable")?;
-        Ok(receive)
     }
 
     pub async fn announce_background_result(
@@ -560,13 +550,17 @@ fn assemble_preamble(
     }
     if !delivery.is_empty() {
         preamble.push_str("\nDelivery of the previous spoken segments, in order:\n");
-        for Delivery { segment, confirmed } in delivery {
-            let status = if *confirmed {
+        for fact in delivery {
+            let status = if fact.is_confirmed() {
                 "confirmed"
             } else {
-                "unconfirmed"
+                "unconfirmed; the whole segment is unconfirmed and the device may have heard part of it"
             };
-            preamble.push_str(&format!("Segment {segment}: playback {status}\n"));
+            preamble.push_str(&format!(
+                "Segment {}: playback {status} (source: {})\n",
+                fact.segment,
+                fact.source.describe()
+            ));
         }
     }
     Ok(preamble)
@@ -579,12 +573,12 @@ async fn run_turn(
     cache: &Arc<TurnCache>,
     working_memory: &WorkingMemory,
     subagents: &Subagents,
-    turn: &Turn,
+    turn: &QueuedTurn,
 ) -> Result<Option<ProfileSource>, AgentError> {
     let started_at = Instant::now();
     tracing::debug!(target: "ursa::voice", queue_ms = turn.queued_at.elapsed().as_millis(), "Agent turn started");
-    let id = &turn.conversation;
-    let input = Message::user(turn.input.clone());
+    let id = &turn.request.conversation;
+    let input = Message::user(turn.request.input.clone());
     let (
         mut context,
         TurnPrompt {
@@ -605,16 +599,16 @@ async fn run_turn(
     )
     .await?;
     let mut background_segments = Vec::new();
-    if let Some((results, version)) = &turn.results {
+    if let Some((results, version)) = &turn.request.results {
         let previous_messages = context.previous_messages();
         let related_started = Instant::now();
         let segments = tokio::select! {
             biased;
-            _ = turn.cancel.cancelled() => {
+            _ = turn.request.cancel.cancelled() => {
                 tracing::debug!(target: "ursa::voice", stage = "background_results", "Agent turn interrupted during preparation");
                 return Ok(None);
             }
-            result = results.for_reply((*version, source.clone()), &turn.input, previous_messages, subagents, observer, &turn.cancel) => result,
+            result = results.for_reply((*version, source.clone()), &turn.request.input, previous_messages, subagents, observer, &turn.request.cancel) => result,
         };
         tracing::debug!(target: "ursa::voice", elapsed_ms = related_started.elapsed().as_millis(),
             matched = segments.as_ref().map_or(0, Vec::len), ok = segments.is_ok(), "background results checked");
@@ -639,24 +633,24 @@ async fn run_turn(
         &profile,
         &observation_preamble,
         (!facts.is_empty()).then_some(facts.as_slice()),
-        &turn.delivery,
-        turn.results.is_some(),
+        &turn.request.delivery,
+        turn.request.results.is_some(),
     )?;
     for segment in background_segments {
         let _ = turn.reply.send(Reply::Background(segment));
     }
     let explicit_revision = profile.explicit_revision;
-    let active = turn.cancel.child_token();
+    let active = turn.request.cancel.child_token();
     let foreground_scope = active.clone().drop_guard();
     let (mut tool_context, profile_checked) =
-        working_memory.foreground_context(&turn.input, active.clone());
-    if let Some(connection) = turn.connection {
+        working_memory.foreground_context(&turn.request.input, active.clone());
+    if let Some(connection) = turn.request.connection {
         tool_context = tool_context.with_scope(Arc::new(AnnouncementRequest {
             origin: AnnouncementOrigin {
                 turn: source.clone(),
                 connection,
             },
-            input: turn.input.clone(),
+            input: turn.request.input.clone(),
             active,
         }));
     }
@@ -665,7 +659,7 @@ async fn run_turn(
     let handoff = ForegroundDelegation::default();
     tool_context.insert(TaskToolOrigin(TaskOrigin {
         turn: source.clone(),
-        connection: turn.connection,
+        connection: turn.request.connection,
     }))?;
     let model_started = Instant::now();
     tracing::debug!(target: "ursa::voice", preparation_ms = started_at.elapsed().as_millis(), "Rig run started");
@@ -686,14 +680,14 @@ async fn run_turn(
         model_preparation_us: assembly_started.elapsed().as_micros(),
     });
     let mut partial = PartialHistory::default();
-    let mut spoken = SpokenReply::new(&turn.reply);
+    let mut spoken = SpokenReply::new(&turn.reply, source.clone());
     let mut model_turn_finished = false;
     let mut has_model_text = false;
     let mut failed = false;
     let messages = loop {
         let item = tokio::select! {
             biased;
-            _ = turn.cancel.cancelled() => break None,
+            _ = turn.request.cancel.cancelled() => break None,
             item = run.next() => item,
         };
         if handoff.accepted().is_some() {
@@ -756,12 +750,12 @@ async fn run_turn(
     let messages = without_recall(messages);
     let acknowledgment = handoff
         .accepted()
-        .map(|subagent| ForegroundDelegation::acknowledgment(&subagent, &turn.input));
+        .map(|subagent| ForegroundDelegation::acknowledgment(&subagent, &turn.request.input));
     let saved = context
         .save_reply(messages, acknowledgment.as_deref(), started_at)
         .await;
     if let Some(text) = acknowledgment {
-        if !turn.cancel.is_cancelled() {
+        if !turn.request.cancel.is_cancelled() {
             spoken.publish(&text);
             spoken.end();
         }
@@ -777,7 +771,9 @@ async fn run_turn(
     }
     Ok(explicit_revision
         .filter(|_| {
-            completed && !turn.cancel.is_cancelled() && !profile_checked.load(Ordering::Relaxed)
+            completed
+                && !turn.request.cancel.is_cancelled()
+                && !profile_checked.load(Ordering::Relaxed)
         })
         .map(|explicit_revision| ProfileSource {
             source,
@@ -823,14 +819,16 @@ fn without_recall(messages: Vec<Message>) -> Vec<Message> {
 
 struct SpokenReply<'a> {
     reply: &'a mpsc::UnboundedSender<Reply>,
+    source: SourceRef,
     trailing_whitespace: String,
     open: bool,
 }
 
 impl<'a> SpokenReply<'a> {
-    fn new(reply: &'a mpsc::UnboundedSender<Reply>) -> Self {
+    fn new(reply: &'a mpsc::UnboundedSender<Reply>, source: SourceRef) -> Self {
         Self {
             reply,
+            source,
             trailing_whitespace: String::new(),
             open: false,
         }
@@ -847,7 +845,11 @@ impl<'a> SpokenReply<'a> {
         let mut increment = std::mem::take(&mut self.trailing_whitespace);
         increment.push_str(readable);
         self.trailing_whitespace.push_str(&text[readable.len()..]);
-        if self.reply.send(Reply::Segment(increment)).is_ok() && !self.open {
+        let reply = Reply::Segment {
+            text: increment,
+            source: self.source.clone(),
+        };
+        if self.reply.send(reply).is_ok() && !self.open {
             tracing::debug!(target: "ursa::voice", "spoken segment queued");
         }
         self.open = true;
@@ -972,10 +974,68 @@ mod tests {
     }
 
     #[test]
+    fn delivery_facts_name_their_source_and_only_acknowledged_playback_is_confirmed() {
+        let delivery = [
+            Delivery {
+                segment: 3,
+                source: DeliverySource::Result(BackgroundResultId::SubagentReport(
+                    SubagentReportId("subagent-7".into()),
+                )),
+                point: DeliveryPoint::Acknowledged,
+            },
+            Delivery {
+                segment: 4,
+                source: DeliverySource::reply(&SourceRef {
+                    conversation: ConversationId::default(),
+                    message_id: "m12".parse().unwrap(),
+                }),
+                point: DeliveryPoint::FirstAudioWritten,
+            },
+        ];
+        let prompt = assemble_preamble(&profile(), OBSERVATIONS, None, &delivery, true).unwrap();
+        assert!(prompt.contains("Segment 3: playback confirmed (source: report subagent-7)"));
+        let unconfirmed = prompt
+            .lines()
+            .find(|line| line.starts_with("Segment 4: playback unconfirmed"))
+            .expect("unconfirmed playback line");
+        for wording in [
+            "the whole segment is unconfirmed",
+            "may have heard part",
+            "source: reply to m12",
+        ] {
+            assert!(
+                unconfirmed.contains(wording),
+                "missing {wording}: {unconfirmed}"
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_point_confirmed_only_at_acknowledgment() {
+        let points = [
+            DeliveryPoint::Selected,
+            DeliveryPoint::Delivering,
+            DeliveryPoint::FirstAudioWritten,
+            DeliveryPoint::Acknowledged,
+        ];
+        assert!(points.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            points.map(|point| Delivery {
+                segment: 1,
+                source: DeliverySource::Result(BackgroundResultId::ScheduledExecution(1)),
+                point,
+            }
+            .is_confirmed()),
+            [false, false, false, true]
+        );
+    }
+
+    #[test]
     fn preamble_orders_static_instructions_before_per_turn_state() {
         let delivery = [Delivery {
             segment: 4,
-            confirmed: false,
+            source: DeliverySource::Result(BackgroundResultId::ScheduledExecution(1)),
+            point: DeliveryPoint::Delivering,
         }];
         let facts = ["The archive closes at five."];
         let prompt = assemble_preamble(&profile(), OBSERVATIONS, Some(&facts), &delivery, true)
@@ -1006,7 +1066,8 @@ mod tests {
             None,
             &[Delivery {
                 segment: 1,
-                confirmed: false,
+                source: DeliverySource::Result(BackgroundResultId::ScheduledExecution(1)),
+                point: DeliveryPoint::Delivering,
             }],
             false,
         )
@@ -1017,7 +1078,8 @@ mod tests {
             Some(&["The archive closes at five."]),
             &[Delivery {
                 segment: 2,
-                confirmed: true,
+                source: DeliverySource::Result(BackgroundResultId::ScheduledExecution(2)),
+                point: DeliveryPoint::Acknowledged,
             }],
             false,
         )

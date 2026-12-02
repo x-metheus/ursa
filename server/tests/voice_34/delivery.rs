@@ -35,7 +35,7 @@ async fn voice_turn_without_background_candidates_streams_without_classification
 
 #[tokio::test]
 async fn report_published_to_the_inbox_before_the_voice_turn_cutoff_is_classified() {
-    use server::agent::{BackgroundResultId, ConnectionId, Reply};
+    use server::agent::{BackgroundResultId, ConnectionId, Reply, SpokenTurn};
 
     timeout(TIMEOUT, async {
         let mut system = System::start().await;
@@ -46,12 +46,12 @@ async fn report_published_to_the_inbox_before_the_voice_turn_cutoff_is_classifie
         results.await_input();
         let mut handoff_reply = system
             .agent
-            .ask_with_result_delivery(
-                &results,
-                fixture::HANDOFF.into(),
+            .ask(SpokenTurn::delivering(
+                results.clone(),
+                fixture::HANDOFF,
                 Vec::new(),
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
         system.model().await.answer(handoff(ARCHIVE));
@@ -64,12 +64,12 @@ async fn report_published_to_the_inbox_before_the_voice_turn_cutoff_is_classifie
         let completed = system.finish(subagent, 1, ARCHIVED).await;
         let mut reply = system
             .agent
-            .ask_with_result_delivery(
-                &results,
-                "Tell me more about that archive.".into(),
+            .ask(SpokenTurn::delivering(
+                results.clone(),
+                "Tell me more about that archive.",
                 Vec::new(),
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
         system.classify(&[ARCHIVE], &["related"]).await;

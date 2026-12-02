@@ -26,7 +26,7 @@ use rmcp::{model::ClientConfig, transport::StreamableHttpClientTransport};
 use serde_json::{Value, json};
 use server::{
     agent::scheduled_tasks::{CompletedOccurrence, Outcome, ScheduleClock, TaskType},
-    agent::{Agent, ConversationId, Reply},
+    agent::{Agent, ConversationId, Reply, SpokenTurn},
     voice_server::{self, OpenSynthesis, SynthesisInput, SynthesisSession, Transcribe},
 };
 use tokio::{
@@ -320,15 +320,15 @@ impl Fixture {
     async fn ask(&self, text: &str) -> Value {
         let mut reply = self
             .agent
-            .ask(
+            .ask(SpokenTurn::new(
                 ConversationId::default(),
-                text.into(),
+                text,
                 vec![],
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
-        let Some(Reply::Segment(text)) = reply.recv().await else {
+        let Some(Reply::Segment { text, .. }) = reply.recv().await else {
             panic!("missing Agent response")
         };
         assert!(matches!(reply.recv().await, Some(Reply::SegmentEnd)));

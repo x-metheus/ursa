@@ -25,7 +25,7 @@ use rmcp::{model::ClientConfig, transport::StreamableHttpClientTransport};
 use serde_json::{Value, json};
 use server::{
     agent::scheduled_tasks::ScheduleClock,
-    agent::{Agent, ConversationId, Reply},
+    agent::{Agent, ConversationId, Reply, SpokenTurn},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -388,7 +388,12 @@ pub async fn ask(
     cancel: CancellationToken,
 ) -> mpsc::UnboundedReceiver<Reply> {
     agent
-        .ask(ConversationId::default(), text.into(), vec![], cancel)
+        .ask(SpokenTurn::new(
+            ConversationId::default(),
+            text,
+            vec![],
+            cancel,
+        ))
         .await
         .unwrap()
 }
@@ -397,7 +402,7 @@ pub async fn segment(replies: &mut mpsc::UnboundedReceiver<Reply>) -> String {
     let mut segment = String::new();
     loop {
         match replies.recv().await {
-            Some(Reply::Segment(text)) => segment.push_str(&text),
+            Some(Reply::Segment { text, .. }) => segment.push_str(&text),
             Some(Reply::SegmentEnd) => return segment,
             Some(Reply::Background(_)) => panic!("Standalone Agent emitted an automatic result"),
             Some(Reply::Failed) => panic!("Agent reply failed"),

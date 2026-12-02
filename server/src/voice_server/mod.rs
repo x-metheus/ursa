@@ -21,8 +21,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, Span};
 
 use crate::agent::{
-    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, Reply, ResultDelivery,
-    ResultSegment,
+    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, DeliveryPoint,
+    DeliverySource, Reply, ResultDelivery, ResultSegment, SpokenTurn,
 };
 
 use self::{
@@ -244,6 +244,45 @@ pub async fn serve(
     }
 }
 
+/// The live device connection one session speaks through.
+struct LiveConnection {
+    id: ConnectionId,
+    results: ResultDelivery,
+}
+
+impl LiveConnection {
+    fn open(agent: &Agent, conversation: &ConversationId) -> Self {
+        let id = ConnectionId(uuid::Uuid::new_v4());
+        Self {
+            id,
+            results: agent.result_delivery(conversation.clone(), id),
+        }
+    }
+}
+
+/// Delivery facts for the spoken segments the next model turn reports.
+/// They survive intermediary announcement turns, and a turn cancelled before it
+/// reaches the model still reports them.
+#[derive(Default)]
+struct DeliveryLedger {
+    pending: Vec<Delivery>,
+}
+
+impl DeliveryLedger {
+    /// The facts a foreground turn that is starting reports.
+    fn pending(&self) -> Vec<Delivery> {
+        self.pending.clone()
+    }
+
+    /// Replace the facts with those of the playback that just ended. A playback
+    /// that spoke nothing leaves the facts of the last one in place.
+    fn supersede(&mut self, facts: Vec<Delivery>) {
+        if !facts.is_empty() {
+            self.pending = facts;
+        }
+    }
+}
+
 struct TurnTiming {
     span: Span,
     started_at: Instant,
@@ -324,6 +363,8 @@ enum QueuedReply {
 
 struct SegmentAudio {
     id: u64,
+    source: DeliverySource,
+    point: DeliveryPoint,
     input: Option<SynthesisText>,
     audio: stream::Peekable<SynthesisStream>,
     started_at: Instant,
@@ -334,6 +375,7 @@ impl SegmentAudio {
     fn new(
         next_segment: &mut u64,
         text: String,
+        source: DeliverySource,
         turn_text: &str,
         open_synthesis: &OpenSynthesis,
     ) -> Self {
@@ -357,6 +399,8 @@ impl SegmentAudio {
         }));
         Self {
             id,
+            source,
+            point: DeliveryPoint::Selected,
             input: Some(input),
             audio: audio.peekable(),
             started_at,
@@ -375,34 +419,29 @@ enum SegmentPlayback {
     Idle,
     Streaming {
         segment: SegmentAudio,
-        result: Option<BackgroundResultId>,
-        sent_audio: bool,
     },
+    /// The segment's audio finished after its first PCM frame was written, so only
+    /// a matching acknowledgment (point 4) can advance it.
     AwaitingAcknowledgment {
         segment: u64,
-        result: Option<BackgroundResultId>,
+        source: DeliverySource,
         sent_at: Instant,
     },
 }
 
 impl SegmentPlayback {
     async fn next(&mut self) -> Work {
-        let Self::Streaming {
-            segment,
-            sent_audio,
-            ..
-        } = self
-        else {
+        let Self::Streaming { segment } = self else {
             return pending().await;
         };
+        let wrote_audio = segment.point >= DeliveryPoint::FirstAudioWritten;
         match segment.audio.next().await {
             Some(Ok(samples)) => {
-                let first_audio_after = (!*sent_audio).then(|| {
+                let first_audio_after = (!wrote_audio).then(|| {
                     segment
                         .prefetched_at
                         .unwrap_or_else(|| segment.started_at.elapsed())
                 });
-                *sent_audio = true;
                 Work::Audio {
                     samples,
                     first_audio_after,
@@ -413,7 +452,7 @@ impl SegmentPlayback {
                 Work::Failed("synthesis")
             }
             None if segment.input.is_some() => Work::Failed("synthesis_truncated"),
-            None if *sent_audio => Work::AudioEnded(segment.started_at.elapsed()),
+            None if wrote_audio => Work::AudioEnded(segment.started_at.elapsed()),
             None => Work::Failed("synthesis_empty"),
         }
     }
@@ -450,7 +489,7 @@ impl Playback {
             };
         }
         let current_input_open = matches!(&self.segment,
-            SegmentPlayback::Streaming { segment, .. } if segment.input.is_some());
+            SegmentPlayback::Streaming { segment } if segment.input.is_some());
         let prepared_input_open = matches!(&self.queued,
             Some(QueuedReply::Prepared(segment)) if segment.input.is_some());
         // Once the lookahead is full, later replies stay in the Agent's queue until the ACK.
@@ -474,7 +513,7 @@ impl Playback {
     }
 
     fn input_segment(&mut self) -> Option<&mut SegmentAudio> {
-        if let SegmentPlayback::Streaming { segment, .. } = &mut self.segment
+        if let SegmentPlayback::Streaming { segment } = &mut self.segment
             && segment.input.is_some()
         {
             return Some(segment);
@@ -485,15 +524,47 @@ impl Playback {
         }
     }
 
-    fn play(&mut self, segment: SegmentAudio, result: Option<BackgroundResultId>) {
+    fn play(&mut self, mut audio: SegmentAudio) {
+        debug_assert!(matches!(self.segment, SegmentPlayback::Idle));
+        audio.point = DeliveryPoint::Delivering;
         self.facts.push(Delivery {
-            segment: segment.id,
-            confirmed: false,
+            segment: audio.id,
+            source: audio.source.clone(),
+            point: audio.point,
         });
-        self.segment = SegmentPlayback::Streaming {
-            segment,
-            result,
-            sent_audio: false,
+        self.segment = SegmentPlayback::Streaming { segment: audio };
+    }
+
+    fn first_audio_written(&mut self) {
+        if let SegmentPlayback::Streaming { segment } = &mut self.segment
+            && segment.point < DeliveryPoint::FirstAudioWritten
+        {
+            segment.point = DeliveryPoint::FirstAudioWritten;
+            self.facts
+                .last_mut()
+                .expect("active segment has delivery facts")
+                .point = segment.point;
+        }
+    }
+
+    /// The current segment whose audio ended and now needs its `SegmentEnd`.
+    fn streaming_segment(&self) -> Option<u64> {
+        match &self.segment {
+            SegmentPlayback::Streaming { segment } => Some(segment.id),
+            _ => None,
+        }
+    }
+
+    /// Stop accepting synthesis for the current segment and time its acknowledgment
+    /// from the `SegmentEnd` write.
+    fn end_segment(&mut self) {
+        let SegmentPlayback::Streaming { segment } = &self.segment else {
+            return;
+        };
+        self.segment = SegmentPlayback::AwaitingAcknowledgment {
+            segment: segment.id,
+            source: segment.source.clone(),
+            sent_at: Instant::now(),
         };
     }
 
@@ -517,35 +588,39 @@ impl Playback {
     }
 
     fn acknowledge(&mut self, id: u64) -> Option<(Duration, Option<BackgroundResultId>)> {
-        if let SegmentPlayback::AwaitingAcknowledgment {
+        let SegmentPlayback::AwaitingAcknowledgment {
             segment,
-            result,
+            source,
             sent_at,
-        } = &mut self.segment
-            && id == *segment
-        {
-            self.facts
-                .last_mut()
-                .expect("active segment has delivery facts")
-                .confirmed = true;
-            let delivery = (sent_at.elapsed(), result.take());
-            self.segment = SegmentPlayback::Idle;
-            return Some(delivery);
+        } = &self.segment
+        else {
+            return None;
+        };
+        if id != *segment {
+            return None;
         }
-        None
+        self.facts
+            .last_mut()
+            .expect("active segment has delivery facts")
+            .point = DeliveryPoint::Acknowledged;
+        let result = match source {
+            DeliverySource::Reply(_) => None,
+            DeliverySource::Result(result) => Some(result.clone()),
+        };
+        let elapsed = sent_at.elapsed();
+        self.segment = SegmentPlayback::Idle;
+        Some((elapsed, result))
     }
 
     fn log_abandoned_result(&self, span: &Span) {
-        let (segment, result) = match &self.segment {
+        let (segment, source) = match &self.segment {
             SegmentPlayback::Idle => return,
-            SegmentPlayback::Streaming {
-                segment, result, ..
-            } => (segment.id, result),
+            SegmentPlayback::Streaming { segment } => (segment.id, &segment.source),
             SegmentPlayback::AwaitingAcknowledgment {
-                segment, result, ..
-            } => (*segment, result),
+                segment, source, ..
+            } => (*segment, source),
         };
-        if let Some(result) = result {
+        if let DeliverySource::Result(result) = source {
             tracing::debug!(target: "ursa::voice", parent: span, segment, ?result, "Abandoned background result delivery");
         }
     }
@@ -593,15 +668,13 @@ async fn session(
     open_synthesis: &OpenSynthesis,
     next_segment: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let connection = ConnectionId(uuid::Uuid::new_v4());
-    let connection_span =
-        tracing::debug_span!(target: "ursa::voice", "voice_connection", connection = %connection.0);
+    let connection = LiveConnection::open(agent, conversation);
+    let connection_span = tracing::debug_span!(target: "ursa::voice", "voice_connection", connection = %connection.id.0);
     tracing::debug!(target: "ursa::voice", parent: &connection_span, "device connected");
-    let results = agent.result_delivery(conversation.clone(), connection);
-    let completions = agent.background_results(&results).fuse();
+    let completions = agent.background_results(&connection.results).fuse();
     futures::pin_mut!(completions);
     let mut phase = Phase::Idle;
-    let mut previous_delivery = Vec::new();
+    let mut ledger = DeliveryLedger::default();
     let mut turn_number = 0;
     let mut timing: Option<TurnTiming> = None;
     loop {
@@ -617,10 +690,10 @@ async fn session(
                         if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
                             let span = timing.as_ref().map_or(&connection_span, |turn| &turn.span);
                             playback.log_abandoned_result(span);
-                            previous_delivery = std::mem::take(&mut playback.facts);
+                            let unconfirmed: Vec<_> = playback.facts.iter()
+                                .filter(|fact| !fact.is_confirmed()).map(|fact| fact.segment).collect();
+                            ledger.supersede(std::mem::take(&mut playback.facts));
                             drop(playback);
-                            let unconfirmed: Vec<_> = previous_delivery.iter()
-                                .filter(|fact| !fact.confirmed).map(|fact| fact.segment).collect();
                             let unconfirmed_count = unconfirmed.len();
                             send_control(&mut transport, VoiceEvent::Interrupted { unconfirmed }).await?;
                             if let Some(turn) = &timing {
@@ -647,7 +720,7 @@ async fn session(
                             bytes = recording.bytes, recording_ms = turn.started_at.elapsed().as_millis(), "button up");
                         if recording.bytes != 0 {
                             turn.submitted_at = Some(submitted_at);
-                            results.await_input();
+                            connection.results.await_input();
                             phase = Phase::Transcribing(recording.finish());
                         }
                     }
@@ -680,7 +753,7 @@ async fn session(
                         if let Some(turn) = &timing {
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, reason, frame_bytes, "recording failed");
                         }
-                        results.await_input();
+                        connection.results.await_input();
                         phase = Phase::Idle;
                         send_control(&mut transport, VoiceEvent::TurnFailed).await?;
                     }
@@ -692,11 +765,11 @@ async fn session(
                 }
             },
             Some(()) = completions.next() => {},
-            work = phase.next(&results) => match work {
+            work = phase.next(&connection.results) => match work {
                 Work::Transcript(result) => {
                     let turn = timing.as_ref().expect("transcription has timing");
                     let result = if matches!(phase, Phase::Recording(_)) {
-                        results.await_input();
+                        connection.results.await_input();
                         result.and(Err(SpeechError::new(
                             SpeechErrorKind::Truncated,
                             "transcription completed before the recording ended",
@@ -715,9 +788,11 @@ async fn session(
                     match result {
                         Ok(text) if has_text => {
                             let cancel = CancellationToken::new();
-                            let replies = agent.ask_with_result_delivery(
-                                &results, text.clone(), previous_delivery.clone(), cancel.clone(),
-                            ).instrument(turn.span.clone()).await?;
+                            let delivery = ledger.pending();
+                            let request = SpokenTurn::delivering(
+                                connection.results.clone(), text.clone(), delivery, cancel.clone(),
+                            );
+                            let replies = agent.ask(request).instrument(turn.span.clone()).await?;
                             phase = Phase::Reply(Box::new(Playback::new(replies, cancel, text)));
                         }
                         Ok(_) => phase = Phase::Idle,
@@ -731,7 +806,7 @@ async fn session(
                 }
                 Work::Announce(segment) => {
                     let cancel = CancellationToken::new();
-                    let replies = agent.announce_background_result(&results, segment, cancel.clone()).await?;
+                    let replies = agent.announce_background_result(&connection.results, segment, cancel.clone()).await?;
                     if let Phase::Reply(playback) = &mut phase {
                         playback.replies = replies;
                         playback._cancel_on_drop = cancel.drop_guard();
@@ -744,7 +819,7 @@ async fn session(
                 Work::Reply(reply) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
                     match reply {
-                        Reply::Segment(text) => {
+                        Reply::Segment { text, source } => {
                             if let Some(segment) = playback.input_segment() {
                                 segment.input.as_ref().expect("segment accepts text").speak(text);
                             } else {
@@ -753,9 +828,11 @@ async fn session(
                                 let message = if current { "synthesis started" } else { "synthesis started ahead of playback" };
                                 tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = *next_segment,
                                     since_button_up_ms = turn.since_submit_ms(), "{message}");
-                                let audio = SegmentAudio::new(next_segment, text, &playback.turn_text, open_synthesis);
+                                let audio = SegmentAudio::new(
+                                    next_segment, text, DeliverySource::Reply(source), &playback.turn_text, open_synthesis,
+                                );
                                 if current {
-                                    playback.play(audio, None);
+                                    playback.play(audio);
                                 } else {
                                     playback.queued = Some(QueuedReply::Prepared(audio));
                                 }
@@ -777,18 +854,20 @@ async fn session(
                 }
                 Work::PlayPrepared(audio) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    playback.play(audio, None);
+                    playback.play(audio);
                 }
                 Work::PlayReport(ResultSegment { id, text, .. }) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    // Reports are claimed only when they can become the current segment.
-                    let Some(result) = results.take_for_segment(&id) else { continue };
+                    // Reports are claimed only at point 2, when they become the current segment.
+                    let Some(result) = connection.results.take_for_segment(&id) else { continue };
                     let turn = timing.as_ref().expect("playback has timing");
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = *next_segment,
                         ?result, since_button_up_ms = turn.since_submit_ms(), "synthesis started");
-                    let mut audio = SegmentAudio::new(next_segment, text, &playback.turn_text, open_synthesis);
+                    let mut audio = SegmentAudio::new(
+                        next_segment, text, DeliverySource::Result(result), &playback.turn_text, open_synthesis,
+                    );
                     audio.end_input();
-                    playback.play(audio, Some(result));
+                    playback.play(audio);
                 }
                 Work::Audio { samples, first_audio_after } => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
@@ -796,6 +875,7 @@ async fn session(
                     let first_audio = first_audio_after.map(|after| (after, Instant::now()));
                     let audio = DownlinkAudio { segment, samples };
                     transport.send(&mut Some(DownlinkFrame::Audio(audio))).await?;
+                    playback.first_audio_written();
                     if let Some((after, sending)) = first_audio {
                         let turn = timing.as_ref().expect("playback has timing");
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
@@ -806,12 +886,11 @@ async fn session(
                 }
                 Work::AudioEnded(after) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    let SegmentPlayback::Streaming { segment, result, .. } = &mut playback.segment else {
+                    let Some(segment) = playback.streaming_segment() else {
                         unreachable!("audio ended for a segment that was not streaming");
                     };
-                    let segment = segment.id;
                     send_control(&mut transport, VoiceEvent::SegmentEnd { segment }).await?;
-                    playback.segment = SegmentPlayback::AwaitingAcknowledgment { segment, result: result.take(), sent_at: Instant::now() };
+                    playback.end_segment();
                     let turn = timing.as_ref().expect("playback has timing");
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
                         stream_ms = after.as_millis(), "segment end sent");
@@ -820,7 +899,7 @@ async fn session(
                     let turn = timing.as_ref().expect("playback has timing");
                     if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
                         playback.log_abandoned_result(&turn.span);
-                        previous_delivery = std::mem::take(&mut playback.facts);
+                        ledger.supersede(std::mem::take(&mut playback.facts));
                     }
                     let outcome = match work {
                         Work::Failed(stage) => stage,

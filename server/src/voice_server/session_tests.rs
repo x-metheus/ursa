@@ -14,21 +14,26 @@ use rig::{
     },
     providers::openai::wire::OpenAIConfig,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
     sync::{Notify, mpsc},
     time,
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    OpenSynthesis, SpeechError, SpeechErrorKind, SynthesisInput, SynthesisSession, Transcribe,
+    OpenSynthesis, Playback, SegmentAudio, SpeechError, SpeechErrorKind, SynthesisInput,
+    SynthesisSession, Transcribe, Work,
     memory_transport::{MemoryDevice, pair},
     serve, session,
     transport::{DownlinkFrame, UplinkFrame},
 };
-use crate::agent::{Agent, ConversationId};
+use crate::agent::{
+    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, DeliveryPoint,
+    DeliverySource, ResultSegment, SourceRef, SubagentReportId,
+};
 
 #[tokio::test]
 async fn read_silent_websocket_releases_the_listener_for_the_next_device() {
@@ -125,7 +130,13 @@ async fn paused_recording_signal_holds_the_session_until_the_device_accepts_it()
 async fn spoken_segments_stream_in_order_and_only_accept_acknowledgments_after_end() {
     let directory = tempfile::tempdir().unwrap();
     let (requests, mut model) = mpsc::unbounded_channel();
-    let agent = test_agent(directory.path(), requests);
+    let agent = test_agent_with_model(
+        directory.path(),
+        ModelHttp {
+            requests,
+            tool_boundary: true,
+        },
+    );
     let (heard, mut pcm) = mpsc::unbounded_channel();
     let transcribe: Transcribe = Arc::new(move |mut audio| {
         let heard = heard.clone();
@@ -309,6 +320,313 @@ async fn recording_beyond_sixty_seconds_sends_turn_failed_and_allows_a_new_press
     .await;
 }
 
+#[tokio::test]
+async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
+    let source = DeliverySource::Reply(SourceRef {
+        conversation: ConversationId::default(),
+        message_id: "m1".parse().unwrap(),
+    });
+    let mut next_segment = 1;
+    let audio = SegmentAudio::new(
+        &mut next_segment,
+        "First reading.".into(),
+        source.clone(),
+        "turn",
+        &stub_open_synthesis(),
+    );
+    assert_eq!(audio.point, DeliveryPoint::Selected);
+
+    let (_, replies) = mpsc::unbounded_channel();
+    let mut playback = Playback::new(replies, CancellationToken::new(), String::new());
+    playback.first_audio_written();
+    assert!(playback.facts.is_empty());
+    playback.play(audio);
+    assert_eq!(
+        playback.facts,
+        [Delivery {
+            segment: 1,
+            source,
+            point: DeliveryPoint::Delivering,
+        }]
+    );
+    playback.first_audio_written();
+    playback.first_audio_written();
+    assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
+    assert!(playback.acknowledge(1).is_none());
+    assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
+    assert_eq!(playback.streaming_segment(), Some(1));
+    playback.end_segment();
+    assert!(matches!(playback.acknowledge(1), Some((_, None))));
+    assert_eq!(playback.facts[0].point, DeliveryPoint::Acknowledged);
+    assert!(playback.acknowledge(1).is_none());
+}
+
+#[tokio::test]
+async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
+    let conversation = ConversationId::default();
+    let results = agent.result_delivery(conversation.clone(), ConnectionId(uuid::Uuid::nil()));
+    let id = BackgroundResultId::SubagentReport(SubagentReportId("subagent-7".into()));
+    // The queued Report remembers that its history was saved, even though that
+    // entry is now absent from Message History.
+    let report = ResultSegment::for_test(id.clone(), "The reading is 12.");
+    results.offer_for_test(&report);
+    let pending = results.next_idle().expect("pending Report is eligible");
+    assert_eq!(pending.id, id);
+
+    let cancel = CancellationToken::new();
+    let replies = agent
+        .announce_background_result(&results, pending, cancel.clone())
+        .await
+        .unwrap();
+    let mut playback = Playback::new(replies, cancel, String::new());
+    let Work::PlayReport(segment) = playback.next(&results).await else {
+        panic!("expected playback work for the pending Report");
+    };
+    assert_eq!(segment.id, id);
+    assert!(playback.facts.is_empty());
+    assert_eq!(results.next_idle().unwrap().id, id);
+    assert!(
+        agent.history(&conversation).await.unwrap().is_empty(),
+        "announcing a previously saved Report must not recreate absent history"
+    );
+
+    let claimed = results.take_for_segment(&segment.id).expect("claim Report");
+    assert!(results.next_idle().is_none());
+    let mut next_segment = 1;
+    let mut audio = SegmentAudio::new(
+        &mut next_segment,
+        segment.text,
+        DeliverySource::Result(claimed),
+        "turn",
+        &stub_open_synthesis(),
+    );
+    audio.end_input();
+    playback.play(audio);
+    assert_eq!(
+        playback.facts,
+        [Delivery {
+            segment: 1,
+            source: DeliverySource::Result(id),
+            point: DeliveryPoint::Delivering,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn interrupting_before_the_first_audio_frame_keeps_the_whole_segment_unconfirmed() {
+    assert_interrupted_delivery(InterruptAfter::Text).await;
+}
+
+#[tokio::test]
+async fn interrupting_after_the_first_audio_frame_before_segment_end_keeps_the_whole_segment_unconfirmed()
+ {
+    assert_interrupted_delivery(InterruptAfter::FirstAudio).await;
+}
+
+#[tokio::test]
+async fn interrupting_after_segment_end_before_a_valid_acknowledgment_keeps_the_whole_segment_unconfirmed()
+ {
+    assert_interrupted_delivery(InterruptAfter::SegmentEnd).await;
+}
+
+#[derive(Clone, Copy)]
+enum InterruptAfter {
+    Text,
+    FirstAudio,
+    SegmentEnd,
+}
+
+async fn assert_interrupted_delivery(after: InterruptAfter) {
+    let directory = tempfile::tempdir().unwrap();
+    let (requests, mut model) = mpsc::unbounded_channel();
+    let agent = test_agent(directory.path(), requests);
+    let text_arrived = Arc::new(Notify::new());
+    let synthesis: OpenSynthesis = {
+        let text_arrived = text_arrived.clone();
+        Arc::new(move |context| {
+            let text_arrived = text_arrived.clone();
+            SynthesisSession::spawn(move |mut input, output| async move {
+                assert!(matches!(input.recv().await, Some(SynthesisInput::Text(_))));
+                if context.segment != 1 {
+                    // The follow-up segment finishes normally so the test can close the turn.
+                    output.send(Ok(reading_frame())).await.unwrap();
+                    while let Some(SynthesisInput::Text(_)) = input.recv().await {}
+                    return Ok(());
+                }
+                text_arrived.notify_one();
+                match after {
+                    InterruptAfter::Text => pending().await,
+                    InterruptAfter::FirstAudio => {
+                        output.send(Ok(reading_frame())).await.unwrap();
+                        pending().await
+                    }
+                    InterruptAfter::SegmentEnd => {
+                        output.send(Ok(reading_frame())).await.unwrap();
+                        while let Some(SynthesisInput::Text(_)) = input.recv().await {}
+                        Ok(())
+                    }
+                }
+            })
+        })
+    };
+
+    with_session(&agent, &reading_transcription(), &synthesis, async |mut device| {
+        control(&device, DeviceEvent::ButtonDown).await;
+        expect_control(&mut device, VoiceEvent::Recording).await;
+        submit_recording(&device).await;
+        model.recv().await.expect("initial foreground request");
+        match after {
+            InterruptAfter::Text => text_arrived.notified().await,
+            InterruptAfter::FirstAudio => expect_audio(&mut device, 1, reading_frame()).await,
+            InterruptAfter::SegmentEnd => {
+                expect_audio(&mut device, 1, reading_frame()).await;
+                expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 1 }).await;
+            }
+        }
+
+        interrupt_recording(&mut device, 1).await;
+        submit_recording(&device).await;
+        let request = model.recv().await.expect("follow-up foreground request");
+        let prompt = request["messages"].to_string();
+        // The reply source is the first turn's saved user message; its exact
+        // message ID depends on the conversation log.
+        assert!(
+            prompt.contains(
+                "Segment 1: playback unconfirmed; the whole segment is unconfirmed and the device may have heard part of it (source: reply to m"
+            ),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("Segment 1: playback").count(), 1, "{prompt}");
+
+        // Close the follow-up turn so the session ends without an in-flight write.
+        expect_audio(&mut device, 2, reading_frame()).await;
+        expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 2 }).await;
+        control(&device, DeviceEvent::PlaybackAck { segment: 2 }).await;
+        expect_control(&mut device, VoiceEvent::PlaybackConfirmed { segment: 2 }).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_and_duplicate_acknowledgments_are_ignored_and_confirm_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (requests, mut model) = mpsc::unbounded_channel();
+    let agent = test_agent(directory.path(), requests);
+    let finish_first = Arc::new(Notify::new());
+    let synthesis: OpenSynthesis = {
+        let finish_first = finish_first.clone();
+        Arc::new(move |context| {
+            let finish_first = finish_first.clone();
+            SynthesisSession::spawn(move |mut input, output| async move {
+                assert!(matches!(input.recv().await, Some(SynthesisInput::Text(_))));
+                output.send(Ok(reading_frame())).await.unwrap();
+                if context.segment == 1 {
+                    finish_first.notified().await;
+                }
+                while let Some(SynthesisInput::Text(_)) = input.recv().await {}
+                Ok(())
+            })
+        })
+    };
+
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &synthesis,
+        async |mut device| {
+            control(&device, DeviceEvent::ButtonDown).await;
+            expect_control(&mut device, VoiceEvent::Recording).await;
+            submit_recording(&device).await;
+            model.recv().await.expect("initial foreground request");
+            expect_audio(&mut device, 1, reading_frame()).await;
+            expect_ignored_ack(&mut device, 1).await;
+            expect_ignored_ack(&mut device, 99).await;
+            finish_first.notify_one();
+            expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 1 }).await;
+            control(&device, DeviceEvent::PlaybackAck { segment: 1 }).await;
+            expect_control(&mut device, VoiceEvent::PlaybackConfirmed { segment: 1 }).await;
+            expect_ignored_ack(&mut device, 1).await;
+
+            control(&device, DeviceEvent::ButtonDown).await;
+            let event = device.recv().await;
+            // Recording may interrupt the turn after its last segment is already confirmed.
+            if event
+                == Some(DownlinkFrame::Control(VoiceEvent::Interrupted {
+                    unconfirmed: vec![],
+                }))
+            {
+                expect_control(&mut device, VoiceEvent::Recording).await;
+            } else {
+                assert_eq!(event, Some(DownlinkFrame::Control(VoiceEvent::Recording)));
+            }
+            submit_recording(&device).await;
+            let request = model.recv().await.expect("second foreground request");
+            let prompt = request["messages"].to_string();
+            assert!(prompt.contains("Segment 1: playback confirmed (source: reply to m"));
+            assert_eq!(prompt.matches("playback confirmed").count(), 1);
+
+            expect_audio(&mut device, 2, reading_frame()).await;
+            expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 2 }).await;
+            expect_ignored_ack(&mut device, 1).await;
+            interrupt_recording(&mut device, 2).await;
+            submit_recording(&device).await;
+            let request = model.recv().await.expect("third foreground request");
+            let prompt = request["messages"].to_string();
+            assert!(prompt.contains("Segment 2: playback unconfirmed"));
+            assert_eq!(prompt.matches("playback confirmed").count(), 0);
+
+            // Close the last turn so the session ends without an in-flight write.
+            expect_audio(&mut device, 3, reading_frame()).await;
+            expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 3 }).await;
+            control(&device, DeviceEvent::PlaybackAck { segment: 3 }).await;
+            expect_control(&mut device, VoiceEvent::PlaybackConfirmed { segment: 3 }).await;
+        },
+    )
+    .await;
+}
+
+async fn expect_ignored_ack(device: &mut MemoryDevice, segment: u64) {
+    control(device, DeviceEvent::PlaybackAck { segment }).await;
+    expect_control(device, VoiceEvent::PlaybackAckIgnored { segment }).await;
+}
+
+async fn interrupt_recording(device: &mut MemoryDevice, segment: u64) {
+    control(device, DeviceEvent::ButtonDown).await;
+    expect_control(
+        device,
+        VoiceEvent::Interrupted {
+            unconfirmed: vec![segment],
+        },
+    )
+    .await;
+    expect_control(device, VoiceEvent::Recording).await;
+}
+
+async fn submit_recording(device: &MemoryDevice) {
+    device.send(UplinkFrame::Audio(vec![0x34, 0x12])).await;
+    control(device, DeviceEvent::ButtonUp).await;
+}
+
+fn reading_frame() -> Vec<i16> {
+    vec![-123; protocol::SAMPLES_PER_FRAME]
+}
+
+fn reading_transcription() -> Transcribe {
+    Arc::new(|mut audio| {
+        Box::pin(async move {
+            assert_eq!(audio.recv().await, Some(vec![0x34, 0x12]));
+            assert_eq!(audio.recv().await, None);
+            Ok("What is the station reading?".into())
+        })
+    })
+}
+
+fn stub_open_synthesis() -> OpenSynthesis {
+    Arc::new(|_| SynthesisSession::spawn(|_, _| pending()))
+}
+
 async fn with_session(
     agent: &Agent,
     transcribe: &Transcribe,
@@ -354,7 +672,17 @@ fn no_synthesis() -> OpenSynthesis {
 }
 
 fn test_agent(directory: &Path, requests: mpsc::UnboundedSender<Value>) -> Agent {
-    let client = OpenAIConfig::new("fixture").connect(ModelHttp(requests));
+    test_agent_with_model(
+        directory,
+        ModelHttp {
+            requests,
+            tool_boundary: false,
+        },
+    )
+}
+
+fn test_agent_with_model(directory: &Path, model: ModelHttp) -> Agent {
+    let client = OpenAIConfig::new("fixture").connect(model);
     let model = client.chat("fixture").erase();
     Agent::start(
         AgentBuilder::new(model.clone()).build(),
@@ -366,7 +694,10 @@ fn test_agent(directory: &Path, requests: mpsc::UnboundedSender<Value>) -> Agent
     .unwrap()
 }
 
-struct ModelHttp(mpsc::UnboundedSender<Value>);
+struct ModelHttp {
+    requests: mpsc::UnboundedSender<Value>,
+    tool_boundary: bool,
+}
 
 impl HttpClientExt for ModelHttp {
     fn send(
@@ -391,18 +722,46 @@ impl HttpClientExt for ModelHttp {
         &self,
         request: Request<Bytes>,
     ) -> http_client::Result<StreamingResponse> {
-        self.0
-            .send(serde_json::from_slice(request.body()).unwrap())
-            .unwrap();
-        let body = concat!(
-            "data: {\"id\":\"fixture\",\"model\":\"fixture\",\"created\":1,\"object\":\"chat.completion.chunk\",",
-            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"First reading.\\nSecond reading.\\n\"},\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"fixture\",\"model\":\"fixture\",\"created\":1,\"object\":\"chat.completion.chunk\",",
-            "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n",
+        let request: Value = serde_json::from_slice(request.body()).unwrap();
+        let after_tool = request["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|message| message["role"] == "tool");
+        let _ = self.requests.send(request);
+        // A tool call, which ends the model completion, gives the ordering test
+        // two Spoken segments in one turn. Newlines stay within a segment.
+        let (delta, finish) = match (self.tool_boundary, after_tool) {
+            (true, false) => (
+                json!({"role":"assistant","content":"First reading.","tool_calls":[{
+                    "index":0,"id":"fixture-list","type":"function",
+                    "function":{"name":"manage_scheduled_tasks","arguments":"{\"action\":\"list\"}"}
+                }]}),
+                "tool_calls",
+            ),
+            (true, true) => (
+                json!({"role":"assistant","content":"Second reading."}),
+                "stop",
+            ),
+            (false, _) => (
+                json!({"role":"assistant","content":"First reading.\nSecond reading.\n"}),
+                "stop",
+            ),
+        };
+        let chunk = |delta: Value, finish: Option<&str>| {
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "id":"fixture","model":"fixture","created":1,"object":"chat.completion.chunk",
+                    "choices":[{"index":0,"delta":delta,"finish_reason":finish}]
+                })
+            )
+        };
+        let body = format!(
+            "{}{}data: [DONE]\n\n",
+            chunk(delta, None),
+            chunk(json!({}), Some(finish))
         );
-        let stream: http_client::BoxedStream =
-            Box::pin(stream::iter([Ok(Bytes::from_static(body.as_bytes()))]));
+        let stream: http_client::BoxedStream = Box::pin(stream::iter([Ok(Bytes::from(body))]));
         Ok(Response::builder()
             .header("content-type", "text/event-stream")
             .body(stream)?)

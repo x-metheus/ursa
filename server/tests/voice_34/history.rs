@@ -11,7 +11,7 @@ const LOG: &str = "conversation-default";
 async fn interrupted_reports_keep_one_history_entry_per_result() {
     timeout(TIMEOUT, async {
         let (mut system, mut device, first, archive, forecast) = interrupt_selected_reports().await;
-        play_remaining_report(&mut system, &mut device, first).await;
+        let forecast_segment = play_remaining_report(&mut system, &mut device, first).await;
 
         let conversation = ConversationId::default();
         let history = system.agent.history(&conversation).await.unwrap();
@@ -52,8 +52,22 @@ async fn interrupted_reports_keep_one_history_entry_per_result() {
             .unwrap();
         let query = system.begin_query(&mut device, &forecast).await;
         let prompt = query.body["messages"].to_string();
-        assert!(!prompt.contains(&archive.report.id.0));
-        assert!(!prompt.contains(&forecast.report.id.0));
+        // The torn entry stays out of the prompt. The confirmed delivery fact
+        // is the only mention of the Report that played after the interruption.
+        assert!(
+            !prompt.contains(&archive.report.id.0),
+            "the torn Report entry reached the next prompt"
+        );
+        assert_eq!(prompt.matches(&forecast.report.id.0).count(), 1);
+        assert_eq!(
+            prompt.matches(": playback confirmed").count(),
+            2,
+            "the foreground reply and idle Report both reached the next turn"
+        );
+        assert!(prompt.contains(&format!(
+            "Segment {forecast_segment}: playback confirmed (source: report {})",
+            forecast.report.id.0
+        )));
         system
             .query_reply(&mut device, &forecast, REPORT, query)
             .await;
@@ -183,7 +197,7 @@ async fn interrupt_selected_reports()
     (system, device, first, archive, forecast)
 }
 
-async fn play_remaining_report(system: &mut System, device: &mut Device, first: u64) {
+async fn play_remaining_report(system: &mut System, device: &mut Device, first: u64) -> u64 {
     device.record_sample(7).await;
     system.classify(&[FORECAST], &["unrelated"]).await;
     let reply = system.model().await;
@@ -198,6 +212,7 @@ async fn play_remaining_report(system: &mut System, device: &mut Device, first: 
     let second = system.spoken(device, REPORT).await;
     assert_ne!(first, second);
     ack(device, second, true).await;
+    second
 }
 
 fn report_entries(history: &[Original]) -> Vec<&Original> {
