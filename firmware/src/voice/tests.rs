@@ -219,7 +219,7 @@ fn disconnect_clears_output_and_requires_a_fresh_press_even_if_held() {
     session.button(true, || {});
     let old_capture = session.capture_token().unwrap();
     let old_down = session.next_uplink(first).unwrap();
-    session.microphone_read(old_capture, &[0, 555, 0, 0]);
+    session.push_capture(old_capture, &[555]);
     let mut muted = false;
     assert!(session.disconnect(first, || muted = true));
     assert!(muted);
@@ -236,9 +236,9 @@ fn disconnect_clears_output_and_requires_a_fresh_press_even_if_held() {
     session.button(false, || {});
     assert!(session.next_uplink(second).is_none());
     session.button(true, || {});
-    session.microphone_read(old_capture, &[0, 444, 0, 0]);
+    session.push_capture(old_capture, &[444]);
     let capture = session.capture_token().unwrap();
-    session.microphone_read(capture, &[0, 333, 0, 0]);
+    session.push_capture(capture, &[333]);
     session.button(false, || {});
     receive(&mut session, second, r#"{"type":"recording"}"#);
     assert_eq!(
@@ -284,8 +284,7 @@ fn only_physical_press_sends_little_endian_mono_between_down_and_up() {
     let token = session
         .capture_token()
         .expect("capture before server replies");
-    // Four interleaved slots: speaker reference, microphone, unused, microphone.
-    session.microphone_read(token, &[99, 0x1234, 88, 77, 66, -2, 55, 44]);
+    session.push_capture(token, &[0x1234, -2]);
     receive(&mut session, connection, r#"{"type":"recording"}"#);
     segment(&mut session, connection, 6);
     let mut written = 320;
@@ -293,7 +292,7 @@ fn only_physical_press_sends_little_endian_mono_between_down_and_up() {
         .iter()
         .all(|&sample| sample == 0));
     assert!(session.button(false, || panic!("release must not clear playback")));
-    session.microphone_read(token, &[1, 2, 3, 4]);
+    session.push_capture(token, &[1]);
     assert_eq!(session.capture_token(), None);
     assert_eq!(session.status(), BusinessState::Thinking);
 

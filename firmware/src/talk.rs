@@ -5,24 +5,35 @@ use std::time::{Duration, Instant};
 
 use protocol::BusinessState;
 
-use crate::voice::{Session, MIC_CHANNELS};
+use crate::voice::Session;
 use crate::{screen, settings, wifi};
 
+mod capture;
 mod socket;
+use capture::{select_mic_slot, CAPTURE_SAMPLES, MIC_CHANNELS};
 use socket::Socket;
 
 static SESSION: Mutex<Session> = Mutex::new(Session::new());
 const BUTTON_POLL: Duration = Duration::from_millis(5);
 const BUTTON_DEBOUNCE: Duration = Duration::from_millis(10);
-// One RX DMA descriptor at 16 kHz, roughly 15 ms of four-slot audio.
-const CAPTURE_SAMPLES: usize = 240;
+
+#[repr(C)]
+#[derive(Default)]
+struct AcceptedAudioRange {
+    start: u64,
+    end: u64,
+}
 
 unsafe extern "C" {
     fn ursa_audio_start(rate: i32, volume: i32) -> i32;
     fn ursa_audio_read(data: *mut u8, len: i32) -> i32;
-    fn ursa_audio_write_generation(samples: *const i16, count: i32, generation: u64) -> i32;
+    fn ursa_audio_write_generation(
+        samples: *const i16,
+        count: i32,
+        generation: u64,
+        accepted: *mut AcceptedAudioRange,
+    ) -> i32;
     fn ursa_audio_generation() -> u64;
-    fn ursa_audio_write_position() -> u64;
     fn ursa_audio_output_position() -> u64;
     fn ursa_audio_output_active() -> bool;
     fn ursa_audio_clear();
@@ -113,18 +124,18 @@ fn capture() {
     let mut pcm = [0i16; CAPTURE_SAMPLES * MIC_CHANNELS];
     loop {
         let token = SESSION.lock().expect("voice session").capture_token();
-        // Drain RX continuously. The local amp is cut at press, so select the
-        // physical microphone slot directly without a queued AFE/VAD pipeline.
+        // 持续排空 RX。按键按下时功放已静音，只需提取物理麦克风的槽位。
         let read =
             unsafe { ursa_audio_read(pcm.as_mut_ptr().cast(), std::mem::size_of_val(&pcm) as i32) };
         if read != 0 {
             log::error!("麦克风读取失败 {read}");
             std::thread::sleep(Duration::from_millis(20));
         } else if let Some(token) = token {
+            let mono = select_mic_slot(&mut pcm);
             SESSION
                 .lock()
                 .expect("voice session")
-                .microphone_read(token, &pcm);
+                .push_capture(token, mono);
         }
     }
 }
@@ -135,13 +146,15 @@ fn playback() {
             let mut session = SESSION.lock().expect("voice session");
             (session.playback_frame(), unsafe { ursa_audio_generation() })
         };
-        let start = unsafe { ursa_audio_write_position() };
-        // The board cancels a blocked write when the generation changes.
+        let mut accepted = AcceptedAudioRange::default();
+        // 板级写入在代数变化时取消等待，并返回该调用在原代数下已接受的区间。
+        // PCM 和区间结构在整个同步调用期间有效，板级只写入区间结构。
         let written = unsafe {
             ursa_audio_write_generation(
                 frame.samples.as_ptr(),
                 frame.samples.len() as i32,
                 generation,
+                &mut accepted,
             )
         };
         let mut session = SESSION.lock().expect("voice session");
@@ -155,9 +168,10 @@ fn playback() {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
+        debug_assert_eq!(accepted.end - accepted.start, frame.samples.len() as u64);
         let drained = unsafe { ursa_audio_output_position() };
         let audible = unsafe { ursa_audio_output_active() };
-        session.output_progress(&frame, start, drained, audible);
+        session.output_progress(&frame, accepted.start, drained, audible);
     }
 }
 

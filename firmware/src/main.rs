@@ -2,6 +2,9 @@
 mod audio;
 #[cfg(target_os = "espidf")]
 mod battery;
+#[cfg(all(test, not(target_os = "espidf")))]
+#[path = "talk/capture.rs"]
+mod capture;
 #[cfg(target_os = "espidf")]
 mod face_debug;
 #[cfg(target_os = "espidf")]

@@ -1,5 +1,4 @@
-//! Device side of the Voice Server connection. GPIO, microphone, DMA and
-//! WebSocket callbacks use the same session lock to order local events.
+//! 设备端语音会话。按键事件、单声道采集、播放进度和 WebSocket 回调通过同一把锁排序。
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -18,9 +17,6 @@ mod tests;
 const MAX_QUEUED_AUDIO: usize = 25;
 const THINKING_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_DURATION: Duration = Duration::from_millis(2960);
-
-pub const MIC_CHANNELS: usize = 4;
-const MIC_SLOT: usize = 1;
 
 enum Outgoing {
     Event(DeviceEvent),
@@ -168,20 +164,15 @@ impl Session {
         self.capture
     }
 
-    /// The reader takes the token before entering the driver. A block crossing
-    /// a release, press or connection change cannot join a different recording.
-    pub fn microphone_read(&mut self, token: u64, interleaved: &[i16]) {
-        if self.capture != Some(token) || interleaved.len() < MIC_CHANNELS {
+    /// 读取单声道 PCM 前获取令牌，跨越按键或连接变更的采集批次不能进入另一段录音。
+    pub fn push_capture(&mut self, token: u64, mono: &[i16]) {
+        if self.capture != Some(token) {
             return;
         }
-        for batch in interleaved.chunks(SAMPLES_PER_FRAME * MIC_CHANNELS) {
-            let (samples, _) = batch.as_chunks::<MIC_CHANNELS>();
-            if samples.is_empty() {
-                break;
-            }
-            let mut bytes = Vec::with_capacity(samples.len() * 2);
-            for slots in samples {
-                bytes.extend_from_slice(&slots[MIC_SLOT].to_le_bytes());
+        for samples in mono.chunks(SAMPLES_PER_FRAME) {
+            let mut bytes = Vec::with_capacity(size_of_val(samples));
+            for sample in samples {
+                bytes.extend_from_slice(&sample.to_le_bytes());
             }
             if self.queue.len() >= MAX_QUEUED_AUDIO {
                 if let Some(oldest) = self

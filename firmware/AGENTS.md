@@ -10,7 +10,7 @@
 | --- | --- |
 | [rust-toolchain.toml](rust-toolchain.toml) | 工具链 `esp` |
 | [.cargo/config.toml](.cargo/config.toml) | 目标 `xtensa-esp32s3-espidf`，链接器 `ldproxy`，MCU `esp32s3`，ESP-IDF `v5.5.3` |
-| [Cargo.toml](Cargo.toml) | Rust 依赖、板级组件和 ESP-SR `2.4.7` |
+| [Cargo.toml](Cargo.toml) | Rust 依赖、板级组件和 WebSocket 客户端 |
 
 需要可用的 ESP Rust 工具链、`ldproxy` 和 ESP-IDF 构建环境；烧录另需 `espflash`。工具链失败时报告具体命令和原因。
 

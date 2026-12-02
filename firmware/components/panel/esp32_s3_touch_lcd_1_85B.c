@@ -644,8 +644,8 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config, const i2s_event_cal
 
     /* Setup I2S peripheral */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = 6;
-    chan_cfg.dma_frame_num = 240;
+    chan_cfg.dma_desc_num = URSA_AUDIO_DMA_DESCRIPTORS;
+    chan_cfg.dma_frame_num = URSA_AUDIO_DMA_FRAMES;
     /* Callback refill owns TX buffers; never clear freshly supplied PCM afterward. */
     chan_cfg.auto_clear_after_cb = tx_callbacks == NULL;
     chan_cfg.auto_clear_before_cb = tx_callbacks != NULL;
