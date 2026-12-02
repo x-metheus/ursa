@@ -1,6 +1,12 @@
 //! Volcengine Seed-ASR 2.0 streaming transcription over `/bigmodel_async`.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use futures::{Sink, Stream, StreamExt};
 use serde_json::{Value, json};
@@ -40,15 +46,32 @@ pub(in crate::providers::speech) async fn transcribe(
     transcribe_with_timeouts(connection, recording, AsrTimeouts::default()).await
 }
 
+#[derive(Default)]
+struct AsrPhases {
+    connect: AtomicU64,
+    first_packet: AtomicU64,
+    terminal: AtomicU64,
+    first_text: AtomicU64,
+}
+
+fn record_phase(started: Instant, phase: &AtomicU64) -> u64 {
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    phase.store(elapsed_us, Ordering::Relaxed);
+    elapsed_us / 1000
+}
+
 async fn transcribe_with_timeouts(
     connection: &Connection,
     recording: RecordingAudio,
     timeouts: AsrTimeouts,
 ) -> Result<String, SpeechError> {
+    let started = Instant::now();
+    let phases = Arc::new(AsrPhases::default());
     let socket = Deadline::new(timeouts.connect, "the ASR WebSocket handshake")
         .run(connection.connect())
         .await??;
-    tracing::debug!(target: "ursa::voice", "ASR websocket connected");
+    let connect_ms = record_phase(started, &phases.connect);
+    tracing::debug!(target: "ursa::voice", connect_ms, "ASR websocket connected");
     let (mut write, read) = socket.split();
 
     // Preserve the vendor's corpus envelope without supplying a hotword table.
@@ -76,9 +99,21 @@ async fn transcribe_with_timeouts(
 
     let (progress, updates) = watch::channel(UploadProgress::WaitingForAudio);
     let ((), text) = tokio::try_join!(
-        upload_audio(write, recording, &progress, timeouts),
-        read_transcript(read, updates, timeouts.stall),
+        upload_audio(
+            write,
+            recording,
+            &progress,
+            timeouts,
+            started,
+            Arc::clone(&phases)
+        ),
+        read_transcript(read, updates, timeouts.stall, started, Arc::clone(&phases)),
     )?;
+    tracing::debug!(target: "ursa::voice", total_ms = started.elapsed().as_millis(), connect_ms = phases.connect.load(Ordering::Relaxed) / 1000,
+        first_packet_ms = phases.first_packet.load(Ordering::Relaxed) / 1000,
+        terminal_ms = phases.terminal.load(Ordering::Relaxed) / 1000,
+        first_text_ms = phases.first_text.load(Ordering::Relaxed) / 1000,
+        "ASR transcription complete");
     Ok(text)
 }
 
@@ -96,8 +131,11 @@ async fn upload_audio(
     mut recording: RecordingAudio,
     progress: &watch::Sender<UploadProgress>,
     timeouts: AsrTimeouts,
+    started: Instant,
+    phases: Arc<AsrPhases>,
 ) -> Result<(), SpeechError> {
     let mut chunk = Vec::with_capacity(ASR_CHUNK_BYTES);
+    let mut bytes = 0;
     let mut first = true;
     while let Some(frame) = recording.recv().await {
         let mut remaining = frame.as_slice();
@@ -112,9 +150,11 @@ async fn upload_audio(
                     Deadline::new(timeouts.stall, "the next ASR audio packet to send")
                 };
                 send_audio(&mut write, &chunk, false, deadline).await?;
+                bytes += chunk.len();
                 chunk.clear();
                 if std::mem::take(&mut first) {
-                    tracing::debug!(target: "ursa::voice", "first ASR audio packet sent");
+                    let elapsed_ms = record_phase(started, &phases.first_packet);
+                    tracing::debug!(target: "ursa::voice", elapsed_ms, bytes, "first ASR audio packet sent");
                 }
             }
             let available = ASR_CHUNK_BYTES - chunk.len();
@@ -127,10 +167,13 @@ async fn upload_audio(
     progress.send_replace(UploadProgress::Finishing(finish));
     if !chunk.is_empty() {
         send_audio(&mut write, &chunk, true, finish).await?;
+        let terminal_ms = record_phase(started, &phases.terminal);
+        bytes += chunk.len();
         if first {
-            tracing::debug!(target: "ursa::voice", "first ASR audio packet sent");
+            let elapsed_ms = record_phase(started, &phases.first_packet);
+            tracing::debug!(target: "ursa::voice", elapsed_ms, bytes, "first ASR audio packet sent");
         }
-        tracing::debug!(target: "ursa::voice", "terminal ASR audio packet sent");
+        tracing::debug!(target: "ursa::voice", elapsed_ms = terminal_ms, bytes, "terminal ASR audio packet sent");
     }
     Ok(())
 }
@@ -154,6 +197,8 @@ async fn read_transcript(
     mut read: impl Stream<Item = Result<Message, Error>> + Unpin,
     mut progress: watch::Receiver<UploadProgress>,
     stall: Duration,
+    started: Instant,
+    phases: Arc<AsrPhases>,
 ) -> Result<String, SpeechError> {
     let mut final_text = String::new();
     let mut deadline = None;
@@ -200,7 +245,8 @@ async fn read_transcript(
                     .filter(|text| !text.is_empty())
                 {
                     if final_text.is_empty() {
-                        tracing::debug!(target: "ursa::voice", "first ASR text received");
+                        let elapsed_ms = record_phase(started, &phases.first_text);
+                        tracing::debug!(target: "ursa::voice", elapsed_ms, "first ASR text received");
                     }
                     final_text = text.to_owned();
                 }

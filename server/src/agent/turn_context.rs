@@ -10,11 +10,10 @@ use std::{
 use rig::{completion::Message, conversation::Conversation};
 use rig_memory::SessionError;
 use tokio::task::spawn_blocking;
-use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
 use super::{
-    AgentError,
+    AgentError, SpokenTurn,
     background_results::ResultSegment,
     conversations::{ConversationId, Sessions, SourceRef},
     turn_cache::{HistorySnapshot, TurnCache, TurnCandidate},
@@ -43,19 +42,18 @@ impl TurnContext {
     /// Protect the turn, commit its input, and prepare its model context.
     pub(super) async fn prepare(
         sessions: &Sessions,
-        id: &ConversationId,
+        request: &SpokenTurn,
         input: Message,
         working_memory: &WorkingMemory,
         cache: &Arc<TurnCache>,
         candidate: Option<TurnCandidate>,
         started_at: Instant,
-        cancel: &CancellationToken,
     ) -> Result<(Self, TurnPrompt), AgentError> {
         let sessions = sessions.clone();
-        let id = id.clone();
+        let id = request.conversation.clone();
         let working_memory = working_memory.clone();
         let cache = Arc::clone(cache);
-        let cancel = cancel.clone();
+        let cancel = request.cancel.clone();
         let span = Span::current();
         spawn_blocking(move || {
             let _span = span.enter();
@@ -77,7 +75,8 @@ impl TurnContext {
             store.sessions.save(&store.id, &mut history.conversation)?;
             cache.history_appended(&store.sessions, &store.id, &mut history);
             let input_persistence = persistence_started.elapsed();
-            tracing::debug!(target: "ursa::voice", elapsed_ms = started_at.elapsed().as_millis(), "input saved to history");
+            tracing::debug!(target: "ursa::voice", elapsed_ms = started_at.elapsed().as_millis(),
+                persistence_ms = input_persistence.as_millis(), "input saved to history");
 
             let observation_started = Instant::now();
             let observations = cache.observations(&store.sessions, &store.id, &history, candidate.as_ref())?;
@@ -90,13 +89,16 @@ impl TurnContext {
                 &history.conversation,
                 previous_len,
             );
+            let context_projection = projection_started.elapsed();
+            tracing::debug!(target: "ursa::voice", projection_ms = context_projection.as_millis(),
+                messages = messages.len(), "context projected");
             let prompt = TurnPrompt {
                 source: SourceRef::new(&store.id, input_id),
                 profile,
                 observation_preamble,
                 messages,
                 input_persistence,
-                context_projection: projection_started.elapsed(),
+                context_projection,
             };
             let context = Self {
                 store: Arc::new(store),

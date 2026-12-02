@@ -60,6 +60,7 @@ pub struct JitterBuffer {
     overflow: bool,
     open_deadline: Option<Instant>,
     starved_since: Option<Instant>,
+    underruns: u64,
     fade_in_remaining: usize,
     last_sample: i16,
     last_audio_output_end: u64,
@@ -81,6 +82,7 @@ impl JitterBuffer {
             overflow: false,
             open_deadline: None,
             starved_since: None,
+            underruns: 0,
             fade_in_remaining: 0,
             last_sample: 0,
             last_audio_output_end: 0,
@@ -112,6 +114,7 @@ impl JitterBuffer {
         self.overflow = false;
         self.open_deadline = None;
         self.starved_since = None;
+        self.underruns = 0;
         self.fade_in_remaining = 0;
         self.last_sample = 0;
         self.last_audio_output_end = 0;
@@ -121,6 +124,17 @@ impl JitterBuffer {
         self.consumed_samples = 0;
         // 已经取走、还没写进喇叭的帧也作废。
         self.clear_serial = self.clear_serial.wrapping_add(1);
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.underruns
+    }
+
+    fn start_starvation(&mut self, now: Instant) {
+        if self.starved_since.is_none() {
+            self.starved_since = Some(now);
+            self.underruns += 1;
+        }
     }
 
     pub fn clear_serial(&self) -> u64 {
@@ -160,7 +174,7 @@ impl JitterBuffer {
 
         if self.samples.is_empty() {
             if self.primed {
-                self.starved_since.get_or_insert(now);
+                self.start_starvation(now);
             }
             // 取走末样本，只在队列耗尽时写一次淡出。
             let last_sample = std::mem::take(&mut self.last_sample);
@@ -207,7 +221,7 @@ impl JitterBuffer {
         }
         let mut len = available;
         if available < out.len() {
-            self.starved_since = Some(now);
+            self.start_starvation(now);
             let tail_start = out[available - 1];
             if tail_start != 0 {
                 // 末帧有空位时在同一帧内淡出，长度受剩余空间限制。
@@ -393,6 +407,32 @@ mod tests {
             .pull_frame(resumed_at + Duration::from_millis(40))
             .expect("resume fade-in is already finished");
         assert_eq!(third.samples(), PCM);
+    }
+
+    #[test]
+    fn underruns_count_each_starvation_episode_once_and_reset_on_clear() {
+        let start = Instant::now();
+        let mut jitter = JitterBuffer::new();
+        assert_eq!(jitter.enqueue(start, &PCM), EnqueueOutcome::Accepted);
+        let open = start + OPEN_TIMEOUT;
+        assert!(jitter.pull_frame(open).is_some());
+        assert_eq!(jitter.underruns(), 0);
+
+        let empty = open + Duration::from_millis(20);
+        assert!(jitter.pull_frame(empty).is_some());
+        assert!(jitter.pull_frame(empty).is_none());
+        assert_eq!(jitter.underruns(), 1);
+
+        assert_eq!(jitter.enqueue(empty, &PCM[..10]), EnqueueOutcome::Accepted);
+        assert!(jitter.pull_frame(empty).is_some());
+        assert_eq!(jitter.underruns(), 2);
+        assert!(jitter.pull_frame(empty).is_none());
+        assert_eq!(jitter.underruns(), 2);
+
+        jitter.clear();
+        assert_eq!(jitter.underruns(), 0);
+        assert!(jitter.pull_frame(empty).is_none());
+        assert_eq!(jitter.underruns(), 0);
     }
 
     #[test]

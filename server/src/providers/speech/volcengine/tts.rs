@@ -10,9 +10,12 @@ use serde_json::{Value, json};
 use tokio::{sync::mpsc, time::Instant};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::voice_server::{
-    SynthesisContext, SynthesisError, SynthesisErrorKind, SynthesisInput, SynthesisOutput,
-    SynthesisSession,
+use crate::{
+    agent::ConnectionId,
+    voice_server::{
+        SynthesisContext, SynthesisError, SynthesisErrorKind, SynthesisInput, SynthesisOutput,
+        SynthesisSession,
+    },
 };
 
 use super::protocol::{TtsClientEvent, TtsServerEvent, build_tts_request, parse_tts_response};
@@ -101,19 +104,19 @@ impl VolcTtsClient {
         }
     }
 
-    async fn begin_session(&self) -> Result<(Socket, String), SynthesisError> {
+    async fn begin_session(&self) -> Result<(Socket, String, bool), SynthesisError> {
         // Retry a failed hot handshake before taking ownership of any text or emitting PCM.
         if let Some(mut socket) = self.take_idle()
             && let Ok(id) = self.start_session(&mut socket).await
         {
-            return Ok((socket, id));
+            return Ok((socket, id, true));
         }
 
         let mut socket = Deadline::new(SynthesisErrorKind::Connect, self.timeouts.connect)
             .run(connect(&self.endpoint.connection))
             .await?;
         let id = self.start_session(&mut socket).await?;
-        Ok((socket, id))
+        Ok((socket, id, false))
     }
 
     async fn start_session(&self, socket: &mut Socket) -> Result<String, SynthesisError> {
@@ -135,17 +138,42 @@ impl VolcTtsClient {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SynthesisTiming {
+    connection: Option<ConnectionId>,
+    turn: u64,
+    segment: u64,
+    started: Instant,
+}
+
+impl SynthesisTiming {
+    fn connection<'a>(&self, buffer: &'a mut [u8; uuid::fmt::Hyphenated::LENGTH]) -> &'a str {
+        self.connection
+            .as_ref()
+            .map_or("none", |id| id.0.hyphenated().encode_lower(buffer))
+    }
+}
+
 /// Open a logical synthesis session on the shared Volcengine client.
 pub(in crate::providers::speech) fn open(
     client: Arc<VolcTtsClient>,
     context: SynthesisContext,
 ) -> SynthesisSession {
+    let timing = SynthesisTiming {
+        connection: context.connection,
+        turn: context.turn,
+        segment: context.segment,
+        started: Instant::now(),
+    };
     SynthesisSession::spawn(move |input, audio| async move {
-        tracing::debug!(
-            segment = context.segment,
-            "opening Volcengine synthesis session"
-        );
-        let (mut socket, session_id) = client.begin_session().await?;
+        let mut buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+        let connection = timing.connection(&mut buffer);
+        tracing::debug!(connection = %connection, turn = timing.turn, segment = timing.segment,
+            "opening Volcengine synthesis session");
+        let connect_started = Instant::now();
+        let (mut socket, session_id, reused) = client.begin_session().await?;
+        tracing::debug!(target: "ursa::voice", connection = %connection, turn = timing.turn, segment = timing.segment,
+            reused, connect_ms = connect_started.elapsed().as_millis(), "TTS session started");
         let end = stream_session(
             &mut socket,
             &session_id,
@@ -153,6 +181,7 @@ pub(in crate::providers::speech) fn open(
             input,
             &audio,
             &client.timeouts,
+            timing,
         )
         .await?;
         if let SessionEnd::Finished = end {
@@ -256,6 +285,7 @@ async fn stream_session(
     mut input: mpsc::Receiver<SynthesisInput>,
     audio: &SynthesisOutput,
     timeouts: &SynthesisTimeouts,
+    timing: SynthesisTiming,
 ) -> Result<SessionEnd, SynthesisError> {
     let mut input_finished = false;
     let mut heard_audio = false;
@@ -285,6 +315,12 @@ async fn stream_session(
             }
             event = receive_event(socket, Some(id)) => match event? {
                 TtsServerEvent::Audio(pcm) => {
+                    if !heard_audio {
+                        let mut buffer = [0; uuid::fmt::Hyphenated::LENGTH];
+                        tracing::debug!(target: "ursa::voice", connection = %timing.connection(&mut buffer),
+                            turn = timing.turn, segment = timing.segment,
+                            ttfa_ms = timing.started.elapsed().as_millis(), "first TTS audio received");
+                    }
                     if audio.send(Ok(pcm)).await.is_err() {
                         return Ok(SessionEnd::Cancelled);
                     }

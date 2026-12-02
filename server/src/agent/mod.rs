@@ -685,7 +685,9 @@ async fn run_turn(
         }
         candidate = turn.request.preheat.resolve() => candidate,
     };
-    tracing::debug!(target: "ursa::voice", prewarmed = candidate.is_some(), elapsed_ms = started_at.elapsed().as_millis(), "recorded context resolved");
+    tracing::debug!(target: "ursa::voice", prewarmed = candidate.is_some(),
+        preheat = if candidate.is_some() { "reused" } else { "discarded" },
+        elapsed_ms = started_at.elapsed().as_millis(), "recorded context resolved");
     let id = &turn.request.conversation;
     let input = Message::user(turn.request.input.clone());
     let (
@@ -700,13 +702,12 @@ async fn run_turn(
         },
     ) = TurnContext::prepare(
         sessions,
-        id,
+        &turn.request,
         input.clone(),
         working_memory,
         cache,
         candidate,
         started_at,
-        &turn.request.cancel,
     )
     .await?;
     let mut background_segments = Vec::new();
@@ -778,7 +779,8 @@ async fn run_turn(
         connection: turn.request.connection,
     }))?;
     let model_started = Instant::now();
-    tracing::debug!(target: "ursa::voice", preparation_ms = started_at.elapsed().as_millis(), "Rig run started");
+    tracing::debug!(target: "ursa::voice", preparation_ms = started_at.elapsed().as_millis(),
+        queue_ms = turn.queued_at.elapsed().as_millis(), "Rig run started");
     let mut run = rig
         .prompt(input)
         .preamble(preamble)
@@ -818,7 +820,8 @@ async fn run_turn(
                 if let StreamEvent::Text { text, .. } = event {
                     if !has_model_text && !text.is_empty() {
                         has_model_text = true;
-                        tracing::debug!(target: "ursa::voice", elapsed_ms = model_started.elapsed().as_millis(), "first model text received");
+                        let ttft_ms = model_started.elapsed().as_millis();
+                        tracing::debug!(target: "ursa::voice", elapsed_ms = ttft_ms, ttft_ms, "first model text received");
                     }
                     partial.text.push_str(&text);
                     spoken.publish(&text).await;

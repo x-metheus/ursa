@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{Session, Uplink};
+use super::{Session, Uplink, UplinkKind};
 use crate::wake::NOTIFY;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -73,12 +73,21 @@ impl Device {
             } else {
                 CONNECT_TIMEOUT.saturating_sub(started.elapsed())
             };
-            let frame = session.begin_send(connection);
+            let frame = session.begin_send_milestone(connection);
             drop(session);
-            if let Some(frame) = frame {
+            if let Some((frame, milestone)) = frame {
                 if !send(frame) {
                     break;
                 }
+                let kind = match milestone.kind {
+                    UplinkKind::ButtonDown => "ButtonDown",
+                    UplinkKind::ButtonUp => "ButtonUp",
+                    UplinkKind::PlaybackAck => "PlaybackAck",
+                    UplinkKind::Audio => continue,
+                };
+                log::info!("上行 {} 已发送 connection={} turn={} segment={:?} rx_dropped={} tx_underruns={}",
+                    kind, milestone.connection, milestone.turn, milestone.segment,
+                    milestone.rx_dropped, milestone.tx_underruns);
             } else if timeout.is_zero() {
                 break;
             } else {

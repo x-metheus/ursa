@@ -367,6 +367,7 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
     let session = open(SynthesisContext {
         turn_text: "context stays local".into(),
         segment: 7,
+        ..Default::default()
     });
     for increment in ["hello", "", " from", " Ursa"] {
         session.speak(increment).unwrap();

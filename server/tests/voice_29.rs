@@ -666,17 +666,15 @@ impl Fixture {
                     "unexpected synthesis {text}"
                 );
                 let pcm = if text == FOLLOW_REPLY {
-                    [0, 64, 0, 64]
+                    vec![0, 64, 0, 64]
                 } else {
-                    [1, 0, 2, 0]
+                    vec![1, 0, 2, 0]
                 };
-                tts_ws::Reply {
-                    pcm,
-                    tail: (text == SECOND).then(|| tts_ws::Tail {
-                        release: tts_gates.tts_tail.clone(),
-                        pcm: Some(pcm),
-                    }),
-                }
+                let tail = (text == SECOND).then(|| tts_ws::Tail {
+                    release: tts_gates.tts_tail.clone(),
+                    pcm: Some(pcm.clone()),
+                });
+                tts_ws::Reply { pcm, tail }
             },
         )
         .await;
