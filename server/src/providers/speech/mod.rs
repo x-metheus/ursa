@@ -28,7 +28,8 @@ pub fn transcribe(http: reqwest::Client, endpoint: Endpoint) -> Transcribe {
                 };
                 asr::transcribe(&http, &volc_ep, audio).await
             } else {
-                let pcm = collect_recording(audio).await;
+                let pcm = protocol::decode_pcm(&collect_recording(audio).await)
+                    .ok_or("recording PCM has an odd byte length")?;
                 if pcm.is_empty() {
                     return Ok(String::new());
                 }
@@ -38,7 +39,7 @@ pub fn transcribe(http: reqwest::Client, endpoint: Endpoint) -> Transcribe {
     })
 }
 
-async fn collect_recording(mut audio: RecordingAudio) -> Vec<i16> {
+async fn collect_recording(mut audio: RecordingAudio) -> Vec<u8> {
     let mut pcm = Vec::new();
     while let Some(chunk) = audio.recv().await {
         pcm.extend(chunk);

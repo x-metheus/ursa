@@ -347,8 +347,8 @@ impl Fixture {
             Box::pin(async move {
                 let pcm = recording.recv().await.unwrap();
                 assert!(recording.recv().await.is_none());
-                let [sample] = pcm.as_slice() else {
-                    panic!("expected one PCM sample")
+                let [sample, 0] = pcm.as_slice() else {
+                    panic!("expected one PCM sample with a zero high byte, got {pcm:?}")
                 };
                 Ok([
                     ONE,
@@ -359,7 +359,7 @@ impl Fixture {
                     CANCEL,
                     RESULTS,
                     FIRST_RESULTS,
-                ][*sample as usize - 1]
+                ][usize::from(*sample) - 1]
                     .into())
             })
         });

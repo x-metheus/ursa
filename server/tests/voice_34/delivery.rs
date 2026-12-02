@@ -119,18 +119,17 @@ async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_
                 let gate = gate.clone();
                 Box::pin(async move {
                     let pcm = recording.recv().await.expect("recorded PCM");
-                    assert_eq!(pcm.len(), 1);
                     assert!(recording.recv().await.is_none());
-                    match pcm[0] {
-                        1 => Ok(fixture::HANDOFF.into()),
-                        2 => Ok(fixture::LOOKUP.into()),
-                        7 => Ok("What is two plus two?".into()),
-                        21 => {
+                    match pcm.as_slice() {
+                        [1, 0] => Ok(fixture::HANDOFF.into()),
+                        [2, 0] => Ok(fixture::LOOKUP.into()),
+                        [7, 0] => Ok("What is two plus two?".into()),
+                        [21, 0] => {
                             let (submitted, transcription) = gate.lock().unwrap().take().unwrap();
                             submitted.send(()).unwrap();
                             transcription.await.unwrap()
                         }
-                        sample => panic!("unexpected PCM sample {sample}"),
+                        bytes => panic!("unexpected PCM bytes {bytes:?}"),
                     }
                 })
             });

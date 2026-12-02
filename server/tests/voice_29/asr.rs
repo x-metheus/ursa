@@ -1,6 +1,31 @@
 use super::*;
 
 #[tokio::test]
+async fn malformed_uplink_pcm_fails_the_recording_and_allows_a_new_turn() {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut fixture = Fixture::start().await;
+        let (mut server, url) = fixture.voice().await;
+        let (mut device, _) = connect_async(url).await.unwrap();
+
+        for frame in [vec![0x34], vec![0; 3_202]] {
+            send(&mut device, json!({"type":"button_down"})).await;
+            expect(&mut device, json!({"type":"recording"}), false).await;
+            device.send(Message::Binary(frame.into())).await.unwrap();
+            expect(&mut device, json!({"type":"turn_failed"}), false).await;
+            send(&mut device, json!({"type":"button_up"})).await;
+        }
+
+        send(&mut device, json!({"type":"button_down"})).await;
+        expect(&mut device, json!({"type":"recording"}), false).await;
+        record(&mut device, 22).await;
+        assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
+        server.kill().await.unwrap();
+    })
+    .await
+    .expect("each malformed uplink frame should fail its turn immediately");
+}
+
+#[tokio::test]
 async fn sends_audio_to_asr_before_button_up_and_only_submits_final_text() {
     let mut fixture = Fixture::start().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -46,7 +71,13 @@ async fn sends_audio_to_asr_before_button_up_and_only_submits_final_text() {
         .flatten()
         .chain([42, 0])
         .collect();
-    device.send(Message::Binary(pcm.into())).await.unwrap();
+    // The device sends one nominal 20 ms batch per binary frame.
+    for frame in pcm.chunks(protocol::SAMPLES_PER_FRAME * size_of::<i16>()) {
+        device
+            .send(Message::Binary(frame.to_vec().into()))
+            .await
+            .unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(2), early_audio)
         .await
         .expect("audio must reach ASR while BOOT is still held")
@@ -92,8 +123,11 @@ async fn repressing_boot_discards_the_pending_final_transcript() {
                 .unwrap();
             old.next().await.unwrap().unwrap();
             let audio = old.next().await.unwrap().unwrap().into_data();
-            assert_eq!(&audio[8..], &[21, 0]);
-            assert_eq!(audio[1], 0x22);
+            assert_eq!(&audio[8..], [21, 0].repeat(1_600).as_slice());
+            assert_eq!(
+                audio[1], 0x22,
+                "a full final packet carries the terminal flag"
+            );
             old.send(asr_response("obsolete ASR result", false))
                 .await
                 .unwrap();
@@ -116,7 +150,11 @@ async fn repressing_boot_discards_the_pending_final_transcript() {
         let (mut device, _) = connect_async(url).await.unwrap();
         send(&mut device, json!({"type":"button_down"})).await;
         expect(&mut device, json!({"type":"recording"}), false).await;
-        record(&mut device, 21).await;
+        device
+            .send(Message::Binary([21, 0].repeat(1_600).into()))
+            .await
+            .unwrap();
+        send(&mut device, json!({"type":"button_up"})).await;
         first_finished.await.unwrap();
 
         send(&mut device, json!({"type":"button_down"})).await;
