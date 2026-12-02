@@ -11,8 +11,8 @@
 | 共享 DMA | 板级 I2S 使用 `URSA_AUDIO_DMA_DESCRIPTORS=4`、`URSA_AUDIO_DMA_FRAMES=160`，16 kHz 下为 4 × 10 ms。 | [`ursa_audio.h`](../firmware/components/panel/include/bsp/ursa_audio.h) |
 | ISR 唤醒播放确认 | `ursa_audio_on_sent` 更新硬件输出进度并唤醒信号量。固件播放任务看到有效段尾排空后排队发送 `PlaybackAck`。 | [`ursa_board.c`](../firmware/components/panel/ursa_board.c) · [播放任务](../firmware/src/talk.rs) |
 | 单调时钟预缓冲 | 首播目标 60–80 ms，`START_WATERMARK_SAMPLES=1280` 对应 80 ms 音频。`OPEN_TIMEOUT=100 ms` 从首包起算。欠载后恢复门限 150 ms（`RESUME_WATERMARK_SAMPLES=2400`）。 | [`audio/jitter.rs`](../firmware/src/audio/jitter.rs) |
-| 有界背压 | `WRITE_QUEUE_FRAMES=56` 含 `WRITE_CONTROL_HEADROOM=6`。TTS 音频和文本队列上限分别为 `SYNTHESIS_AUDIO_QUEUE_BLOCKS=8` 和 `SYNTHESIS_TEXT_QUEUE_INCREMENTS=256`。上行录音队列为 `RECORDING_QUEUE_FRAMES=256`，整段上限以 `MAX_RECORDING_BYTES` 表示，为 60 秒 PCM。 | [传输队列](../server/src/voice_server/transport.rs) · [语音会话](../server/src/voice_server/mod.rs) |
-| 单段 ACK 超时 | `SegmentEnd` 入队后按该段帧数折算标称音频时长，再加 `ACK_DRAIN_MARGIN`（2 s）。 | [`Playback::end_segment`](../server/src/voice_server/mod.rs) |
+| 有界背压 | `WRITE_QUEUE_FRAMES=56` 含 `WRITE_CONTROL_HEADROOM=6`。每段 TTS 音频队列最多容纳 2,560 个样本（160 ms）和 32 个块，文本队列最多容纳 256 个增量。服务端按已写出的样本数控制发送节奏，播放提前量上限为 200 ms，每次最多有一块 PCM 正在写出。上行录音队列为 `RECORDING_QUEUE_FRAMES=256`，整段上限以 `MAX_RECORDING_BYTES` 表示，为 60 秒 PCM。 | [传输队列](../server/src/voice_server/transport.rs) · [语音会话](../server/src/voice_server/mod.rs) |
+| 单段 ACK 超时 | `SegmentEnd` 完成传输写入后开始计时，预算为该段实际写出的样本数除以采样率，再加 `ACK_DRAIN_MARGIN`（2 s）。 | [`Playback::end_segment`](../server/src/voice_server/mod.rs) |
 
 ## 分段计时埋点字段
 
@@ -71,7 +71,7 @@
 | 上行播放确认 | `上行 PlaybackAck 已发送` | `connection`, `turn`, `segment`, `rx_dropped`, `tx_underruns` |
 
 - 从 `button up` 起，按顺序查看 `transcription finished.elapsed_ms`、`Agent turn started.queue_ms`、`first model text received.ttft_ms`、`first TTS audio received.ttfa_ms`、`first audio sent`、`segment end sent` 和 `playback acknowledged.ack_ms`。ASR 明细从听写开始计时，部分阶段可在松开之前完成。`recorded context resolved.preheat` 表示提交时取得候选的情况，存储版本匹配后的实际复用由 `preheat_reuses` 统计。`Rig run started.queue_ms` 包括此前的准备时间，纯排队取 `Agent turn started.queue_ms`。
-- `first audio sent.send_ms` 到首块二进制 PCM 写入服务端传输队列为止。`since_button_up_ms` 从服务端收到松开事件计起。接上设备的首包、首个 DMA 写入与功放状态可定位设备侧等待。`ack_ms` 从服务端写入 `SegmentEnd` 到收到有效 ACK。各阶段可能重叠，松键到实际出声总时长以设备时间线和外部音视频为准。
+- `first audio sent.send_ms` 从服务端提交首块二进制 PCM 起，到传输端完成写出为止。`since_button_up_ms` 从服务端收到松开事件计起。接上设备的首包、首个 DMA 写入与功放状态可定位设备侧等待。`ack_ms` 从服务端写入 `SegmentEnd` 到收到有效 ACK。各阶段可能重叠，松键到实际出声总时长以设备时间线和外部音视频为准。
 - 旧段被打断时，`playback interrupted` 归属被打断的轮次。迟到或无效 `playback acknowledgment ignored` 归属收到确认的轮次，`segment` 标识被放弃或已失效的 Spoken segment。未确认的 Delivery fact 进入下一轮模型的 preamble。
 - 重按时用设备的 `turn` 查询服务端同一 `connection` 下的 `interrupting_turn`，找回被打断的服务端轮次。即使设备尚未收到空闲播报信号或首块 PCM，该关联仍有效。设备未知的 `interrupted_segment` 记为 0。用 `replay=true` 定位有下行或功放活动的按键沿。`mute_us` 从设备处理稳定按下到同步清理播放返回，`mute_ms` 为向下取整的毫秒值。视频或外部音频用于记录物理按下到实际静音。`rx_dropped` 是设备采集队列累计挤出的 PCM 帧数，可取上行快照差值。`tx_underruns` 是自本次播放清空以来的抖动缓冲欠载次数，在 ACK 处取样。打断导致该段缺少 ACK 时，标记为缺失。
 
@@ -145,7 +145,7 @@
 | 采集 | `rx_dropped` 差值 | 帧 | | |
 | 播放 | `tx_underruns` | 次 | | |
 
-将同一格每次采集写成一条 JSONL，保留设备与服务端的各自轮次标识、段号及采集条件。日志直接提取的字段为 `mute_us`、`ack_ms`、`ttfa_ms`、`ttft_ms`、`queue_ms`、`stream_ms`、`send_ms`、`rx_dropped` 和 `tx_underruns`。以下示例用最近秩法计算指定数值字段的百分位。
+将同一格每次采集写成一条 JSONL，保留设备与服务端共享的连接 UUID、轮次标识、段号及采集条件。日志直接提取的字段为 `mute_us`、`ack_ms`、`ttfa_ms`、`ttft_ms`、`queue_ms`、`stream_ms`、`send_ms`、`rx_dropped` 和 `tx_underruns`。以下示例用最近秩法计算指定数值字段的百分位。
 
 ```sh
 jq -s --arg metric mute_us '
