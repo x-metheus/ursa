@@ -34,7 +34,10 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 use tokio_util::sync::CancellationToken;
 
 #[path = "../support/asr_ws.rs"]
@@ -420,7 +423,11 @@ pub struct Device(WebSocketStream<MaybeTlsStream<TcpStream>>);
 
 impl Device {
     pub async fn connect(address: &str) -> Self {
-        Self(tokio_tungstenite::connect_async(address).await.unwrap().0)
+        Self::connect_request(address).await
+    }
+
+    pub async fn connect_request(request: impl IntoClientRequest + Unpin) -> Self {
+        Self(tokio_tungstenite::connect_async(request).await.unwrap().0)
     }
 
     pub async fn send(&mut self, event: Value) {

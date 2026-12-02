@@ -11,7 +11,9 @@ use axum::{
     routing::post,
 };
 use futures::{SinkExt, StreamExt, stream};
-use protocol::voice::{DeviceEvent, DownlinkAudio, MAX_DOWNLINK_AUDIO_BYTES, VoiceEvent};
+use protocol::voice::{
+    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, MAX_DOWNLINK_AUDIO_BYTES, VoiceEvent,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -21,7 +23,11 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use uuid::Uuid;
 
 #[path = "support/asr_ws.rs"]
 mod asr_ws;
@@ -39,8 +45,9 @@ const PCM_MARKER: [u8; 2] = [1, 0];
 #[tokio::test]
 async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
     timeout(LIMIT, async {
-        let mut fixture = Fixture::start(None).await;
-        let (server, mut device) = fixture.connect().await;
+        let mut fixture = Fixture::start(None, None).await;
+        let id = Uuid::new_v4();
+        let (server, mut device) = fixture.connect(id).await;
         let expected_pcm = fixture.pcm.repeat(2);
         for segment in [1, 2] {
             device.begin_recording().await;
@@ -56,10 +63,41 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
             device.expect_no_trailing_voice_frames().await;
         }
 
+        device.0.close(None).await.unwrap();
+        let reconnected_id = Uuid::new_v4();
+        let mut reconnected = Device::connect(&server.url, reconnected_id).await;
+        reconnected.begin_recording().await;
+        reconnected.record(&PCM_MARKER).await;
+        assert_transcript(&fixture.models.recv().await.unwrap());
+        let (segment, pcm) = reconnected.collect_segment_audio().await;
+        assert_eq!(segment, 3);
+        assert_eq!(pcm, expected_pcm);
+        reconnected.confirm(segment).await;
+        reconnected.expect_no_trailing_voice_frames().await;
+
         let lines = server.finish().await;
         let connection = connection(&lines);
+        assert_eq!(connection, id.to_string());
         for (turn, reused) in [(1, "false"), (2, "true")] {
             assert_completed_milestones(&lines, connection, turn, reused);
+        }
+        let reconnected_id = reconnected_id.to_string();
+        let reconnected_lines: Vec<_> = lines
+            .into_iter()
+            .filter(|line| field(line, "connection") == Some(&reconnected_id))
+            .collect();
+        for message in ["button down", "button up"] {
+            milestone(&reconnected_lines, &reconnected_id, 1, message, None, &[]);
+        }
+        for message in ["first audio sent", "playback acknowledged"] {
+            milestone(
+                &reconnected_lines,
+                &reconnected_id,
+                1,
+                message,
+                Some(3),
+                &[],
+            );
         }
     })
     .await
@@ -70,8 +108,9 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
 async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_turn() {
     timeout(LIMIT, async {
         let tail = Arc::new(TailGate::default());
-        let mut fixture = Fixture::start(Some(tail.clone())).await;
-        let (server, mut device) = fixture.connect().await;
+        let mut fixture = Fixture::start(Some(tail.clone()), None).await;
+        let id = Uuid::new_v4();
+        let (server, mut device) = fixture.connect(id).await;
         device.begin_recording().await;
         device.record(&PCM_MARKER).await;
         assert_transcript(&fixture.models.recv().await.unwrap());
@@ -130,6 +169,7 @@ async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_tur
 
         let lines = server.finish().await;
         let connection = connection(&lines);
+        assert_eq!(connection, id.to_string());
         milestone(&lines, connection, 1, "button down", None, &[]);
         milestone(&lines, connection, 1, "synthesis started", Some(1), &[]);
         milestone(
@@ -150,19 +190,19 @@ async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_tur
             connection,
             1,
             "playback interrupted",
-            None,
+            Some(1),
             &["signal_ms"],
         );
         let interrupted = find_milestone(&lines, 1, "playback interrupted").1;
         assert_eq!(field(interrupted, "unconfirmed_count"), Some("1"));
-        milestone(
-            &lines,
-            connection,
-            2,
-            "playback acknowledgment ignored",
-            Some(1),
-            &[],
-        );
+        assert_eq!(field(interrupted, "interrupting_turn"), Some("2"));
+        let ignored = lines
+            .iter()
+            .find(|line| line.contains("playback acknowledgment ignored"))
+            .unwrap();
+        assert_eq!(field(ignored, "connection"), Some(connection));
+        assert_eq!(field(ignored, "segment"), Some("1"));
+        assert_eq!(field(ignored, "turn"), None);
         milestone(
             &lines,
             connection,
@@ -184,6 +224,42 @@ async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_tur
     .expect("a new press should interrupt playback and submit the next Voice turn");
 }
 
+#[tokio::test]
+async fn an_interrupt_before_first_audio_still_correlates_both_turns() {
+    timeout(LIMIT, async {
+        let hold_model = Arc::new(Notify::new());
+        let mut fixture = Fixture::start(None, Some(hold_model.clone())).await;
+        let id = Uuid::new_v4();
+        let (server, mut device) = fixture.connect(id).await;
+        device.begin_recording().await;
+        device.record(&PCM_MARKER).await;
+        assert_transcript(&fixture.models.recv().await.unwrap());
+
+        device.send_event(DeviceEvent::ButtonDown).await;
+        device
+            .expect_event(VoiceEvent::Interrupted {
+                unconfirmed: vec![],
+            })
+            .await;
+        device.expect_event(VoiceEvent::Recording).await;
+        hold_model.notify_one();
+
+        let lines = server.finish().await;
+        let connection = id.to_string();
+        let interrupted = milestone(&lines, &connection, 1, "playback interrupted", None, &[]);
+        assert_eq!(field(&lines[interrupted], "interrupting_turn"), Some("2"));
+        assert_eq!(field(&lines[interrupted], "unconfirmed_count"), Some("0"));
+        assert!(
+            lines
+                .iter()
+                .all(|line| !is_milestone(line, 1, "first audio sent"))
+        );
+        milestone(&lines, &connection, 2, "button down", None, &[]);
+    })
+    .await
+    .expect("interrupting a model response before audio should correlate both turns");
+}
+
 #[derive(Default)]
 struct TailGate {
     armed: Notify,
@@ -201,7 +277,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn start(tail: Option<Arc<TailGate>>) -> Self {
+    async fn start(tail: Option<Arc<TailGate>>, model_gate: Option<Arc<Notify>>) -> Self {
         let ramp: Vec<i16> = (-350..350).map(|sample| sample * 32).collect();
         let pcm = protocol::encode_pcm(&ramp);
         let reply_pcm = pcm.clone();
@@ -237,9 +313,10 @@ impl Fixture {
         })
         .await;
         let (send, models) = mpsc::unbounded_channel();
+        let model_gate = Arc::new(Mutex::new(model_gate));
         let app = Router::new().route(
             "/chat/completions",
-            post(move |body| model(send.clone(), body)),
+            post(move |body| model(send.clone(), model_gate.clone(), body)),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model_url = format!("http://{}", listener.local_addr().unwrap());
@@ -255,7 +332,7 @@ impl Fixture {
         }
     }
 
-    async fn connect(&self) -> (VoiceServer, Device) {
+    async fn connect(&self, id: Uuid) -> (VoiceServer, Device) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
             .current_dir(self.directory.path())
             .env_clear()
@@ -295,14 +372,15 @@ impl Fixture {
             .await
             .unwrap()
             .expect("Voice Server listening URL");
-        let (device, _) = connect_async(url).await.unwrap();
+        let device = Device::connect(&url, id).await;
         (
             VoiceServer {
                 child,
                 logs,
                 reader,
+                url,
             },
-            Device(device),
+            device,
         )
     }
 }
@@ -313,12 +391,20 @@ impl Drop for Fixture {
     }
 }
 
-async fn model(requests: mpsc::UnboundedSender<Value>, Json(body): Json<Value>) -> Response {
+async fn model(
+    requests: mpsc::UnboundedSender<Value>,
+    model_gate: Arc<Mutex<Option<Arc<Notify>>>>,
+    Json(body): Json<Value>,
+) -> Response {
     if let Some(response) = profile::no_profile_edits(&body) {
         return response;
     }
     assert_eq!(body["stream"], true);
     requests.send(body).unwrap();
+    let gate = model_gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        gate.notified().await;
+    }
     let chunks = [
         chunk(json!({"role": "assistant", "content": FIRST}), None),
         chunk(json!({"content": SECOND}), None),
@@ -349,6 +435,14 @@ fn assert_transcript(request: &Value) {
 struct Device(WebSocketStream<MaybeTlsStream<TcpStream>>);
 
 impl Device {
+    async fn connect(url: &str, id: Uuid) -> Self {
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(CONNECTION_ID_HEADER, id.to_string().parse().unwrap());
+        Self(connect_async(request).await.unwrap().0)
+    }
+
     async fn begin_recording(&mut self) {
         self.send_event(DeviceEvent::ButtonDown).await;
         self.expect_event(VoiceEvent::Recording).await;
@@ -451,6 +545,7 @@ struct VoiceServer {
     child: Child,
     logs: Arc<Logs>,
     reader: JoinHandle<()>,
+    url: String,
 }
 
 impl VoiceServer {

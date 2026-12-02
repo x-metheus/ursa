@@ -3,6 +3,8 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use uuid::Uuid;
+
 use super::{Session, Uplink, UplinkKind};
 use crate::wake::NOTIFY;
 
@@ -44,9 +46,9 @@ impl Device {
         self.update(|_, _| publish());
     }
 
-    pub(crate) fn begin_connection(&self) -> u64 {
+    pub(crate) fn begin_connection(&self, correlation_id: Uuid) -> u64 {
         self.with_session(|session| {
-            let connection = session.begin_connection(self.mute);
+            let connection = session.begin_connection(correlation_id, self.mute);
             NOTIFY.notify();
             connection
         })
@@ -85,9 +87,15 @@ impl Device {
                     UplinkKind::PlaybackAck => "PlaybackAck",
                     UplinkKind::Audio => continue,
                 };
-                log::info!("上行 {} 已发送 connection={} turn={} segment={:?} rx_dropped={} tx_underruns={}",
-                    kind, milestone.connection, milestone.turn, milestone.segment,
-                    milestone.rx_dropped, milestone.tx_underruns);
+                log::info!(
+                    "上行 {} 已发送 connection={} turn={} segment={} rx_dropped={} tx_underruns={}",
+                    kind,
+                    milestone.connection,
+                    milestone.turn,
+                    milestone.segment.unwrap_or(0),
+                    milestone.rx_dropped,
+                    milestone.tx_underruns
+                );
             } else if timeout.is_zero() {
                 break;
             } else {

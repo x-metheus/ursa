@@ -5,6 +5,7 @@
 | 环节 | 基线 | 实现 |
 | --- | --- | --- |
 | 二进制 PCM 下行 | `DownlinkAudio` 使用 8 字节小端段号和 16 kHz 单声道有符号 16 位小端 PCM。控制事件和播放确认继续使用 JSON 文本。 | [`protocol::voice::DownlinkAudio`](../protocol/src/voice.rs) |
+| 跨设备关联 | 设备在 WebSocket Upgrade 请求的 `x-ursa-connection-id` 中发送本次连接的 UUID。前台 `turn` 为本连接按线序发送的 `ButtonDown` 序号，从 1 开始。空闲播报用 `turn_started` 在首块 PCM 前公布独立轮次。 | [共享语音协议](../protocol/src/voice.rs) |
 | 全流式单段口播 | 每个模型轮次的可朗读增量流入同一 Spoken segment，首个增量即启动合成，换行保留在段内。工具调用和模型轮次结束标记段边界，委派回执和 Report 各自成段。 | [Agent `SpokenReply`](../server/src/agent/mod.rs) · [单段口播 ADR](../server/docs/adr/0004-full-streaming-single-spoken-segment.md) |
 | 火山双向 WebSocket 热复用 | 合成会话显式结束且连接无残余帧时保留空闲连接，默认 `idle_ttl` 为 30 s。`reused` 记录本段实际取得的连接。 | [`VolcTtsClient`](../server/src/providers/speech/volcengine/tts.rs) |
 | 共享 DMA | 板级 I2S 使用 `URSA_AUDIO_DMA_DESCRIPTORS=4`、`URSA_AUDIO_DMA_FRAMES=160`，16 kHz 下为 4 × 10 ms。 | [`ursa_audio.h`](../firmware/components/panel/include/bsp/ursa_audio.h) |
@@ -21,6 +22,7 @@
 | --- | --- | --- |
 | 建连 | `device connected` | `connection`, `conversation`（span） |
 | 按下 | `button down` | `connection`, `turn`（span） |
+| 空闲播报启动 | `idle announcement started` | `connection`, `turn`（span） |
 | 听写启动 | `transcription started` | `connection`, `turn`（span） |
 | 录音信号 | `recording signal sent` | `elapsed_ms` |
 | 松开 | `button up` | `bytes`, `recording_ms` |
@@ -46,21 +48,23 @@
 | 首次下行 PCM | `first audio sent` | `segment`, `first_segment`, `pcm_samples`, `ttfa_ms`, `send_ms`, `since_button_up_ms` |
 | 段尾下行 | `segment end sent` | `segment`, `stream_ms` |
 | 有效播放确认 | `playback acknowledged` | `segment`, `ack_ms`, `sent_audio_frames` |
-| 打断播放 | `playback interrupted` | `unconfirmed_count`, `signal_ms` |
-| 迟到或无效确认 | `playback acknowledgment ignored` | `segment` |
+| 打断听写 | `transcription interrupted` | `interrupting_turn`, `since_button_up_ms` |
+| 打断播放 | `playback interrupted` | `interrupting_turn`, `segment`（已选中未确认的段）, `unconfirmed_count`, `signal_ms` |
+| 迟到或无效确认 | `playback acknowledgment ignored` | `connection`（span）, `segment` |
 | 确认超时 | `playback acknowledgment timed out` | `segment`, `waited_ms` |
 | 持久化回复 | `reply history saved` | `elapsed_ms`, `ok`, `turn_ms` |
 | 合成或音频写入失败 | `speech synthesis failed` / `audio write failed` | `segment`, `error` |
 | 录音失败 | `recording failed` | `reason`, `frame_bytes` |
 
-设备 `log::info!` 使用本地连接代数 `connection`、会话的 `turn_generation`（记为 `turn`）和下行的 `segment`。设备和服务端的连接与轮次标识分别在各自进程生成。可用相同段号、按键序列和对齐的时间戳配对两份日志。
+配对新版设备和新版服务端时，用相同的 `connection`、`turn` 和已知的 `segment` 关联日志。重连更换 UUID 并从前台轮次 1 重新计数。本地回调和采集代数仍用于隔离旧连接及旧 PCM。在 WebSocket 就绪之前按下的按键没有线上轮次，记录为 `turn=0`。空闲播报的 `turn` 设置第 63 位，后续前台轮次继续按 `ButtonDown` 计数。请求未携带有效 UUID 的旧设备继续使用原有线上消息。
 
 | 设备阶段 | 日志消息 | 字段 |
 | --- | --- | --- |
-| BOOT 稳定按下，完成同步静音 | `BOOT 按键稳定沿按下` | `connection`, `turn`, `input_serial`, `replay`, `mute_us`, `mute_ms` |
+| BOOT 稳定按下，完成同步静音 | `BOOT 按键稳定沿按下` | `connection`, `turn`, `previous_turn`, `interrupted_segment`, `input_serial`, `replay`, `mute_us`, `mute_ms` |
 | BOOT 稳定松开 | `BOOT 按键稳定沿松开` | `connection`, `turn`, `input_serial`, `captured_audio` |
 | 上行按下 | `上行 ButtonDown 已发送` | `connection`, `turn`, `segment`, `rx_dropped`, `tx_underruns` |
 | 上行松开 | `上行 ButtonUp 已发送` | `connection`, `turn`, `segment`, `rx_dropped`, `tx_underruns` |
+| 空闲播报启动 | `空闲播报开始` | `connection`, `turn` |
 | 首块二进制下行 | `首个二进制 PCM 收到` | `connection`, `turn`, `segment`, `samples` |
 | 首次有效 DMA 写入 | `首个有效 DMA 写入` | `connection`, `turn`, `segment`, `samples`, `output_end` |
 | 功放开启 | `功放已出声` | `connection`, `turn`, `segment` |
@@ -69,11 +73,11 @@
 - 从 `button up` 起，按顺序查看 `transcription finished.elapsed_ms`、`Agent turn started.queue_ms`、`first model text received.ttft_ms`、`first TTS audio received.ttfa_ms`、`first audio sent`、`segment end sent` 和 `playback acknowledged.ack_ms`。ASR 明细从听写开始计时，部分阶段可在松开之前完成。`recorded context resolved.preheat` 表示提交时取得候选的情况，存储版本匹配后的实际复用由 `preheat_reuses` 统计。`Rig run started.queue_ms` 包括此前的准备时间，纯排队取 `Agent turn started.queue_ms`。
 - `first audio sent.send_ms` 到首块二进制 PCM 写入服务端传输队列为止。`since_button_up_ms` 从服务端收到松开事件计起。接上设备的首包、首个 DMA 写入与功放状态可定位设备侧等待。`ack_ms` 从服务端写入 `SegmentEnd` 到收到有效 ACK。各阶段可能重叠，松键到实际出声总时长以设备时间线和外部音视频为准。
 - 旧段被打断时，`playback interrupted` 归属被打断的轮次。迟到或无效 `playback acknowledgment ignored` 归属收到确认的轮次，`segment` 标识被放弃或已失效的 Spoken segment。未确认的 Delivery fact 进入下一轮模型的 preamble。
-- 重按时用 `replay=true` 定位有下行或功放活动的按键沿。`mute_us` 从设备处理稳定按下到同步清理播放返回，`mute_ms` 为向下取整的毫秒值。视频或外部音频用于记录物理按下到实际静音。`rx_dropped` 是设备采集队列累计挤出的 PCM 帧数，可取上行快照差值。`tx_underruns` 是自本次播放清空以来的抖动缓冲欠载次数，在 ACK 处取样。打断导致该段缺少 ACK 时，标记为缺失。
+- 重按时用设备的 `turn` 查询服务端同一 `connection` 下的 `interrupting_turn`，找回被打断的服务端轮次。即使设备尚未收到空闲播报信号或首块 PCM，该关联仍有效。设备未知的 `interrupted_segment` 记为 0。用 `replay=true` 定位有下行或功放活动的按键沿。`mute_us` 从设备处理稳定按下到同步清理播放返回，`mute_ms` 为向下取整的毫秒值。视频或外部音频用于记录物理按下到实际静音。`rx_dropped` 是设备采集队列累计挤出的 PCM 帧数，可取上行快照差值。`tx_underruns` 是自本次播放清空以来的抖动缓冲欠载次数，在 ACK 处取样。打断导致该段缺少 ACK 时，标记为缺失。
 
-## 软件自动化验收清单（集成分支全项通过）
+## 软件自动化验收清单
 
-以下全部 16 项软件自动化门禁已在集成分支 `t3/voice-llm-pipeline-optimization` 全量执行并通过（0 失败、0 警告）。`issue_38_device_fixture.rs` 已通过 3 条真实 TCP/WebSocket 环回连接验证新版二进制 PCM 下行与段内分片契约。
+初版 #71 的 16 项软件自动化门禁在集成分支 `t3/voice-llm-pipeline-optimization` 全量通过。`issue_38_device_fixture.rs` 通过 3 条真实 TCP/WebSocket 环回连接验证二进制 PCM 下行与段内分片契约。共享标识和残缺 PCM 的回归覆盖见表后的说明。
 
 | 状态 | 命令 |
 | --- | --- |
@@ -94,7 +98,7 @@
 | 已通过 | `cargo +stable clippy --locked --offline --manifest-path firmware/Cargo.toml --tests --all-features -- -D warnings` |
 | 已通过 | `(cd firmware && cargo build --locked)`（ESP32-S3 ELF 零错误零警告） |
 
-直接编译两个独立测试前创建 `target/issue-71/`。`voice_71` 通过环回 WebSocket 连接生产 `server` 二进制，检查单段二进制 PCM、冷暖复用、播放确认和重按后模型收到的 Delivery fact。`voice_60` 输出每个长短 Message History 场景的 `history-comparison` JSON 行，记录 Recording Preheat 复用、前缀一致性和准备阶段耗时。
+直接编译两个独立测试前创建 `target/issue-71/`。`voice_71` 通过环回 WebSocket 连接生产 `server` 二进制，检查单段二进制 PCM、冷暖复用、播放确认、重按后的 Delivery fact、设备提交的连接 UUID、重连后的轮次，以及首块 PCM 发送前后的中断日志关联。`voice_34` 检查空闲播报的轮次信号先于 PCM 到达。固件主机测试覆盖残缺 PCM 使当前段无法确认、旧段隔离和录音信号在途时的按键轮次。`voice_60` 输出每个长短 Message History 场景的 `history-comparison` JSON 行，记录 Recording Preheat 复用、前缀一致性和准备阶段耗时。
 
 ### 长/短 Message History 准备阶段实测对比（`voice_60`）
 

@@ -8,15 +8,19 @@ use std::{
 };
 
 use futures::{Sink, SinkExt, Stream};
-use protocol::voice::{DeviceEvent, MAX_UPLINK_AUDIO_BYTES};
+use protocol::voice::{CONNECTION_ID_HEADER, DeviceEvent, MAX_UPLINK_AUDIO_BYTES};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     time::{self, Instant},
 };
 use tokio_tungstenite::{
-    WebSocketStream, accept_async_with_config,
-    tungstenite::{Error as WebSocketError, Message, protocol::WebSocketConfig},
+    WebSocketStream, accept_hdr_async_with_config,
+    tungstenite::{
+        Error as WebSocketError, Message,
+        handshake::server::{Request, Response},
+        protocol::WebSocketConfig,
+    },
 };
 
 use super::transport::{
@@ -32,6 +36,7 @@ const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct WebSocketTransport<Socket = TcpStream> {
     socket: WebSocketStream<Socket>,
+    correlation_id: Option<uuid::Uuid>,
     ping_at: Instant,
     read_idle_at: Instant,
     flush_deadline: Option<Instant>,
@@ -50,19 +55,37 @@ impl WebSocketTransport {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_UPLINK_AUDIO_BYTES))
             .max_frame_size(Some(MAX_UPLINK_AUDIO_BYTES));
-        let socket = time::timeout(SOCKET_TIMEOUT, accept_async_with_config(tcp, Some(config)))
-            .await
-            .ok()?
-            .ok()?;
-        Some(Self::new(socket))
+        let mut correlation_id = None;
+        #[allow(
+            clippy::result_large_err,
+            reason = "Tungstenite fixes the error type for upgrade callbacks"
+        )]
+        let capture_id = |request: &Request, response: Response| {
+            correlation_id = request
+                .headers()
+                .get(CONNECTION_ID_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                .filter(|id| id.get_version() == Some(uuid::Version::Random));
+            Ok(response)
+        };
+        let socket = time::timeout(
+            SOCKET_TIMEOUT,
+            accept_hdr_async_with_config(tcp, capture_id, Some(config)),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(Self::new(socket, correlation_id))
     }
 }
 
 impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
-    fn new(socket: WebSocketStream<Socket>) -> Self {
+    fn new(socket: WebSocketStream<Socket>, correlation_id: Option<uuid::Uuid>) -> Self {
         let now = Instant::now();
         Self {
             socket,
+            correlation_id,
             ping_at: now + KEEPALIVE_INTERVAL,
             read_idle_at: now + READ_IDLE_TIMEOUT,
             flush_deadline: None,
@@ -111,6 +134,10 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
 }
 
 impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocketTransport<Socket> {
+    fn correlation_id(&self) -> Option<uuid::Uuid> {
+        self.correlation_id
+    }
+
     async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
         loop {
             if self.received.is_none()
@@ -232,7 +259,7 @@ mod tests {
     async fn a_blocked_websocket_write_allows_interruption_and_keeps_wire_order() {
         let (server, client) = tokio::io::duplex(64);
         let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-        let mut transport = WebSocketTransport::new(server);
+        let mut transport = WebSocketTransport::new(server, None);
         let mut peer = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let audio = DownlinkAudio {
             segment: 1,

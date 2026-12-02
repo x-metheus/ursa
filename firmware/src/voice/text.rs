@@ -6,6 +6,7 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub enum DownlinkMessage {
     Control(VoiceEvent),
     Audio(DownlinkAudio),
+    MalformedAudio { segment: Option<u64> },
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +37,7 @@ struct FrameProgress {
 #[derive(Default)]
 pub struct MessageReassembly {
     bytes: Vec<u8>,
+    oversized_audio: bool,
     kind: Option<MessageKind>,
     frame: Option<FrameProgress>,
 }
@@ -43,6 +45,7 @@ pub struct MessageReassembly {
 impl MessageReassembly {
     pub fn reset(&mut self) {
         self.bytes.clear();
+        self.oversized_audio = false;
         self.kind = None;
         self.frame = None;
     }
@@ -82,13 +85,17 @@ impl MessageReassembly {
             || frame_len != frame.len
             || offset > frame_len
             || bytes.len() > frame_len - offset
-            || frame_len - offset > kind.byte_limit() - self.bytes.len()
+            || (matches!(kind, MessageKind::Text)
+                && frame_len - offset > kind.byte_limit() - self.bytes.len())
         {
             self.reset();
             return None;
         }
 
-        self.bytes.extend_from_slice(bytes);
+        // Count the entire frame while keeping the receive buffer bounded.
+        let buffered = bytes.len().min(kind.byte_limit() - self.bytes.len());
+        self.bytes.extend_from_slice(&bytes[..buffered]);
+        self.oversized_audio |= buffered < bytes.len();
         frame.received += bytes.len();
         if frame.received != frame_len {
             return None;
@@ -102,9 +109,19 @@ impl MessageReassembly {
             MessageKind::Text => VoiceEvent::decode_text(&self.bytes)
                 .ok()
                 .map(DownlinkMessage::Control),
-            MessageKind::Binary => DownlinkAudio::decode(&self.bytes)
-                .ok()
-                .map(DownlinkMessage::Audio),
+            MessageKind::Binary => {
+                let audio = if self.oversized_audio {
+                    None
+                } else {
+                    DownlinkAudio::decode(&self.bytes).ok()
+                };
+                Some(audio.map_or_else(
+                    || DownlinkMessage::MalformedAudio {
+                        segment: DownlinkAudio::segment_id(&self.bytes),
+                    },
+                    DownlinkMessage::Audio,
+                ))
+            }
         };
         self.reset();
         message

@@ -10,7 +10,7 @@ use crate::{screen, settings, wifi};
 mod capture;
 mod socket;
 use capture::{select_mic_slot, CAPTURE_SAMPLES, MIC_CHANNELS};
-use socket::Socket;
+use socket::{new_connection_id, Socket};
 
 const BUTTON_POLL: Duration = Duration::from_millis(5);
 const BUTTON_DEBOUNCE: Duration = Duration::from_millis(10);
@@ -181,10 +181,10 @@ fn playback(device: Arc<Device>) {
             if session.first_dma_write() {
                 let milestone = session.milestone();
                 log::info!(
-                    "首个有效 DMA 写入 connection={} turn={} segment={:?} samples={} output_end={}",
+                    "首个有效 DMA 写入 connection={} turn={} segment={} samples={} output_end={}",
                     milestone.connection,
                     milestone.turn,
-                    milestone.segment,
+                    milestone.segment.unwrap_or(0),
                     sample_count,
                     accepted.end
                 );
@@ -233,10 +233,11 @@ fn link(device: Arc<Device>) {
             continue;
         };
 
-        let connection = device.begin_connection();
+        let correlation_id = new_connection_id();
+        let connection = device.begin_connection(correlation_id);
         let started = Instant::now();
-        log::info!("连接 {url}");
-        match Socket::connect(&url, Arc::clone(&device), connection) {
+        log::info!("连接 {url} connection={correlation_id}");
+        match Socket::connect(&url, Arc::clone(&device), connection, correlation_id) {
             Ok(mut socket) => {
                 device.run_link(
                     connection,
