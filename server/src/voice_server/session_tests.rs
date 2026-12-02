@@ -861,11 +861,18 @@ async fn a_segment_acknowledgment_budget_counts_its_audio_and_a_drain_margin() {
         "First reading.".into(),
         source,
         "turn",
+        ConnectionId(uuid::Uuid::nil()),
+        1,
         &stub_open_synthesis(),
     )
     .unwrap();
     let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
-    let mut playback = Playback::new(replies, CancellationToken::new(), String::new());
+    let mut playback = Playback::new(
+        replies,
+        CancellationToken::new(),
+        String::new(),
+        tracing::Span::none(),
+    );
     playback.play(audio);
     for _ in 0..3 {
         playback.count_audio_frame();
@@ -1087,13 +1094,20 @@ async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
         "First reading.".into(),
         source.clone(),
         "turn",
+        ConnectionId(uuid::Uuid::nil()),
+        1,
         &stub_open_synthesis(),
     )
     .unwrap();
     assert_eq!(audio.point, DeliveryPoint::Selected);
 
     let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
-    let mut playback = Playback::new(replies, CancellationToken::new(), String::new());
+    let mut playback = Playback::new(
+        replies,
+        CancellationToken::new(),
+        String::new(),
+        tracing::Span::none(),
+    );
     playback.first_audio_written();
     assert!(playback.facts.is_empty());
     playback.play(audio);
@@ -1112,7 +1126,7 @@ async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
     assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
     assert_eq!(playback.streaming_segment(), Some(1));
     playback.end_segment();
-    assert!(matches!(playback.acknowledge(1), Some((_, None))));
+    assert!(matches!(playback.acknowledge(1), Some((_, 0, None))));
     assert_eq!(playback.facts[0].point, DeliveryPoint::Acknowledged);
     assert!(playback.acknowledge(1).is_none());
 }
@@ -1136,7 +1150,7 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
         .announce_background_result(&results, pending, cancel.clone())
         .await
         .unwrap();
-    let mut playback = Playback::new(replies, cancel, String::new());
+    let mut playback = Playback::new(replies, cancel, String::new(), tracing::Span::none());
     let Work::PlayReport(segment) = playback.next(&results).await else {
         panic!("expected playback work for the pending Report");
     };
@@ -1156,6 +1170,8 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
         segment.text,
         DeliverySource::Result(claimed),
         "turn",
+        ConnectionId(uuid::Uuid::nil()),
+        1,
         &stub_open_synthesis(),
     )
     .unwrap();

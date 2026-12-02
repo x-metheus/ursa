@@ -22,7 +22,7 @@ const THINKING_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_DURATION: Duration = Duration::from_millis(2960);
 
 enum Outgoing {
-    Button(DeviceEvent),
+    Button { held: bool, turn: u64 },
     Audio { turn: u64, bytes: Vec<u8> },
     PlaybackAck { playback: u64, segment: u64 },
 }
@@ -30,7 +30,7 @@ enum Outgoing {
 impl Outgoing {
     fn is_current(&self, turn_generation: u64, playback_generation: u64) -> bool {
         match self {
-            Self::Button(_) => true,
+            Self::Button { .. } => true,
             Self::Audio { turn, .. } => *turn == turn_generation,
             Self::PlaybackAck { playback, .. } => *playback == playback_generation,
         }
@@ -41,6 +41,30 @@ impl Outgoing {
 pub enum Uplink {
     Text(String),
     Binary(Vec<u8>),
+}
+
+pub(crate) struct Milestone {
+    pub connection: u64,
+    pub turn: u64,
+    pub segment: Option<u64>,
+    pub rx_dropped: u64,
+    pub tx_underruns: u64,
+}
+
+pub(crate) enum UplinkKind {
+    ButtonDown,
+    ButtonUp,
+    Audio,
+    PlaybackAck,
+}
+
+pub(crate) struct SendMilestone {
+    pub kind: UplinkKind,
+    pub connection: u64,
+    pub turn: u64,
+    pub segment: Option<u64>,
+    pub rx_dropped: u64,
+    pub tx_underruns: u64,
 }
 
 /// 连接身份（connection identity）隔离 WebSocket 的回调、发送队列和 `Recording` 配对。
@@ -58,9 +82,15 @@ pub struct Session {
     captured_audio: bool,
     awaiting_recording: usize,
     queue: VecDeque<Outgoing>,
+    rx_dropped: u64,
     playback: JitterBuffer,
     latest_segment: Option<u64>,
     receiving_segment: Option<u64>,
+    first_pcm_reported: bool,
+    #[cfg(target_os = "espidf")]
+    dma_written: bool,
+    #[cfg(target_os = "espidf")]
+    first_dma_pending: bool,
     audible: bool,
     waiting_since: Option<Instant>,
     error_since: Option<Instant>,
@@ -79,9 +109,15 @@ impl Session {
             captured_audio: false,
             awaiting_recording: 0,
             queue: VecDeque::new(),
+            rx_dropped: 0,
             playback: JitterBuffer::new(),
             latest_segment: None,
             receiving_segment: None,
+            first_pcm_reported: false,
+            #[cfg(target_os = "espidf")]
+            dma_written: false,
+            #[cfg(target_os = "espidf")]
+            first_dma_pending: false,
             audible: false,
             waiting_since: None,
             error_since: None,
@@ -134,29 +170,48 @@ impl Session {
     }
 
     pub fn button(&mut self, held: bool, mute: impl FnOnce()) -> bool {
+        let pressed_at = Instant::now();
         if self.button_held == held {
             return false;
         }
         self.button_held = held;
         self.input_serial = self.input_serial.wrapping_add(1);
         if held {
+            let was_playing = self.audible || self.receiving_segment.is_some();
             self.advance_turn();
             self.clear_playback(mute);
+            let muted_after = pressed_at.elapsed();
+            log::info!("BOOT 按键稳定沿按下 connection={} turn={} input_serial={} replay={} mute_us={} mute_ms={}",
+                self.connection, self.turn_generation, self.input_serial, was_playing,
+                muted_after.as_micros(), muted_after.as_millis());
             self.waiting_since = None;
             self.error_since = None;
             if self.linked {
                 self.capturing = true;
                 self.awaiting_recording += 1;
-                self.queue
-                    .push_back(Outgoing::Button(DeviceEvent::ButtonDown));
+                self.queue.push_back(Outgoing::Button {
+                    held,
+                    turn: self.turn_generation,
+                });
             }
-        } else if self.capturing {
-            self.capturing = false;
-            self.queue
-                .push_back(Outgoing::Button(DeviceEvent::ButtonUp));
-            if self.captured_audio && self.error_since.is_none() {
-                self.waiting_since = Some(Instant::now());
+        } else {
+            if self.capturing {
+                self.capturing = false;
+                self.queue.push_back(Outgoing::Button {
+                    held,
+                    turn: self.turn_generation,
+                });
+                if self.captured_audio && self.error_since.is_none() {
+                    self.waiting_since = Some(Instant::now());
+                }
             }
+            log::info!(
+                "BOOT 按键稳定沿松开 connection={} turn={} input_serial={} captured_audio={}",
+                self.connection,
+                self.turn_generation,
+                self.input_serial,
+                self.captured_audio
+            );
         }
         true
     }
@@ -194,6 +249,7 @@ impl Session {
                     .position(|item| matches!(item, Outgoing::Audio { .. }))
                 {
                     self.queue.remove(oldest);
+                    self.rx_dropped += 1;
                 }
             }
             self.queue.push_back(Outgoing::Audio { turn: token, bytes });
@@ -202,9 +258,28 @@ impl Session {
         true
     }
 
+    pub(crate) fn milestone(&self) -> Milestone {
+        Milestone {
+            connection: self.connection,
+            turn: self.turn_generation,
+            segment: self.receiving_segment.or(self.latest_segment),
+            rx_dropped: self.rx_dropped,
+            tx_underruns: self.playback.underruns(),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn begin_send(&mut self, connection: u64) -> Option<Uplink> {
+        self.begin_send_milestone(connection)
+            .map(|(uplink, _)| uplink)
+    }
+
     /// 唯一写者在开始物理发送时持锁取出下一条仍有效的帧，跳过已作废的 PCM 和 ACK。
     /// 返回的帧已在途，后续事件在线上排在它之后。调用方须先释放锁再写入传输层。
-    pub fn begin_send(&mut self, connection: u64) -> Option<Uplink> {
+    pub(crate) fn begin_send_milestone(
+        &mut self,
+        connection: u64,
+    ) -> Option<(Uplink, SendMilestone)> {
         if !self.linked || !self.is_current(connection) {
             return None;
         }
@@ -212,15 +287,46 @@ impl Session {
             if !item.is_current(self.turn_generation, self.playback.clear_serial()) {
                 continue;
             }
-            return Some(match item {
-                Outgoing::Button(event) => Uplink::Text(event.encode_text().expect("device event")),
-                Outgoing::Audio { bytes, .. } => Uplink::Binary(bytes),
-                Outgoing::PlaybackAck { segment, .. } => Uplink::Text(
-                    DeviceEvent::PlaybackAck { segment }
-                        .encode_text()
-                        .expect("playback acknowledgment"),
+            let current = self.milestone();
+            let (frame, kind, turn, segment) = match item {
+                Outgoing::Button { held, turn } => {
+                    let (event, kind) = if held {
+                        (DeviceEvent::ButtonDown, UplinkKind::ButtonDown)
+                    } else {
+                        (DeviceEvent::ButtonUp, UplinkKind::ButtonUp)
+                    };
+                    (
+                        Uplink::Text(event.encode_text().expect("device event")),
+                        kind,
+                        turn,
+                        None,
+                    )
+                }
+                Outgoing::Audio { bytes, turn } => {
+                    (Uplink::Binary(bytes), UplinkKind::Audio, turn, None)
+                }
+                Outgoing::PlaybackAck { segment, .. } => (
+                    Uplink::Text(
+                        DeviceEvent::PlaybackAck { segment }
+                            .encode_text()
+                            .expect("playback acknowledgment"),
+                    ),
+                    UplinkKind::PlaybackAck,
+                    current.turn,
+                    Some(segment),
                 ),
-            });
+            };
+            return Some((
+                frame,
+                SendMilestone {
+                    kind,
+                    connection: current.connection,
+                    turn,
+                    segment,
+                    rx_dropped: current.rx_dropped,
+                    tx_underruns: current.tx_underruns,
+                },
+            ));
         }
         None
     }
@@ -232,8 +338,18 @@ impl Session {
         self.audible = false;
         self.playback.clear();
         self.receiving_segment = None;
+        self.reset_playback_milestones();
         self.queue
             .retain(|item| item.is_current(self.turn_generation, self.playback.clear_serial()));
+    }
+
+    fn reset_playback_milestones(&mut self) {
+        self.first_pcm_reported = false;
+        #[cfg(target_os = "espidf")]
+        {
+            self.dma_written = false;
+            self.first_dma_pending = false;
+        }
     }
 
     /// 应用当前连接的有效下行消息，返回是否改变了会话状态。
@@ -267,6 +383,7 @@ impl Session {
                     }
                     self.latest_segment = Some(segment);
                     self.receiving_segment = Some(segment);
+                    self.reset_playback_milestones();
                 }
                 if self.receiving_segment != Some(segment) {
                     return false;
@@ -276,6 +393,15 @@ impl Session {
                     self.clear_playback(mute);
                     self.waiting_since = None;
                     return true;
+                }
+                if !std::mem::replace(&mut self.first_pcm_reported, true) {
+                    log::info!(
+                        "首个二进制 PCM 收到 connection={} turn={} segment={} samples={}",
+                        connection,
+                        self.turn_generation,
+                        segment,
+                        samples.len()
+                    );
                 }
             }
             DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment })
@@ -301,6 +427,15 @@ impl Session {
         completed: u64,
         audible: bool,
     ) -> Option<PlaybackFrame> {
+        if !self.audible && audible {
+            let milestone = self.milestone();
+            log::info!(
+                "功放已出声 connection={} turn={} segment={:?}",
+                milestone.connection,
+                milestone.turn,
+                milestone.segment
+            );
+        }
         self.audible = audible;
         if audible {
             self.waiting_since = None;
@@ -331,7 +466,17 @@ impl Session {
 
     /// 记录已完整接收的硬件写入区间。返回 false 时不登记新的段尾。
     pub fn output_written(&mut self, frame: PlaybackFrame, accepted: Range<u64>) -> bool {
-        self.playback.output_written(frame, accepted)
+        let written = self.playback.output_written(frame, accepted);
+        #[cfg(target_os = "espidf")]
+        if written && !std::mem::replace(&mut self.dma_written, true) {
+            self.first_dma_pending = true;
+        }
+        written
+    }
+
+    #[cfg(target_os = "espidf")]
+    pub(crate) fn first_dma_write(&mut self) -> bool {
+        std::mem::take(&mut self.first_dma_pending)
     }
 
     pub fn status(&self) -> BusinessState {

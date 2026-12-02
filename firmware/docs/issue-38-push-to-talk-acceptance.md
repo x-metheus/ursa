@@ -2,6 +2,8 @@
 
 集成基线为 `99fa88dd57977930764c612ca04e3a5eb15c67b5`。本地软件验证通过。**实体 BOOT 键、麦克风、扬声器、播放确认时机和板上重连待集成人员验证。** 实现期间未操作 `/dev/ttyACM0`。
 
+设备里程碑日志字段（`connection`、`turn`、`segment`、`mute_us`、`rx_dropped`、`tx_underruns`）及采集方法见 [全链路分段计时与端到端验收](../../docs/voice-pipeline-acceptance.md)。
+
 ## 协议和板级入口
 
 - [板级适配](../src/talk.rs) 以 5 ms 间隔读取 BOOT GPIO，边沿稳定 10 ms 后处理。按下时 [会话](../src/voice/mod.rs) 同步调用板级静音，撤销旧播放和未开始发送的 ACK，并排入 `ButtonDown`。采集直接取四路 PCM 中的麦克风槽 1，以 16 kHz、有符号 16 位小端单声道二进制上行。麦克风读取在后台持续清空 RX，跨采集代数的读块丢弃。松开排入 `ButtonUp`。

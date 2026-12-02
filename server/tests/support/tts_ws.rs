@@ -18,13 +18,13 @@ pub struct Fixture {
 }
 
 pub struct Reply {
-    pub pcm: [u8; 4],
+    pub pcm: Vec<u8>,
     pub tail: Option<Tail>,
 }
 
 pub struct Tail {
     pub release: Arc<Notify>,
-    pub pcm: Option<[u8; 4]>,
+    pub pcm: Option<Vec<u8>>,
 }
 
 impl Fixture {

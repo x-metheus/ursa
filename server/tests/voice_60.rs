@@ -8,7 +8,7 @@ use rig_memory::{DirStore, Files};
 use serde_json::{Value, json};
 use server::agent::{
     Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, DeliveryPoint,
-    DeliverySource, Reply, SpokenTurn,
+    DeliverySource, Preheat, Reply, SpokenTurn,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -26,6 +26,7 @@ const EXTERNAL_OBSERVATION: &str = "The archive closes on Fridays.";
 const PROFILE_NAME: &str = "Aster";
 const EXTERNAL_PROFILE_NAME: &str = "Robin";
 const FOREGROUND_REPLY: &str = "The archive opens at nine.";
+const DELIVERY_SECTION: &str = "\nDelivery of the previous spoken segments";
 
 #[tokio::test]
 async fn foreground_request_keeps_static_prefix_ahead_of_playback_state() {
@@ -64,7 +65,7 @@ async fn foreground_request_keeps_static_prefix_ahead_of_playback_state() {
                 "When an immediate answer or a quick lookup is enough",
                 "Configured Agent Persona:",
                 "Current user Working Memory (data):",
-                "\nDelivery of the previous spoken segments",
+                DELIVERY_SECTION,
             ];
             let positions = markers.map(|marker| prompt.find(marker).expect(marker));
             assert!(
@@ -202,25 +203,115 @@ async fn foreground_cache_reuses_unchanged_context_and_observes_independent_writ
 async fn records_preparation_timings_for_short_and_long_message_histories() {
     timeout(LIMIT, async {
         let mut fixture = Fixture::start().await;
+        write_profile(&fixture, PROFILE_NAME);
         let agent = fixture.agent().await;
         for (name, tool_pairs) in [("short", 0), ("long", 30)] {
             let id: ConversationId = name.parse().unwrap();
-            seed_history(&fixture, &id, tool_pairs);
-            let body = foreground(&mut fixture, &agent, &id, "When can I visit the archive?").await;
-            let messages = messages(&body);
-            assert_eq!(messages.iter().filter(|message| message["role"] == "tool").count(), tool_pairs);
-            let timings = agent.turn_cache_stats().latest_timings.expect("foreground preparation timings");
-            eprintln!(
-                "{name} history ({} originals, {tool_pairs} tool pairs): input persistence {} µs, context projection {} µs, model preparation {} µs",
-                4 + 2 * tool_pairs,
-                timings.input_persistence_us,
-                timings.context_projection_us,
-                timings.model_preparation_us,
+            let store = seed_history(&fixture, &id, tool_pairs);
+            let history = rig_memory::load(&store, &format!("conversation-{id}")).unwrap();
+            write_observation(&store, &id, history.entries().last().unwrap(), OBSERVATION);
+
+            let before = agent.turn_cache_stats();
+            let preheat = agent.preheat(id.clone());
+            while agent.turn_cache_stats().preheat_candidates == before.preheat_candidates {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let candidate = agent.turn_cache_stats();
+            let mut delivery = Delivery {
+                segment: 1,
+                source: DeliverySource::Result(BackgroundResultId::ScheduledExecution(1)),
+                point: DeliveryPoint::FirstAudioWritten,
+            };
+            let body = history_comparison_turn(
+                &mut fixture,
+                &agent,
+                &id,
+                "When can I visit the archive?",
+                delivery.clone(),
+                preheat,
+            )
+            .await;
+            assert_eq!(
+                messages(&body)
+                    .iter()
+                    .filter(|message| message["role"] == "tool")
+                    .count(),
+                tool_pairs
+            );
+            let prepared = agent.turn_cache_stats();
+            assert_eq!(prepared.preheat_reuses, before.preheat_reuses + 1);
+            assert_eq!(prepared.history_reads, candidate.history_reads);
+            assert_eq!(prepared.observation_reads, candidate.observation_reads);
+            assert_eq!(
+                prepared.working_memory_reads,
+                candidate.working_memory_reads
+            );
+            assert_eq!(prepared.observation_hashes, candidate.observation_hashes);
+            let timings = prepared
+                .latest_timings
+                .expect("foreground preparation timings");
+
+            delivery.point = DeliveryPoint::Acknowledged;
+            let follow_up = history_comparison_turn(
+                &mut fixture,
+                &agent,
+                &id,
+                "Can I visit in the morning?",
+                delivery,
+                Preheat::default(),
+            )
+            .await;
+            let (prefix, delivery) = system_prompt(&body).split_once(DELIVERY_SECTION).unwrap();
+            let (follow_up_prefix, follow_up_delivery) = system_prompt(&follow_up)
+                .split_once(DELIVERY_SECTION)
+                .unwrap();
+            assert!(prefix.contains(OBSERVATION));
+            assert!(prefix.contains(PROFILE_NAME));
+            assert_eq!(prefix.as_bytes(), follow_up_prefix.as_bytes());
+            assert_ne!(delivery, follow_up_delivery);
+            assert_eq!(
+                agent.turn_cache_stats().preheat_reuses,
+                prepared.preheat_reuses
+            );
+
+            println!(
+                "{}",
+                json!({
+                    "issue": 71,
+                    "case": "history-comparison",
+                    "history": name,
+                    "originals": 4 + 2 * tool_pairs,
+                    "tool_pairs": tool_pairs,
+                    "preheat": "reused",
+                    "prefix_stable": true,
+                    "prefix_bytes": prefix.len(),
+                    "input_persistence_us": timings.input_persistence_us,
+                    "context_projection_us": timings.context_projection_us,
+                    "model_preparation_us": timings.model_preparation_us,
+                })
             );
         }
     })
     .await
     .expect("short and long foreground requests should finish");
+}
+
+async fn history_comparison_turn(
+    fixture: &mut Fixture,
+    agent: &Agent,
+    id: &ConversationId,
+    input: &str,
+    delivery: Delivery,
+    preheat: Preheat,
+) -> Value {
+    let replies = agent
+        .ask(
+            SpokenTurn::new(id.clone(), input, vec![delivery], CancellationToken::new())
+                .with_preheat(preheat),
+        )
+        .await
+        .unwrap();
+    complete(fixture.models.recv().await.unwrap(), replies).await
 }
 
 fn seed_history(fixture: &Fixture, id: &ConversationId, tool_pairs: usize) -> DirStore {

@@ -88,7 +88,7 @@ impl Fixture {
         let tts = tts_ws::Fixture::start(
             move |_, text| speech_tx.send(text.to_owned()).is_ok(),
             move |text| tts_ws::Reply {
-                pcm: [1, 0, 2, 0],
+                pcm: vec![1, 0, 2, 0],
                 tail: gate
                     .lock()
                     .expect("speech gate lock poisoned")

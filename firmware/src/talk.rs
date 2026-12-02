@@ -108,7 +108,6 @@ fn button(device: Arc<Device>) {
             held = raw;
             device.update(|session, mute| session.button(held, mute));
             screen::note_activity();
-            log::info!("BOOT 按键{}", if raw { "按下" } else { "松开" });
         }
         std::thread::sleep(BUTTON_POLL);
     }
@@ -160,12 +159,13 @@ fn playback(device: Arc<Device>) {
         };
 
         let samples = frame.samples();
+        let sample_count = samples.len();
         let mut accepted = AcceptedAudioRange::default();
         // SAFETY: PCM 和区间结构在同步调用期间有效。板级在代数变化时取消等待。
         let written = unsafe {
             ursa_audio_write_generation(
                 samples.as_ptr(),
-                samples.len() as i32,
+                sample_count as i32,
                 generation,
                 &mut accepted,
             )
@@ -177,6 +177,17 @@ fn playback(device: Arc<Device>) {
             if written != 0 || !session.output_written(frame, accepted.start..accepted.end) {
                 session.output_failed(mute);
                 return true;
+            }
+            if session.first_dma_write() {
+                let milestone = session.milestone();
+                log::info!(
+                    "首个有效 DMA 写入 connection={} turn={} segment={:?} samples={} output_end={}",
+                    milestone.connection,
+                    milestone.turn,
+                    milestone.segment,
+                    sample_count,
+                    accepted.end
+                );
             }
             false
         });
