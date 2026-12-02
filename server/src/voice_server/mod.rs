@@ -30,12 +30,53 @@ const RECORDING_QUEUE_FRAMES: usize = 256;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 type Socket = WebSocketStream<TcpStream>;
 
-/// Ordered little-endian PCM frames. Dropping the sender finishes the recording.
+/// Ordered 16 kHz mono signed 16-bit little-endian PCM frames. Dropping the
+/// sender finishes the recording.
 pub type RecordingAudio = mpsc::Receiver<Vec<u8>>;
 
-/// Start transcription for one recording and resolve only with its final text.
+/// Start streaming transcription for one recording and resolve with its final text.
 pub type Transcribe = Arc<dyn Fn(RecordingAudio) -> Transcript + Send + Sync>;
-type Transcript = BoxFuture<'static, Result<String, String>>;
+type Transcript = BoxFuture<'static, Result<String, SpeechError>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechErrorKind {
+    Connect,
+    Timeout,
+    Truncated,
+    Protocol,
+    Permanent,
+}
+
+/// A speech failure and whether a fresh session may succeed after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechError {
+    pub kind: SpeechErrorKind,
+    pub message: String,
+}
+
+impl SpeechError {
+    pub fn new(kind: SpeechErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.kind,
+            SpeechErrorKind::Connect | SpeechErrorKind::Timeout | SpeechErrorKind::Truncated
+        )
+    }
+}
+
+impl std::fmt::Display for SpeechError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SpeechError {}
 
 /// Context for a single spoken segment.
 #[derive(Clone, Debug, Default)]
@@ -445,7 +486,7 @@ impl Playback {
 }
 
 enum Work {
-    Transcript(Result<String, String>),
+    Transcript(Result<String, SpeechError>),
     QueueNext(Reply),
     StartSegment(QueuedReply),
     Prefetched {
@@ -595,7 +636,10 @@ async fn session(
                     let turn = timing.as_ref().expect("transcription has timing");
                     let result = if matches!(phase, Phase::Recording(_)) {
                         results.await_input();
-                        result.and(Err("transcription completed before the recording ended".into()))
+                        result.and(Err(SpeechError::new(
+                            SpeechErrorKind::Truncated,
+                            "transcription completed before the recording ended",
+                        )))
                     } else {
                         result
                     };
@@ -617,7 +661,8 @@ async fn session(
                         }
                         Ok(_) => phase = Phase::Idle,
                         Err(error) => {
-                            tracing::warn!(parent: &turn.span, %error, "speech transcription failed");
+                            tracing::warn!(parent: &turn.span, %error, kind = ?error.kind,
+                                retryable = error.is_retryable(), "speech transcription failed");
                             phase = Phase::Idle;
                             send(&mut socket, VoiceEvent::TurnFailed).await?;
                         }

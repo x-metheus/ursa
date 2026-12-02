@@ -13,7 +13,7 @@ chrono-tz = "0.10"
 futures = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 protocol = { path = "../protocol" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rig = { version = "=0.47.1", default-features = false, features = ["agent", "derive", "reqwest", "rmcp", "rustls"] }
 rig-memory = { version = "=0.47.1", features = ["fs"] }
 rmcp = { version = "3.9", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
@@ -23,7 +23,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-minimp3 = "0.5"
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -151,11 +151,7 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
         assert!(matches!(peer.next().await, Some(Ok(Message::Close(_)))));
     }).await;
     endpoint.base_url = endpoint.base_url.replacen("ws://", "http://", 1);
-    let open = synthesize_streaming(
-        reqwest::Client::new(),
-        endpoint,
-        Some("fixture-voice".into()),
-    );
+    let open = synthesize_streaming(endpoint, Some("fixture-voice".into()));
     let session = open(SynthesisContext {
         turn_text: "context stays local".into(),
         segment: 7,
@@ -175,9 +171,7 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
 fn open(endpoint: Endpoint, timeouts: SynthesisTimeouts) -> SynthesisSession {
     super::open(
         Arc::new(VolcTtsEndpoint {
-            url: endpoint.base_url,
-            api_key: endpoint.api_key,
-            resource_id: endpoint.model,
+            connection: endpoint.into(),
             voice_type: "fixture-voice".into(),
         }),
         SynthesisContext::default(),
