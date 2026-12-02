@@ -5,7 +5,7 @@
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::hal::peripherals::Peripherals;
@@ -26,6 +26,7 @@ use crate::settings::network::{
     SavedNetworkInfo, ScanSchedule, Security, VisibleNetwork,
 };
 use crate::settings::{self, NvsWifiStore};
+use crate::voice::Device;
 
 struct WifiState {
     wifi: EspWifi<'static>,
@@ -88,6 +89,8 @@ static STA_IP_SERIAL: AtomicU32 = AtomicU32::new(0);
 static IP_SUBSCRIPTION: Mutex<Option<esp_idf_svc::eventloop::EspSystemSubscription<'static>>> =
     Mutex::new(None);
 static STATE: Mutex<Option<WifiState>> = Mutex::new(None);
+/// 主循环发布已关联并取得可用 IP 的状态，语音链路直接读取。
+static STATION_READY: AtomicBool = AtomicBool::new(false);
 static PORTAL_LINE: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_QR: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_NAME: Mutex<Option<String>> = Mutex::new(None);
@@ -150,7 +153,7 @@ impl PresenceLease {
 /// 一次扫描最多收这么多接入点，合并之后再交给网页。固定上限，堆占用有界。
 const SCAN_APS: usize = 24;
 
-pub fn start() {
+pub fn start(device: Arc<Device>) {
     let modem = Peripherals::take().expect("外设").modem;
     let nvs = EspDefaultNvsPartition::take().expect("nvs");
     let sysloop = esp_idf_svc::eventloop::EspSystemEventLoop::take().expect("eventloop");
@@ -175,7 +178,7 @@ pub fn start() {
         .get_mac(esp_idf_svc::wifi::WifiDeviceId::Ap)
         .unwrap_or([0; 6]);
     let ap_ssid = format!("Ursa-{:02X}{:02X}{:02X}", mac[3], mac[4], mac[5]);
-    let mut provision = settings::load_network_settings(nvs);
+    let mut provision = settings::load_network_settings(nvs, &device);
     // 站点先起来，自动选择才能扫描。真正的候选顺序和 30 秒等待由主循环里的
     // `Recovery` 推进；没有候选时第一拍就会打开热点。
     if let Err(err) = apply_wifi(
@@ -214,6 +217,7 @@ pub fn start() {
     // 网页服务起来之前先发布已经读回来的已保存列表：第一次 `poll` 之前
     // `/api/saved` 和详情不能把重启前保存的记录报成空列表。
     publish_saved(&mut wifi_state);
+    publish_station_ready(&device, &wifi_state.wifi);
     *STATE.lock().unwrap() = Some(wifi_state);
     // 实测值：管理页、网页服务起来之前和之后的空闲堆。
     log::info!(
@@ -221,14 +225,14 @@ pub fn start() {
         unsafe { esp_idf_svc::sys::esp_get_free_heap_size() },
         unsafe { esp_idf_svc::sys::esp_get_minimum_free_heap_size() }
     );
-    crate::web::start();
+    crate::web::start(device);
     let _ = std::thread::Builder::new()
         .name("dns".into())
         .stack_size(4096)
         .spawn(dns);
 }
 
-pub fn poll() -> Refresh {
+pub fn poll(device: &Device) -> Refresh {
     let mut guard = STATE.lock().unwrap();
     let Some(state) = guard.as_mut() else {
         return Refresh {
@@ -414,6 +418,7 @@ pub fn poll() -> Refresh {
     // `recovery_scan_done`，恢复流程下一拍就会重开热点。
     advance_scan(state, tick, now);
     publish_scan(state);
+    publish_station_ready(device, &state.wifi);
     drop(guard);
     Refresh {
         qr: PENDING_QR
@@ -427,15 +432,19 @@ pub fn poll() -> Refresh {
     }
 }
 
-pub fn station_ready() -> bool {
-    let guard = STATE.lock().unwrap();
-    let Some(state) = guard.as_ref() else {
-        return false;
-    };
-    if !state.wifi.is_connected().unwrap_or(false) {
-        return false;
+fn publish_station_ready(device: &Device, wifi: &EspWifi<'static>) {
+    let ready = wifi.is_connected().unwrap_or(false) && sta_address(wifi).is_some();
+    // start 和 poll 都由主循环调用，状态不变时无需获取会话锁。
+    if station_ready() != ready {
+        device.publish_network_change(|| {
+            STATION_READY.store(ready, Ordering::Release);
+            true
+        });
     }
-    sta_address(&state.wifi).is_some()
+}
+
+pub fn station_ready() -> bool {
+    STATION_READY.load(Ordering::Acquire)
 }
 
 /// 排队的操作为什么没成立。接口把 `error` 字段直接交给网页。

@@ -34,6 +34,8 @@
 //! 没有一个接口在请求里等 Wi-Fi：连接和扫描都只是排队，配置、30 秒等待和扫描
 //! 执行都在后台推进，HTTP 处理不占着状态锁。
 
+use std::sync::Arc;
+
 use esp_idf_svc::http::server::{EspHttpConnection, EspHttpServer, Method, Request};
 use esp_idf_svc::io::{EspIOError, Write};
 use esp_idf_svc::sys::EspError;
@@ -42,13 +44,13 @@ use crate::settings::{
     self,
     network::{Credentials, InvalidCredentials, NetworkId, Presence, Security},
 };
-use crate::wifi;
+use crate::{voice::Device, wifi};
 
 /// 表单体最多读这么多。SSID 32 字节、密码 64 字节，编码之后留足余量；
 /// 超过它的请求直接 413，不按对端给的长度开缓冲。
 const FORM_BUDGET: usize = 512;
 
-pub fn register(server: &mut EspHttpServer) -> Result<(), EspError> {
+pub fn register(server: &mut EspHttpServer, device: Arc<Device>) -> Result<(), EspError> {
     server.fn_handler("/api/status", Method::Get, status)?;
     server.fn_handler("/api/connect", Method::Post, connect)?;
     server.fn_handler("/api/networks", Method::Get, networks)?;
@@ -63,7 +65,9 @@ pub fn register(server: &mut EspHttpServer) -> Result<(), EspError> {
     server.fn_handler("/api/saved/forget", Method::Post, saved_forget)?;
     // 服务端设置独立于配网：读和写都通过 `settings`。
     server.fn_handler("/api/server", Method::Get, read_server)?;
-    server.fn_handler("/api/server", Method::Post, save_server)?;
+    server.fn_handler("/api/server", Method::Post, move |request| {
+        save_server(request, &device)
+    })?;
     Ok(())
 }
 
@@ -75,7 +79,10 @@ fn read_server(request: Request<&mut EspHttpConnection>) -> Result<(), EspIOErro
 /// 保存服务端地址。请求体契约和 `POST /api/connect` 一样；主机、端口和可选
 /// 路径都按原文交给 `settings`：主机为空不是地址，端口留空用默认端口，
 /// 路径由回显读到的值原样带回。
-fn save_server(mut request: Request<&mut EspHttpConnection>) -> Result<(), EspIOError> {
+fn save_server(
+    mut request: Request<&mut EspHttpConnection>,
+    device: &Device,
+) -> Result<(), EspIOError> {
     let mut buf = [0u8; FORM_BUDGET];
     let Some(length) = content_length(&request) else {
         return respond_json(request, 411, r#"{"error":"length"}"#);
@@ -95,7 +102,7 @@ fn save_server(mut request: Request<&mut EspHttpConnection>) -> Result<(), EspIO
     let host = form.host.unwrap_or_default();
     let port = form.port.unwrap_or_default();
     let path = form.path.unwrap_or_default();
-    match settings::save_server(&host, &port, &path) {
+    match settings::save_server(&host, &port, &path, device) {
         Ok(()) => {
             let body = settings::server_settings_json();
             respond_json(request, 200, &body)

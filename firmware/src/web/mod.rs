@@ -15,17 +15,21 @@
 mod api;
 mod assets;
 
+use std::sync::Arc;
+
 use esp_idf_svc::http::server::{Configuration as HttpConfig, EspHttpServer};
 
+use crate::voice::Device;
+
 /// 建立网页服务并常驻。服务对象必须一直活着，drop 掉就停了。
-pub fn start() {
+pub fn start(device: Arc<Device>) {
     let _ = std::thread::Builder::new()
         .name("web".into())
         .stack_size(12_288)
-        .spawn(serve);
+        .spawn(move || serve(device));
 }
 
-fn serve() {
+fn serve(device: Arc<Device>) {
     let Ok(mut server) = EspHttpServer::new(&HttpConfig {
         http_port: 80,
         stack_size: 12288,
@@ -36,7 +40,7 @@ fn serve() {
         return;
     };
     // 精确路由在前，通配在后。
-    if let Err(err) = api::register(&mut server) {
+    if let Err(err) = api::register(&mut server, device) {
         log::error!("管理接口没注册上 {err}");
     }
     if let Err(err) = assets::register(&mut server) {
