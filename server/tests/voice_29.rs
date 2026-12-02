@@ -290,6 +290,33 @@ async fn prepare_slow_station(device: &mut Device, fixture: &mut Fixture) -> (u6
 }
 
 #[tokio::test]
+async fn production_voice_connection_exchanges_heartbeats_while_idle() {
+    tokio::time::timeout(TIMEOUT, async {
+        let fixture = Fixture::start().await;
+        let (mut server, url) = fixture.voice().await;
+        let (mut device, _) = connect_async(url).await.unwrap();
+
+        let probe = b"ursa".as_slice().into();
+        device.send(Message::Ping(probe)).await.unwrap();
+        assert_eq!(
+            device.next().await.unwrap().unwrap(),
+            Message::Pong(b"ursa".as_slice().into())
+        );
+        assert!(matches!(
+            device.next().await.unwrap().unwrap(),
+            Message::Ping(_)
+        ));
+        device.flush().await.unwrap();
+
+        send(&mut device, json!({"type":"button_down"})).await;
+        expect(&mut device, json!({"type":"recording"}), false).await;
+        server.kill().await.unwrap();
+    })
+    .await
+    .expect("the production Voice Server should exchange idle heartbeats");
+}
+
+#[tokio::test]
 async fn agent_starts_without_voice_configuration() {
     tokio::time::timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
@@ -554,8 +581,18 @@ async fn ack(device: &mut Device, segment: u64) {
     send(device, json!({"type":"playback_ack","segment":segment})).await;
 }
 
+async fn receive_voice_frame(device: &mut Device) -> Message {
+    loop {
+        match device.next().await.unwrap().unwrap() {
+            Message::Ping(_) => device.flush().await.unwrap(),
+            Message::Pong(_) => {}
+            voice => return voice,
+        }
+    }
+}
+
 async fn receive(device: &mut Device, report: bool) -> Value {
-    let wire = device.next().await.unwrap().unwrap();
+    let wire = receive_voice_frame(device).await;
     let event: Value = serde_json::from_str(wire.to_text().unwrap()).unwrap();
     if report {
         println!("{event}");
@@ -568,7 +605,7 @@ async fn expect(device: &mut Device, expected: Value, report: bool) {
 }
 
 async fn receive_audio(device: &mut Device) -> protocol::voice::DownlinkAudio {
-    let wire = device.next().await.unwrap().unwrap();
+    let wire = receive_voice_frame(device).await;
     let Message::Binary(bytes) = wire else {
         panic!("expected binary PCM for the Spoken segment, got {wire:?}");
     };

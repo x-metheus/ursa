@@ -98,7 +98,6 @@ async fn report_offered_after_the_snapshot_is_delivered_once_by_its_active_goal_
         let mut device = system.connect().await;
         let subagent = system.handoff(&mut device, 1, 1, ARCHIVE).await;
         system.classification_event("Passed through background result classification");
-        system.transcription_finished();
 
         begin(&mut device, 7).await;
         let classification = system.model().await;
@@ -107,12 +106,11 @@ async fn report_offered_after_the_snapshot_is_delivered_once_by_its_active_goal_
             "the active goal should be classified"
         );
         let goals = classification_goals(&classification);
-        system.transcription_finished();
 
         // The snapshot already keys the active goal by its eventual Report ID.
         // Hold that decision until the completed Report has reached the connection.
         let completed = system.finish(subagent, 1, ARCHIVED).await;
-        let offered = system.stages.recv().await.unwrap();
+        let offered = system.offered_events.recv().await.unwrap();
         assert!(
             offered.contains("Offered") && offered.contains(&completed.report.id.0),
             "{offered}"
@@ -162,18 +160,11 @@ async fn report_arriving_after_the_voice_turn_passes_through_is_still_delivered(
         let (subagent, acceptance) = system.submit(&mut device, 1, 1, ARCHIVE).await;
         let observation = system.classification_events.try_recv().unwrap();
         assert!(observation.contains("Passed through background result classification"));
-        assert!(
-            system
-                .stages
-                .try_recv()
-                .unwrap()
-                .contains("transcription finished")
-        );
 
         // The Task request was accepted after the input was understood. Hold the
         // Subagent's response until the acceptance segment is awaiting playback acknowledgment.
         let completed = system.finish(subagent, 1, ARCHIVED).await;
-        let offered = system.stages.recv().await.unwrap();
+        let offered = system.offered_events.recv().await.unwrap();
         assert!(offered.contains("Offered") && offered.contains(&completed.report.id.0));
         ack(&mut device, acceptance, true).await;
         let report = timeout(TIMEOUT / 2, system.spoken(&mut device, ARCHIVED))
@@ -267,19 +258,18 @@ async fn interrupting_the_first_related_segment_leaves_the_second_report_pending
 #[tokio::test]
 async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_is_understood() {
     timeout(TIMEOUT, async {
-        for (transcript, outcome) in [
-            (Ok("  ".into()), "empty"),
-            (
-                Err(voice_server::SpeechError::new(
-                    voice_server::SpeechErrorKind::Connect,
-                    "fixture ASR failed",
-                )),
-                "failed",
-            ),
+        for transcript in [
+            Ok("  ".into()),
+            Err(voice_server::SpeechError::new(
+                voice_server::SpeechErrorKind::Connect,
+                "fixture ASR failed",
+            )),
         ] {
+            let failed = transcript.is_err();
             let (submitted, submission) = oneshot::channel();
             let (answer, transcription) = oneshot::channel();
-            let gate = Arc::new(Mutex::new(Some((submitted, transcription))));
+            let (resolved, resolution) = oneshot::channel();
+            let gate = Arc::new(Mutex::new(Some((submitted, transcription, resolved))));
             let transcribe: voice_server::Transcribe = Arc::new(move |mut recording| {
                 let gate = gate.clone();
                 Box::pin(async move {
@@ -290,9 +280,12 @@ async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_
                         [2, 0] => Ok(fixture::LOOKUP.into()),
                         [7, 0] => Ok("What is two plus two?".into()),
                         [21, 0] => {
-                            let (submitted, transcription) = gate.lock().unwrap().take().unwrap();
+                            let (submitted, transcription, resolved) =
+                                gate.lock().unwrap().take().unwrap();
                             submitted.send(()).unwrap();
-                            transcription.await.unwrap()
+                            let result = transcription.await.unwrap();
+                            resolved.send(()).unwrap();
+                            result
                         }
                         bytes => panic!("unexpected PCM bytes {bytes:?}"),
                     }
@@ -301,38 +294,28 @@ async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_
             let mut system = System::start_with_speech(Some(transcribe), None).await;
             let mut device = system.connect().await;
             let archive = system.handoff(&mut device, 1, 1, ARCHIVE).await;
-            assert!(
-                system
-                    .stages
-                    .recv()
-                    .await
-                    .unwrap()
-                    .contains("outcome=\"ok\"")
-            );
-
             begin(&mut device, 21).await;
             submission.await.unwrap();
             let archive = system.finish(archive, 1, ARCHIVED).await;
-            let offered = system.stages.recv().await.unwrap();
+            let offered = system.offered_events.recv().await.unwrap();
             assert!(
                 offered.contains("Offered") && offered.contains(&archive.report.id.0),
                 "{offered}"
             );
             ack(&mut device, 90_000, false).await;
             answer.send(transcript).unwrap();
-            let finished = system.stages.recv().await.unwrap();
-            assert!(
-                finished.contains(&format!("outcome=\"{outcome}\"")),
-                "{finished}"
-            );
-            if outcome == "failed" {
+            if failed {
                 assert_eq!(device.receive().await, json!({"type":"turn_failed"}));
+            } else {
+                // Empty text has no terminal device event. The provider signals
+                // in the same poll that returns the transcript to the session.
+                resolution.await.unwrap();
             }
             assert!(
                 timeout(Duration::from_millis(50), device.receive())
                     .await
                     .is_err(),
-                "the device spoke after {outcome} ASR"
+                "the device spoke without a usable transcript"
             );
             assert!(system.fixture.speech.try_recv().is_err());
 
