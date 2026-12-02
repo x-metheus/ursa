@@ -31,6 +31,9 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(test)]
+use std::sync::mpsc;
+
 use rig::conversation::{Conversation, Lineage};
 use rig_memory::SessionError;
 
@@ -38,7 +41,7 @@ use super::{
     AgentError, Persona,
     conversations::{ConversationId, Sessions},
     observations::{self, Observations, ValidatedObservations},
-    working_memory::{ProfilePrompt, WorkingMemory},
+    working_memory::{ProfilePrompt, prompt_context_at},
 };
 
 const HISTORY_CAPACITY: usize = 8;
@@ -63,6 +66,12 @@ pub struct TurnCacheStats {
     pub misses: u64,
     /// Conversation entries evicted because their cache reached capacity.
     pub evictions: u64,
+    /// Read-only candidate snapshots captured while a device was recording.
+    pub preheat_candidates: u64,
+    /// Captured candidates a submitted turn reused because the Message History version matched.
+    pub preheat_reuses: u64,
+    /// Captured candidates a submitted turn rejected because the Message History version changed.
+    pub preheat_discards: u64,
     /// Timings from the most recent turn that completed model preparation.
     pub latest_timings: Option<TurnPreparationTimings>,
 }
@@ -90,6 +99,38 @@ pub(super) struct TurnCache {
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
+    preheat_candidates: AtomicU64,
+    preheat_reuses: AtomicU64,
+    preheat_discards: AtomicU64,
+    #[cfg(test)]
+    latch: Mutex<Option<Arc<CandidateLatch>>>,
+}
+
+#[cfg(test)]
+pub(crate) struct CandidateLatch {
+    stage: &'static str,
+    reached: mpsc::Sender<()>,
+    released: Mutex<mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+impl CandidateLatch {
+    pub(crate) fn pair(stage: &'static str) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, wait_reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let latch = Arc::new(Self {
+            stage,
+            reached,
+            released: Mutex::new(released),
+        });
+        (latch, wait_reached, release)
+    }
+
+    fn pause(&self) {
+        if self.reached.send(()).is_ok() {
+            let _ = self.released.lock().expect("candidate latch").recv();
+        }
+    }
 }
 
 struct Entries {
@@ -142,6 +183,26 @@ struct CachedWorkingMemory {
     prompt: Arc<ProfilePrompt>,
 }
 
+/// A discardable snapshot read while a device records a voice turn.
+pub(super) struct TurnCandidate {
+    store: PathBuf,
+    conversation: ConversationId,
+    history: HistorySnapshot,
+    observations: Option<CachedObservations>,
+    working_memory: Option<CachedWorkingMemory>,
+}
+
+impl TurnCandidate {
+    pub(super) fn belongs_to(&self, sessions: &Sessions, id: &ConversationId) -> bool {
+        self.store == sessions.root() && self.conversation == *id
+    }
+
+    /// Whether this candidate was read at exactly `history`'s current version.
+    pub(super) fn recorded_at(&self, history: &HistorySnapshot) -> bool {
+        self.history.version.is_some() && self.history.version == history.version
+    }
+}
+
 impl TurnCache {
     pub(super) fn new(persona: &Persona) -> serde_json::Result<Self> {
         Ok(Self::with_capacity(
@@ -167,7 +228,28 @@ impl TurnCache {
             hits: AtomicU64::default(),
             misses: AtomicU64::default(),
             evictions: AtomicU64::default(),
+            preheat_candidates: AtomicU64::default(),
+            preheat_reuses: AtomicU64::default(),
+            preheat_discards: AtomicU64::default(),
+            #[cfg(test)]
+            latch: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn latch(&self, latch: Arc<CandidateLatch>) {
+        *self.latch.lock().expect("candidate latch") = Some(latch);
+    }
+
+    #[cfg(test)]
+    fn pause_candidate_at(&self, stage: &str) -> Option<Arc<CandidateLatch>> {
+        let latch = self
+            .latch
+            .lock()
+            .expect("candidate latch")
+            .take_if(|latch| latch.stage == stage)?;
+        latch.pause();
+        Some(latch)
     }
 
     pub(super) fn stats(&self) -> TurnCacheStats {
@@ -179,6 +261,9 @@ impl TurnCache {
             hits: self.hits.load(Relaxed),
             misses: self.misses.load(Relaxed),
             evictions: self.evictions.load(Relaxed),
+            preheat_candidates: self.preheat_candidates.load(Relaxed),
+            preheat_reuses: self.preheat_reuses.load(Relaxed),
+            preheat_discards: self.preheat_discards.load(Relaxed),
             latest_timings: self.entries().latest_timings,
         }
     }
@@ -187,32 +272,130 @@ impl TurnCache {
         self.entries().latest_timings = Some(timings);
     }
 
-    /// Load under the turn and deletion visibility locks. Publication follows a successful save.
+    /// Capture the inputs for a recording turn without taking the turn or visibility lock.
+    ///
+    /// Lookups can reuse matching cache entries. Storage reads stay local to the candidate,
+    /// and each part keeps its version for revalidation on submission.
+    pub(super) fn candidate(
+        &self,
+        sessions: &Sessions,
+        id: &ConversationId,
+        profile: &Path,
+    ) -> Result<TurnCandidate, AgentError> {
+        let path = sessions.log_path(id);
+        let file = FileVersion::read(&path).ok();
+        let history = match self.cached_history(sessions, id, file) {
+            Some((version, conversation)) => HistorySnapshot {
+                conversation: (*conversation).clone(),
+                version: Some(version),
+            },
+            None => self.read_history(sessions, id, &path, file)?,
+        };
+        // Keep the reached channel open until the capture has finished its remaining reads.
+        #[cfg(test)]
+        let _capture_latch = self.pause_candidate_at("capture");
+        let observations = (|| {
+            let path = sessions.file_path(&observations::file(id));
+            let before = FileVersion::read(&path).ok();
+            let (file, validated) = match self.cached_observations(sessions, id, before, &history) {
+                Some(validated) => (before?, validated),
+                None => {
+                    let validated = self
+                        .read_observations(sessions, id, &history.conversation)
+                        .ok()?;
+                    (unchanged_file(&path, before)?, validated)
+                }
+            };
+            Some(CachedObservations {
+                file,
+                history: history.version?,
+                validated,
+            })
+        })();
+        let working_memory = (|| {
+            let before = FileVersion::read(profile).ok();
+            let (file, prompt) = match self.cached_profile(profile, before) {
+                Some(prompt) => (before?, prompt),
+                None => {
+                    let prompt = self.read_profile(profile).ok()?;
+                    prompt.explicit_revision?;
+                    (unchanged_file(profile, before)?, prompt)
+                }
+            };
+            Some(CachedWorkingMemory {
+                path: profile.to_owned(),
+                file,
+                persona: Arc::clone(&self.persona),
+                prompt,
+            })
+        })();
+        self.preheat_candidates.fetch_add(1, Relaxed);
+        Ok(TurnCandidate {
+            store: sessions.root().to_owned(),
+            conversation: id.clone(),
+            history,
+            observations,
+            working_memory,
+        })
+    }
+
+    /// Re-read the log version under the turn and visibility locks before using a candidate.
+    /// Publication follows a successful save.
     pub(super) fn history(
         &self,
         sessions: &Sessions,
         id: &ConversationId,
+        candidate: Option<&TurnCandidate>,
     ) -> Result<HistorySnapshot, SessionError> {
         let path = sessions.log_path(id);
         let file = FileVersion::read(&path).ok();
-        let key = conversation_key(sessions, id);
-        let cached = self
-            .entries()
-            .history
-            .get(&key, |entry| Some(entry.version.file) == file)
-            .map(|entry| (entry.version, Arc::clone(&entry.conversation)));
-        if let Some((version, conversation)) = cached {
-            self.hits.fetch_add(1, Relaxed);
+        if let Some((version, conversation)) = self.cached_history(sessions, id, file) {
             return Ok(HistorySnapshot {
                 conversation: (*conversation).clone(),
                 version: Some(version),
             });
         }
+        if let Some(candidate) = candidate {
+            if let Some(version) = candidate.history.version.filter(|v| Some(v.file) == file) {
+                self.preheat_reuses.fetch_add(1, Relaxed);
+                return Ok(HistorySnapshot {
+                    conversation: candidate.history.conversation.clone(),
+                    version: Some(version),
+                });
+            }
+            self.preheat_discards.fetch_add(1, Relaxed);
+        }
+        self.read_history(sessions, id, &path, file)
+    }
+
+    fn cached_history(
+        &self,
+        sessions: &Sessions,
+        id: &ConversationId,
+        file: Option<FileVersion>,
+    ) -> Option<(HistoryVersion, Arc<Conversation>)> {
+        let key = conversation_key(sessions, id);
+        let cached = self
+            .entries()
+            .history
+            .get(&key, |entry| Some(entry.version.file) == file)
+            .map(|entry| (entry.version, Arc::clone(&entry.conversation)))?;
+        self.hits.fetch_add(1, Relaxed);
+        Some(cached)
+    }
+
+    fn read_history(
+        &self,
+        sessions: &Sessions,
+        id: &ConversationId,
+        path: &Path,
+        file: Option<FileVersion>,
+    ) -> Result<HistorySnapshot, SessionError> {
         self.misses.fetch_add(1, Relaxed);
         self.history_reads.fetch_add(1, Relaxed);
         let conversation = sessions.load(id)?;
         let version =
-            unchanged_file(&path, file).map(|file| HistoryVersion::new(file, &conversation));
+            unchanged_file(path, file).map(|file| HistoryVersion::new(file, &conversation));
         Ok(HistorySnapshot {
             conversation,
             version,
@@ -256,38 +439,45 @@ impl TurnCache {
         }
     }
 
+    /// Use candidate observations only after two matching file stamp checks under both
+    /// locks. A detected change discards the candidate and reloads from storage. The
+    /// candidate's source validation must also remain valid after the turn's append.
     pub(super) fn observations(
         &self,
         sessions: &Sessions,
         id: &ConversationId,
         history: &HistorySnapshot,
+        candidate: Option<&TurnCandidate>,
     ) -> Result<Arc<ValidatedObservations>, AgentError> {
         let path = sessions.file_path(&observations::file(id));
         let file = FileVersion::read(&path).ok();
-        let key = conversation_key(sessions, id);
-        let cached = self
-            .entries()
-            .observations
-            .get(&key, |entry| {
-                Some(entry.file) == file && Some(entry.history) == history.version
-            })
-            .map(|entry| Arc::clone(&entry.validated));
-        if let Some(cached) = cached {
-            self.hits.fetch_add(1, Relaxed);
+        if let Some(cached) = self.cached_observations(sessions, id, file, history) {
             return Ok(cached);
         }
-        self.misses.fetch_add(1, Relaxed);
-        self.observation_reads.fetch_add(1, Relaxed);
-        let mut hashes = 0;
-        let validated =
-            Observations::load_validated(sessions, id, &history.conversation, || hashes += 1)?;
-        self.observation_hashes.fetch_add(hashes, Relaxed);
-        let validated = Arc::new(validated);
-        // The maintenance worker can publish a new file while foreground validation runs.
+        let recorded = candidate
+            .and_then(|candidate| candidate.observations.as_ref())
+            .filter(|entry| {
+                Some(entry.file) == file
+                    && entry.validated.reusable_after_append
+                    && Some(entry.history.lineage) == history.version.map(|version| version.lineage)
+            })
+            .and_then(|entry| {
+                #[cfg(test)]
+                let _latch = self.pause_candidate_at("observations");
+                unchanged_file(&path, file).map(|file| (file, Arc::clone(&entry.validated)))
+            });
+        let (verified, validated) = match recorded {
+            Some((file, validated)) => (Some(file), validated),
+            None => {
+                let validated = self.read_observations(sessions, id, &history.conversation)?;
+                let verified = history.version.and_then(|_| unchanged_file(&path, file));
+                (verified, validated)
+            }
+        };
         if let Some(history) = history.version
-            && let Some(file) = unchanged_file(&path, file)
+            && let Some(file) = verified
             && self.entries().observations.insert(
-                key,
+                conversation_key(sessions, id),
                 CachedObservations {
                     file,
                     history,
@@ -300,26 +490,69 @@ impl TurnCache {
         Ok(validated)
     }
 
-    pub(super) fn working_memory(&self, memory: &WorkingMemory) -> io::Result<Arc<ProfilePrompt>> {
-        let path = memory.path();
-        let file = FileVersion::read(path).ok();
+    fn cached_observations(
+        &self,
+        sessions: &Sessions,
+        id: &ConversationId,
+        file: Option<FileVersion>,
+        history: &HistorySnapshot,
+    ) -> Option<Arc<ValidatedObservations>> {
+        let key = conversation_key(sessions, id);
         let cached = self
             .entries()
-            .working_memory
-            .as_ref()
+            .observations
+            .get(&key, |entry| {
+                Some(entry.file) == file && Some(entry.history) == history.version
+            })
+            .map(|entry| Arc::clone(&entry.validated))?;
+        self.hits.fetch_add(1, Relaxed);
+        Some(cached)
+    }
+
+    fn read_observations(
+        &self,
+        sessions: &Sessions,
+        id: &ConversationId,
+        history: &Conversation,
+    ) -> Result<Arc<ValidatedObservations>, AgentError> {
+        self.misses.fetch_add(1, Relaxed);
+        self.observation_reads.fetch_add(1, Relaxed);
+        let mut hashes = 0;
+        let validated = Observations::load_validated(sessions, id, history, || hashes += 1)?;
+        self.observation_hashes.fetch_add(hashes, Relaxed);
+        Ok(Arc::new(validated))
+    }
+
+    /// Use a candidate profile only after two matching file stamp checks under the turn
+    /// and visibility locks. A detected change discards the candidate and reloads from storage.
+    pub(super) fn working_memory(
+        &self,
+        path: &Path,
+        candidate: Option<&TurnCandidate>,
+    ) -> io::Result<Arc<ProfilePrompt>> {
+        let file = FileVersion::read(path).ok();
+        if let Some(cached) = self.cached_profile(path, file) {
+            return Ok(cached);
+        }
+        let recorded = candidate
+            .and_then(|candidate| candidate.working_memory.as_ref())
             .filter(|entry| {
                 entry.path == path && Some(entry.file) == file && entry.persona == self.persona
             })
-            .map(|entry| Arc::clone(&entry.prompt));
-        if let Some(cached) = cached {
-            self.hits.fetch_add(1, Relaxed);
-            return Ok(cached);
-        }
-        self.misses.fetch_add(1, Relaxed);
-        self.working_memory_reads.fetch_add(1, Relaxed);
-        let prompt = Arc::new(memory.prompt_context(&self.persona)?);
+            .and_then(|entry| {
+                #[cfg(test)]
+                let _latch = self.pause_candidate_at("profile");
+                unchanged_file(path, file).map(|file| (file, Arc::clone(&entry.prompt)))
+            });
+        let (verified, prompt) = match recorded {
+            Some((file, prompt)) => (Some(file), prompt),
+            None => {
+                let prompt = self.read_profile(path)?;
+                (unchanged_file(path, file), prompt)
+            }
+        };
         if prompt.explicit_revision.is_some()
-            && let Some(file) = unchanged_file(path, file)
+            && let Some(file) = verified
         {
             self.entries().working_memory = Some(CachedWorkingMemory {
                 path: path.to_owned(),
@@ -329,6 +562,25 @@ impl TurnCache {
             });
         }
         Ok(prompt)
+    }
+
+    fn cached_profile(&self, path: &Path, file: Option<FileVersion>) -> Option<Arc<ProfilePrompt>> {
+        let cached = self
+            .entries()
+            .working_memory
+            .as_ref()
+            .filter(|entry| {
+                entry.path == path && Some(entry.file) == file && entry.persona == self.persona
+            })
+            .map(|entry| Arc::clone(&entry.prompt))?;
+        self.hits.fetch_add(1, Relaxed);
+        Some(cached)
+    }
+
+    fn read_profile(&self, path: &Path) -> io::Result<Arc<ProfilePrompt>> {
+        self.misses.fetch_add(1, Relaxed);
+        self.working_memory_reads.fetch_add(1, Relaxed);
+        Ok(Arc::new(prompt_context_at(path, &self.persona)?))
     }
 
     fn entries(&self) -> MutexGuard<'_, Entries> {
@@ -443,11 +695,132 @@ impl Entries {
 #[cfg(test)]
 mod tests {
     use rig::completion::Message;
+    use rig_memory::Files;
 
     use super::*;
 
     fn conversation_id(name: &str) -> ConversationId {
         name.parse().expect("a conversation ID")
+    }
+
+    #[test]
+    fn a_cold_data_directory_stays_absent_while_a_candidate_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let sessions = Sessions::peek(&data).unwrap();
+        let cache = TurnCache::with_capacity("{}".into(), 4, 4);
+
+        assert!(
+            cache
+                .candidate(
+                    &sessions,
+                    &conversation_id("cold"),
+                    &data.join("working-memory.json"),
+                )
+                .is_ok()
+        );
+        assert!(!data.exists());
+        let stats = cache.stats();
+        assert_eq!(stats.preheat_candidates, 1);
+        assert_eq!(stats.history_reads, 1);
+        assert_eq!(stats.observation_reads, 1);
+        assert_eq!(stats.working_memory_reads, 1);
+        // A prewarm performs the same three cache lookups as a foreground turn.
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 3);
+    }
+
+    #[test]
+    fn capturing_a_candidate_takes_neither_the_turn_nor_the_visibility_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::open(dir.path()).unwrap();
+        let id = conversation_id("locked");
+        let _turn = sessions.lock_turn(&id).unwrap();
+        let _visibility = sessions.lock_visibility(false).unwrap();
+        let cache = TurnCache::with_capacity("{}".into(), 4, 4);
+
+        assert!(
+            cache
+                .candidate(&sessions, &id, &dir.path().join("working-memory.json"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_candidate_never_publishes_into_the_shared_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::open(dir.path()).unwrap();
+        let id = conversation_id("seeded");
+        let mut history = Conversation::new();
+        history.push(Message::user("Question"));
+        sessions.save(&id, &mut history).unwrap();
+        let cache = TurnCache::with_capacity("{}".into(), 4, 4);
+
+        cache
+            .candidate(&sessions, &id, &dir.path().join("working-memory.json"))
+            .unwrap();
+        let entries = cache.entries();
+        assert_eq!(entries.cached_histories(), 0);
+        assert_eq!(entries.cached_observations(), 0);
+        assert!(entries.working_memory.is_none());
+    }
+
+    #[test]
+    fn a_candidate_is_reused_only_while_the_stored_versions_still_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::open(dir.path()).unwrap();
+        let id = conversation_id("seeded");
+        let mut history = Conversation::new();
+        history.push(Message::user("Question"));
+        sessions.save(&id, &mut history).unwrap();
+        sessions
+            .store
+            .write_file(&observations::file(&id), b"[]")
+            .unwrap();
+        let profile = dir.path().join("working-memory.json");
+        fs::write(
+            &profile,
+            br#"{"preferred_name":"Aster","explicit_revision":9}"#,
+        )
+        .unwrap();
+        let cache = TurnCache::with_capacity("{}".into(), 4, 4);
+        let candidate = cache.candidate(&sessions, &id, &profile).unwrap();
+
+        let cache = TurnCache::with_capacity("{}".into(), 4, 4);
+        {
+            let _turn = sessions.lock_turn(&id).unwrap();
+            let _visibility = sessions.lock_visibility(true).unwrap();
+            let snapshot = cache.history(&sessions, &id, Some(&candidate)).unwrap();
+            assert_eq!(snapshot.conversation.messages(), history.messages());
+            assert!(candidate.recorded_at(&snapshot));
+            cache
+                .observations(&sessions, &id, &snapshot, Some(&candidate))
+                .unwrap();
+            let prompt = cache.working_memory(&profile, Some(&candidate)).unwrap();
+            assert_eq!(prompt.explicit_revision, Some(9));
+            let stats = cache.stats();
+            assert_eq!(stats.preheat_reuses, 1);
+            assert_eq!(stats.history_reads, 0);
+            assert_eq!(stats.observation_reads, 0);
+            assert_eq!(stats.working_memory_reads, 0);
+        }
+
+        let reply = Message::assistant("External reply");
+        let mut external = sessions.load(&id).unwrap();
+        external.push(reply.clone());
+        sessions.save(&id, &mut external).unwrap();
+        let cache = TurnCache::with_capacity("{}".into(), 4, 4);
+        let _turn = sessions.lock_turn(&id).unwrap();
+        let _visibility = sessions.lock_visibility(true).unwrap();
+        let snapshot = cache.history(&sessions, &id, Some(&candidate)).unwrap();
+        assert!(!candidate.recorded_at(&snapshot));
+        assert_eq!(
+            snapshot.conversation.messages().last().unwrap().as_ref(),
+            &reply
+        );
+        let stats = cache.stats();
+        assert_eq!(stats.preheat_discards, 1);
+        assert_eq!(stats.history_reads, 1);
     }
 
     #[test]
@@ -510,10 +883,12 @@ mod tests {
             let mut history = Conversation::new();
             history.push(Message::user("question"));
             sessions.save(&id, &mut history).expect("a saved history");
-            let mut snapshot = cache.history(&sessions, &id).expect("a loaded history");
+            let mut snapshot = cache
+                .history(&sessions, &id, None)
+                .expect("a loaded history");
             cache.history_appended(&sessions, &id, &mut snapshot);
             cache
-                .observations(&sessions, &id, &snapshot)
+                .observations(&sessions, &id, &snapshot, None)
                 .expect("loaded observations");
         }
 
@@ -534,14 +909,18 @@ mod tests {
         history.push(Message::user("question"));
         sessions.save(&id, &mut history).expect("a saved history");
 
-        let mut cold = cache.history(&sessions, &id).expect("a loaded history");
+        let mut cold = cache
+            .history(&sessions, &id, None)
+            .expect("a loaded history");
         cold.conversation.push(Message::user("second question"));
         sessions
             .save(&id, &mut cold.conversation)
             .expect("a saved history");
         cache.history_appended(&sessions, &id, &mut cold);
 
-        let warm = cache.history(&sessions, &id).expect("a cached history");
+        let warm = cache
+            .history(&sessions, &id, None)
+            .expect("a cached history");
         assert_eq!(warm.conversation.messages().len(), 2);
         assert_eq!(cache.stats().history_reads, 1);
         assert_eq!(cache.stats().hits, 1);
@@ -556,7 +935,9 @@ mod tests {
         let mut history = Conversation::new();
         history.push(Message::user("question"));
         sessions.save(&id, &mut history).expect("a saved history");
-        let mut snapshot = cache.history(&sessions, &id).expect("a loaded history");
+        let mut snapshot = cache
+            .history(&sessions, &id, None)
+            .expect("a loaded history");
         cache.history_appended(&sessions, &id, &mut snapshot);
 
         let mut external = sessions.load(&id).expect("another Agent's history");
@@ -565,7 +946,9 @@ mod tests {
             .save(&id, &mut external)
             .expect("another Agent's save");
 
-        let reloaded = cache.history(&sessions, &id).expect("a reloaded history");
+        let reloaded = cache
+            .history(&sessions, &id, None)
+            .expect("a reloaded history");
         assert_eq!(reloaded.conversation.messages().len(), 2);
         assert_eq!(cache.stats().history_reads, 2);
         assert_eq!(cache.stats().misses, 2);

@@ -21,8 +21,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, Span};
 
 use crate::agent::{
-    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, Reply, ResultDelivery,
-    ResultSegment,
+    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, Preheat, Reply,
+    ResultDelivery, ResultSegment,
 };
 
 use self::{
@@ -267,22 +267,27 @@ impl TurnTiming {
 enum Phase {
     Idle,
     Recording(Recording),
-    Transcribing(Transcript),
+    Transcribing {
+        transcript: Transcript,
+        preheat: Preheat,
+    },
     Reply(Box<Playback>),
 }
 
 struct Recording {
     audio: mpsc::Sender<Vec<u8>>,
     transcript: Transcript,
+    preheat: Preheat,
     bytes: usize,
 }
 
 impl Recording {
-    fn start(transcribe: &Transcribe, span: &Span) -> Self {
+    fn start(transcribe: &Transcribe, span: &Span, preheat: Preheat) -> Self {
         let (audio, incoming) = mpsc::channel(RECORDING_QUEUE_FRAMES);
         Self {
             audio,
             transcript: Box::pin(transcribe(incoming).instrument(span.clone())),
+            preheat,
             bytes: 0,
         }
     }
@@ -300,10 +305,10 @@ impl Recording {
         Ok(())
     }
 
-    fn finish(self) -> Transcript {
+    fn finish(self) -> (Transcript, Preheat) {
         // Tell the running provider to send its terminal packet by closing its input.
         drop(self.audio);
-        self.transcript
+        (self.transcript, self.preheat)
     }
 }
 
@@ -579,7 +584,7 @@ impl Phase {
                 None => pending().await,
             },
             Phase::Recording(recording) => Work::Transcript(recording.transcript.as_mut().await),
-            Phase::Transcribing(task) => Work::Transcript(task.await),
+            Phase::Transcribing { transcript, .. } => Work::Transcript(transcript.await),
             Phase::Reply(playback) => playback.next(results).await,
         }
     }
@@ -611,7 +616,7 @@ async fn session(
                 Some(UplinkFrame::Control(event)) => match event {
                     DeviceEvent::ButtonDown if !matches!(phase, Phase::Recording(_)) => {
                         let pressed_at = Instant::now();
-                        if matches!(phase, Phase::Transcribing(_)) && let Some(turn) = &timing {
+                        if matches!(phase, Phase::Transcribing { .. }) && let Some(turn) = &timing {
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, since_button_up_ms = turn.since_submit_ms(), "transcription interrupted");
                         }
                         if let Phase::Reply(mut playback) = std::mem::replace(&mut phase, Phase::Idle) {
@@ -631,7 +636,9 @@ async fn session(
                         turn_number += 1;
                         let turn = TurnTiming::new(&connection_span, turn_number, pressed_at);
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, "button down");
-                        phase = Phase::Recording(Recording::start(transcribe, &turn.span));
+                        // Recording prewarms context without taking locks, writing or calling a model.
+                        let preheat = agent.preheat(conversation.clone());
+                        phase = Phase::Recording(Recording::start(transcribe, &turn.span, preheat));
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, "transcription started");
                         send_control(&mut transport, VoiceEvent::Recording).await?;
                         tracing::debug!(target: "ursa::voice", parent: &turn.span, elapsed_ms = pressed_at.elapsed().as_millis(), "recording signal sent");
@@ -648,7 +655,8 @@ async fn session(
                         if recording.bytes != 0 {
                             turn.submitted_at = Some(submitted_at);
                             results.await_input();
-                            phase = Phase::Transcribing(recording.finish());
+                            let (transcript, preheat) = recording.finish();
+                            phase = Phase::Transcribing { transcript, preheat };
                         }
                     }
                     DeviceEvent::PlaybackAck { segment } => {
@@ -695,14 +703,17 @@ async fn session(
             work = phase.next(&results) => match work {
                 Work::Transcript(result) => {
                     let turn = timing.as_ref().expect("transcription has timing");
-                    let result = if matches!(phase, Phase::Recording(_)) {
-                        results.await_input();
-                        result.and(Err(SpeechError::new(
-                            SpeechErrorKind::Truncated,
-                            "transcription completed before the recording ended",
-                        )))
-                    } else {
-                        result
+                    let (result, preheat) = match std::mem::replace(&mut phase, Phase::Idle) {
+                        Phase::Transcribing { preheat, .. } => (result, preheat),
+                        Phase::Recording(_) => {
+                            results.await_input();
+                            let error = SpeechError::new(
+                                SpeechErrorKind::Truncated,
+                                "transcription completed before the recording ended",
+                            );
+                            (result.and(Err(error)), Preheat::default())
+                        }
+                        _ => unreachable!("transcription finished outside a recording"),
                     };
                     let has_text = result.as_ref().is_ok_and(|text| !text.trim().is_empty());
                     let outcome = match &result {
@@ -715,16 +726,16 @@ async fn session(
                     match result {
                         Ok(text) if has_text => {
                             let cancel = CancellationToken::new();
-                            let replies = agent.ask_with_result_delivery(
-                                &results, text.clone(), previous_delivery.clone(), cancel.clone(),
+                            let replies = agent.ask_with_result_delivery_preheated(
+                                &results, text.clone(), previous_delivery.clone(), cancel.clone(), preheat,
                             ).instrument(turn.span.clone()).await?;
                             phase = Phase::Reply(Box::new(Playback::new(replies, cancel, text)));
                         }
-                        Ok(_) => phase = Phase::Idle,
+                        Ok(_) => (),
                         Err(error) => {
+                            drop(preheat);
                             tracing::warn!(parent: &turn.span, %error, kind = ?error.kind,
                                 retryable = error.is_retryable(), "speech transcription failed");
-                            phase = Phase::Idle;
                             send_control(&mut transport, VoiceEvent::TurnFailed).await?;
                         }
                     }
@@ -856,6 +867,7 @@ mod tests {
         let mut recording = Recording {
             audio,
             transcript: Box::pin(pending()),
+            preheat: Preheat::default(),
             bytes: 0,
         };
 

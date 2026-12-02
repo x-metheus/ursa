@@ -150,15 +150,20 @@ pub(super) struct Sessions {
 
 impl Sessions {
     pub(super) fn open(data_dir: &Path) -> Result<Self, SessionError> {
-        let root = data_dir.join("voice-sessions");
-        let sessions = Self {
-            store: DirStore::open(&root)?,
-            root,
-        };
+        let sessions = Self::peek(data_dir.join("voice-sessions"))?;
         fs::create_dir_all(sessions.turn_locks())?;
         fs::create_dir_all(sessions.observation_locks())?;
         open_or_create_lock_file(&sessions.visibility_lock())?;
         Ok(sessions)
+    }
+
+    /// A read-only view of the same store. Unlike `open`, nothing is created.
+    pub(super) fn peek(root: impl Into<PathBuf>) -> Result<Self, SessionError> {
+        let root = root.into();
+        Ok(Self {
+            store: DirStore::open(&root)?,
+            root,
+        })
     }
 
     pub(super) fn turn_locks(&self) -> PathBuf {
