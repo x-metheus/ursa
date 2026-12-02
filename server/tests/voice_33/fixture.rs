@@ -9,7 +9,6 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Bytes,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
@@ -38,6 +37,8 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
+#[path = "../support/asr_ws.rs"]
+mod asr_ws;
 #[path = "../support/tts_ws.rs"]
 mod tts_ws;
 
@@ -55,6 +56,7 @@ pub const ANNOUNCE_THIRD: &str = "In thirty seconds, announce the current statio
 pub struct Fixture {
     directory: tempfile::TempDir,
     address: String,
+    asr: asr_ws::Fixture,
     tts: tts_ws::Fixture,
     pub models: mpsc::UnboundedReceiver<Request>,
     pub calls: mpsc::UnboundedReceiver<Request>,
@@ -95,6 +97,7 @@ impl Fixture {
             },
         )
         .await;
+        let asr = asr_ws::Fixture::start(transcribe).await;
         let app = Router::new()
             .route(
                 "/chat/completions",
@@ -103,14 +106,14 @@ impl Fixture {
             .route(
                 "/mcp",
                 post(move |Json(body)| mcp(mcp_tx.clone(), count.clone(), body)),
-            )
-            .route("/audio/transcriptions", post(transcribe));
+            );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             directory: tempfile::tempdir().unwrap(),
             address,
+            asr,
             tts,
             models,
             calls,
@@ -129,9 +132,8 @@ impl Fixture {
         self.directory.path()
     }
 
-    #[allow(dead_code)] // Also shared with the in-process Voice Server tests in #34.
-    pub fn provider_url(&self) -> &str {
-        &self.address
+    pub fn transcription_url(&self) -> &str {
+        &self.asr.url
     }
 
     pub fn synthesis_url(&self) -> &str {
@@ -184,13 +186,15 @@ impl Fixture {
         cmd.current_dir(self.data())
             .env_clear()
             .env("URSA_PROVIDER_TEST_API_KEY", "fixture")
+            .env("URSA_PROVIDER_TEST_ASR_API_KEY", "fixture")
+            .env("URSA_PROVIDER_TEST_ASR_KIND", "volc_agent_plan")
             .env("URSA_PROVIDER_TEST_TTS_API_KEY", "fixture")
             .env("URSA_PROVIDER_TEST_TTS_KIND", "volc_agent_plan")
             .env("URSA_TEXT_PROVIDER", "test")
             .env("URSA_TEXT_BASE_URL", &self.address)
             .env("URSA_TEXT_MODEL", "fixture")
-            .env("URSA_TRANSCRIBE_PROVIDER", "test")
-            .env("URSA_TRANSCRIBE_BASE_URL", &self.address)
+            .env("URSA_TRANSCRIBE_PROVIDER", "test_asr")
+            .env("URSA_TRANSCRIBE_BASE_URL", self.transcription_url())
             .env("URSA_TRANSCRIBE_MODEL", "fixture")
             .env("URSA_SYNTHESIZE_PROVIDER", "test_tts")
             .env("URSA_SYNTHESIZE_BASE_URL", self.synthesis_url())
@@ -352,18 +356,11 @@ async fn mcp(
     Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
 }
 
-async fn transcribe(body: Bytes) -> Json<Value> {
-    let wav = body
-        .windows(4)
-        .position(|window| window == b"RIFF")
-        .unwrap();
-    let offset = body[wav..]
-        .windows(4)
-        .position(|window| window == b"data")
-        .unwrap()
-        + wav;
-    assert_eq!(&body[offset + 4..offset + 8], &2_u32.to_le_bytes());
-    let text = match body[offset + 8] {
+fn transcribe(pcm: &[u8]) -> &'static str {
+    let [sample, 0] = pcm else {
+        panic!("unexpected PCM {pcm:?}");
+    };
+    match sample {
         1 => HANDOFF,
         2 => LOOKUP,
         3 => CANCEL,
@@ -381,9 +378,8 @@ async fn transcribe(body: Bytes) -> Json<Value> {
         15 => "Look up the recent executions of scheduled task two.",
         16 => "Drop tomorrow's forecast. For that same archive, also check the timestamp.",
         17 => ANNOUNCE_THIRD,
-        _ => panic!("unexpected PCM"),
-    };
-    Json(json!({"text":text}))
+        _ => panic!("unexpected PCM sample {sample}"),
+    }
 }
 
 pub async fn ask(

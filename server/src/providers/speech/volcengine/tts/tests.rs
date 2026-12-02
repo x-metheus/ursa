@@ -198,11 +198,7 @@ async fn assert_segment(open: &OpenSynthesis, text: &str, expected: &[&[i16]]) {
 }
 
 fn open_loopback(endpoint: Endpoint) -> OpenSynthesis {
-    synthesize_streaming(
-        reqwest::Client::new(),
-        endpoint,
-        Some("fixture-voice".into()),
-    )
+    synthesize_streaming(endpoint, Some("fixture-voice".into()))
 }
 
 #[tokio::test]
@@ -367,11 +363,7 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
         wait_for_disconnect(peer).await;
     }).await;
     endpoint.base_url = endpoint.base_url.replacen("ws://", "http://", 1);
-    let open = synthesize_streaming(
-        reqwest::Client::new(),
-        endpoint,
-        Some("fixture-voice".into()),
-    );
+    let open = synthesize_streaming(endpoint, Some("fixture-voice".into()));
     let session = open(SynthesisContext {
         turn_text: "context stays local".into(),
         segment: 7,
@@ -394,9 +386,7 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
 fn open_with_timeouts(endpoint: Endpoint, timeouts: SynthesisTimeouts) -> OpenSynthesis {
     let client = Arc::new(VolcTtsClient::new(
         VolcTtsEndpoint {
-            url: endpoint.base_url,
-            api_key: endpoint.api_key,
-            resource_id: endpoint.model,
+            connection: endpoint.into(),
             voice_type: "fixture-voice".into(),
         },
         timeouts,

@@ -2,7 +2,7 @@ use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Body,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
@@ -35,6 +35,8 @@ type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "voice_29/asr.rs"]
 mod asr;
+#[path = "support/asr_ws.rs"]
+mod asr_ws;
 #[path = "support/profile.rs"]
 mod profile;
 #[path = "support/tts_ws.rs"]
@@ -601,6 +603,7 @@ struct Fixture {
     gates: Arc<Gates>,
     events: mpsc::UnboundedReceiver<Value>,
     synthesis: mpsc::UnboundedReceiver<(String, String)>,
+    asr: asr_ws::Fixture,
     tts: tts_ws::Fixture,
 }
 
@@ -641,14 +644,11 @@ impl Fixture {
         )
         .await;
         let asr_events = tx.clone();
+        let asr = asr_ws::Fixture::start(move |pcm| transcribe(&asr_events, pcm)).await;
         let mcp_events = tx.clone();
         let model_gates = gates.clone();
         let mcp_gates = gates.clone();
         let app = Router::new()
-            .route(
-                "/audio/transcriptions",
-                post(move |body| transcribe(asr_events.clone(), body)),
-            )
             .route(
                 "/chat/completions",
                 post(move |body| model(tx.clone(), model_gates.clone(), body)),
@@ -666,6 +666,7 @@ impl Fixture {
             gates,
             events,
             synthesis,
+            asr,
             tts,
         }
     }
@@ -675,13 +676,15 @@ impl Fixture {
         cmd.current_dir(self.directory.path())
             .env_clear()
             .env("URSA_PROVIDER_TEST_API_KEY", "fixture")
+            .env("URSA_PROVIDER_TEST_ASR_API_KEY", "fixture")
+            .env("URSA_PROVIDER_TEST_ASR_KIND", "volc_agent_plan")
             .env("URSA_PROVIDER_TEST_TTS_API_KEY", "fixture")
             .env("URSA_PROVIDER_TEST_TTS_KIND", "volc_agent_plan")
             .env("URSA_TEXT_PROVIDER", "test")
             .env("URSA_TEXT_BASE_URL", &self.address)
             .env("URSA_TEXT_MODEL", "fixture")
-            .env("URSA_TRANSCRIBE_PROVIDER", "test")
-            .env("URSA_TRANSCRIBE_BASE_URL", &self.address)
+            .env("URSA_TRANSCRIBE_PROVIDER", "test_asr")
+            .env("URSA_TRANSCRIBE_BASE_URL", &self.asr.url)
             .env("URSA_TRANSCRIBE_MODEL", "fixture")
             .env("URSA_SYNTHESIZE_PROVIDER", "test_tts")
             .env("URSA_SYNTHESIZE_BASE_URL", &self.tts.url)
@@ -709,22 +712,19 @@ impl Fixture {
     }
 }
 
-async fn transcribe(events: mpsc::UnboundedSender<Value>, body: Bytes) -> Json<Value> {
-    let wav = body
-        .windows(4)
-        .position(|window| window == b"RIFF")
-        .unwrap();
-    let data = body[wav..]
-        .windows(4)
-        .position(|window| window == b"data")
-        .unwrap();
-    let offset = wav + data + 4;
-    assert_eq!(&body[offset..offset + 4], &2_u32.to_le_bytes());
-    let sample = body[offset + 4];
+fn transcribe(events: &mpsc::UnboundedSender<Value>, pcm: &[u8]) -> &'static str {
+    let [sample, 0] = pcm else {
+        panic!("unexpected PCM {pcm:?}");
+    };
     events.send(json!({"asr":sample})).unwrap();
-    Json(
-        json!({"text":match sample { 21 => INPUT, 22 => FOLLOW_UP, 23 => BATCH_INPUT, 24 => SLOW_INPUT, 25 => CONTINUOUS_INPUT, _ => panic!("unexpected PCM") }}),
-    )
+    match sample {
+        21 => INPUT,
+        22 => FOLLOW_UP,
+        23 => BATCH_INPUT,
+        24 => SLOW_INPUT,
+        25 => CONTINUOUS_INPUT,
+        _ => panic!("unexpected PCM sample {sample}"),
+    }
 }
 
 async fn model(

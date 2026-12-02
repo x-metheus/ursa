@@ -50,7 +50,7 @@ async fn sends_audio_to_asr_before_button_up_and_only_submits_final_text() {
                 .all(|sample| *sample == [21, 0])
         );
         socket
-            .send(asr_response("partial transcript", false))
+            .send(asr_ws::response("partial transcript", false))
             .await
             .unwrap();
         audio_received.send(()).unwrap();
@@ -60,7 +60,10 @@ async fn sends_audio_to_asr_before_button_up_and_only_submits_final_text() {
         assert_eq!(&last[8..], &[42, 0]);
         end_received.send(()).unwrap();
         release_final_result.await.unwrap();
-        socket.send(asr_response(FOLLOW_UP, true)).await.unwrap();
+        socket
+            .send(asr_ws::response(FOLLOW_UP, true))
+            .await
+            .unwrap();
     });
 
     let (mut server, url) = voice_with_asr(&fixture, asr_address).await;
@@ -128,7 +131,7 @@ async fn repressing_boot_discards_the_pending_final_transcript() {
                 audio[1], 0x22,
                 "a full final packet carries the terminal flag"
             );
-            old.send(asr_response("obsolete ASR result", false))
+            old.send(asr_ws::response("obsolete ASR result", false))
                 .await
                 .unwrap();
             first_recording.send(()).unwrap();
@@ -144,7 +147,10 @@ async fn repressing_boot_discards_the_pending_final_transcript() {
             let audio = current.next().await.unwrap().unwrap().into_data();
             assert_eq!(&audio[8..], &[22, 0]);
             assert_eq!(audio[1], 0x22);
-            current.send(asr_response(FOLLOW_UP, true)).await.unwrap();
+            current
+                .send(asr_ws::response(FOLLOW_UP, true))
+                .await
+                .unwrap();
         });
         let (mut server, url) = voice_with_asr(&fixture, asr_address).await;
         let (mut device, _) = connect_async(url).await.unwrap();
@@ -173,18 +179,6 @@ async fn repressing_boot_discards_the_pending_final_transcript() {
 
 async fn voice_with_asr(fixture: &Fixture, address: String) -> (Child, String) {
     let mut command = fixture.command();
-    command
-        .env("URSA_PROVIDER_TEST_ASR_API_KEY", "fixture")
-        .env("URSA_PROVIDER_TEST_ASR_KIND", "volc_agent_plan")
-        .env("URSA_TRANSCRIBE_PROVIDER", "test_asr")
-        .env("URSA_TRANSCRIBE_BASE_URL", address);
+    command.env("URSA_TRANSCRIBE_BASE_URL", address);
     Fixture::start_voice(command).await
-}
-
-fn asr_response(text: &str, last: bool) -> Message {
-    let payload = json!({"result":{"text":text}}).to_string();
-    let mut frame = vec![0x11, if last { 0x92 } else { 0x90 }, 0x10, 0];
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload.as_bytes());
-    Message::Binary(frame.into())
 }

@@ -269,7 +269,13 @@ async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_
     timeout(TIMEOUT, async {
         for (transcript, outcome) in [
             (Ok("  ".into()), "empty"),
-            (Err("fixture ASR failed".into()), "failed"),
+            (
+                Err(voice_server::SpeechError::new(
+                    voice_server::SpeechErrorKind::Connect,
+                    "fixture ASR failed",
+                )),
+                "failed",
+            ),
         ] {
             let (submitted, submission) = oneshot::channel();
             let (answer, transcription) = oneshot::channel();

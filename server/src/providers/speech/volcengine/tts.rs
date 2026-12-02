@@ -1,23 +1,14 @@
 //! Volcengine Seed-TTS 2.0 bidirectional WebSocket synthesis.
 
 use std::{
-    future::pending,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use futures::{FutureExt, SinkExt, StreamExt};
-use reqwest::header::{HeaderMap, HeaderValue};
+use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{
-    net::TcpStream,
-    sync::mpsc,
-    time::{Instant, sleep_until, timeout, timeout_at},
-};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
+use tokio::{sync::mpsc, time::Instant};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::voice_server::{
     SynthesisContext, SynthesisError, SynthesisErrorKind, SynthesisInput, SynthesisOutput,
@@ -26,14 +17,12 @@ use crate::voice_server::{
 
 use super::protocol::{TtsClientEvent, TtsServerEvent, build_tts_request, parse_tts_response};
 
+use super::transport::{self, Connection, Socket};
+
 pub(in crate::providers::speech) const DEFAULT_VOLC_TTS_VOICE: &str = "zh_female_vv_uranus_bigtts";
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
 pub(in crate::providers::speech) struct VolcTtsEndpoint {
-    pub url: String,
-    pub api_key: String,
-    pub resource_id: String,
+    pub connection: Connection,
     pub voice_type: String,
 }
 
@@ -120,14 +109,9 @@ impl VolcTtsClient {
             return Ok((socket, id));
         }
 
-        let mut socket = timeout(self.timeouts.connect, connect(&self.endpoint))
-            .await
-            .map_err(|_| {
-                SynthesisError::new(
-                    SynthesisErrorKind::Connect,
-                    "timed out waiting for ConnectionStarted",
-                )
-            })??;
+        let mut socket = Deadline::new(SynthesisErrorKind::Connect, self.timeouts.connect)
+            .run(connect(&self.endpoint.connection))
+            .await?;
         let id = self.start_session(&mut socket).await?;
         Ok((socket, id))
     }
@@ -149,22 +133,6 @@ impl VolcTtsClient {
             .await?;
         Ok(id)
     }
-}
-
-/// Build the required headers for Volcengine OpenSpeech V3 API.
-fn build_volc_headers(api_key: &str, resource_id: &str) -> Result<HeaderMap, SynthesisError> {
-    let mut headers = HeaderMap::new();
-    for (name, value) in [("x-api-key", api_key), ("x-api-resource-id", resource_id)] {
-        let mut value = HeaderValue::from_str(value).map_err(|_| {
-            SynthesisError::new(
-                SynthesisErrorKind::Connect,
-                format!("invalid {name} header"),
-            )
-        })?;
-        value.set_sensitive(true);
-        headers.insert(name, value);
-    }
-    Ok(headers)
 }
 
 /// Open a logical synthesis session on the shared Volcengine client.
@@ -194,25 +162,11 @@ pub(in crate::providers::speech) fn open(
     })
 }
 
-async fn connect(endpoint: &VolcTtsEndpoint) -> Result<Socket, SynthesisError> {
-    let url = if let Some(rest) = endpoint.url.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = endpoint.url.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        endpoint.url.clone()
-    };
-    let connect_error = |message: String| SynthesisError::new(SynthesisErrorKind::Connect, message);
-    let mut request = url
-        .into_client_request()
-        .map_err(|error| connect_error(error.to_string()))?;
-    request.headers_mut().extend(build_volc_headers(
-        &endpoint.api_key,
-        &endpoint.resource_id,
-    )?);
-    let (mut socket, _) = connect_async(request)
+async fn connect(connection: &Connection) -> Result<Socket, SynthesisError> {
+    let mut socket = connection
+        .connect()
         .await
-        .map_err(|error| connect_error(error.to_string()))?;
+        .map_err(|error| SynthesisError::new(SynthesisErrorKind::Connect, error.message))?;
     send(&mut socket, TtsClientEvent::StartConnection, &json!({})).await?;
     expect_event(&mut socket, None, TtsServerEvent::ConnectionStarted).await?;
     Ok(socket)
@@ -239,15 +193,9 @@ async fn send(
     payload: &Value,
 ) -> Result<(), SynthesisError> {
     let frame = build_tts_request(event, payload.to_string().as_bytes())?;
-    socket
-        .send(Message::Binary(frame.into()))
+    transport::send(socket, frame, "failed to send synthesis request")
         .await
-        .map_err(|error| {
-            SynthesisError::new(
-                SynthesisErrorKind::Protocol,
-                format!("failed to send synthesis request: {error}"),
-            )
-        })
+        .map_err(|error| SynthesisError::new(SynthesisErrorKind::Protocol, error.message))
 }
 
 async fn receive_event(
@@ -255,30 +203,25 @@ async fn receive_event(
     session_id: Option<&str>,
 ) -> Result<TtsServerEvent, SynthesisError> {
     loop {
-        match socket.next().await.transpose() {
-            Ok(Some(Message::Binary(bytes))) => match parse_tts_response(&bytes, session_id)? {
+        let message = transport::read(
+            socket,
+            "failed to receive synthesis frame",
+            "synthesis socket closed before SessionFinished",
+        )
+        .await
+        .map_err(|error| SynthesisError::new(SynthesisErrorKind::Protocol, error.message))?;
+        match message {
+            Message::Binary(bytes) => match parse_tts_response(&bytes, session_id)? {
                 TtsServerEvent::Unknown(event) => {
                     tracing::debug!(event, "ignored unknown Volcengine synthesis event")
                 }
                 event => return Ok(event),
             },
-            Ok(Some(Message::Ping(_) | Message::Pong(_))) => {}
-            Ok(Some(Message::Close(_)) | None) => {
-                return Err(SynthesisError::new(
-                    SynthesisErrorKind::Protocol,
-                    "synthesis socket closed before SessionFinished",
-                ));
-            }
-            Ok(Some(_)) => {
+            Message::Ping(_) | Message::Pong(_) => {}
+            _ => {
                 return Err(SynthesisError::new(
                     SynthesisErrorKind::Protocol,
                     "expected binary synthesis frame",
-                ));
-            }
-            Err(error) => {
-                return Err(SynthesisError::new(
-                    SynthesisErrorKind::Protocol,
-                    format!("failed to receive synthesis frame: {error}"),
                 ));
             }
         }
@@ -363,14 +306,21 @@ async fn stream_session(
 #[derive(Clone, Copy)]
 struct Deadline {
     kind: SynthesisErrorKind,
-    at: Instant,
+    transport: transport::Deadline,
 }
 
 impl Deadline {
     fn new(kind: SynthesisErrorKind, budget: Duration) -> Self {
+        let expected = match kind {
+            SynthesisErrorKind::Connect => "ConnectionStarted",
+            SynthesisErrorKind::FirstAudio => "session setup or first PCM chunk",
+            SynthesisErrorKind::Stall => "next PCM chunk while input is open",
+            SynthesisErrorKind::Finish => "more PCM or SessionFinished after ending input",
+            _ => "synthesis progress",
+        };
         Self {
             kind,
-            at: Instant::now() + budget,
+            transport: transport::Deadline::new(budget, expected),
         }
     }
 
@@ -378,28 +328,19 @@ impl Deadline {
         self,
         future: impl Future<Output = Result<T, SynthesisError>>,
     ) -> Result<T, SynthesisError> {
-        timeout_at(self.at, future)
+        self.transport
+            .run(future)
             .await
-            .map_err(|_| self.error())?
-    }
-
-    fn error(self) -> SynthesisError {
-        let expected = match self.kind {
-            SynthesisErrorKind::FirstAudio => "session setup or first PCM chunk",
-            SynthesisErrorKind::Stall => "next PCM chunk while input is open",
-            SynthesisErrorKind::Finish => "more PCM or SessionFinished after ending input",
-            _ => "synthesis progress",
-        };
-        SynthesisError::new(self.kind, format!("timed out waiting for {expected}"))
+            .map_err(|error| SynthesisError::new(self.kind, error.message))?
     }
 }
 
 async fn wait_for_deadline(deadline: Option<Deadline>) -> SynthesisError {
-    let Some(deadline) = deadline else {
-        return pending().await;
-    };
-    sleep_until(deadline.at).await;
-    deadline.error()
+    let error = transport::Deadline::wait(deadline.map(|deadline| deadline.transport)).await;
+    SynthesisError::new(
+        deadline.expect("only an armed deadline can expire").kind,
+        error.message,
+    )
 }
 
 #[cfg(test)]
