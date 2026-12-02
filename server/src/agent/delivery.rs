@@ -8,26 +8,46 @@
 
 use super::{BackgroundResultId, SourceRef};
 
+/// Identifies a text-bearing assistant reply within the turn started by a saved input.
+/// Tool-only completions do not produce a Spoken segment or consume an ordinal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplySource {
+    input: SourceRef,
+    ordinal: usize,
+}
+
+impl ReplySource {
+    pub(super) fn first(input: SourceRef) -> Self {
+        Self { input, ordinal: 1 }
+    }
+
+    pub(super) fn advance(&mut self) {
+        self.ordinal += 1;
+    }
+}
+
 /// The generated text a Spoken segment spoke.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeliverySource {
-    /// A model reply for the turn that this user message started. The reply's own
-    /// assistant message has no identity while its text is still streaming.
-    Reply(SourceRef),
+    /// A specific spoken reply, identifiable before its assistant message is saved.
+    Reply(ReplySource),
     /// A saved Report or Scheduled Execution, named by its stable result ID.
     Result(BackgroundResultId),
 }
 
 impl DeliverySource {
-    /// Name a model reply by its turn's saved user message.
+    /// Name the first spoken model reply to a saved user message.
     pub fn reply(source: &SourceRef) -> Self {
-        Self::Reply(source.clone())
+        Self::Reply(ReplySource::first(source.clone()))
     }
 
     /// Describe the source using the stable wording of the model preamble.
     pub fn describe(&self) -> String {
         match self {
-            Self::Reply(source) => format!("reply to {}", source.message_id),
+            Self::Reply(source) => format!(
+                "reply to {}, spoken reply {}",
+                source.input.message_id, source.ordinal
+            ),
             Self::Result(BackgroundResultId::SubagentReport(id)) => format!("report {}", id.0),
             Self::Result(BackgroundResultId::ScheduledExecution(id)) => {
                 format!("scheduled execution {id}")

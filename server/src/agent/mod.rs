@@ -52,7 +52,7 @@ mod working_memory;
 
 pub use background_results::{BackgroundResult, BackgroundResultId, ResultDelivery, ResultSegment};
 pub use conversations::{ConversationId, Original, SourceRef};
-pub use delivery::{Delivery, DeliveryPoint, DeliverySource};
+pub use delivery::{Delivery, DeliveryPoint, DeliverySource, ReplySource};
 pub use observations::Observation;
 pub use recall::RecallResult;
 pub use subagents::{
@@ -109,7 +109,7 @@ pub enum Reply {
     /// A readable text increment in the current Spoken segment.
     Segment {
         text: String,
-        source: SourceRef,
+        source: ReplySource,
     },
     /// The end of the current Spoken segment's text.
     SegmentEnd,
@@ -939,7 +939,7 @@ fn without_recall(messages: Vec<Message>) -> Vec<Message> {
 struct SpokenReply<'a> {
     reply: &'a mpsc::Sender<Reply>,
     cancel: &'a CancellationToken,
-    source: SourceRef,
+    source: ReplySource,
     trailing_whitespace: String,
     open: bool,
 }
@@ -953,7 +953,7 @@ impl<'a> SpokenReply<'a> {
         Self {
             reply,
             cancel,
-            source,
+            source: ReplySource::first(source),
             trailing_whitespace: String::new(),
             open: false,
         }
@@ -984,6 +984,7 @@ impl<'a> SpokenReply<'a> {
         self.trailing_whitespace.clear();
         if std::mem::take(&mut self.open) {
             send_reply(self.reply, self.cancel, Reply::SegmentEnd).await;
+            self.source.advance();
         }
     }
 }

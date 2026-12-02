@@ -851,7 +851,7 @@ async fn a_segment_that_never_acks_times_out_and_the_session_stays_usable() {
 #[tokio::test(start_paused = true)]
 async fn a_segment_acknowledgment_budget_counts_its_audio_and_a_drain_margin() {
     // Each queued frame contributes one nominal PCM frame of playback time.
-    let source = DeliverySource::Reply(SourceRef {
+    let source = DeliverySource::reply(&SourceRef {
         conversation: ConversationId::default(),
         message_id: "m1".parse().unwrap(),
     });
@@ -1084,7 +1084,7 @@ async fn recording_beyond_sixty_seconds_sends_turn_failed_and_allows_a_new_press
 
 #[tokio::test]
 async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
-    let source = DeliverySource::Reply(SourceRef {
+    let source = DeliverySource::reply(&SourceRef {
         conversation: ConversationId::default(),
         message_id: "m1".parse().unwrap(),
     });
