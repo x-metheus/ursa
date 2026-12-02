@@ -2,4 +2,4 @@
 
 mod jitter;
 
-pub use jitter::JitterBuffer;
+pub use jitter::{JitterBuffer, PlaybackFrame};

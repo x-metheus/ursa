@@ -1,46 +1,50 @@
-//! 流式播放的抖动缓冲，负责开播门限、欠载补音、排空判定与淡入淡出。
+//! 流式播放的抖动缓冲，负责开播门限、淡入淡出和 Spoken segment 段尾位置。
 
 use std::collections::VecDeque;
+use std::ops::Range;
+use std::time::{Duration, Instant};
 
-/// Default high watermark: 300 ms (15 frames = 4,800 samples at 16 kHz).
+use protocol::SAMPLES_PER_FRAME;
+
+/// 16 kHz 下 300 ms 的预缓冲。
 const HIGH_WATERMARK_SAMPLES: usize = 4_800;
+const OPEN_TIMEOUT: Duration = Duration::from_millis(300);
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Default drain timeout: 500 ms (25 frames of 20 ms).
-const DRAIN_TIMEOUT_FRAMES: usize = 25;
-
-/// 未达高水位时的开播超时: 300 ms (15 frames of 20 ms).
-/// 有数据但迟迟攒不够 [`HIGH_WATERMARK_SAMPLES`] 时, 连续这么多帧没有新数据
-/// 就先用已有音频开播, 免得短促的应答一直憋着。
-const OPEN_TIMEOUT_FRAMES: usize = 15;
-
-/// Default linear fade-in duration: 25 ms (400 samples at 16 kHz).
 const FADE_IN_SAMPLES: usize = 400;
-
-/// Default linear fade-out duration: 15 ms (240 samples at 16 kHz).
 const FADE_OUT_SAMPLES: usize = 240;
 
-/// 流式防抖音频队列 (JitterBuffer)
-///
-/// 具备高水位开播门限、欠载平滑（Packet Loss Concealment / Soft Zero）、
-/// 连续排空判定 (Drain Timeout) 以及全程波形连续性平滑（Fade In / Fade Out 防爆破音）。
+/// 一次待提交的 PCM。帧的末尾可包含同一个 Spoken segment 的欠载淡出。
+#[derive(Debug)]
+pub struct PlaybackFrame {
+    generation: u64,
+    samples: [i16; SAMPLES_PER_FRAME],
+    len: usize,
+    pcm_samples: usize,
+}
+
+impl PlaybackFrame {
+    /// 交给硬件的样本，包含淡出尾部。
+    pub fn samples(&self) -> &[i16] {
+        &self.samples[..self.len]
+    }
+}
+
 pub struct JitterBuffer {
     samples: VecDeque<i16>,
     primed: bool,
-    empty_frames: usize,
-    idle_unprimed_frames: usize,
-    starved: bool,
+    open_deadline: Option<Instant>,
+    starved_since: Option<Instant>,
     fade_in_remaining: usize,
     fade_in_total: usize,
     last_sample: i16,
     last_audio_output_end: u64,
-    /// Marker endpoints in cumulative received PCM samples.
+    /// Spoken segment 结束标记对应的累计输入 PCM 样本数。
     pending_ends: VecDeque<(u64, u64)>,
-    /// Endpoints in the output stream, including startup/underrun silence.
-    output_ends: VecDeque<(u64, u64)>,
+    /// 等待硬件排空的绝对样本端点。
+    endpoints: VecDeque<(u64, u64)>,
     received_samples: u64,
     consumed_samples: u64,
-    output_samples: u64,
-    /// Invalidates any frame pulled before a clear.
     clear_serial: u64,
 }
 
@@ -49,18 +53,16 @@ impl JitterBuffer {
         Self {
             samples: VecDeque::new(),
             primed: false,
-            empty_frames: 0,
-            idle_unprimed_frames: 0,
-            starved: false,
+            open_deadline: None,
+            starved_since: None,
             fade_in_remaining: 0,
             fade_in_total: 0,
             last_sample: 0,
             last_audio_output_end: 0,
             pending_ends: VecDeque::new(),
-            output_ends: VecDeque::new(),
+            endpoints: VecDeque::new(),
             received_samples: 0,
             consumed_samples: 0,
-            output_samples: 0,
             clear_serial: 0,
         }
     }
@@ -68,170 +70,178 @@ impl JitterBuffer {
     pub fn enqueue(&mut self, pcm: &[i16]) {
         self.received_samples += pcm.len() as u64;
         self.samples.extend(pcm);
-        self.idle_unprimed_frames = 0;
+        self.open_deadline = Some(Instant::now() + OPEN_TIMEOUT);
     }
 
     pub fn clear(&mut self) {
         self.samples.clear();
         self.primed = false;
-        self.empty_frames = 0;
-        self.idle_unprimed_frames = 0;
-        self.starved = false;
+        self.open_deadline = None;
+        self.starved_since = None;
         self.fade_in_remaining = 0;
         self.last_sample = 0;
         self.last_audio_output_end = 0;
-        self.output_samples = 0;
-        // 打断作废这条应答的播完确认：没播完的，和已放完但还没上行的，都不再送。
         self.pending_ends.clear();
-        self.output_ends.clear();
+        self.endpoints.clear();
         self.received_samples = 0;
         self.consumed_samples = 0;
-        // 已经取走、还没写进喇叭的那一帧也作废（见 [`clear_serial`]）。
+        // 已经取走、还没写进喇叭的帧也作废。
         self.clear_serial = self.clear_serial.wrapping_add(1);
     }
 
-    /// 当前的打断代数。取帧时记下，写喇叭前再比一次：变了就说明这中间来了
-    /// clear，手里那一帧不该再响。
     pub fn clear_serial(&self) -> u64 {
         self.clear_serial
     }
 
-    /// Record the PCM endpoint. The output driver must still prove consumption.
+    pub fn frame_is_current(&self, frame: &PlaybackFrame) -> bool {
+        self.clear_serial == frame.generation
+    }
+
     pub fn mark_end(&mut self, id: u64) {
-        if self.consumed_samples >= self.received_samples {
-            self.last_sample = 0;
-            self.output_ends.push_back((id, self.last_audio_output_end));
-        } else {
-            self.pending_ends.push_back((id, self.received_samples));
-        }
+        self.pending_ends.push_back((id, self.received_samples));
     }
 
-    /// Marker and stream sample position to await in the real output driver.
-    pub fn poll_output_end(&mut self) -> Option<(u64, u64)> {
-        self.output_ends.pop_front()
+    /// 只有未达开播门限的待播 PCM 需要限时唤醒。
+    pub fn playback_deadline(&self) -> Option<Instant> {
+        self.open_deadline
     }
 
-    pub fn output_samples(&self) -> u64 {
-        self.output_samples
-    }
-
-    /// Pull one playback frame with jitter buffering and anti-pop smoothing.
-    pub fn pull_frame(&mut self, frame_samples: usize) -> Vec<i16> {
-        let output_start = self.output_samples;
-        self.output_samples += frame_samples as u64;
-        let mut out = vec![0i16; frame_samples];
-
-        if !self.primed {
-            let should_prime =
-                if !self.pending_ends.is_empty() || self.samples.len() >= HIGH_WATERMARK_SAMPLES {
-                    true
-                } else if !self.samples.is_empty() {
-                    self.idle_unprimed_frames += 1;
-                    // 有数据但不到高水位: 连续 300ms 没有新数据就先用现有音频开播.
-                    self.idle_unprimed_frames >= OPEN_TIMEOUT_FRAMES
-                } else {
-                    self.idle_unprimed_frames = 0;
-                    false
-                };
-
-            if should_prime {
-                self.primed = true;
-                self.empty_frames = 0;
-                self.starved = false;
-                self.idle_unprimed_frames = 0;
-                self.fade_in_remaining = FADE_IN_SAMPLES;
-                self.fade_in_total = FADE_IN_SAMPLES;
-            } else {
-                return out;
-            }
-        }
-
-        // We are primed (in active playback)
+    /// 取下一帧实际要写的样本。空闲时由 DMA 自动清零。
+    pub fn pull_frame(&mut self, now: Instant) -> Option<PlaybackFrame> {
         if self.samples.is_empty() {
-            self.empty_frames += 1;
-            self.starved = true;
-            if self.empty_frames >= DRAIN_TIMEOUT_FRAMES {
-                // Utterance truly finished!
-                self.primed = false;
-                self.empty_frames = 0;
-                self.starved = false;
-                self.fade_in_remaining = 0;
-                // This only changes playback activity; output markers follow samples.
+            if self.primed {
+                self.starved_since.get_or_insert(now);
             }
-            // Soft Zero / PLC: fade down last_sample if it was non-zero
-            let fade_val = std::mem::take(&mut self.last_sample);
-            if fade_val != 0 {
-                let fade_len = FADE_OUT_SAMPLES.min(frame_samples);
-                self.last_audio_output_end = output_start + fade_len as u64;
-                let start = fade_val as f32;
-                for (i, item) in out.iter_mut().take(fade_len).enumerate() {
-                    let factor = (fade_len - 1 - i) as f32 / fade_len as f32;
-                    *item = (start * factor) as i16;
-                }
-                self.last_sample = 0;
+            let last_sample = std::mem::take(&mut self.last_sample);
+            if last_sample == 0 {
+                return None;
             }
-            return out;
+            let mut samples = [0; SAMPLES_PER_FRAME];
+            fade_out(&mut samples[..FADE_OUT_SAMPLES], last_sample);
+            return Some(PlaybackFrame {
+                generation: self.clear_serial,
+                samples,
+                len: FADE_OUT_SAMPLES,
+                pcm_samples: 0,
+            });
         }
 
-        // Samples available!
-        let was_starved = self.starved || self.empty_frames > 0;
-        self.empty_frames = 0;
-        self.starved = false;
-        if was_starved && self.last_sample == 0 {
-            // Resuming from starvation: apply a smooth fade-in to avoid pop
-            self.fade_in_remaining = FADE_OUT_SAMPLES;
-            self.fade_in_total = FADE_OUT_SAMPLES;
+        // 空闲期间无需唤醒。下一批 PCM 到来时再判断是否需要重新预缓冲。
+        if self
+            .starved_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= DRAIN_TIMEOUT)
+        {
+            self.primed = false;
+        }
+        let fade_in = if !self.primed {
+            let deadline_reached = self.open_deadline.is_some_and(|deadline| now >= deadline);
+            if self.pending_ends.is_empty()
+                && self.samples.len() < HIGH_WATERMARK_SAMPLES
+                && !deadline_reached
+            {
+                return None;
+            }
+            self.primed = true;
+            FADE_IN_SAMPLES
+        } else if self.starved_since.is_some() && self.last_sample == 0 {
+            FADE_OUT_SAMPLES
+        } else {
+            0
+        };
+        self.open_deadline = None;
+        self.starved_since = None;
+        if fade_in != 0 {
+            self.fade_in_remaining = fade_in;
+            self.fade_in_total = fade_in;
         }
 
-        let available = self.samples.len().min(frame_samples);
-        for sample in out.iter_mut().take(available) {
-            *sample = self.samples.pop_front().unwrap_or(0);
+        let mut out = [0; SAMPLES_PER_FRAME];
+        let available = self.samples.len().min(out.len());
+        for (sample, pcm) in out.iter_mut().zip(self.samples.drain(..available)) {
+            *sample = pcm;
+        }
+        let mut len = available;
+        if available < out.len() {
+            self.starved_since = Some(now);
+            let tail_start = out[available - 1];
+            if tail_start != 0 {
+                len += FADE_OUT_SAMPLES.min(out.len() - available);
+                fade_out(&mut out[available..len], tail_start);
+            }
+        }
+
+        let ramp_samples = self.fade_in_remaining.min(len);
+        let start_step = self.fade_in_total - self.fade_in_remaining;
+        for (step, sample) in out.iter_mut().take(ramp_samples).enumerate() {
+            let factor = (start_step + step) as f32 / self.fade_in_total as f32;
+            *sample = (*sample as f32 * factor) as i16;
+        }
+        self.fade_in_remaining -= ramp_samples;
+        self.last_sample = out[SAMPLES_PER_FRAME - 1];
+        Some(PlaybackFrame {
+            generation: self.clear_serial,
+            samples: out,
+            len,
+            pcm_samples: available,
+        })
+    }
+
+    /// 用完整接收的硬件写入区间登记段尾。短写的末尾无法确认，调用方会清空该代数。
+    pub fn output_written(&mut self, frame: PlaybackFrame, accepted: Range<u64>) -> bool {
+        if !self.frame_is_current(&frame)
+            || accepted.end.checked_sub(accepted.start) != Some(frame.len as u64)
+        {
+            return false;
         }
         let consumed_before = self.consumed_samples;
-        self.consumed_samples += available as u64;
-        self.last_audio_output_end = output_start + available as u64;
-
-        // If we ran out of samples mid-frame:
-        if available < frame_samples {
-            self.starved = true;
-            if available > 0 {
-                let tail_start = out[available - 1];
-                let tail_len = FADE_OUT_SAMPLES.min(frame_samples - available);
-                self.last_audio_output_end += tail_len as u64;
-                for step in 0..tail_len {
-                    let factor = (tail_len - 1 - step) as f32 / tail_len as f32;
-                    out[available + step] = (tail_start as f32 * factor) as i16;
-                }
-            }
-        }
-
-        // Apply Fade In if in fade-in window
-        if self.fade_in_remaining > 0 {
-            let ramp_samples = self.fade_in_remaining.min(frame_samples);
-            let start_step = self.fade_in_total - self.fade_in_remaining;
-            for (step, item) in out.iter_mut().take(ramp_samples).enumerate() {
-                let current_step = start_step + step;
-                let factor = current_step as f32 / self.fade_in_total as f32;
-                *item = (*item as f32 * factor) as i16;
-            }
-            self.fade_in_remaining -= ramp_samples;
-        }
-
-        self.last_sample = out[frame_samples - 1];
-        while let Some(&(id, end)) = self.pending_ends.front() {
+        let previous_audio_end = self.last_audio_output_end;
+        self.consumed_samples += frame.pcm_samples as u64;
+        self.last_audio_output_end = accepted.end;
+        while let Some(&(segment, end)) = self.pending_ends.front() {
             if end > self.consumed_samples {
                 break;
             }
-            self.pending_ends.pop_front();
             let endpoint = if end == self.consumed_samples {
+                // 最后一个段界之后可能有淡出，整段有效输出到硬件写入区间的末尾。
                 self.last_sample = 0;
-                self.last_audio_output_end
+                accepted.end
+            } else if end > consumed_before {
+                accepted.start + (end - consumed_before)
             } else {
-                output_start + end - consumed_before
+                previous_audio_end
             };
-            self.output_ends.push_back((id, endpoint));
+            self.pending_ends.pop_front();
+            self.endpoints.push_back((segment, endpoint));
         }
+        true
+    }
 
-        out
+    /// 写入之间调用，迟到的结束标记可复用最近一次有效输出（包括已经写入的淡出）。
+    pub fn poll_drained_end(&mut self, completed: u64) -> Option<u64> {
+        while let Some(&(segment, end)) = self.pending_ends.front() {
+            if end > self.consumed_samples {
+                break;
+            }
+            self.last_sample = 0;
+            self.pending_ends.pop_front();
+            self.endpoints
+                .push_back((segment, self.last_audio_output_end));
+        }
+        if self
+            .endpoints
+            .front()
+            .is_some_and(|&(_, end)| end <= completed)
+        {
+            return self.endpoints.pop_front().map(|(segment, _)| segment);
+        }
+        None
+    }
+}
+
+fn fade_out(samples: &mut [i16], start: i16) {
+    let len = samples.len();
+    for (step, sample) in samples.iter_mut().enumerate() {
+        let factor = (len - 1 - step) as f32 / len as f32;
+        *sample = (start as f32 * factor) as i16;
     }
 }
