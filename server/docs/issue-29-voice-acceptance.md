@@ -41,4 +41,4 @@ Ursa Agent 通过 `rig-memory::DirStore` 保存会话历史。每次 Rig run 通
 
 工作区锁定 Rig `0.47.1` 和 rmcp `3.12.0`，最低 Rust 版本为 `1.97.1`。 [官方迁移指南](https://github.com/0xPlaygrounds/rig/blob/v0.47.1/MIGRATING.md) · [AgentRunner](https://docs.rs/rig/0.47.1/rig/struct.AgentRunner.html) · [AgentHook](https://docs.rs/rig/0.47.1/rig/agent/trait.AgentHook.html) · [流式事件](https://docs.rs/rig/0.47.1/rig/agent/enum.MultiTurnStreamItem.html) · [Rig MCP](https://docs.rs/rig-rmcp/0.47.1/rig_rmcp/)
 
-正式验收覆盖固定模型样本。实时分段依赖模型按提示输出换行，模型轮次结束时会发送剩余文本。播放事实限于连接生命周期。实体固件接入与播放确认的验收步骤见 [#38 固件按键语音验收](../../firmware/docs/issue-38-push-to-talk-acceptance.md)。
+正式验收覆盖固定模型样本。可朗读文本增量立即进入当前口播段的合成会话。工具调用和模型轮次结束标记段边界，委派回执和 Report 各自成段。播放事实限于连接生命周期。实体固件接入与播放确认的验收步骤见 [#38 固件按键语音验收](../../firmware/docs/issue-38-push-to-talk-acceptance.md)。

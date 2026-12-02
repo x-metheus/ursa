@@ -43,9 +43,9 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
             .ask_with_connection(id.clone(), HANDOFF.into(), Vec::new(), CancellationToken::new(), Some(connection))
             .await
             .unwrap();
-        while let Some(reply) = handoff.recv().await {
-            assert!(matches!(reply, Reply::Segment(_)), "handoff must be acknowledged");
-        }
+        assert!(matches!(handoff.recv().await, Some(Reply::Segment(_))), "handoff must be acknowledged");
+        assert!(matches!(handoff.recv().await, Some(Reply::SegmentEnd)));
+        assert!(handoff.recv().await.is_none());
         assert_eq!(reports.recv().await.unwrap().goal, GOAL);
         for turn in 1..7 {
             match turn {
@@ -103,6 +103,7 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
         assert!(matches!(reply, Some(Reply::Background(segment)) if segment.text == REPORT), "the classifier must match the result using the four most recent historical user texts: {classifier_input:?}");
         drop(requests);
         assert!(matches!(replies.recv().await, Some(Reply::Segment(_))));
+        assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
         assert!(replies.recv().await.is_none());
         let request = streamed_request(&provider, FOLLOW_UP).await;
         assert_eq!(system_count(&request, "Falcon observation"), 1);

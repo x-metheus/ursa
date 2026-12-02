@@ -694,6 +694,7 @@ async fn foreground_recall_keeps_deletion_busy_until_reply_history_is_saved() {
         assert_eq!(management.history(&turn_id).await.unwrap().len(), 1);
         drop(writer);
 
+        assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
         assert!(replies.recv().await.is_none());
         assert_eq!(management.history(&turn_id).await.unwrap().len(), 2);
         // Turn completion also schedules memory maintenance, which may briefly hold visibility.
@@ -771,6 +772,7 @@ async fn foreground_input_save_allows_the_runtime_to_release_a_contended_store_l
         "foreground input save stalled the Tokio worker"
     );
     assert!(matches!(replies.recv().await, Some(Reply::Segment(_))));
+    assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
     assert!(replies.recv().await.is_none());
     assert_eq!(agent.history(&id).await.unwrap().len(), 2);
 }

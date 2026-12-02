@@ -83,14 +83,17 @@ impl Fixture {
         let count = mcp_call_count.clone();
         let (speech_tx, speech) = mpsc::unbounded_channel();
         let gate = Mutex::new(gate);
-        let tts = tts_ws::Fixture::start(speech_tx, move |text| tts_ws::Reply {
-            pcm: [1, 0, 2, 0],
-            tail: gate
-                .lock()
-                .expect("speech gate lock poisoned")
-                .take_if(|(gated_text, _)| *gated_text == text)
-                .map(|(_, release)| tts_ws::Tail { release, pcm: None }),
-        })
+        let tts = tts_ws::Fixture::start(
+            move |_, text| speech_tx.send(text.to_owned()).is_ok(),
+            move |text| tts_ws::Reply {
+                pcm: [1, 0, 2, 0],
+                tail: gate
+                    .lock()
+                    .expect("speech gate lock poisoned")
+                    .take_if(|(gated_text, _)| *gated_text == text)
+                    .map(|(_, release)| tts_ws::Tail { release, pcm: None }),
+            },
+        )
         .await;
         let app = Router::new()
             .route(
@@ -395,11 +398,15 @@ pub async fn ask(
 }
 
 pub async fn segment(replies: &mut mpsc::UnboundedReceiver<Reply>) -> String {
-    match replies.recv().await {
-        Some(Reply::Segment(text)) => text,
-        Some(Reply::Background(_)) => panic!("Standalone Agent emitted an automatic result"),
-        Some(Reply::Failed) => panic!("Agent reply failed"),
-        None => panic!("Agent closed before emitting segment"),
+    let mut segment = String::new();
+    loop {
+        match replies.recv().await {
+            Some(Reply::Segment(text)) => segment.push_str(&text),
+            Some(Reply::SegmentEnd) => return segment,
+            Some(Reply::Background(_)) => panic!("Standalone Agent emitted an automatic result"),
+            Some(Reply::Failed) => panic!("Agent reply failed"),
+            None => panic!("Agent closed before ending the segment"),
+        }
     }
 }
 

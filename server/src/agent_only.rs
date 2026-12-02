@@ -17,7 +17,8 @@ pub(super) async fn run_agent_only(
         .await?;
     while let Some(reply) = replies.recv().await {
         match reply {
-            Reply::Segment(text) => println!("{text}"),
+            Reply::Segment(text) => print!("{text}"),
+            Reply::SegmentEnd => println!(),
             Reply::Background(segment) => println!("{}", segment.text),
             Reply::Failed => return Err("Agent turn failed".into()),
         }

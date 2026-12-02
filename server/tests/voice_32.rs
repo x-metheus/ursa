@@ -269,6 +269,7 @@ async fn automatic_profile_does_not_delay_replies_or_explicit_updates() {
         assert!(!profile.exists());
         explicit.release.notify_one();
         assert!(matches!(replies.recv().await, Some(Reply::Segment(text)) if text == "资料已是所请求的状态"));
+        assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
         assert!(replies.recv().await.is_none());
 
         automatic.release.notify_one();
@@ -316,15 +317,19 @@ async fn ask(agent: &Agent, conversation: &ConversationId, input: &str) -> Strin
         )
         .await
         .unwrap();
-    let mut reply = Vec::new();
+    let mut reply = String::new();
     while let Some(event) = receiver.recv().await {
         match event {
-            Reply::Segment(text) => reply.push(text),
+            Reply::Segment(text) => reply.push_str(&text),
+            Reply::SegmentEnd => reply.push('\n'),
             Reply::Background(_) => panic!("Standalone Agent emitted an automatic result"),
             Reply::Failed => panic!("Agent failed on {input}"),
         }
     }
-    reply.join("\n")
+    if reply.ends_with('\n') {
+        reply.pop();
+    }
+    reply
 }
 
 struct ExtractionGate {
