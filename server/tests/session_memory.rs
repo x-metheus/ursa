@@ -560,6 +560,65 @@ async fn incompatible_or_damaged_memory_is_reported_without_replacing_data() {
     }
 }
 
+const THREE_SENTENCES: &str = "First sentence. Second sentence. Third sentence.";
+
+#[tokio::test]
+async fn interrupted_playback_keeps_the_complete_generated_response() {
+    let (views, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mut doubles = remembering();
+    doubles.complete = Arc::new(move |transcript, view| {
+        let reply = if transcript == FIRST_TRANSCRIPT {
+            THREE_SENTENCES
+        } else {
+            views.send(view).unwrap();
+            MEMORY_REPLY
+        };
+        Box::pin(futures::stream::iter([Ok(reply.to_owned().into())])) as CompletionStream
+    });
+    let dir = memory_dir();
+    let bound = legacy_bind(doubles, &dir, "127.0.0.1:0").await.unwrap();
+    let mut socket = open(bound.local_addr).await;
+    say(&mut socket, FIRST_SAMPLE).await;
+    let segments = timeout(Duration::from_secs(3), async {
+        let mut segments = Vec::new();
+        loop {
+            if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                if let Some(id) = protocol::parse_segment_end(&text) {
+                    segments.push(id);
+                } else if protocol::parse_audio_end(&text).is_some() {
+                    break segments;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(segments.len(), 3);
+    socket
+        .send(Message::Text(protocol::played_text(segments[0]).into()))
+        .await
+        .unwrap();
+    socket
+        .send(Message::Text(protocol::INTERRUPT_TEXT.into()))
+        .await
+        .unwrap();
+    say(&mut socket, SECOND_SAMPLE).await;
+    socket
+        .send(Message::Text(protocol::FINISH_TEXT.into()))
+        .await
+        .unwrap();
+    let view = timeout(Duration::from_secs(3), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        history_turns(&view),
+        [(FIRST_TRANSCRIPT.to_owned(), THREE_SENTENCES.to_owned())]
+    );
+    bound.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn first_confirmed_segment_survives_interrupt_with_later_audio_queued() {
     let mut doubles = remembering();
