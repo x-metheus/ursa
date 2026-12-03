@@ -1,0 +1,163 @@
+{
+  "saved_at_utc": "2026-12-03T14:24:10.659545+00:00",
+  "backup_branch": "backup/reinstall-20261203-142410z",
+  "branches": {
+    "agent/om-baseline": "fa5678b2823e60828d5053f877261fac7b14412d",
+    "agent/om-integration": "412512f7def79a1b9cbed88e545e3e0199e5044e",
+    "agent/om-retrieval": "8fbeb32073c0af293d3cc98f94d84e44ca9f78a4",
+    "agent/om-tools": "b45403f3c7372be6d90a821a1453145301d1285e",
+    "agent/s3-lib-split": "2be70ec1efec59d2913944e7ef6a16efb7f57d7f",
+    "agent/s4-cloud-split": "03c0f6fb66e50feee020c2b3f4d53b5b0a34e67e",
+    "agent/s7-processors-tests": "c75e5eac522ce46fa3f449cc63c875d589d479eb",
+    "agent/s8b-jobs-isolation": "8c9666e783623514fb703a98dab0c63ff726584d",
+    "agent/s8d-clippy": "11b3460a79752eaef5390b762af5c41f627b43b7",
+    "agent/streaming-tts": "c45fe89af58c0e3cfdb2bfb628b18d2af5f5853b",
+    "agent/voice-query": "f4553f559bda2652902e0c8f7067bbc3d8375c66",
+    "agent/voice-response": "4fe52589bd9dac91efc66eb5e2e1997c18450b06",
+    "agent/voice-tools": "351d365a43f90e6e3390310a1a8bcf475f412263",
+    "bg-multijob-followup-retry": "b33bf02f7570772bddaf204d5d2cbc9c926674f0",
+    "bg-storage-followup-retry": "9acc824fd3267bb0d2e3228696711bcf85bae5b9",
+    "bg-tasks": "fa940c4604e560f82ac273eb6ac40f8cfd0e3d45",
+    "bg-tasks-09-implementation": "d3e331496c96583c5b6e8303b4ebd403607128c7",
+    "bg-tasks-13-error-order": "eed59201675a78dd9ddd95d999abfcc0361c33f0",
+    "bg-tasks-integration": "d4508cdd3d0f31b79d6400b5a2b97b4e483819f2",
+    "codex/ursa-memory-refactor": "076b51afbf14ce3ca9fc7d791951a66718c9216a",
+    "cursor/setup-agent-skills-config": "2730ae333e1182d07145c946bfd38d37aaeeb47c",
+    "face-amplitude": "6c196e81b93bea579ac4f60f2f0ea256507e222a",
+    "face-anatomy-rebuild": "3eac59134e0d31575c4a5d945b7facef2f8fcf61",
+    "fat-robin": "2b730e115f0b1e04443dc671263acdb74738e72e",
+    "main": "2b730e115f0b1e04443dc671263acdb74738e72e",
+    "pi-subagents/implement-01-f4e5ade-be8e-s0-t0": "f7473fd81bbba0d5e8ddc8b845f24dd7e073e9c7",
+    "pi-subagents/implement-02-e6e2463-52b2-s0-t0": "239e39b672beca35970d96e7456a218724a4d0a5",
+    "pi-subagents/implement-03-122db9e-ca4f-s0-t0": "453f4e7434a92e8a7f19eec8cee3b6d715435544",
+    "pi-subagents/implement-04-ea84d1c-cb7f-s0-t0": "0c838b91f53bb6060803b3c67e5857f1258ce175",
+    "pi-subagents/implement-05-3e5214f-3a57-s0-t0": "7b010d9ba406be5d2c62ae14bbb58d700a777284",
+    "pi-subagents/implement-06-e7e72d0-470b-s0-t0": "83cf353104a8ec0ea2f042113b9daab021b99255",
+    "pi-subagents/implement-07-c64692a-5938-s0-t0": "5eb1c5951eb26c6d5fb3dc34efc6825e18e384b2",
+    "pi-subagents/implement-08-c3364a5-3982-s0-t0": "02072ba3661cc34141290c0b649a0c19e006b11b",
+    "pi-subagents/implement-12-77867dc-c8b1-s0-t0": "48f69448eedb68c507e8cbc35ec70bc88dbfc719",
+    "pi-subagents/implement-13-a8dd438-97c6-s0-t0": "b332be6e005d3a39692a7f47741fe8438c414739",
+    "pi-subagents/task-1-552767c-df6b-s0-t0": "2a3110b8b65934fa6f04e84917976b76a919fb71",
+    "pi-subagents/task-2-8456ee2-6d69-s0-t0": "d7632e86cff5be10d617177b9ec3c63d5bb8ac34",
+    "pi-subagents/task-3-16ffa2c-6f3a-s0-t0": "f21ff01863a5c2030bad7fc5e69735f1e07c7429",
+    "pi-subagents/work-03-fix-213a9e3-3f81-s0-t0": "5726544a4ea4108c1f128128ea4531ea939de68e",
+    "pi-subagents/work-10-9b86a1c-61e2-s0-t0": "768971fcefe161090357dd77bcd64b1389331160",
+    "pi-subagents/work-11-2eec713-3592-s0-t0": "3f2071ce2c519c7ece897351ddc742fae6c3b1ed",
+    "refactor/server-29-voice": "dfe93874973029fc60bfe474c523053fe16d5154",
+    "refactor/server-30-observations": "2dd21a3c5414ac5a871cd06760d4158df3215b17",
+    "refactor/server-31-deletion": "9922c7f48d44b87ede916925a0a7c3f68545adf4",
+    "refactor/server-32-profile-persona": "1524dff926108ed2013af32f105545ef04a63d06",
+    "refactor/server-33-job-execution": "2f4c3e1c5bc29026604dc4e53cf01a4cd2cd92c3",
+    "refactor/server-34-result-delivery": "6f87d1ef8f58ef211f05fc67229aa5057e5b73c9",
+    "refactor/server-35-scheduler": "eae2d271254c7fba4d0f4742b24140a5e0715182",
+    "refactor/server-36-scheduled-announcements": "b036bcccf62d9d74970319d9448a97ab8be0a97d",
+    "refactor/server-37-cutover": "99fa88dd57977930764c612ca04e3a5eb15c67b5",
+    "refactor/server-38-firmware-push-to-talk": "ca26a13af100204b974d307f20fa7d6cb096cc22",
+    "refactor/ursa-server": "2d1f1efc0450a9e399af07917453511e6a7fec7f",
+    "skill": "3c06cbc29b12dfeb0b0c5e0fd931a7eb8844313f",
+    "t3/agent-http-provider-fixture": "3e7f6298816c383f40a99728d427b904e9092683",
+    "t3/binary-pcm-downlink-reassembly": "83d82ce891d727390e6aa076a97b985ceddfefdf",
+    "t3/bounded-backpressure-segment-ack-timeout": "3dabe2a2dc7cdf0f9581f7634ec4c0f486be311f",
+    "t3/d2-isr-wake-playback-ack": "48cfe48d1ada99ae02ff5d00a5cc8f961bb2d3fd",
+    "t3/d4-transport-injection-wakeup-feedback": "cb4bcf8caedac9230a132045860a36d783b52d30",
+    "t3/device-wifi-candidate-lifecycle": "ce9dcde30ba4bc076224a827ef76e7e147e4e8cd",
+    "t3/fix-parallel-agent-disk-io": "2b730e115f0b1e04443dc671263acdb74738e72e",
+    "t3/full-streaming-single-segment": "5e21b6abc23c081d709023a6c77f826bda2d799c",
+    "t3/improve-codebase-architecture": "1d1e1034857993b4c944ae8dbd497938ba960185",
+    "t3/jitter-prebuffer-underrun-overflow": "37e6e087e8620db1d66dfdf46b7875f3bd35432c",
+    "t3/pausable-session-transport-seam": "1052ea3c7d71ddbf7a0c9a50d273b5cac9b41bf8",
+    "t3/pcm-passthrough-recording-limits": "ab15fc7db4d2060da565f6dd811b14a77ef640ee",
+    "t3/protected-turn-context-io": "546eefc6522ca4df6d8c5ae037c3a8aaa0fa0956",
+    "t3/recording-prewarm-delete-revalidation": "92803aa8e58dbd3377b4e8cb6d7740a591c2a97a",
+    "t3/segment-lifecycle-delivery-source": "1e9d15a08788b72e8ef325b48e4e6b269a45a01a",
+    "t3/streaming-tts-bidir-volcengine": "5bb50860750eaeca2e66e8b0c347108f6e61373a",
+    "t3/subagent-durable-report-storage": "59530f6fa77df45a4a9ef8356dea868038ec0dd6",
+    "t3/triage-open-github-issues": "9129e1449b0b1fb6af2920af874ec6fcf8059393",
+    "t3/turn-context-version-cache-prefix-reorder": "8d04aeec2e3356a6ab6567b76fb75fa485e53e17",
+    "t3/unify-board-dma-narrow-audio-afe": "32fd6189c92417c97a4ba1a78c2241225c7fca59",
+    "t3/unify-streaming-asr-cleanup-voice-config": "fdabcc11879bd4a475333e2e25c761412ae68f96",
+    "t3/ursa-49-50-http-provider-tests": "1e40df6cf2af33c1334fd4cd6afb529f842ac781",
+    "t3/verify-observation-memory-design": "f24320dfc9258e71eb3f791620bfa53295bfbbc6",
+    "t3/voice-llm-pipeline-optimization": "0ea119fc052cc55bf894ab399520862ee96cf64f",
+    "t3/voice-pipeline-timing-e2e-acceptance": "a7deb75437aade5e23223253c020d702c3150239",
+    "t3/volcengine-tts-ws-connection-reuse": "7f85544351ffa7d5fa4064a986d5e69a475075b7",
+    "t3/volcengine-ws-hot-reuse": "cf82f52edb981d8c5b43b34aa903777fb81817e9",
+    "t3/zero-classification-atomic-input-understanding": "0ad38139a83afebad29800ee953b72fe2aae4c67",
+    "x-metheus/wrasse": "2d1f1efc0450a9e399af07917453511e6a7fec7f"
+  },
+  "stashes": [
+    {
+      "reference": "stash@{0}",
+      "commit": "b700a1004708e1483e57fca566cf35d044111c6e",
+      "subject": "On phone-settings-spec: embed fix wip"
+    }
+  ],
+  "worktrees": [
+    {
+      "path": "/home/colin/storage/Projects/ursa",
+      "branch": "main",
+      "head": "2b730e115f0b1e04443dc671263acdb74738e72e",
+      "staged_commit": "2b730e115f0b1e04443dc671263acdb74738e72e",
+      "snapshot_commit": "e173fe722e8f973d2676759edb65479d3bf71e5d"
+    },
+    {
+      "path": "/home/colin/.paseo/worktrees/31nvhnro/fat-robin",
+      "branch": "fat-robin",
+      "head": "2b730e115f0b1e04443dc671263acdb74738e72e"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/codex-ursa-memory-refac-83c64ca3b8f72d60",
+      "branch": "codex/ursa-memory-refactor",
+      "head": "076b51afbf14ce3ca9fc7d791951a66718c9216a",
+      "staged_commit": "076b51afbf14ce3ca9fc7d791951a66718c9216a",
+      "snapshot_commit": "fd79b19c7da548dd89ee19b30a573c17cac5acdc"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/t3-0e4a8ff3-944665b8f448708c",
+      "branch": "t3/voice-llm-pipeline-optimization",
+      "head": "0ea119fc052cc55bf894ab399520862ee96cf64f"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/t3-249db86a-3c54d68e45ad16e7",
+      "branch": "t3/binary-pcm-downlink-reassembly",
+      "head": "83d82ce891d727390e6aa076a97b985ceddfefdf"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/t3-2a8b8664-5637a16f3c467ce0",
+      "branch": "t3/unify-board-dma-narrow-audio-afe",
+      "head": "32fd6189c92417c97a4ba1a78c2241225c7fca59"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/t3-51d717f6-850877229fbf8067",
+      "branch": "t3/device-wifi-candidate-lifecycle",
+      "head": "ce9dcde30ba4bc076224a827ef76e7e147e4e8cd"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/t3-c399e9fe-b298b4ea8904ddbd",
+      "branch": "t3/volcengine-ws-hot-reuse",
+      "head": "cf82f52edb981d8c5b43b34aa903777fb81817e9",
+      "staged_commit": "cf82f52edb981d8c5b43b34aa903777fb81817e9",
+      "snapshot_commit": "d2a27dc9469eb5849aee46bf1118928434c22c63"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/t3-cff6800f-8b8db12e165cca78",
+      "branch": "t3/d2-isr-wake-playback-ack",
+      "head": "48cfe48d1ada99ae02ff5d00a5cc8f961bb2d3fd"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/worktrees/t3-0e4a8ff3-944665b8f448708c/pi-worktree-16ffa2c0-0af4-4d16-9f76-7c6642d6df2e-s0-0",
+      "branch": "pi-subagents/task-3-16ffa2c-6f3a-s0-t0",
+      "head": "f21ff01863a5c2030bad7fc5e69735f1e07c7429"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/worktrees/t3-0e4a8ff3-944665b8f448708c/pi-worktree-552767cd-28c2-440e-a492-278c162d3b8f-s0-0",
+      "branch": "pi-subagents/task-1-552767c-df6b-s0-t0",
+      "head": "2a3110b8b65934fa6f04e84917976b76a919fb71"
+    },
+    {
+      "path": "/home/colin/.t3/worktrees/ursa/worktrees/t3-0e4a8ff3-944665b8f448708c/pi-worktree-8456ee21-d1e8-4a1e-b5c3-0ad3e64e3fe7-s0-0",
+      "branch": "pi-subagents/task-2-8456ee2-6d69-s0-t0",
+      "head": "d7632e86cff5be10d617177b9ec3c63d5bb8ac34"
+    }
+  ]
+}
