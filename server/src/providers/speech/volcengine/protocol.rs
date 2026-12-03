@@ -6,6 +6,8 @@
 //! - byte 2: [serialization_method: 4 bits][compression_type: 4 bits]
 //! - byte 3: reserved (0x00)
 
+use crate::voice_server::{SynthesisError, SynthesisErrorKind};
+
 pub const PROTOCOL_VERSION_1: u8 = 1;
 pub const DEFAULT_HEADER_SIZE: u8 = 1; // 1 * 4 = 4 bytes
 
@@ -125,84 +127,180 @@ pub fn parse_asr_server_frame(data: &[u8]) -> Result<VolcInboundFrame, String> {
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum TtsFrame<'a> {
-    Audio { payload: &'a [u8], last: bool },
-    Control { payload: &'a [u8], last: bool },
-    Error { code: u32, payload: &'a [u8] },
+#[derive(Clone, Copy)]
+pub(super) enum TtsClientEvent<'a> {
+    StartConnection,
+    StartSession(&'a str),
+    TaskRequest(&'a str),
+    FinishSession(&'a str),
 }
 
-/// Decode the declared fields of the Agent Plan WebSocket response.
-/// The provider documents the event and sequence envelope in its `protocols.py` sample.
-pub(super) fn parse_tts_frame(data: &[u8]) -> Result<TtsFrame<'_>, String> {
-    const WITH_SEQUENCE: u8 = 0b0001;
-    const LAST_WITHOUT_SEQUENCE: u8 = 0b0010;
-    const LAST_WITH_SEQUENCE: u8 = 0b0011;
-    const WITH_EVENT: u8 = 0b0100;
-    const CONNECTION_FAILED: u32 = 51;
-    const SESSION_CANCELED: u32 = 151;
-    const SESSION_FINISHED: u32 = 152;
-    const SESSION_FAILED: u32 = 153;
-
-    let (header, _) = data.split_first_chunk::<4>().ok_or("火山 TTS 协议头截断")?;
-    if header[0] >> 4 != PROTOCOL_VERSION_1 || header[2] & 0x0f != COMPRESSION_NONE {
-        return Err("火山 TTS 协议版本或压缩方式无效".into());
-    }
-    let header_size = usize::from(header[0] & 0x0f) * 4;
-    let mut body = data
-        .get(header_size..)
-        .filter(|_| header_size >= 4)
-        .ok_or("火山 TTS 协议头长度无效")?;
-    let kind = header[1] >> 4;
-    let flags = header[1] & 0x0f;
-    let code = (kind == MSG_TYPE_SERVER_ERROR)
-        .then(|| tts_number(&mut body))
-        .transpose()?;
-    let event = if flags == WITH_EVENT {
-        let event = tts_number(&mut body)?;
-        // Connection and session events both carry one length-prefixed identifier.
-        tts_field(&mut body)?;
-        Some(event)
-    } else {
-        match flags {
-            FLAG_NONE | LAST_WITHOUT_SEQUENCE => (),
-            WITH_SEQUENCE | LAST_WITH_SEQUENCE if code.is_none() => {
-                tts_number(&mut body)?;
-            }
-            _ => return Err("火山 TTS 协议标志无效".into()),
+impl TtsClientEvent<'_> {
+    pub(super) fn number(self) -> u32 {
+        match self {
+            Self::StartConnection => 1,
+            Self::StartSession(_) => 100,
+            Self::TaskRequest(_) => 200,
+            Self::FinishSession(_) => 102,
         }
-        None
-    };
-    let payload = tts_field(&mut body)?;
-    if !body.is_empty() {
-        return Err("火山 TTS 响应长度不符".into());
-    }
-    let last = matches!(flags, LAST_WITHOUT_SEQUENCE | LAST_WITH_SEQUENCE)
-        || event == Some(SESSION_FINISHED);
-    match (kind, code, event) {
-        (_, Some(code), _) => Ok(TtsFrame::Error { code, payload }),
-        (MSG_TYPE_AUDIO_SERVER_RESPONSE, _, _) => Ok(TtsFrame::Audio { payload, last }),
-        (
-            MSG_TYPE_FULL_SERVER_RESPONSE,
-            _,
-            Some(code @ (CONNECTION_FAILED | SESSION_CANCELED | SESSION_FAILED)),
-        ) => Ok(TtsFrame::Error { code, payload }),
-        (MSG_TYPE_FULL_SERVER_RESPONSE, _, _) => Ok(TtsFrame::Control { payload, last }),
-        _ => Err("火山 TTS 响应消息类型无效".into()),
     }
 }
 
-fn tts_number(body: &mut &[u8]) -> Result<u32, String> {
-    let (bytes, rest) = body.split_first_chunk().ok_or("火山 TTS 协议字段截断")?;
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TtsServerEvent {
+    ConnectionStarted,
+    ConnectionFinished,
+    SessionStarted,
+    SessionFinished,
+    SentenceBoundary,
+    Audio(Vec<i16>),
+    Unknown(u32),
+}
+
+pub(super) fn build_tts_request(
+    event: TtsClientEvent<'_>,
+    json: &[u8],
+) -> Result<Vec<u8>, SynthesisError> {
+    let mut frame = vec![0x11, 0x14, 0x10, 0];
+    frame.extend(event.number().to_be_bytes());
+    match event {
+        TtsClientEvent::StartConnection => {}
+        TtsClientEvent::StartSession(id)
+        | TtsClientEvent::TaskRequest(id)
+        | TtsClientEvent::FinishSession(id) => {
+            append_tts_field(&mut frame, id.as_bytes())?;
+        }
+    }
+    append_tts_field(&mut frame, json)?;
+    Ok(frame)
+}
+
+pub(super) fn parse_tts_response(
+    frame: &[u8],
+    session_id: Option<&str>,
+) -> Result<TtsServerEvent, SynthesisError> {
+    let (&[header, type_flags, encoding, _], mut body) = frame
+        .split_first_chunk::<4>()
+        .ok_or_else(|| tts_protocol_error("truncated synthesis frame header"))?;
+    if header != 0x11 || encoding & 0x0f != 0 {
+        return Err(tts_protocol_error(
+            "unsupported synthesis frame header or compression",
+        ));
+    }
+    let message_type = type_flags >> 4;
+    let flags = type_flags & 0x0f;
+    // Error frames carry an error code here instead of an event number.
+    if message_type == MSG_TYPE_SERVER_ERROR {
+        if flags != 0 || !matches!(encoding >> 4, SERIALIZATION_NONE | SERIALIZATION_JSON) {
+            return Err(tts_protocol_error("invalid synthesis error frame header"));
+        }
+        let code = take_tts_u32(&mut body)?;
+        let payload = take_tts_payload(&mut body)?;
+        let json: serde_json::Value = serde_json::from_slice(payload)
+            .map_err(|_| tts_protocol_error("invalid synthesis error JSON"))?;
+        let message = json["error"]
+            .as_str()
+            .ok_or_else(|| tts_protocol_error("missing synthesis error description"))?;
+        return Err(SynthesisError::new(
+            SynthesisErrorKind::Provider,
+            format!("Volcengine error {code}: {message}"),
+        ));
+    }
+    if flags != 0x4
+        || !matches!(
+            message_type,
+            MSG_TYPE_FULL_SERVER_RESPONSE | MSG_TYPE_AUDIO_SERVER_RESPONSE
+        )
+    {
+        return Err(tts_protocol_error("expected a synthesis event frame"));
+    }
+    let event = take_tts_u32(&mut body)?;
+    let connection_event = match event {
+        50..=52 => true,
+        150..=153 | 350..=352 => false,
+        // The body layout is specific to the event.
+        _ => return Ok(TtsServerEvent::Unknown(event)),
+    };
+    let id = std::str::from_utf8(take_tts_field(&mut body)?)
+        .map_err(|_| tts_protocol_error("invalid synthesis event ID"))?;
+    if id.is_empty() || (!connection_event && session_id != Some(id)) {
+        return Err(tts_protocol_error(format!(
+            "unexpected ID for synthesis event {event}"
+        )));
+    }
+    let payload = take_tts_payload(&mut body)?;
+    if event == 352 {
+        if message_type != MSG_TYPE_AUDIO_SERVER_RESPONSE || encoding != 0 {
+            return Err(tts_protocol_error(
+                "expected raw PCM in synthesis audio frame",
+            ));
+        }
+        let (samples, leftover) = payload.as_chunks::<2>();
+        if samples.is_empty() || !leftover.is_empty() {
+            return Err(tts_protocol_error(
+                "synthesis PCM payload must contain a nonempty whole number of samples",
+            ));
+        }
+        return Ok(TtsServerEvent::Audio(
+            samples.iter().copied().map(i16::from_le_bytes).collect(),
+        ));
+    }
+    if message_type != MSG_TYPE_FULL_SERVER_RESPONSE || encoding != 0x10 {
+        return Err(tts_protocol_error("expected a JSON synthesis event"));
+    }
+    match event {
+        50 => Ok(TtsServerEvent::ConnectionStarted),
+        52 => Ok(TtsServerEvent::ConnectionFinished),
+        150 => Ok(TtsServerEvent::SessionStarted),
+        152 => Ok(TtsServerEvent::SessionFinished),
+        350 | 351 => Ok(TtsServerEvent::SentenceBoundary),
+        _ => Err(SynthesisError::new(
+            SynthesisErrorKind::Provider,
+            format!(
+                "Volcengine failure event {event}: {}",
+                String::from_utf8_lossy(payload)
+            ),
+        )),
+    }
+}
+
+fn tts_protocol_error(message: impl Into<String>) -> SynthesisError {
+    SynthesisError::new(SynthesisErrorKind::Protocol, message)
+}
+
+fn append_tts_field(frame: &mut Vec<u8>, bytes: &[u8]) -> Result<(), SynthesisError> {
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| tts_protocol_error("synthesis request field too long"))?;
+    frame.extend(length.to_be_bytes());
+    frame.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn take_tts_u32(body: &mut &[u8]) -> Result<u32, SynthesisError> {
+    let (bytes, rest) = body
+        .split_first_chunk::<4>()
+        .ok_or_else(|| tts_protocol_error("truncated synthesis frame field"))?;
     *body = rest;
     Ok(u32::from_be_bytes(*bytes))
 }
 
-fn tts_field<'a>(body: &mut &'a [u8]) -> Result<&'a [u8], String> {
-    let len = tts_number(body)? as usize;
-    let (field, rest) = body.split_at_checked(len).ok_or("火山 TTS 响应长度不符")?;
+fn take_tts_field<'a>(body: &mut &'a [u8]) -> Result<&'a [u8], SynthesisError> {
+    let length = take_tts_u32(body)? as usize;
+    let (value, rest) = body
+        .split_at_checked(length)
+        .ok_or_else(|| tts_protocol_error("truncated synthesis frame field"))?;
     *body = rest;
-    Ok(field)
+    Ok(value)
+}
+
+fn take_tts_payload<'a>(body: &mut &'a [u8]) -> Result<&'a [u8], SynthesisError> {
+    let payload = take_tts_field(body)?;
+    if !body.is_empty() {
+        return Err(tts_protocol_error(
+            "unexpected bytes after synthesis frame payload",
+        ));
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]

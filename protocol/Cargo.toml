@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }

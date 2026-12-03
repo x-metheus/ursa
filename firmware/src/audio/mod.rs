@@ -2,4 +2,6 @@
 
 mod jitter;
 
-pub use jitter::JitterBuffer;
+#[cfg(test)]
+pub use jitter::CAPACITY_SAMPLES;
+pub use jitter::{EnqueueOutcome, JitterBuffer, PlaybackFrame};

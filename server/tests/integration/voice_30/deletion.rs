@@ -1,11 +1,15 @@
-use std::fs;
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
 
 use rig::{
     completion::Message,
     message::{AssistantContent, AssistantMessage, CallId, ToolName},
 };
 use rig_memory::{Files, LogRecord};
-use server::agent::Original;
+use server::agent::{Original, SourceRef};
 
 use super::*;
 
@@ -13,6 +17,56 @@ const LOG: &str = "conversation-field-notes";
 const CONTROL_QUERY: &str = "Where is the fermented dough culture kept?";
 const TOOL_OUTPUT: &str = "Station pressure is 1020 hPa.";
 const TIMEOUT: Duration = Duration::from_secs(25);
+
+#[tokio::test]
+async fn cold_message_history_and_observations_use_only_prepared_visibility_lock() {
+    let provider = Provider::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("voice-sessions");
+    let agent = provider.agent(data.path());
+    let id = ConversationId::default();
+    let before = directory_tree(data.path());
+    assert!(agent.history(&id).await.unwrap().is_empty());
+    assert!(agent.observations(&id).await.unwrap().is_empty());
+    assert_eq!(directory_tree(data.path()), before);
+    assert!(directory_tree(&root.join("turn-locks")).is_empty());
+    assert!(directory_tree(&root.join("observation-locks")).is_empty());
+    assert!(root.join("visibility.lock").is_file());
+
+    fs::remove_file(root.join("visibility.lock")).unwrap();
+    fs::remove_dir(root.join("observation-locks")).unwrap();
+    fs::remove_dir(root.join("turn-locks")).unwrap();
+    fs::remove_dir(root).unwrap();
+    let before = directory_tree(data.path());
+    for error in [
+        agent.history(&id).await.unwrap_err(),
+        agent.observations(&id).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+    assert_eq!(directory_tree(data.path()), before);
+}
+
+fn directory_tree(root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let path = PathBuf::from(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            paths.extend(
+                directory_tree(&entry.path())
+                    .iter()
+                    .map(|child| path.join(child)),
+            );
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    paths
+}
 
 #[tokio::test]
 async fn deletes_exact_source_from_history_observations_recall_and_rig_recovery() {
@@ -419,17 +473,20 @@ async fn failed_cleanup_fences_reads_and_writers_across_restart_until_same_sourc
             other
         );
         assert!(restarted.delete_message(control).await.is_err());
+        let fenced_log = store.read_log(LOG).unwrap();
         let mut rejected = restarted
-            .ask(
+            .ask(SpokenTurn::new(
                 id.clone(),
-                FOLLOW_UP.into(),
+                FOLLOW_UP,
                 Vec::new(),
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
         assert!(matches!(rejected.recv().await, Some(Reply::Failed)));
         assert!(rejected.recv().await.is_none());
+        assert!(root.join("turn-locks/field-notes.deleting").is_file());
+        assert_eq!(store.read_log(LOG).unwrap(), fenced_log);
         assert!(restarted.delete_message(target).await.unwrap());
         assert!(restarted.original(target).await.unwrap().is_none());
         assert!(restarted.original(control).await.unwrap().is_some());
@@ -512,6 +569,171 @@ async fn deletion_cannot_overtake_an_async_recall_in_another_agent_handle() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_recall_keeps_deletion_busy_until_reply_history_is_saved() {
+    tokio::time::timeout(TIMEOUT, async {
+        let provider = Provider::start().await;
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("voice-sessions");
+        let source_id: ConversationId = "field-notes".parse().unwrap();
+        let turn_id: ConversationId = "harbor".parse().unwrap();
+        let turn_agent = provider.agent(data.path());
+        let management = provider.agent(data.path());
+
+        let exclusive = File::options()
+            .read(true)
+            .write(true)
+            .open(root.join("visibility.lock"))
+            .unwrap();
+        exclusive.try_lock().unwrap();
+        let mut blocked = turn_agent
+            .ask(SpokenTurn::new(
+                turn_id.clone(),
+                TOOL_QUERY,
+                vec![],
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(blocked.recv().await, Some(Reply::Failed)));
+        assert!(root.join("turn-locks/harbor.lock").is_file());
+        drop(exclusive);
+        assert!(management.history(&turn_id).await.unwrap().is_empty());
+
+        ask(&turn_agent, &source_id, TARGET).await;
+        let target = find(&management.history(&source_id).await.unwrap(), TARGET)
+            .source
+            .clone();
+        provider.query_gate.armed.store(true, Ordering::Relaxed);
+        provider
+            .recall_reply_gate
+            .armed
+            .store(true, Ordering::Relaxed);
+        let mut replies = turn_agent
+            .ask(SpokenTurn::new(
+                turn_id.clone(),
+                TOOL_QUERY,
+                vec![],
+                CancellationToken::new(),
+            ))
+            .await
+            .unwrap();
+        provider.query_gate.entered.notified().await;
+        assert_deletion_busy(&management, &target).await;
+        provider.query_gate.release.notify_one();
+        provider.recall_reply_gate.entered.notified().await;
+        assert!(provider.requests.lock().await.iter().any(|request| {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "tool" && message.to_string().contains(TARGET))
+        }));
+
+        let input = find(&management.history(&turn_id).await.unwrap(), TOOL_QUERY)
+            .source
+            .clone();
+        let writer = File::options()
+            .write(true)
+            .open(root.join(".rig-memory.lock"))
+            .unwrap();
+        writer.lock().unwrap();
+        provider.recall_reply_gate.release.notify_one();
+        assert!(matches!(replies.recv().await, Some(Reply::Segment { .. })));
+        assert_deletion_busy(&management, &input).await;
+        assert_deletion_busy(&management, &target).await;
+        assert!(!root.join("turn-locks/field-notes.deleting").exists());
+        assert_eq!(management.history(&turn_id).await.unwrap().len(), 1);
+        drop(writer);
+
+        assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
+        assert!(replies.recv().await.is_none());
+        assert_eq!(management.history(&turn_id).await.unwrap().len(), 2);
+        // Turn completion also schedules memory maintenance, which may briefly hold visibility.
+        loop {
+            match management.delete_message(&target).await {
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock) =>
+                {
+                    tokio::task::yield_now().await
+                }
+                deleted => {
+                    assert!(deleted.unwrap());
+                    break;
+                }
+            }
+        }
+        assert!(management.original(&target).await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_deletion_busy(agent: &Agent, target: &SourceRef) {
+    let error = agent.delete_message(target).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(error.to_string(), "Agent memory is busy");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn foreground_input_save_allows_the_runtime_to_release_a_contended_store_lock() {
+    let provider = Provider::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let id = ConversationId::default();
+    let agent = provider.agent(data.path());
+    let root = data.path().join("voice-sessions");
+    fs::create_dir_all(&root).unwrap();
+    let writer = File::create(root.join(".rig-memory.lock")).unwrap();
+    writer.lock().unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (done, mut watchdog_result) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        // A stalled Tokio worker cannot release the lock itself. Bound that failure
+        // on a separate thread so a regression terminates instead of deadlocking.
+        let released_by_runtime = wait.recv_timeout(TIMEOUT).is_ok();
+        drop(writer);
+        let _ = done.send(released_by_runtime);
+    });
+
+    let mut replies = agent
+        .ask(SpokenTurn::new(
+            id.clone(),
+            TARGET,
+            vec![],
+            CancellationToken::new(),
+        ))
+        .await
+        .unwrap();
+    let turn_lock = root.join("turn-locks/default.lock");
+    let released_by_runtime = tokio::select! {
+        biased;
+        result = &mut watchdog_result => result.unwrap(),
+        () = async {
+            // The attempt creates its turn lock before persisting the input.
+            // Observe the file without competing for the lock being tested.
+            while !turn_lock.try_exists().unwrap() {
+                tokio::task::yield_now().await;
+            }
+        } => {
+            let _ = release.send(());
+            watchdog_result.await.unwrap()
+        }
+    };
+    assert!(
+        released_by_runtime,
+        "foreground input save stalled the Tokio worker"
+    );
+    assert!(matches!(replies.recv().await, Some(Reply::Segment { .. })));
+    assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
+    assert!(replies.recv().await.is_none());
+    assert_eq!(agent.history(&id).await.unwrap().len(), 2);
 }
 
 #[tokio::test]

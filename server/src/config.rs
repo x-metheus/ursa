@@ -5,7 +5,7 @@ use std::{env, fs, io, path::PathBuf, time::Duration};
 /// Protocol family of a registered provider.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderKind {
-    /// OpenAI-compatible HTTP: chat, multipart 听写 and `/audio/speech` 合成.
+    /// OpenAI-compatible HTTP for chat and Recall.
     OpenAi,
     /// 火山 Agent Plan speech protocol: custom WebSocket 听写 and 合成.
     VolcAgentPlan,
@@ -31,7 +31,7 @@ impl ProviderKind {
 
     fn serves(self, capability: Capability) -> bool {
         match self {
-            Self::OpenAi => true,
+            Self::OpenAi => capability == Capability::Text,
             Self::VolcAgentPlan => {
                 matches!(capability, Capability::Transcribe | Capability::Synthesize)
             }
@@ -47,12 +47,6 @@ pub struct Endpoint {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-}
-
-impl Endpoint {
-    pub fn is_volc_agent_plan(&self) -> bool {
-        matches!(self.kind, ProviderKind::VolcAgentPlan)
-    }
 }
 
 pub struct Config {
@@ -133,6 +127,14 @@ impl Capability {
             Self::Synthesize => "合成",
         }
     }
+
+    fn streaming_path(self) -> Option<&'static str> {
+        match self {
+            Self::Transcribe => Some("/api/v3/plan/sauc/bigmodel_async"),
+            Self::Synthesize => Some("/api/v3/plan/tts/bidirection"),
+            Self::Text => None,
+        }
+    }
 }
 
 struct Route {
@@ -191,7 +193,12 @@ fn resolve_routes(
             }
         }
         if let Some(provider) = value(get, route.provider) {
-            collect_provider_missing(&provider, route.capability, get, &mut missing)?;
+            let suffix = provider_suffix(&provider, route.capability)?;
+            route_provider_kind(route, &provider, &suffix, get)?;
+            let key = format!("URSA_PROVIDER_{suffix}_API_KEY");
+            if value(get, &key).is_none() {
+                missing.push(key);
+            }
         }
     }
     missing.sort();
@@ -206,26 +213,29 @@ fn resolve_routes(
     ))
 }
 
-fn collect_provider_missing(
-    name: &str,
-    capability: Capability,
+fn route_provider_kind(
+    route: &Route,
+    provider: &str,
+    suffix: &str,
     get: &impl Fn(&str) -> Option<String>,
-    missing: &mut Vec<String>,
-) -> Result<(), String> {
-    let suffix = provider_suffix(name, capability)?;
-    let kind = provider_kind(&suffix, get)?;
-    if !kind.serves(capability) {
-        return Err(format!(
-            "provider {name} ({}) cannot serve {}",
-            kind.label(),
-            capability.label()
+) -> Result<ProviderKind, String> {
+    let kind = provider_kind(suffix, get)?;
+    if kind.serves(route.capability) {
+        return Ok(kind);
+    }
+    let mut error = format!(
+        "{} selects provider {provider} (URSA_PROVIDER_{suffix}_KIND={}), which cannot serve {}",
+        route.provider,
+        kind.label(),
+        route.capability.label(),
+    );
+    if let Some(path) = route.capability.streaming_path() {
+        error.push_str(&format!(
+            "; select a volc_agent_plan provider and set {} to the streaming WebSocket route wss://openspeech.bytedance.com{path}",
+            route.base_url,
         ));
     }
-    let key = format!("URSA_PROVIDER_{suffix}_API_KEY");
-    if value(get, &key).is_none() {
-        missing.push(key);
-    }
-    Ok(())
+    Err(error)
 }
 
 fn route_endpoint(
@@ -235,20 +245,17 @@ fn route_endpoint(
     let provider = value(get, route.provider)
         .ok_or_else(|| format!("missing configuration: {}", route.provider))?;
     let suffix = provider_suffix(&provider, route.capability)?;
-    let kind = provider_kind(&suffix, get)?;
-    if !kind.serves(route.capability) {
-        return Err(format!(
-            "provider {provider} ({}) cannot serve {}",
-            kind.label(),
-            route.capability.label()
-        ));
-    }
+    let kind = route_provider_kind(route, &provider, &suffix, get)?;
     let api_key = value(get, &format!("URSA_PROVIDER_{suffix}_API_KEY"))
         .ok_or_else(|| format!("missing configuration: URSA_PROVIDER_{suffix}_API_KEY"))?;
     let base_url = value(get, route.base_url)
-        .ok_or_else(|| format!("missing configuration: {}", route.base_url))?
-        .trim_end_matches('/')
-        .to_owned();
+        .ok_or_else(|| format!("missing configuration: {}", route.base_url))?;
+    let base_url = if let Some(path) = route.capability.streaming_path() {
+        validate_volc_speech_url(route, &base_url, path)?;
+        base_url
+    } else {
+        base_url.trim_end_matches('/').to_owned()
+    };
     let model =
         value(get, route.model).ok_or_else(|| format!("missing configuration: {}", route.model))?;
     Ok(Endpoint {
@@ -258,6 +265,54 @@ fn route_endpoint(
         api_key,
         model,
     })
+}
+
+fn validate_volc_speech_url(route: &Route, url: &str, streaming_path: &str) -> Result<(), String> {
+    let invalid = |reason| {
+        format!(
+            "{} {reason}; use the volc_agent_plan streaming WebSocket route wss://openspeech.bytedance.com{streaming_path}",
+            route.base_url,
+        )
+    };
+    let url = reqwest::Url::parse(url).map_err(|_| invalid("must be a valid WebSocket URL"))?;
+    let path = url.path().trim_end_matches('/');
+    let unsupported_path = match route.capability {
+        Capability::Transcribe
+            if Some(path) == Capability::Synthesize.streaming_path()
+                || path == "/api/v3/tts/bidirection" =>
+        {
+            Some("points to a synthesis route")
+        }
+        Capability::Synthesize
+            if Some(path) == Capability::Transcribe.streaming_path()
+                || path == "/api/v3/sauc/bigmodel_async" =>
+        {
+            Some("points to a transcription route")
+        }
+        Capability::Transcribe => (path.contains("/auc/")
+            || (path.contains("/sauc/") && !path.ends_with("/bigmodel_async"))
+            || path.ends_with("/audio/transcriptions"))
+        .then_some("points to a removed transcription route"),
+        Capability::Synthesize => {
+            if path.contains("/unidirectional") || path.ends_with("/audio/speech") {
+                Some("指向已移除的单向 HTTP 合成地址")
+            } else if path.ends_with("/stream") || path.contains("/tts/stream") {
+                Some("指向已移除的单向 WebSocket 合成地址")
+            } else {
+                None
+            }
+        }
+        Capability::Text => None,
+    };
+    if let Some(reason) = unsupported_path {
+        return Err(invalid(reason));
+    }
+    match url.scheme() {
+        "ws" | "wss" => Ok(()),
+        // Established HTTP(S) aliases for the streaming endpoints are upgraded at connect.
+        "http" | "https" if path == streaming_path => Ok(()),
+        _ => Err(invalid("must identify a streaming WebSocket endpoint")),
+    }
 }
 
 fn recall_endpoint(
@@ -491,7 +546,7 @@ mod tests {
             ("URSA_TRANSCRIBE_PROVIDER".into(), transcribe.into()),
             (
                 "URSA_TRANSCRIBE_BASE_URL".into(),
-                "http://asr.invalid/v1".into(),
+                "ws://asr.invalid/v1".into(),
             ),
             ("URSA_TRANSCRIBE_MODEL".into(), "asr-model".into()),
             ("URSA_TEXT_PROVIDER".into(), text.into()),
@@ -503,7 +558,7 @@ mod tests {
             ("URSA_SYNTHESIZE_PROVIDER".into(), synthesize.into()),
             (
                 "URSA_SYNTHESIZE_BASE_URL".into(),
-                "http://tts.invalid/v1".into(),
+                "wss://tts.invalid/v1".into(),
             ),
             ("URSA_SYNTHESIZE_MODEL".into(), "tts-model".into()),
         ]
@@ -529,24 +584,25 @@ mod tests {
     fn routes_resolve_provider_credentials_and_trim_the_url() {
         let pairs = with_provider(
             with_provider(
-                with_provider(routes("asr", "ark", "tts"), "asr", None),
+                with_provider(routes("asr", "ark", "tts"), "asr", Some("volc_agent_plan")),
                 "ark",
                 None,
             ),
             "tts",
-            None,
+            Some("volc_agent_plan"),
         );
         let get = env_owned(&pairs);
         let (transcribe, text, synthesize) = super::resolve_routes(&get).unwrap();
         assert_eq!(transcribe.provider, "asr");
-        assert_eq!(transcribe.kind, super::ProviderKind::OpenAi);
-        assert_eq!(transcribe.base_url, "http://asr.invalid/v1");
+        assert_eq!(transcribe.kind, super::ProviderKind::VolcAgentPlan);
+        assert_eq!(transcribe.base_url, "ws://asr.invalid/v1");
         assert_eq!(transcribe.api_key, "asr-key");
         assert_eq!(transcribe.model, "asr-model");
         assert_eq!(text.provider, "ark");
         assert_eq!(text.api_key, "ark-key");
         assert_eq!(synthesize.provider, "tts");
-        assert_eq!(synthesize.kind, super::ProviderKind::OpenAi);
+        assert_eq!(synthesize.kind, super::ProviderKind::VolcAgentPlan);
+        assert_eq!(synthesize.base_url, "wss://tts.invalid/v1");
     }
 
     #[test]
@@ -566,7 +622,7 @@ mod tests {
         assert_eq!(text.kind, super::ProviderKind::OpenAi);
 
         let pairs = with_provider(
-            with_provider(routes("asr", "volc", "tts"), "asr", None),
+            with_provider(routes("asr", "volc", "tts"), "asr", Some("volc_agent_plan")),
             "volc",
             Some("volc_agent_plan"),
         );
@@ -577,6 +633,211 @@ mod tests {
             error.contains("cannot serve") && error.contains("文本"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn volc_synthesis_rejects_removed_routes_with_a_migration_message() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            None,
+        );
+        let get = env_owned(&pairs);
+        for (url, transport) in [
+            (
+                "https://tts.invalid/api/v3/plan/tts/unidirectional",
+                "单向 HTTP",
+            ),
+            ("wss://tts.invalid/stream", "单向 WebSocket"),
+            ("wss://tts.invalid/tts/stream/voice?x=1", "单向 WebSocket"),
+        ] {
+            let config = |name: &str| match name {
+                "URSA_SYNTHESIZE_BASE_URL" => Some(url.into()),
+                _ => get(name),
+            };
+            let error = super::Config::from_env(false, &config)
+                .err()
+                .expect("removed Volcengine synthesis route must fail at startup");
+            assert!(error.contains("URSA_SYNTHESIZE_BASE_URL"), "{error}");
+            assert!(error.contains(transport), "{error}");
+            assert!(error.contains("/api/v3/plan/tts/bidirection"), "{error}");
+            let agent_only = super::Config::from_env(true, &config).unwrap();
+            assert!(agent_only.voice.is_none());
+            assert_eq!(agent_only.recall.base_url, agent_only.text.base_url);
+        }
+    }
+
+    #[test]
+    fn startup_rejects_openai_speech_and_guides_migration() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            Some("openai"),
+        );
+        let get = env_owned(&pairs);
+        for (variable, replacement) in [
+            (
+                "URSA_TRANSCRIBE_PROVIDER",
+                "/api/v3/plan/sauc/bigmodel_async",
+            ),
+            ("URSA_SYNTHESIZE_PROVIDER", "/api/v3/plan/tts/bidirection"),
+        ] {
+            let config = |name: &str| {
+                if name == variable {
+                    Some("ark".into())
+                } else {
+                    get(name)
+                }
+            };
+            let error = super::Config::from_env(false, &config)
+                .err()
+                .expect("OpenAI speech must fail at startup");
+            for expected in [
+                variable,
+                "URSA_PROVIDER_ARK_KIND",
+                "volc_agent_plan",
+                replacement,
+            ] {
+                assert!(error.contains(expected), "missing {expected} in {error}");
+            }
+            assert!(
+                super::Config::from_env(true, &config)
+                    .unwrap()
+                    .voice
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn startup_rejects_removed_volc_transcription_urls() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            None,
+        );
+        let get = env_owned(&pairs);
+        for url in [
+            "https://asr.invalid/v1",
+            "https://asr.invalid/api/v3/auc/bigmodel/recognize",
+            "wss://asr.invalid/api/v3/plan/sauc/bigmodel?x=1",
+            "wss://asr.invalid/api/v3/sauc/bigmodel_nostream",
+        ] {
+            let config = |name: &str| match name {
+                "URSA_TRANSCRIBE_BASE_URL" => Some(url.into()),
+                _ => get(name),
+            };
+            let error = super::Config::from_env(false, &config)
+                .err()
+                .expect("removed Volcengine transcription route must fail at startup");
+            for expected in [
+                "URSA_TRANSCRIBE_BASE_URL",
+                "volc_agent_plan",
+                "/api/v3/plan/sauc/bigmodel_async",
+            ] {
+                assert!(error.contains(expected), "missing {expected} in {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_rejects_streaming_urls_for_the_opposite_speech_capability() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            None,
+        );
+        let get = env_owned(&pairs);
+        for (variable, wrong_path, correct_path) in [
+            (
+                "URSA_TRANSCRIBE_BASE_URL",
+                "/api/v3/tts/bidirection",
+                "/api/v3/plan/sauc/bigmodel_async",
+            ),
+            (
+                "URSA_SYNTHESIZE_BASE_URL",
+                "/api/v3/sauc/bigmodel_async",
+                "/api/v3/plan/tts/bidirection",
+            ),
+            (
+                "URSA_TRANSCRIBE_BASE_URL",
+                "/api/v3/plan/tts/bidirection",
+                "/api/v3/plan/sauc/bigmodel_async",
+            ),
+            (
+                "URSA_SYNTHESIZE_BASE_URL",
+                "/api/v3/plan/sauc/bigmodel_async",
+                "/api/v3/plan/tts/bidirection",
+            ),
+        ] {
+            for scheme in ["ws", "wss", "http", "https"] {
+                let url = format!("{scheme}://speech.invalid{wrong_path}/?fixture=1");
+                let error = super::Config::from_env(false, &|name| {
+                    if name == variable {
+                        Some(url.clone())
+                    } else {
+                        get(name)
+                    }
+                })
+                .err()
+                .expect("the opposite speech route must fail at startup");
+                assert!(error.contains(variable), "{error}");
+                assert!(error.contains(&format!(
+                    "use the volc_agent_plan streaming WebSocket route wss://openspeech.bytedance.com{correct_path}"
+                )), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn speech_config_accepts_streaming_websocket_and_http_aliases() {
+        let pairs = with_provider(
+            with_provider(
+                routes("volc", "ark", "volc"),
+                "volc",
+                Some("volc_agent_plan"),
+            ),
+            "ark",
+            None,
+        );
+        let get = env_owned(&pairs);
+        for scheme in ["wss", "ws", "https", "http"] {
+            let asr = format!("{scheme}://asr.invalid/api/v3/plan/sauc/bigmodel_async");
+            let tts = format!("{scheme}://tts.invalid/api/v3/plan/tts/bidirection");
+            let config = super::Config::from_env(false, &|name| match name {
+                "URSA_TRANSCRIBE_BASE_URL" => Some(asr.clone()),
+                "URSA_SYNTHESIZE_BASE_URL" => Some(tts.clone()),
+                _ => get(name),
+            })
+            .unwrap();
+            let voice = config.voice.unwrap();
+            assert_eq!(voice.transcribe.base_url, asr);
+            assert_eq!(voice.synthesize.base_url, tts);
+            assert_eq!(config.recall.base_url, config.text.base_url);
+        }
+        let error = super::Config::from_env(false, &|name| match name {
+            "URSA_SYNTHESIZE_BASE_URL" => Some("ftp://tts.invalid/bidirection".into()),
+            _ => get(name),
+        })
+        .err()
+        .expect("Volcengine synthesis requires a WebSocket or HTTP URL");
+        assert!(error.contains("URSA_SYNTHESIZE_BASE_URL"), "{error}");
     }
 
     #[test]
@@ -606,12 +867,12 @@ mod tests {
     fn provider_kind_and_name_are_validated() {
         let pairs = with_provider(
             with_provider(
-                with_provider(routes("asr", "ark", "tts"), "asr", None),
+                with_provider(routes("asr", "ark", "tts"), "asr", Some("volc_agent_plan")),
                 "ark",
                 Some("bogus"),
             ),
             "tts",
-            None,
+            Some("volc_agent_plan"),
         );
         let error = super::resolve_routes(&env_owned(&pairs))
             .err()

@@ -10,7 +10,7 @@ use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post
 use rig::{AgentBuilder, http_client::ReqwestClient, providers::openai::wire::OpenAIConfig};
 use rig_memory::{DirStore, Store};
 use serde_json::{Value, json};
-use server::agent::{Agent, ConversationId, Observation, Reply};
+use server::agent::{Agent, ConversationId, Observation, Reply, SpokenTurn};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify},
@@ -220,12 +220,12 @@ async fn failed_input_save_stops_before_calling_the_provider() {
     let path = directory.path().join("voice-sessions/.rig-memory.lock");
     std::fs::create_dir_all(&path).unwrap();
     let mut replies = agent
-        .ask(
+        .ask(SpokenTurn::new(
             conversation.clone(),
-            TARGET.into(),
+            TARGET,
             Vec::new(),
             CancellationToken::new(),
-        )
+        ))
         .await
         .unwrap();
     assert!(matches!(replies.recv().await, Some(Reply::Failed)));
@@ -267,18 +267,19 @@ fn contains(message: &rig::completion::Message, text: &str) -> bool {
 
 async fn ask(agent: &Agent, conversation: &ConversationId, text: &str) {
     let mut replies = agent
-        .ask(
+        .ask(SpokenTurn::new(
             conversation.clone(),
-            text.into(),
+            text,
             Vec::new(),
             CancellationToken::new(),
-        )
+        ))
         .await
         .unwrap();
     let mut spoke = false;
     while let Some(reply) = replies.recv().await {
         match reply {
-            Reply::Segment(_) => spoke = true,
+            Reply::Segment { .. } => spoke = true,
+            Reply::SegmentEnd => {}
             Reply::Background(_) => panic!("Standalone Agent emitted an automatic result"),
             Reply::Failed => panic!("Agent turn failed for {text}"),
         }
@@ -308,6 +309,7 @@ struct Provider {
     fail_next_observation: Arc<AtomicBool>,
     observation_gate: Arc<ProviderGate>,
     query_gate: Arc<ProviderGate>,
+    recall_reply_gate: Arc<ProviderGate>,
 }
 
 impl Provider {
@@ -320,6 +322,8 @@ impl Provider {
         let observer = observation_gate.clone();
         let query_gate = Arc::new(ProviderGate::default());
         let query = query_gate.clone();
+        let recall_reply_gate = Arc::new(ProviderGate::default());
+        let recall_reply = recall_reply_gate.clone();
         let app = Router::new()
             .route(
                 "/chat/completions",
@@ -333,6 +337,12 @@ impl Provider {
                         if fail.swap(false, Ordering::Relaxed) {
                             return StatusCode::BAD_REQUEST.into_response();
                         }
+                    } else if body["messages"].as_array().is_some_and(|messages| {
+                        messages.iter().any(|message| {
+                            message["role"] == "tool" && message["tool_call_id"] == "recall_fixture"
+                        })
+                    }) {
+                        recall_reply.pause_once().await;
                     }
                     chat(body)
                 }),
@@ -355,6 +365,7 @@ impl Provider {
             fail_next_observation,
             observation_gate,
             query_gate,
+            recall_reply_gate,
         }
     }
 

@@ -5,7 +5,7 @@
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use esp_idf_svc::hal::peripherals::Peripherals;
@@ -23,6 +23,7 @@ use crate::settings::network::{
     Security, StationObservation, WifiLifecycle,
 };
 use crate::settings::{self, NvsWifiStore};
+use crate::voice::Device;
 
 struct WifiState {
     radio: EspRadio,
@@ -43,6 +44,8 @@ pub struct Refresh {
 /// DHCP 事件序号由 ESP 系统事件循环更新。
 static STA_IP_SERIAL: AtomicU32 = AtomicU32::new(0);
 static STATE: Mutex<Option<WifiState>> = Mutex::new(None);
+/// 主循环发布站点可用状态，语音链路无需获取 Wi-Fi 锁。
+static STATION_READY: AtomicBool = AtomicBool::new(false);
 /// DNS 和手机探测跳转只用实际热点的地址。
 static PORTAL_IP: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 /// 管理页读快照，无需等待驱动。
@@ -99,13 +102,13 @@ impl PresenceLease {
 /// 一次扫描最多收这么多接入点，合并之后再交给网页。固定上限，堆占用有界。
 const SCAN_APS: usize = 24;
 
-pub fn start() {
+pub fn start(device: Arc<Device>) {
     let modem = Peripherals::take().expect("外设").modem;
     let nvs = EspDefaultNvsPartition::take().expect("nvs");
     let sysloop = esp_idf_svc::eventloop::EspSystemEventLoop::take().expect("eventloop");
     let mut radio = EspRadio::new(modem, sysloop, &nvs);
     let lifecycle = WifiLifecycle::new(
-        settings::load_network_settings(nvs),
+        settings::load_network_settings(nvs, &device),
         &mut radio,
         Instant::now(),
     );
@@ -126,14 +129,14 @@ pub fn start() {
         unsafe { esp_idf_svc::sys::esp_get_free_heap_size() },
         unsafe { esp_idf_svc::sys::esp_get_minimum_free_heap_size() }
     );
-    crate::web::start();
+    crate::web::start(device);
     let _ = std::thread::Builder::new()
         .name("dns".into())
         .stack_size(4096)
         .spawn(dns);
 }
 
-pub fn poll() -> Refresh {
+pub fn poll(device: &Device) -> Refresh {
     let mut guard = STATE.lock().unwrap();
     let Some(state) = guard.as_mut() else {
         return Refresh::default();
@@ -157,7 +160,14 @@ pub fn poll() -> Refresh {
     let qr = update
         .show_qr
         .then(|| format!("WIFI:T:nopass;S:{};;", state.radio.ap_ssid));
+    let ready = state.lifecycle.station_ready(&state.radio);
     drop(guard);
+    if station_ready() != ready {
+        device.publish_network_change(|| {
+            STATION_READY.store(ready, Ordering::Release);
+            true
+        });
+    }
     Refresh {
         qr: qr.as_deref().and_then(qr_image),
         name,
@@ -167,11 +177,7 @@ pub fn poll() -> Refresh {
 }
 
 pub fn station_ready() -> bool {
-    STATE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|state| state.lifecycle.station_ready(&state.radio))
+    STATION_READY.load(Ordering::Acquire)
 }
 
 /// 排队的操作为什么没成立。接口把 `error` 字段直接交给网页。

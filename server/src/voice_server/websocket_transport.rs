@@ -1,0 +1,317 @@
+use std::{
+    collections::VecDeque,
+    future::poll_fn,
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+
+use futures::{Sink, SinkExt, Stream};
+use protocol::voice::{CONNECTION_ID_HEADER, DeviceEvent, MAX_UPLINK_AUDIO_BYTES};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::{self, Instant},
+};
+use tokio_tungstenite::{
+    WebSocketStream, accept_hdr_async_with_config,
+    tungstenite::{
+        Error as WebSocketError, Message,
+        handshake::server::{Request, Response},
+        protocol::WebSocketConfig,
+    },
+};
+
+use super::transport::{
+    DeviceTransport, DownlinkFrame, PlaybackWrite, TransportError, UplinkEvent, UplinkFrame,
+    WRITE_QUEUE_FRAMES,
+};
+
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+// Match the Device's heartbeat interval and allow two probes before giving up
+// on a connection that sends neither voice frames nor WebSocket control frames.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) struct WebSocketTransport<Socket = TcpStream> {
+    socket: WebSocketStream<Socket>,
+    correlation_id: Option<uuid::Uuid>,
+    ping_at: Instant,
+    read_idle_at: Instant,
+    flush_deadline: Option<Instant>,
+    writing: Option<PlaybackWrite>,
+    queue: VecDeque<(Message, Option<PlaybackWrite>)>,
+    received: Option<Message>,
+}
+
+enum SocketEvent {
+    Written(Option<PlaybackWrite>),
+    Message(Option<Message>),
+}
+
+impl WebSocketTransport {
+    pub(super) async fn accept(tcp: TcpStream) -> Option<Self> {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_UPLINK_AUDIO_BYTES))
+            .max_frame_size(Some(MAX_UPLINK_AUDIO_BYTES));
+        let mut correlation_id = None;
+        #[allow(
+            clippy::result_large_err,
+            reason = "Tungstenite fixes the error type for upgrade callbacks"
+        )]
+        let capture_id = |request: &Request, response: Response| {
+            correlation_id = request
+                .headers()
+                .get(CONNECTION_ID_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                .filter(|id| id.get_version() == Some(uuid::Version::Random));
+            Ok(response)
+        };
+        let socket = time::timeout(
+            SOCKET_TIMEOUT,
+            accept_hdr_async_with_config(tcp, capture_id, Some(config)),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(Self::new(socket, correlation_id))
+    }
+}
+
+impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
+    fn new(socket: WebSocketStream<Socket>, correlation_id: Option<uuid::Uuid>) -> Self {
+        let now = Instant::now();
+        Self {
+            socket,
+            correlation_id,
+            ping_at: now + KEEPALIVE_INTERVAL,
+            read_idle_at: now + READ_IDLE_TIMEOUT,
+            flush_deadline: None,
+            writing: None,
+            queue: VecDeque::new(),
+            received: None,
+        }
+    }
+
+    /// Stage one frame. A partially written WebSocket message must finish
+    /// before the next frame can be written.
+    fn stage(&mut self, message: Message) -> Result<(), TransportError> {
+        Pin::new(&mut self.socket).start_send(message)?;
+        self.flush_deadline = Some(Instant::now() + SOCKET_TIMEOUT);
+        Ok(())
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<Result<SocketEvent, TransportError>> {
+        if self.flush_deadline.is_none() {
+            return Poll::Pending;
+        }
+        ready!(Pin::new(&mut self.socket).poll_flush(cx))?;
+        self.flush_deadline = None;
+        Poll::Ready(Ok(SocketEvent::Written(self.writing.take())))
+    }
+
+    fn poll_socket(&mut self, cx: &mut Context<'_>) -> Poll<Result<SocketEvent, TransportError>> {
+        if let Some(message) = self.received.take() {
+            return Poll::Ready(Ok(SocketEvent::Message(Some(message))));
+        }
+        if let Poll::Ready(result) = self.poll_write(cx) {
+            return Poll::Ready(result);
+        }
+
+        let message = Pin::new(&mut self.socket).poll_next(cx);
+        // Tungstenite can also flush while reading. Report the completed write
+        // before a button press or acknowledgment that follows it.
+        if let Poll::Ready(result) = self.poll_write(cx) {
+            if let Poll::Ready(Some(message)) = message {
+                self.received = Some(message?);
+            }
+            return Poll::Ready(result);
+        }
+        Poll::Ready(Ok(SocketEvent::Message(ready!(message).transpose()?)))
+    }
+}
+
+impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocketTransport<Socket> {
+    fn correlation_id(&self) -> Option<uuid::Uuid> {
+        self.correlation_id
+    }
+
+    async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
+        loop {
+            if self.received.is_none()
+                && self.flush_deadline.is_none()
+                && let Some((message, completion)) = self.queue.pop_front()
+            {
+                self.stage(message)?;
+                self.writing = completion;
+            }
+            let ping_at = self.ping_at;
+            let read_idle_at = self.read_idle_at;
+            let flush_deadline = self.flush_deadline;
+            let event = tokio::select! {
+                biased;
+                () = time::sleep_until(read_idle_at) => return Err(TransportError::ReadIdle),
+                () = time::sleep_until(flush_deadline.unwrap_or(read_idle_at)), if flush_deadline.is_some() => {
+                    return Err(TransportError::WriteTimeout);
+                }
+                () = time::sleep_until(ping_at), if flush_deadline.is_none() => {
+                    self.stage(Message::Ping(Default::default()))?;
+                    self.ping_at = Instant::now() + KEEPALIVE_INTERVAL;
+                    continue;
+                }
+                event = poll_fn(|cx| self.poll_socket(cx)) => event?,
+            };
+            let message = match event {
+                SocketEvent::Written(completion) => {
+                    return Ok(Some(
+                        completion.map_or(UplinkEvent::Writable, UplinkEvent::Written),
+                    ));
+                }
+                SocketEvent::Message(None) => return Ok(None),
+                SocketEvent::Message(Some(message)) => message,
+            };
+            let now = Instant::now();
+            self.read_idle_at = now + READ_IDLE_TIMEOUT;
+            self.ping_at = now + KEEPALIVE_INTERVAL;
+            match message {
+                Message::Text(text) => {
+                    if let Ok(event) = DeviceEvent::decode_text(text.as_bytes()) {
+                        return Ok(Some(UplinkEvent::Frame(UplinkFrame::Control(event))));
+                    }
+                }
+                Message::Binary(pcm) => {
+                    return Ok(Some(UplinkEvent::Frame(UplinkFrame::Audio(pcm.into()))));
+                }
+                // Tungstenite queues the matching Pong. Flush it even when
+                // the session has no other downlink or uplink traffic.
+                Message::Ping(_) => {
+                    self.flush_deadline.get_or_insert(now + SOCKET_TIMEOUT);
+                }
+                Message::Close(_) => return Ok(None),
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+    }
+
+    fn write(&mut self, frame: DownlinkFrame) -> Result<(), TransportError> {
+        if self.write_room() == 0 {
+            return Err(TransportError::Overflow);
+        }
+        let completion = frame.playback_write();
+        let message = match frame {
+            DownlinkFrame::Control(event) => event
+                .encode_text()
+                .map(|text| Message::Text(text.into()))
+                .map_err(|error| TransportError::Encode(Box::new(error)))?,
+            DownlinkFrame::Audio(audio) => audio
+                .encode()
+                .map(|pcm| Message::Binary(pcm.into()))
+                .map_err(|error| TransportError::Encode(Box::new(error)))?,
+        };
+        self.queue.push_back((message, completion));
+        Ok(())
+    }
+
+    fn write_room(&self) -> usize {
+        WRITE_QUEUE_FRAMES - self.queue.len()
+    }
+
+    fn discard_queued_playback(&mut self) {
+        self.queue.retain(|(_, completion)| completion.is_none());
+    }
+
+    async fn close(mut self) -> Result<(), TransportError> {
+        let deadline = self
+            .flush_deadline
+            .unwrap_or_else(|| Instant::now() + SOCKET_TIMEOUT);
+        match time::timeout_at(deadline, SinkExt::close(&mut self.socket))
+            .await
+            .map_err(|_| TransportError::WriteTimeout)?
+        {
+            Ok(()) | Err(WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed) => {
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl From<WebSocketError> for TransportError {
+    fn from(error: WebSocketError) -> Self {
+        match error {
+            WebSocketError::Io(error) => error.into(),
+            other => io::Error::other(other).into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::{FutureExt, StreamExt};
+    use protocol::voice::{DownlinkAudio, VoiceEvent};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_websocket_write_allows_interruption_and_keeps_wire_order() {
+        let (server, client) = tokio::io::duplex(64);
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut transport = WebSocketTransport::new(server, None);
+        let mut peer = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let audio = DownlinkAudio {
+            segment: 1,
+            samples: vec![42; protocol::SAMPLES_PER_FRAME],
+        };
+        transport
+            .write(DownlinkFrame::Audio(audio.clone()))
+            .unwrap();
+        transport
+            .write(DownlinkFrame::Control(VoiceEvent::SegmentEnd {
+                segment: 1,
+            }))
+            .unwrap();
+        assert!(transport.recv().now_or_never().is_none());
+
+        let button = DeviceEvent::ButtonDown;
+        peer.send(Message::Text(button.encode_text().unwrap().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            transport.recv().await.unwrap(),
+            Some(UplinkEvent::Frame(UplinkFrame::Control(button)))
+        );
+        transport.discard_queued_playback();
+        let interrupted = VoiceEvent::Interrupted {
+            unconfirmed: vec![1],
+        };
+        transport
+            .write(DownlinkFrame::Control(interrupted.clone()))
+            .unwrap();
+
+        let (completion, message) = tokio::join!(transport.recv(), peer.next());
+        assert_eq!(
+            completion.unwrap(),
+            Some(UplinkEvent::Written(PlaybackWrite::Audio {
+                segment: 1,
+                samples: audio.samples.len()
+            }))
+        );
+        let Message::Binary(pcm) = message.unwrap().unwrap() else {
+            panic!("expected the in-flight audio")
+        };
+        assert_eq!(DownlinkAudio::decode(&pcm).unwrap(), audio);
+
+        let (completion, message) = tokio::join!(transport.recv(), peer.next());
+        assert_eq!(completion.unwrap(), Some(UplinkEvent::Writable));
+        let Message::Text(text) = message.unwrap().unwrap() else {
+            panic!("expected the interruption")
+        };
+        assert_eq!(
+            VoiceEvent::decode_text(text.as_bytes()).unwrap(),
+            interrupted
+        );
+    }
+}

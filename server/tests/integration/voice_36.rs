@@ -463,20 +463,19 @@ impl Voice {
         let agent = f.start_agent(Some(clock.clone())).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("ws://{}", listener.local_addr().unwrap());
-        let route = |kind, path| Endpoint {
+        let route = |base_url: &str| Endpoint {
             provider: "fixture".into(),
-            kind,
-            base_url: format!("{}{path}", f.provider_url()),
+            kind: ProviderKind::VolcAgentPlan,
+            base_url: base_url.into(),
             api_key: "fixture".into(),
             model: "fixture".into(),
         };
-        let http = reqwest::Client::new();
         let server = tokio::spawn(voice_server::serve(
             listener,
             agent.clone(),
             ConversationId::default(),
-            speech::transcribe(http.clone(), route(ProviderKind::OpenAi, "")),
-            speech::synthesize_streaming(http, route(ProviderKind::VolcAgentPlan, "/tts"), None),
+            speech::transcribe(route(f.transcription_url())),
+            speech::synthesize_streaming(route(f.synthesis_url()), None),
         ));
         Self {
             clock,

@@ -14,7 +14,8 @@ use axum::{
     routing::post,
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::{SinkExt, StreamExt, future::BoxFuture, stream};
+use futures::{SinkExt, StreamExt, future::BoxFuture};
+use protocol::voice::DownlinkAudio;
 use rig::{
     AgentBuilder,
     http_client::ReqwestClient,
@@ -25,8 +26,8 @@ use rmcp::{model::ClientConfig, transport::StreamableHttpClientTransport};
 use serde_json::{Value, json};
 use server::{
     agent::scheduled_tasks::{CompletedOccurrence, Outcome, ScheduleClock, TaskType},
-    agent::{Agent, ConversationId, Reply},
-    voice_server::{self, StreamingSynthesize, Transcribe},
+    agent::{Agent, ConversationId, Reply, SpokenTurn},
+    voice_server::{self, OpenSynthesis, SynthesisInput, SynthesisSession, Transcribe},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -319,17 +320,18 @@ impl Fixture {
     async fn ask(&self, text: &str) -> Value {
         let mut reply = self
             .agent
-            .ask(
+            .ask(SpokenTurn::new(
                 ConversationId::default(),
-                text.into(),
+                text,
                 vec![],
                 CancellationToken::new(),
-            )
+            ))
             .await
             .unwrap();
-        let Some(Reply::Segment(text)) = reply.recv().await else {
+        let Some(Reply::Segment { text, .. }) = reply.recv().await else {
             panic!("missing Agent response")
         };
+        assert!(matches!(reply.recv().await, Some(Reply::SegmentEnd)));
         assert!(reply.recv().await.is_none());
         serde_json::from_str(&text).unwrap()
     }
@@ -347,8 +349,8 @@ impl Fixture {
             Box::pin(async move {
                 let pcm = recording.recv().await.unwrap();
                 assert!(recording.recv().await.is_none());
-                let [sample] = pcm.as_slice() else {
-                    panic!("expected one PCM sample")
+                let [sample, 0] = pcm.as_slice() else {
+                    panic!("expected one PCM sample with a zero high byte, got {pcm:?}")
                 };
                 Ok([
                     ONE,
@@ -359,15 +361,21 @@ impl Fixture {
                     CANCEL,
                     RESULTS,
                     FIRST_RESULTS,
-                ][*sample as usize - 1]
+                ][usize::from(*sample) - 1]
                     .into())
             })
         });
         let utterances = Arc::new(Mutex::new(Vec::new()));
         let speech = utterances.clone();
-        let synthesize: StreamingSynthesize = Arc::new(move |text, _, _| {
-            speech.lock().unwrap().push(text);
-            Box::pin(stream::iter([Ok(vec![1, 2])]))
+        let synthesize: OpenSynthesis = Arc::new(move |_| {
+            let speech = speech.clone();
+            SynthesisSession::spawn(move |mut input, audio| async move {
+                while let Some(SynthesisInput::Text(text)) = input.recv().await {
+                    speech.lock().unwrap().push(text);
+                    let _ = audio.send(Ok(vec![1, 2])).await;
+                }
+                Ok(())
+            })
         });
         let task = tokio::spawn(voice_server::serve(
             listener,
@@ -414,12 +422,13 @@ async fn voice_ask(device: &mut Device, speech: &Mutex<Vec<String>>, sample: i16
         .await
         .unwrap();
     send(device, json!({"type":"button_up"})).await;
-    let audio = receive(device).await;
-    let segment = &audio["segment"];
-    assert_eq!(
-        audio,
-        json!({"type":"audio", "segment":segment, "samples":[1,2]})
-    );
+    let wire = device.next().await.unwrap().unwrap();
+    let Message::Binary(bytes) = wire else {
+        panic!("expected binary PCM for the Spoken segment, got {wire:?}");
+    };
+    let audio = DownlinkAudio::decode(&bytes).unwrap();
+    assert_eq!(audio.samples, [1, 2]);
+    let segment = audio.segment;
     assert_eq!(
         receive(device).await,
         json!({"type":"segment_end", "segment":segment})

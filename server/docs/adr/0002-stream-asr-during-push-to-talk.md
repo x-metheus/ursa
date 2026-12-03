@@ -10,4 +10,4 @@ Voice Server 在用户按住 BOOT 的同一次语音轮次中打开流式听写�
 
 - 火山双向 WebSocket 适配器以约 100 ms 的 PCM 音频包上传。适配器保留最后一包音频，在松开按键后用终止标记发出，识别结果文本已经被服务端确认时才结束请求。Voice Server 负责录音、输入队列和会话生命周期，火山线协议由适配器处理。 [火山 Agent Plan 流式 ASR](https://docs.volcengine.com/docs/ark/agent-plan-personal-voice-model?lang=zh)
 - 尚未结束的识别属于当前按键录音。用户重新按下按键或设备断线时，丢弃旧会话和结果。只接受本轮最终转写为 Message History 中的用户输入，由此触发 Agent 与工具。
-- 只接受完整录音的 HTTP 提供商使用相同的录音接口，收齐音频后一次性发出请求。共享设备协议仍使用 `ButtonDown`、PCM 帧和 `ButtonUp`。
+- 听写适配器通过统一的流式接口直接接收原始 PCM 字节。共享设备协议仍使用 `ButtonDown`、PCM 帧和 `ButtonUp`。

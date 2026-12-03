@@ -1,512 +1,334 @@
-//! Volcengine Seed-ASR 2.0 (`volc.seedasr.sauc.duration`) adapter.
-//!
-//! Connects via WebSocket stream (`/bigmodel_async`) or HTTP.
-//! Only typed transport failures and HTTP 408/429/5xx are marked retryable;
-//! incomplete WebSocket results are discarded before retrying the pure request.
-//! Supplier text is preserved apart from surrounding whitespace; no vendor
-//! hotword table is configured.
+//! Volcengine Seed-ASR 2.0 streaming transcription over `/bigmodel_async`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
-use futures::{Sink, SinkExt, Stream, StreamExt};
-use reqwest::header::{HeaderMap, HeaderValue};
-use serde_json::Value;
-use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
+use futures::{Sink, Stream, StreamExt};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::{Error, Message};
 
-use crate::voice_server::RecordingAudio;
+use crate::voice_server::{RecordingAudio, SpeechError, SpeechErrorKind};
 
-use super::super::{audio, collect_recording, errors};
 use super::protocol::{
     VolcInboundFrame, build_client_audio_request, build_client_full_request, parse_asr_server_frame,
 };
+use super::transport::{self, Connection, Deadline};
 
-fn retryable_io(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::NotConnected
-            | std::io::ErrorKind::NetworkUnreachable
-            | std::io::ErrorKind::HostUnreachable
-            | std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::TimedOut
-            | std::io::ErrorKind::UnexpectedEof
-    )
+#[derive(Clone, Copy)]
+struct AsrTimeouts {
+    connect: Duration,
+    first_result: Duration,
+    stall: Duration,
+    finish: Duration,
 }
 
-pub(super) fn http_error(context: &str, error: reqwest::Error) -> String {
-    use std::error::Error;
-
-    let mut retryable = error.is_timeout();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            retryable |= retryable_io(io);
+impl Default for AsrTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(5),
+            first_result: Duration::from_secs(10),
+            stall: Duration::from_secs(10),
+            finish: Duration::from_secs(10),
         }
-        source = cause.source();
-    }
-    let message = format!("{context}: {error}");
-    if retryable {
-        errors::transient(message)
-    } else {
-        message
     }
 }
 
-pub(super) fn websocket_error(
-    context: &str,
-    error: tokio_tungstenite::tungstenite::Error,
-) -> String {
-    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
-
-    let retryable = match &error {
-        Error::Io(error) => retryable_io(error),
-        Error::Http(response) => errors::http_status_is_transient(response.status().as_u16()),
-        Error::ConnectionClosed | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
-            true
-        }
-        _ => false,
-    };
-    let message = format!("{context}: {error}");
-    if retryable {
-        errors::transient(message)
-    } else {
-        message
-    }
-}
-
-pub(super) fn websocket_closed(
-    context: &str,
-    frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
-) -> String {
-    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-
-    let retryable = frame.as_ref().is_none_or(|frame| {
-        matches!(
-            frame.code,
-            CloseCode::Normal
-                | CloseCode::Away
-                | CloseCode::Error
-                | CloseCode::Restart
-                | CloseCode::Again
-        )
-    });
-    let message = match frame {
-        Some(frame) => format!(
-            "{context}: code={}, {}",
-            u16::from(frame.code),
-            frame.reason
-        ),
-        None => context.to_string(),
-    };
-    if retryable {
-        errors::transient(message)
-    } else {
-        message
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct VolcAsrEndpoint {
-    pub url: String,
-    pub api_key: String,
-    pub resource_id: String,
-}
-
-/// Request Volcengine ASR transcription.
-/// Uses WebSocket streaming if URL starts with `ws://` or `wss://`, otherwise uses HTTP.
 pub(in crate::providers::speech) async fn transcribe(
-    http: &reqwest::Client,
-    endpoint: &VolcAsrEndpoint,
+    connection: &Connection,
     recording: RecordingAudio,
-) -> Result<String, String> {
-    if endpoint.url.starts_with("ws://")
-        || endpoint.url.starts_with("wss://")
-        || endpoint.url.contains("/sauc/")
-    {
-        transcribe_websocket(endpoint, recording).await
-    } else {
-        let pcm = collect_recording(recording).await;
-        transcribe_volc_http(http, endpoint, &pcm).await
-    }
+) -> Result<String, SpeechError> {
+    transcribe_with_timeouts(connection, recording, AsrTimeouts::default()).await
 }
 
-async fn transcribe_websocket(
-    endpoint: &VolcAsrEndpoint,
+#[derive(Default)]
+struct AsrPhases {
+    connect: AtomicU64,
+    first_packet: AtomicU64,
+    terminal: AtomicU64,
+    first_text: AtomicU64,
+}
+
+fn record_phase(started: Instant, phase: &AtomicU64) -> u64 {
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    phase.store(elapsed_us, Ordering::Relaxed);
+    elapsed_us / 1000
+}
+
+async fn transcribe_with_timeouts(
+    connection: &Connection,
     recording: RecordingAudio,
-) -> Result<String, String> {
-    let ws_url = if endpoint.url.starts_with("https://") {
-        endpoint.url.replacen("https://", "wss://", 1)
-    } else if endpoint.url.starts_with("http://") {
-        endpoint.url.replacen("http://", "ws://", 1)
-    } else {
-        endpoint.url.clone()
-    };
+    timeouts: AsrTimeouts,
+) -> Result<String, SpeechError> {
+    let started = Instant::now();
+    let phases = Arc::new(AsrPhases::default());
+    let socket = Deadline::new(timeouts.connect, "the ASR WebSocket handshake")
+        .run(connection.connect())
+        .await??;
+    let connect_ms = record_phase(started, &phases.connect);
+    tracing::debug!(target: "ursa::voice", connect_ms, "ASR websocket connected");
+    let (mut write, read) = socket.split();
 
-    let mut req = ws_url
-        .as_str()
-        .into_client_request()
-        .map_err(|e| format!("URL 格式错误: {e}"))?;
-    let req_headers = req.headers_mut();
-    req_headers.insert(
-        "X-Api-Key",
-        endpoint.api_key.parse().map_err(|e| format!("{e}"))?,
-    );
-    req_headers.insert(
-        "X-Api-Resource-Id",
-        endpoint.resource_id.parse().map_err(|e| format!("{e}"))?,
-    );
-    let (ws_stream, _) = connect_async(req)
-        .await
-        .map_err(|e| websocket_error("火山 ASR WebSocket 连接失败", e))?;
-
-    tracing::debug!(target: "ursa::voice", "ASR websocket connected");
-    let (mut write, read) = ws_stream.split();
-
-    // 1. Initial config JSON frame (Strictly following official documentation).
-    // No hotword table: keep the empty corpus envelope the vendor request used before.
-    let request_obj = serde_json::json!({
-        "model_name": "bigmodel",
-        "enable_itn": true,
-        "enable_punc": true,
-        "enable_ddc": true,
-        "show_utterances": true,
-        "enable_nonstream": false,
-        "corpus": {}
-    });
-    let config_payload = serde_json::json!({
+    // Preserve the vendor's corpus envelope without supplying a hotword table.
+    let config = json!({
         "user": { "uid": "ursa_device" },
         "audio": { "format": "pcm", "rate": protocol::SAMPLE_RATE_HZ, "bits": 16, "channel": 1 },
-        "request": request_obj
+        "request": {
+            "model_name": "bigmodel",
+            "enable_itn": true,
+            "enable_punc": true,
+            "enable_ddc": true,
+            "show_utterances": true,
+            "enable_nonstream": false,
+            "corpus": {},
+        }
     });
-    let config_bytes = serde_json::to_vec(&config_payload).map_err(|e| format!("{e}"))?;
-    let first_packet = build_client_full_request(&config_bytes);
+    let first_packet = build_client_full_request(config.to_string().as_bytes());
+    Deadline::new(timeouts.first_result, "the initial ASR request to send")
+        .run(transport::send(
+            &mut write,
+            first_packet,
+            "发送火山 ASR 起始帧失败",
+        ))
+        .await??;
 
-    write
-        .send(Message::Binary(first_packet.into()))
-        .await
-        .map_err(|e| websocket_error("发送火山 ASR 起始帧失败", e))?;
-
-    let finishing = AtomicBool::new(false);
+    let (progress, updates) = watch::channel(UploadProgress::WaitingForAudio);
     let ((), text) = tokio::try_join!(
-        upload_audio(write, recording, &finishing),
-        read_transcript(read, &finishing),
+        upload_audio(
+            write,
+            recording,
+            &progress,
+            timeouts,
+            started,
+            Arc::clone(&phases)
+        ),
+        read_transcript(read, updates, timeouts.stall, started, Arc::clone(&phases)),
     )?;
+    tracing::debug!(target: "ursa::voice", total_ms = started.elapsed().as_millis(), connect_ms = phases.connect.load(Ordering::Relaxed) / 1000,
+        first_packet_ms = phases.first_packet.load(Ordering::Relaxed) / 1000,
+        terminal_ms = phases.terminal.load(Ordering::Relaxed) / 1000,
+        first_text_ms = phases.first_text.load(Ordering::Relaxed) / 1000,
+        "ASR transcription complete");
     Ok(text)
 }
 
-const ASR_CHUNK_BYTES: usize = protocol::SAMPLE_RATE_HZ as usize / 10 * size_of::<i16>();
+#[derive(Clone, Copy)]
+enum UploadProgress {
+    WaitingForAudio,
+    Streaming(Deadline),
+    Finishing(Deadline),
+}
+
+const ASR_CHUNK_BYTES: usize = protocol::MAX_UPLINK_PCM_BYTES;
 
 async fn upload_audio(
-    mut write: impl Sink<Message, Error = tungstenite::Error> + Unpin,
+    mut write: impl Sink<Message, Error = Error> + Unpin,
     mut recording: RecordingAudio,
-    finishing: &AtomicBool,
-) -> Result<(), String> {
+    progress: &watch::Sender<UploadProgress>,
+    timeouts: AsrTimeouts,
+    started: Instant,
+    phases: Arc<AsrPhases>,
+) -> Result<(), SpeechError> {
     let mut chunk = Vec::with_capacity(ASR_CHUNK_BYTES);
+    let mut bytes = 0;
     let mut first = true;
-    while let Some(samples) = recording.recv().await {
-        for sample in samples {
-            // Keep the last chunk so the terminal packet carries audio even on exact boundaries.
+    while let Some(frame) = recording.recv().await {
+        let mut remaining = frame.as_slice();
+        while !remaining.is_empty() {
+            // Hold the last chunk so the terminal packet carries audio on exact boundaries.
             if chunk.len() == ASR_CHUNK_BYTES {
-                send_audio(&mut write, &chunk, false).await?;
+                let deadline = if first {
+                    let deadline = Deadline::new(timeouts.first_result, "the first ASR result");
+                    progress.send_replace(UploadProgress::Streaming(deadline));
+                    deadline
+                } else {
+                    Deadline::new(timeouts.stall, "the next ASR audio packet to send")
+                };
+                send_audio(&mut write, &chunk, false, deadline).await?;
+                bytes += chunk.len();
                 chunk.clear();
                 if std::mem::take(&mut first) {
-                    tracing::debug!(target: "ursa::voice", "first ASR audio packet sent");
+                    let elapsed_ms = record_phase(started, &phases.first_packet);
+                    tracing::debug!(target: "ursa::voice", elapsed_ms, bytes, "first ASR audio packet sent");
                 }
             }
-            chunk.extend_from_slice(&sample.to_le_bytes());
+            let available = ASR_CHUNK_BYTES - chunk.len();
+            let (prefix, rest) = remaining.split_at(remaining.len().min(available));
+            chunk.extend_from_slice(prefix);
+            remaining = rest;
         }
     }
-    finishing.store(true, Ordering::Relaxed);
+    let finish = Deadline::new(timeouts.finish, "the final ASR result");
+    progress.send_replace(UploadProgress::Finishing(finish));
     if !chunk.is_empty() {
-        send_audio(&mut write, &chunk, true).await?;
+        send_audio(&mut write, &chunk, true, finish).await?;
+        let terminal_ms = record_phase(started, &phases.terminal);
+        bytes += chunk.len();
         if first {
-            tracing::debug!(target: "ursa::voice", "first ASR audio packet sent");
+            let elapsed_ms = record_phase(started, &phases.first_packet);
+            tracing::debug!(target: "ursa::voice", elapsed_ms, bytes, "first ASR audio packet sent");
         }
-        tracing::debug!(target: "ursa::voice", "terminal ASR audio packet sent");
+        tracing::debug!(target: "ursa::voice", elapsed_ms = terminal_ms, bytes, "terminal ASR audio packet sent");
     }
     Ok(())
 }
 
 async fn send_audio(
-    write: &mut (impl Sink<Message, Error = tungstenite::Error> + Unpin),
+    write: &mut (impl Sink<Message, Error = Error> + Unpin),
     chunk: &[u8],
     last: bool,
-) -> Result<(), String> {
-    write
-        .send(Message::Binary(
-            build_client_audio_request(chunk, last).into(),
+    deadline: Deadline,
+) -> Result<(), SpeechError> {
+    deadline
+        .run(transport::send(
+            write,
+            build_client_audio_request(chunk, last),
+            "发送火山 ASR 音频帧失败",
         ))
-        .await
-        .map_err(|e| websocket_error("发送火山 ASR 音频帧失败", e))
+        .await?
 }
 
 async fn read_transcript(
-    mut read: impl Stream<Item = Result<Message, tungstenite::Error>> + Unpin,
-    finishing: &AtomicBool,
-) -> Result<String, String> {
+    mut read: impl Stream<Item = Result<Message, Error>> + Unpin,
+    mut progress: watch::Receiver<UploadProgress>,
+    stall: Duration,
+    started: Instant,
+    phases: Arc<AsrPhases>,
+) -> Result<String, SpeechError> {
     let mut final_text = String::new();
-    let mut completed = false;
-
-    while let Some(msg_res) = read.next().await {
-        let msg = msg_res.map_err(|e| websocket_error("读取火山 ASR 响应失败", e))?;
-        match msg {
-            Message::Binary(bytes) => {
-                let frame = parse_asr_server_frame(&bytes)?;
-                match frame {
-                    VolcInboundFrame::Json { flags, payload, .. } => {
-                        let val: Value = serde_json::from_slice(&payload)
-                            .map_err(|error| format!("火山 ASR 响应非 JSON: {error}"))?;
-                        let mut extracted_text = None;
-                        if let Some(text) = val.pointer("/result/text").and_then(Value::as_str) {
-                            extracted_text = Some(text);
-                        } else if let Some(arr) = val.get("result").and_then(Value::as_array) {
-                            if let Some(first) = arr.first()
-                                && let Some(text) = first.get("text").and_then(Value::as_str)
-                            {
-                                extracted_text = Some(text);
-                            }
-                        } else if let Some(text) = val
-                            .pointer("/result/utterances/0/text")
-                            .and_then(Value::as_str)
-                        {
-                            extracted_text = Some(text);
-                        } else if let Some(text) = val.get("text").and_then(Value::as_str) {
-                            extracted_text = Some(text);
-                        }
-
-                        if let Some(t) = extracted_text
-                            && !t.trim().is_empty()
-                        {
-                            if final_text.is_empty() {
-                                tracing::debug!(target: "ursa::voice", "first ASR text received");
-                            }
-                            final_text = t.trim().to_string();
-                        }
-
-                        // The terminal bit is independent of the optional sequence bit.
-                        let terminal_packet = flags & 0x02 != 0;
-                        let finishing = finishing.load(Ordering::Relaxed);
-                        if terminal_packet && !finishing {
-                            return Err(errors::transient("火山 ASR 在录音结束前关闭识别"));
-                        }
-                        if finishing
-                            && (terminal_packet
-                                || val.pointer("/result/is_final").and_then(Value::as_bool)
-                                    == Some(true)
-                                || val.pointer("/result/end").and_then(Value::as_bool)
-                                    == Some(true)
-                                || val.pointer("/result/0/is_final").and_then(Value::as_bool)
-                                    == Some(true))
-                        {
-                            completed = true;
-                            break;
-                        }
+    let mut deadline = None;
+    let mut finishing = false;
+    loop {
+        let message = tokio::select! {
+            biased;
+            changed = progress.changed() => {
+                changed.expect("the upload progress sender lives for the session");
+                match *progress.borrow_and_update() {
+                    UploadProgress::WaitingForAudio => {},
+                    UploadProgress::Streaming(first_result) => deadline = Some(first_result),
+                    UploadProgress::Finishing(finish) => {
+                        deadline = Some(finish);
+                        finishing = true;
                     }
-                    VolcInboundFrame::Error { message, code } => {
-                        return Err(format!("火山 ASR 报错: code={code:?}, message={message}"));
+                }
+                continue;
+            }
+            error = Deadline::wait(deadline) => return Err(error),
+            message = transport::read(&mut read, "读取火山 ASR 响应失败", "火山 ASR 在完整结果前关闭连接") => message?,
+        };
+        let Message::Binary(bytes) = message else {
+            continue;
+        };
+        let frame = parse_asr_server_frame(&bytes)
+            .map_err(|error| SpeechError::new(SpeechErrorKind::Protocol, error))?;
+        match frame {
+            VolcInboundFrame::Json { flags, payload, .. } => {
+                let result: Value = serde_json::from_slice(&payload).map_err(|error| {
+                    SpeechError::new(
+                        SpeechErrorKind::Protocol,
+                        format!("火山 ASR 响应非 JSON: {error}"),
+                    )
+                })?;
+                if deadline.is_some()
+                    && !finishing
+                    && (result.get("result").is_some() || result.get("text").is_some())
+                {
+                    deadline = Some(Deadline::new(stall, "the next ASR result"));
+                }
+                if let Some(text) = transcript_text(&result)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    if final_text.is_empty() {
+                        let elapsed_ms = record_phase(started, &phases.first_text);
+                        tracing::debug!(target: "ursa::voice", elapsed_ms, "first ASR text received");
                     }
-                    _ => {}
+                    final_text = text.to_owned();
+                }
+
+                // The terminal bit is independent of the optional sequence bit.
+                let terminal_packet = flags & 0x02 != 0;
+                if terminal_packet && !finishing {
+                    return Err(SpeechError::new(
+                        SpeechErrorKind::Truncated,
+                        "火山 ASR 在录音结束前关闭识别",
+                    ));
+                }
+                if finishing
+                    && (terminal_packet
+                        || ["/result/is_final", "/result/end", "/result/0/is_final"]
+                            .iter()
+                            .any(|path| {
+                                result.pointer(path).and_then(Value::as_bool) == Some(true)
+                            }))
+                {
+                    return Ok(final_text);
                 }
             }
-            Message::Close(frame) => {
-                return Err(websocket_closed("火山 ASR 在完整结果前关闭连接", frame));
+            VolcInboundFrame::Error { message, code } => {
+                return Err(SpeechError::new(
+                    SpeechErrorKind::Permanent,
+                    format!("火山 ASR 报错: code={code:?}, message={message}"),
+                ));
             }
             _ => {}
         }
     }
-
-    if !completed {
-        return Err(errors::transient("火山 ASR 在完整结果前关闭连接"));
-    }
-
-    Ok(final_text)
 }
 
-/// Request Volcengine ASR transcription via HTTP/WAV (or bridge proxy mode).
-pub async fn transcribe_volc_http(
-    http: &reqwest::Client,
-    endpoint: &VolcAsrEndpoint,
-    pcm: &[i16],
-) -> Result<String, String> {
-    let wav = audio::wav_bytes(pcm, protocol::SAMPLE_RATE_HZ);
-    let file = reqwest::multipart::Part::bytes(wav)
-        .file_name("utterance.wav")
-        .mime_str("audio/wav")
-        .map_err(|err| format!("火山听写 request: {err}"))?;
-
-    let form = reqwest::multipart::Form::new()
-        .text("model", endpoint.resource_id.clone())
-        .part("file", file);
-
-    let mut headers = HeaderMap::new();
-    if let Ok(v) = HeaderValue::from_str(&endpoint.api_key) {
-        headers.insert("X-Api-Key", v);
+fn transcript_text(result: &Value) -> Option<&str> {
+    if let Some(text) = result.pointer("/result/text").and_then(Value::as_str) {
+        Some(text)
+    } else if let Some(utterances) = result.get("result").and_then(Value::as_array) {
+        utterances.first()?.get("text")?.as_str()
+    } else {
+        result
+            .pointer("/result/utterances/0/text")
+            .and_then(Value::as_str)
+            .or_else(|| result.get("text").and_then(Value::as_str))
     }
-    if let Ok(v) = HeaderValue::from_str(&endpoint.resource_id) {
-        headers.insert("X-Api-Resource-Id", v);
-    }
-
-    let response = http
-        .post(&endpoint.url)
-        .headers(headers)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|err| http_error("火山听写请求失败", err))?;
-
-    let status = response.status();
-    let body = response.text().await.map_err(|err| {
-        let message = if status.is_success() {
-            http_error("火山听写响应读取失败", err)
-        } else {
-            format!("火山听写响应读取失败 ({status}): {err}")
-        };
-        if errors::http_status_is_transient(status.as_u16()) && !errors::is_transient(&message) {
-            errors::transient(message)
-        } else {
-            message
-        }
-    })?;
-
-    if !status.is_success() {
-        let message = format!("火山听写拒绝 ({status}): {body}");
-        return Err(if errors::http_status_is_transient(status.as_u16()) {
-            errors::transient(message)
-        } else {
-            message
-        });
-    }
-
-    let value: serde_json::Value =
-        serde_json::from_str(&body).map_err(|err| format!("火山听写响应非 JSON: {err}: {body}"))?;
-
-    let text = value
-        .get("text")
-        .or_else(|| value.pointer("/result/text"))
-        .or_else(|| value.pointer("/data/text"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .map(str::to_string)
-        .ok_or_else(|| format!("火山听写响应没有文本: {body}"))?;
-
-    Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
+    use futures::SinkExt;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+        time::timeout,
+    };
+    use tokio_tungstenite::{WebSocketStream, accept_async};
+
     use super::*;
-    use futures::TryStreamExt;
 
-    use super::super::tts::{VolcTtsEndpoint, synthesize};
-
-    const DEFAULT_VOLC_ASR_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
-
-    fn buffered_recording(pcm: &[i16]) -> RecordingAudio {
-        let (send, recording) = tokio::sync::mpsc::channel(1);
-        if !pcm.is_empty() {
-            send.try_send(pcm.to_vec()).unwrap();
-        }
-        recording
-    }
-
-    async fn transcribe_volc(
-        http: &reqwest::Client,
-        endpoint: &VolcAsrEndpoint,
-        pcm: &[i16],
-    ) -> Result<String, String> {
-        transcribe(http, endpoint, buffered_recording(pcm)).await
-    }
-
-    async fn transcribe_volc_ws(endpoint: &VolcAsrEndpoint, pcm: &[i16]) -> Result<String, String> {
-        transcribe_websocket(endpoint, buffered_recording(pcm)).await
-    }
-
-    async fn synthesize_fixture(
-        http: &reqwest::Client,
-        endpoint: VolcTtsEndpoint,
-    ) -> Result<Vec<i16>, String> {
-        let blocks: Vec<Vec<i16>> =
-            synthesize(http, endpoint, "hello".into(), String::new(), "1".into())
-                .try_collect()
-                .await?;
-        Ok(blocks.into_iter().flatten().collect())
-    }
-
-    async fn status_endpoint(status: u16) -> String {
-        http_reply(status, "fail".into()).await
-    }
-
-    async fn http_reply(status: u16, body: String) -> String {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0; 4096];
-            loop {
-                let count = socket.read(&mut buffer).unwrap();
-                if count == 0 {
-                    return;
-                }
-                request.extend_from_slice(&buffer[..count]);
-                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&request[..end]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= end + 4 + length {
-                        break;
-                    }
-                }
-            }
-            write!(
-                socket,
-                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        });
-        format!("http://{address}")
-    }
-
-    fn endpoint(url: String) -> VolcAsrEndpoint {
-        VolcAsrEndpoint {
+    fn endpoint(url: String) -> Connection {
+        Connection {
             url,
             api_key: "test-key".into(),
-            resource_id: DEFAULT_VOLC_ASR_RESOURCE_ID.into(),
+            resource_id: "volc.seedasr.sauc.duration".into(),
         }
+    }
+
+    async fn transcribe_pcm(endpoint: &Connection, pcm: &[i16]) -> Result<String, SpeechError> {
+        let (send, recording) = mpsc::channel(1);
+        if !pcm.is_empty() {
+            send.try_send(protocol::encode_pcm(pcm)).unwrap();
+        }
+        drop(send);
+        transcribe(endpoint, recording).await
     }
 
     #[tokio::test]
-    async fn transcription_preserves_supplier_text_over_http_and_websocket() {
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    async fn transcription_preserves_supplier_text_and_raw_pcm() {
         let text = "一抹微笑，一模一样，一木、依墨、一墨；emo EMO Emo 伊莫。";
-        for body in [
-            serde_json::json!({"text": text}),
-            serde_json::json!({"result": {"text": text}}),
-            serde_json::json!({"data": {"text": text}}),
-        ] {
-            let url = http_reply(200, body.to_string()).await;
-            assert_eq!(
-                transcribe_volc(&http, &endpoint(url), &[1, -2])
-                    .await
-                    .unwrap(),
-                text
-            );
-        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -524,77 +346,10 @@ mod tests {
             websocket.send(Message::Binary(frame.into())).await.unwrap();
         });
         assert_eq!(
-            transcribe_volc(&http, &endpoint(url), &[1, -2])
-                .await
-                .unwrap(),
+            transcribe_pcm(&endpoint(url), &[1, -2]).await.unwrap(),
             text
         );
         server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn transcription_rejects_invalid_http_payloads() {
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        for (body, message) in [("not json", "响应非 JSON"), ("{}", "响应没有文本")] {
-            let url = http_reply(200, body.into()).await;
-            let error = transcribe_volc(&http, &endpoint(url), &[1, -2])
-                .await
-                .unwrap_err();
-            assert!(error.contains(message), "{error}");
-            assert!(!errors::is_transient(&error), "{error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn speech_adapters_classify_http_and_websocket_statuses() {
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        for (status, retryable) in [
-            (408, true),
-            (429, true),
-            (500, true),
-            (503, true),
-            (599, true),
-            (400, false),
-            (401, false),
-            (403, false),
-            (404, false),
-        ] {
-            for websocket in [false, true] {
-                let url = status_endpoint(status).await;
-                let url = if websocket {
-                    url.replacen("http://", "ws://", 1)
-                } else {
-                    url
-                };
-                let error = transcribe_volc(&http, &endpoint(url), &[1, 2])
-                    .await
-                    .unwrap_err();
-                assert_eq!(
-                    errors::is_transient(&error),
-                    retryable,
-                    "ASR {status}, websocket={websocket}: {error}"
-                );
-
-                let url = status_endpoint(status).await;
-                let url = if websocket {
-                    url.replacen("http://", "ws://", 1)
-                } else {
-                    url
-                };
-                let tts = VolcTtsEndpoint {
-                    url,
-                    api_key: "test-key".into(),
-                    resource_id: "seed-tts-2.0".into(),
-                    voice_type: "test-voice".into(),
-                };
-                let error = synthesize_fixture(&http, tts).await.unwrap_err();
-                assert_eq!(
-                    errors::is_transient(&error),
-                    retryable,
-                    "TTS {status}, websocket={websocket}: {error}"
-                );
-            }
-        }
     }
 
     async fn websocket_reply(frame: Vec<u8>, close: bool) -> String {
@@ -626,18 +381,16 @@ mod tests {
             frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
             frame.extend_from_slice(&payload);
             let url = websocket_reply(frame, false).await;
-            assert_eq!(
-                transcribe_volc_ws(&endpoint(url), &[]).await.unwrap(),
-                "hello"
-            );
+            assert_eq!(transcribe_pcm(&endpoint(url), &[]).await.unwrap(), "hello");
         }
         let mut frame = vec![0x11, 0x92, 0x10, 0, 0, 0, 0, 20];
         frame.extend_from_slice(br#"{"text":"hello"}"#);
         let url = websocket_reply(frame, false).await;
         assert!(
-            transcribe_volc_ws(&endpoint(url), &[])
+            transcribe_pcm(&endpoint(url), &[])
                 .await
                 .unwrap_err()
+                .message
                 .contains("响应长度不符")
         );
         let mut frame = vec![0x11, 0xf0, 0x10, 0];
@@ -646,202 +399,231 @@ mod tests {
         frame.extend_from_slice(b"busy");
         let url = websocket_reply(frame, false).await;
         assert_eq!(
-            transcribe_volc_ws(&endpoint(url), &[]).await.unwrap_err(),
+            transcribe_pcm(&endpoint(url), &[])
+                .await
+                .unwrap_err()
+                .message,
             "火山 ASR 报错: code=Some(45000001), message=busy"
         );
     }
 
     #[tokio::test]
-    async fn speech_adapters_retry_incomplete_websocket_results() {
-        let http = reqwest::Client::new();
+    async fn transcription_marks_incomplete_websocket_results_retryable() {
         for close in [false, true] {
             let payload = br#"{"result":{"text":"partial"}}"#;
             let mut frame = vec![0x11, 0x91, 0x10, 0, 0, 0, 0, 1];
             frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
             frame.extend_from_slice(payload);
             let url = websocket_reply(frame, close).await;
-            let error = transcribe_volc(&http, &endpoint(url), &[])
-                .await
-                .unwrap_err();
-            assert!(errors::is_transient(&error), "ASR close={close}: {error}");
-
-            let frame = vec![0x11, 0xb0, 0, 0, 0, 0, 0, 4, 1, 0, 2, 0];
-            let tts = VolcTtsEndpoint {
-                url: websocket_reply(frame, close).await,
-                api_key: "test-key".into(),
-                resource_id: "seed-tts-2.0".into(),
-                voice_type: "test-voice".into(),
-            };
-            let error = synthesize_fixture(&http, tts).await.unwrap_err();
-            assert!(errors::is_transient(&error), "TTS close={close}: {error}");
+            let error = transcribe_pcm(&endpoint(url), &[]).await.unwrap_err();
+            assert_eq!(
+                error.kind,
+                SpeechErrorKind::Truncated,
+                "ASR close={close}: {error}"
+            );
+            assert!(error.is_retryable(), "ASR close={close}: {error}");
         }
     }
 
     #[tokio::test]
-    async fn speech_adapters_preserve_complete_results_and_permanent_payload_errors() {
-        let http = reqwest::Client::new();
+    async fn transcription_preserves_complete_results_and_permanent_payload_errors() {
         let mut frame = vec![0x11, 0x93, 0x10, 0, 0xff, 0xff, 0xff, 0xff];
         let payload = br#"{"result":{"text":"EMO"}}"#;
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
         let url = websocket_reply(frame, false).await;
-        assert_eq!(
-            transcribe_volc(&http, &endpoint(url), &[]).await.unwrap(),
-            "EMO"
-        );
-
-        let mut frame = vec![0x11, 0x94, 0x10, 0];
-        frame.extend_from_slice(&152_u32.to_be_bytes());
-        frame.extend_from_slice(&7_u32.to_be_bytes());
-        frame.extend_from_slice(b"session");
-        frame.extend_from_slice(&2_u32.to_be_bytes());
-        frame.extend_from_slice(b"{}");
-        let tts = VolcTtsEndpoint {
-            url: websocket_reply(frame, false).await,
-            api_key: "test-key".into(),
-            resource_id: "seed-tts-2.0".into(),
-            voice_type: "test-voice".into(),
-        };
-        assert!(
-            synthesize_fixture(&http, tts.clone())
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(transcribe_pcm(&endpoint(url), &[]).await.unwrap(), "EMO");
 
         let frame = vec![0x11, 0x90, 0x10, 0, 0, 0, 0, 1, b'{'];
-        let url = websocket_reply(frame.clone(), false).await;
-        let error = transcribe_volc(&http, &endpoint(url), &[])
-            .await
-            .unwrap_err();
-        assert!(!errors::is_transient(&error), "ASR invalid JSON: {error}");
-        let mut tts = tts;
-        tts.url = websocket_reply(frame, false).await;
-        let error = synthesize_fixture(&http, tts).await.unwrap_err();
-        assert!(!errors::is_transient(&error), "TTS invalid JSON: {error}");
+        let url = websocket_reply(frame, false).await;
+        let error = transcribe_pcm(&endpoint(url), &[]).await.unwrap_err();
+        assert_eq!(
+            error.kind,
+            SpeechErrorKind::Protocol,
+            "ASR invalid JSON: {error}"
+        );
+        assert!(!error.is_retryable(), "ASR invalid JSON: {error}");
     }
 
     #[tokio::test]
-    async fn speech_adapters_retry_refused_connections_but_reject_invalid_urls() {
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        for (url, retryable) in [
-            (format!("http://{address}"), true),
-            (format!("ws://{address}"), true),
-            ("http://[invalid".into(), false),
-            ("ws://[invalid".into(), false),
-        ] {
-            let error = transcribe_volc(&http, &endpoint(url.clone()), &[])
-                .await
-                .unwrap_err();
-            assert_eq!(
-                errors::is_transient(&error),
-                retryable,
-                "ASR {url}: {error}"
-            );
-            let tts = VolcTtsEndpoint {
-                url,
-                api_key: "test-key".into(),
-                resource_id: "seed-tts-2.0".into(),
-                voice_type: "test-voice".into(),
-            };
-            let error = synthesize_fixture(&http, tts).await.unwrap_err();
-            assert_eq!(errors::is_transient(&error), retryable, "TTS: {error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn speech_synthesis_accepts_terminal_audio_without_json_trailer() {
-        let frame = vec![
-            0x11, 0xb3, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 4, 1, 0, 2, 0,
-        ];
-        let tts = VolcTtsEndpoint {
-            url: websocket_reply(frame, false).await,
-            api_key: "test-key".into(),
-            resource_id: "seed-tts-2.0".into(),
-            voice_type: "test-voice".into(),
-        };
-        let samples = synthesize_fixture(&reqwest::Client::new(), tts)
-            .await
-            .unwrap();
-        assert_eq!(samples.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn speech_adapters_retry_http_response_timeouts() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            loop {
-                let (socket, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let _socket = socket;
-                    std::future::pending::<()>().await;
-                });
-            }
-        });
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_millis(100))
-            .build()
-            .unwrap();
-        let error = transcribe_volc(&http, &endpoint(url.clone()), &[])
-            .await
-            .unwrap_err();
-        assert!(errors::is_transient(&error), "ASR timeout: {error}");
-        let tts = VolcTtsEndpoint {
-            url,
-            api_key: "test-key".into(),
-            resource_id: "seed-tts-2.0".into(),
-            voice_type: "test-voice".into(),
-        };
-        let error = synthesize_fixture(&http, tts).await.unwrap_err();
-        assert!(errors::is_transient(&error), "TTS timeout: {error}");
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn speech_adapters_preserve_permanent_websocket_close_codes() {
+    async fn transcription_preserves_permanent_websocket_close_codes() {
         use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
-        let http = reqwest::Client::new();
         for (code, retryable) in [(1002u16, false), (1008, false), (1012, true), (1013, true)] {
-            for synthesis in [false, true] {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let url = format!("ws://{}", listener.local_addr().unwrap());
-                tokio::spawn(async move {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
-                    websocket.next().await.unwrap().unwrap();
-                    websocket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: code.into(),
-                            reason: "test closure".into(),
-                        })))
-                        .await
-                        .unwrap();
-                });
-                let error = if synthesis {
-                    let tts = VolcTtsEndpoint {
-                        url,
-                        api_key: "test-key".into(),
-                        resource_id: "seed-tts-2.0".into(),
-                        voice_type: "test-voice".into(),
-                    };
-                    synthesize_fixture(&http, tts).await.unwrap_err()
-                } else {
-                    transcribe_volc(&http, &endpoint(url), &[])
-                        .await
-                        .unwrap_err()
-                };
-                assert_eq!(
-                    errors::is_transient(&error),
-                    retryable,
-                    "close {code}, synthesis={synthesis}: {error}"
-                );
-            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                websocket.next().await.unwrap().unwrap();
+                websocket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: code.into(),
+                        reason: "test closure".into(),
+                    })))
+                    .await
+                    .unwrap();
+            });
+            let error = transcribe_pcm(&endpoint(url), &[]).await.unwrap_err();
+            assert_eq!(error.is_retryable(), retryable, "ASR close {code}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn transcription_classifies_websocket_handshake_statuses() {
+        for (status, retryable) in [
+            (408, true),
+            (429, true),
+            (500, true),
+            (503, true),
+            (599, true),
+            (400, false),
+            (401, false),
+            (403, false),
+            (404, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let error = transcribe_pcm(&endpoint(url), &[]).await.unwrap_err();
+            assert_eq!(error.is_retryable(), retryable, "ASR {status}: {error}");
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn transcription_classifies_connection_refusal_and_invalid_urls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        for (url, kind) in [
+            (format!("ws://{address}"), SpeechErrorKind::Connect),
+            ("ws://[invalid".into(), SpeechErrorKind::Permanent),
+        ] {
+            let error = transcribe_pcm(&endpoint(url), &[]).await.unwrap_err();
+            assert_eq!(error.kind, kind, "{error}");
+            assert_eq!(
+                error.is_retryable(),
+                kind == SpeechErrorKind::Connect,
+                "{error}"
+            );
+        }
+    }
+
+    fn short_timeouts() -> AsrTimeouts {
+        let short = Duration::from_millis(100);
+        AsrTimeouts {
+            connect: short,
+            first_result: short,
+            stall: short,
+            finish: short,
+        }
+    }
+
+    #[tokio::test]
+    async fn transcription_times_out_when_the_server_never_upgrades() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection = endpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let _tcp = listener.accept().await.unwrap();
+            pending::<()>().await;
+        });
+        let (_, recording) = mpsc::channel(1);
+        let error = timeout(
+            Duration::from_secs(2),
+            transcribe_with_timeouts(&connection, recording, short_timeouts()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        server.abort();
+        assert_eq!(error.kind, SpeechErrorKind::Timeout, "{error}");
+        assert!(error.message.contains("ASR WebSocket handshake"), "{error}");
+    }
+
+    async fn audio_packet(socket: &mut WebSocketStream<TcpStream>, flags: u8) {
+        let audio = socket.next().await.unwrap().unwrap().into_data();
+        assert_eq!(audio[1], flags);
+    }
+
+    #[tokio::test]
+    async fn transcription_times_out_when_a_result_is_missing_or_stalls() {
+        for (partial, expected) in [(false, "first ASR result"), (true, "next ASR result")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let connection = endpoint(format!("ws://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                let mut socket = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                audio_packet(&mut socket, 0x10).await;
+                audio_packet(&mut socket, 0x20).await;
+                if partial {
+                    let payload = br#"{"result":{"text":"partial"}}"#;
+                    let mut frame = vec![0x11, 0x90, 0x10, 0];
+                    frame.extend((payload.len() as u32).to_be_bytes());
+                    frame.extend(payload);
+                    socket.send(Message::Binary(frame.into())).await.unwrap();
+                }
+                pending::<()>().await;
+            });
+            let (send, recording) = mpsc::channel(1);
+            send.try_send(vec![0; ASR_CHUNK_BYTES + 2]).unwrap();
+            let error = timeout(
+                Duration::from_secs(2),
+                transcribe_with_timeouts(&connection, recording, short_timeouts()),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            server.abort();
+            assert_eq!(error.kind, SpeechErrorKind::Timeout, "{error}");
+            assert!(error.is_retryable(), "{error}");
+            assert!(error.message.contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transcription_times_out_when_the_server_never_finishes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection = endpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            audio_packet(&mut socket, 0x10).await;
+            audio_packet(&mut socket, 0x22).await;
+            pending::<()>().await;
+        });
+        let (send, recording) = mpsc::channel(1);
+        send.try_send(protocol::encode_pcm(&[1, -2])).unwrap();
+        drop(send);
+        let error = timeout(
+            Duration::from_secs(2),
+            transcribe_with_timeouts(&connection, recording, short_timeouts()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        server.abort();
+        assert_eq!(error.kind, SpeechErrorKind::Timeout, "{error}");
+        assert!(error.is_retryable(), "{error}");
+        assert!(error.message.contains("final ASR result"), "{error}");
     }
 }

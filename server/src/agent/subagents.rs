@@ -15,7 +15,7 @@ mod profile;
 mod report_recovery_tests;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -207,6 +207,7 @@ enum Publication {
     Accepted {
         id: SubagentId,
         token: CancellationToken,
+        connection: Option<(ConversationId, ConnectionId)>,
     },
     Report {
         completion: SubagentCompletion,
@@ -224,6 +225,8 @@ struct Owner {
     file: ReplacementFile,
     _lock: File,
     state: Mutex<State>,
+    // Writers take the Subagent store lock before this index. Readers take only the index.
+    active_connections: Mutex<HashMap<(ConversationId, ConnectionId), usize>>,
     completions: broadcast::Sender<SubagentCompletion>,
     state_changed: watch::Sender<()>,
 }
@@ -341,8 +344,19 @@ impl Owner {
         state.records = records;
         match publication {
             Publication::RecordsOnly => (),
-            Publication::Accepted { id, token } => {
+            Publication::Accepted {
+                id,
+                token,
+                connection,
+            } => {
                 state.active.insert(id, token);
+                if let Some(connection) = connection {
+                    let mut active = self
+                        .active_connections
+                        .lock()
+                        .expect("active Subagent connections");
+                    *active.entry(connection).or_default() += 1;
+                }
             }
             Publication::Report { completion, cancel } => {
                 let id = &completion.subagent_id;
@@ -351,7 +365,27 @@ impl Owner {
                     token.cancel();
                 }
                 tracing::info!(subagent = %id, report = %completion.report.id.0, "Subagent finished");
+                let connection = completion
+                    .origin
+                    .connection
+                    .map(|connection| (completion.origin.turn.conversation.clone(), connection));
+                // A turn that sees the index empty must already be able to drain the Report.
                 self.publish_completion(state, completion);
+                if let Some(connection) = connection {
+                    let mut active = self
+                        .active_connections
+                        .lock()
+                        .expect("active Subagent connections");
+                    match active.entry(connection) {
+                        Entry::Occupied(count) if *count.get() == 1 => {
+                            count.remove();
+                        }
+                        Entry::Occupied(mut count) if *count.get() > 1 => *count.get_mut() -= 1,
+                        _ => {
+                            tracing::error!("Missing active connection count on Report publication")
+                        }
+                    }
+                }
                 self.state_changed.send_replace(());
             }
         }
@@ -431,6 +465,7 @@ impl Subagents {
                 records,
                 ..State::default()
             }),
+            active_connections: Mutex::default(),
             completions: broadcast::channel(32).0,
             state_changed: watch::channel(()).0,
         });
@@ -461,6 +496,20 @@ impl Subagents {
             .iter()
             .find(|record| &record.subagent.id == id)
             .map(|record| record.subagent.clone())
+    }
+
+    /// Check a connection's active Subagents without taking the store lock or scanning records.
+    pub(super) fn has_active_for_connection(
+        &self,
+        conversation: &ConversationId,
+        connection: ConnectionId,
+    ) -> bool {
+        let key = (conversation.clone(), connection);
+        self.0
+            .active_connections
+            .lock()
+            .expect("active Subagent connections")
+            .contains_key(&key)
     }
 
     /// Include active subagents so a changed goal can retire their eventual Report.
@@ -579,6 +628,10 @@ impl Subagents {
             Publication::Accepted {
                 id: subagent.id.clone(),
                 token: token.clone(),
+                connection: subagent
+                    .origin
+                    .connection
+                    .map(|connection| (subagent.origin.turn.conversation.clone(), connection)),
             },
         )?;
         tracing::info!(subagent = %subagent.id, conversation = %subagent.origin.turn.conversation, "Task accepted");

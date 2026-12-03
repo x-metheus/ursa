@@ -2,6 +2,9 @@
 mod audio;
 #[cfg(target_os = "espidf")]
 mod battery;
+#[cfg(all(test, not(target_os = "espidf")))]
+#[path = "talk/capture.rs"]
+mod capture;
 #[cfg(target_os = "espidf")]
 mod face_debug;
 #[cfg(target_os = "espidf")]
@@ -15,6 +18,8 @@ mod talk;
 mod ui;
 #[cfg(any(target_os = "espidf", test))]
 mod voice;
+#[cfg(any(target_os = "espidf", test))]
+mod wake;
 #[cfg(target_os = "espidf")]
 mod web;
 #[cfg(target_os = "espidf")]
@@ -22,6 +27,8 @@ mod wifi;
 
 #[cfg(target_os = "espidf")]
 fn main() {
+    use std::sync::Arc;
+
     use slint::ComponentHandle;
     use ui::{face_ui, AppWindow};
     esp_idf_svc::sys::link_patches();
@@ -93,13 +100,16 @@ fn main() {
     ui.on_wifi_opened(|| log::info!("配网页已打开"));
     ui.on_wifi_closed(|| log::info!("配网页已关闭"));
 
-    wifi::start();
-    talk::start();
+    let device = Arc::new(voice::Device::new(talk::mute));
+    wifi::start(Arc::clone(&device));
+    talk::start(&device);
 
     let presentation_timer = slint::Timer::default();
     let presentation_ui = weak.clone();
+    let presentation_device = Arc::clone(&device);
     let presentation_started = std::time::Instant::now();
     let mut state_debouncer = protocol::debounce::StateDebouncer::new();
+    let mut last_input = 0;
     presentation_timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(33),
@@ -107,13 +117,24 @@ fn main() {
             let Some(ui) = presentation_ui.upgrade() else {
                 return;
             };
-            if talk::is_active() {
+            let (active, raw, input) = presentation_device.with_session(|session| {
+                (
+                    session.is_active(),
+                    session.status(),
+                    session.input_serial(),
+                )
+            });
+            if active {
                 screen::note_activity();
             }
             ui.set_screen_asleep(screen::is_asleep());
-            let raw = talk::status();
             let now_ms = presentation_started.elapsed().as_millis() as u64;
-            let output = state_debouncer.update(raw, now_ms);
+            let output = if input != last_input {
+                last_input = input;
+                state_debouncer.settle(raw, now_ms)
+            } else {
+                state_debouncer.update(raw, now_ms)
+            };
             ui.set_talk_state(output.into());
             face_debug::observe(
                 raw,
@@ -122,6 +143,7 @@ fn main() {
                     && ui.get_page() == 0
                     && !ui.get_wifi_open()
                     && !ui.get_screen_asleep(),
+                &presentation_device,
             );
         },
     );
@@ -146,7 +168,7 @@ fn main() {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let refresh = wifi::poll();
+            let refresh = wifi::poll(&device);
             if let Some(image) = refresh.qr {
                 ui.set_wifi_qr(image);
                 ui.set_qr_ready(true);
@@ -160,7 +182,7 @@ fn main() {
             if let Some(portal) = refresh.portal {
                 ui.set_wifi_portal(portal.into());
             }
-            screen::tick(talk::is_active());
+            screen::tick(device.with_session(|session| session.is_active()));
         },
     );
 

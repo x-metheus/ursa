@@ -3529,6 +3529,7 @@ name = "protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4701,11 +4702,13 @@ dependencies = [
  "esp-idf-svc",
  "i-slint-backend-testing",
  "log",
+ "num-traits",
  "protocol",
  "qrcode",
  "serde_json",
  "slint",
  "slint-build",
+ "uuid",
 ]
 
 [[package]]

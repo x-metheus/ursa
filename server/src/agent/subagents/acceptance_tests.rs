@@ -47,20 +47,19 @@ async fn accepts_task_after(end_turn: EndTurn) {
     let mut reports = agent.subagent_reports();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("ws://{}", listener.local_addr().unwrap());
-    let route = |kind, path| Endpoint {
+    let route = |base_url: &str| Endpoint {
         provider: "fixture".into(),
-        kind,
-        base_url: format!("{}{path}", fixture.provider_url()),
+        kind: ProviderKind::VolcAgentPlan,
+        base_url: base_url.into(),
         api_key: "fixture".into(),
         model: "fixture".into(),
     };
-    let http = reqwest::Client::new();
     let server = tokio::spawn(voice_server::serve(
         listener,
         agent.clone(),
         ConversationId::default(),
-        speech::transcribe(http.clone(), route(ProviderKind::OpenAi, "")),
-        speech::synthesize_streaming(http, route(ProviderKind::VolcAgentPlan, "/tts"), None),
+        speech::transcribe(route(fixture.transcription_url())),
+        speech::synthesize_streaming(route(fixture.synthesis_url()), None),
     ));
     let mut device = Device::connect(&address).await;
     device.ask(1).await;

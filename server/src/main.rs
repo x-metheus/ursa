@@ -62,15 +62,12 @@ async fn run() -> Result<(), AgentError> {
         return run_agent_only(agent, conversation, text).await;
     };
 
-    let http = reqwest::Client::builder()
-        .timeout(config.http_timeout)
-        .build()?;
-    let transcribe = speech::transcribe(http.clone(), voice.transcribe);
-    let synthesize = speech::synthesize_streaming(http, voice.synthesize, voice.synthesis_voice);
+    let transcribe = speech::transcribe(voice.transcribe);
+    let open_synthesis = speech::synthesize_streaming(voice.synthesize, voice.synthesis_voice);
     let listener = TcpListener::bind(voice.bind_addr).await?;
     println!("ws://{}", listener.local_addr()?);
     tokio::select! {
-        result = server::voice_server::serve(listener, agent, conversation, transcribe, synthesize) => result?,
+        result = server::voice_server::serve(listener, agent, conversation, transcribe, open_synthesis) => result?,
         signal = tokio::signal::ctrl_c() => signal?,
     }
     Ok(())

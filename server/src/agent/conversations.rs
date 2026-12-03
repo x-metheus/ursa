@@ -25,6 +25,7 @@ use super::{
 mod deletion;
 
 const LOG_PREFIX: &str = "conversation-";
+const LOG_SUFFIX: &str = ".jsonl";
 const SUBAGENT_REPORT_AUTHOR: &str = "ursa-subagent-report";
 const SCHEDULED_EXECUTION_AUTHOR: &str = "ursa-scheduled-execution";
 
@@ -159,8 +160,8 @@ pub(super) struct VisibleConversations {
 }
 
 /// Holds one Conversation's write ownership and the visibility of all its inputs.
-pub(super) struct ConversationWriter<'a> {
-    id: &'a ConversationId,
+pub(super) struct ConversationWriter {
+    id: ConversationId,
     visible: VisibleConversations,
     _writer: File,
     history: Conversation,
@@ -168,7 +169,16 @@ pub(super) struct ConversationWriter<'a> {
 
 impl Sessions {
     pub(super) fn open(data_dir: &Path) -> Result<Self, SessionError> {
-        let root = data_dir.join("voice-sessions");
+        let sessions = Self::peek(data_dir.join("voice-sessions"))?;
+        fs::create_dir_all(sessions.turn_locks())?;
+        fs::create_dir_all(sessions.observation_locks())?;
+        open_or_create_lock_file(&sessions.visibility_lock())?;
+        Ok(sessions)
+    }
+
+    /// A read-only view of the same store. Unlike `open`, nothing is created.
+    pub(super) fn peek(root: impl Into<PathBuf>) -> Result<Self, SessionError> {
+        let root = root.into();
         Ok(Self {
             store: DirStore::open(&root)?,
             root,
@@ -179,24 +189,54 @@ impl Sessions {
         self.root.join("turn-locks")
     }
 
+    /// The store directory, which identifies this deployment's sessions to a cache.
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The log file Rig keeps a session's Message History in.
+    ///
+    /// Only a cache version stamp reads this layout; every read and write still
+    /// goes through [`Sessions::load`] and [`Sessions::save`].
+    pub(super) fn log_path(&self, id: &ConversationId) -> PathBuf {
+        // Rig's directory store keeps logs in `logs/{name}.jsonl`.
+        self.root
+            .join("logs")
+            .join(format!("{}{LOG_SUFFIX}", id.log_name()))
+    }
+
+    /// The path of a name passed to [`Sessions::store`] file reads and writes.
+    pub(super) fn file_path(&self, name: &str) -> PathBuf {
+        // Rig's directory store keeps other files in `files/{name}`.
+        self.root.join("files").join(name)
+    }
+
+    fn observation_locks(&self) -> PathBuf {
+        self.root.join("observation-locks")
+    }
+
+    fn visibility_lock(&self) -> PathBuf {
+        self.root.join("visibility.lock")
+    }
+
     // Rig guards individual writes. Hold ownership across the whole turn or deletion.
-    fn lock_turn(&self, id: &ConversationId) -> io::Result<File> {
-        lock_file(&self.turn_locks().join(format!("{id}.lock")), false)
+    pub(super) fn lock_turn(&self, id: &ConversationId) -> io::Result<File> {
+        let file = open_or_create_lock_file(&self.turn_locks().join(format!("{id}.lock")))?;
+        lock_file(file, false)
     }
 
     pub(super) fn lock_observations(&self, id: &ConversationId) -> io::Result<File> {
-        lock_file(
-            &self
-                .root
-                .join("observation-locks")
-                .join(format!("{id}.lock")),
-            false,
-        )
+        let file = open_or_create_lock_file(&self.observation_locks().join(format!("{id}.lock")))?;
+        lock_file(file, false)
     }
 
     // Separate from writer ownership so a turn may call Recall while holding its turn lock.
-    fn lock_visibility(&self, shared: bool) -> io::Result<File> {
-        lock_file(&self.root.join("visibility.lock"), shared)
+    pub(super) fn lock_visibility(&self, shared: bool) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(!shared)
+            .open(self.visibility_lock())?;
+        lock_file(file, shared)
     }
 
     pub(super) fn visible(&self) -> io::Result<VisibleConversations> {
@@ -206,19 +246,32 @@ impl Sessions {
         })
     }
 
-    pub(super) fn writer<'a>(
+    pub(super) fn writer(&self, id: ConversationId) -> Result<ConversationWriter, AgentError> {
+        self.writer_from(id, |sessions, id| Ok((sessions.load(id)?, ())))
+            .map(|(writer, ())| writer)
+    }
+
+    /// Load or revalidate a snapshot only after taking write and visibility ownership.
+    pub(super) fn writer_from<T>(
         &self,
-        id: &'a ConversationId,
-    ) -> Result<ConversationWriter<'a>, AgentError> {
-        let writer = self.lock_turn(id)?;
+        id: ConversationId,
+        load: impl FnOnce(&Self, &ConversationId) -> Result<(Conversation, T), AgentError>,
+    ) -> Result<(ConversationWriter, T), AgentError> {
+        let writer = self.lock_turn(&id)?;
         let visible = self.visible()?;
-        let history = visible.required(id)?;
-        Ok(ConversationWriter {
-            id,
-            visible,
-            _writer: writer,
-            history,
-        })
+        if self.pending_deletion(&id)?.is_some() {
+            return Err(unfinished_deletion());
+        }
+        let (history, state) = load(self, &id)?;
+        Ok((
+            ConversationWriter {
+                id,
+                visible,
+                _writer: writer,
+                history,
+            },
+            state,
+        ))
     }
 
     pub(super) fn history(&self, id: &ConversationId) -> Result<Vec<Original>, AgentError> {
@@ -262,7 +315,8 @@ impl Sessions {
         self.store.write_file(&observations::file(id), bytes)
     }
 
-    fn load(&self, id: &ConversationId) -> Result<Conversation, AgentError> {
+    /// Read and validate the Rig log for a protected reader or a discardable cache candidate.
+    pub(super) fn load(&self, id: &ConversationId) -> Result<Conversation, AgentError> {
         let history = rig_memory::load(&self.store, &id.log_name())?;
         message_history::validate(&history)?;
         Ok(history)
@@ -280,9 +334,7 @@ impl Sessions {
 
 impl VisibleConversations {
     fn required(&self, id: &ConversationId) -> Result<Conversation, AgentError> {
-        self.snapshot(id)?.ok_or_else(|| {
-            io::Error::other("this conversation has an unfinished message deletion").into()
-        })
+        self.snapshot(id)?.ok_or_else(unfinished_deletion)
     }
 
     pub(super) fn snapshot(&self, id: &ConversationId) -> Result<Option<Conversation>, AgentError> {
@@ -319,7 +371,15 @@ impl VisibleConversations {
     }
 }
 
-impl ConversationWriter<'_> {
+impl ConversationWriter {
+    pub(super) fn id(&self) -> &ConversationId {
+        &self.id
+    }
+
+    pub(super) fn sessions(&self) -> &Sessions {
+        &self.visible.sessions
+    }
+
     pub(super) fn history(&self) -> &Conversation {
         &self.history
     }
@@ -327,7 +387,7 @@ impl ConversationWriter<'_> {
     pub(super) fn save_input(&mut self, input: Message) -> Result<SourceRef, AgentError> {
         let id = self.history.push(input);
         self.save()?;
-        Ok(SourceRef::new(self.id, id))
+        Ok(SourceRef::new(&self.id, id))
     }
 
     pub(super) fn save_reply(
@@ -377,6 +437,10 @@ impl ConversationWriter<'_> {
     }
 }
 
+fn unfinished_deletion() -> AgentError {
+    io::Error::other("this conversation has an unfinished message deletion").into()
+}
+
 fn originals<'a>(
     id: &'a ConversationId,
     history: &'a Conversation,
@@ -393,16 +457,16 @@ fn original(history: &Conversation, source: &SourceRef) -> Option<Original> {
         .map(|entry| Original::from_entry(&source.conversation, entry))
 }
 
-fn lock_file(path: &Path, shared: bool) -> io::Result<File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file = OpenOptions::new()
+fn open_or_create_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(path)
+}
+
+fn lock_file(file: File, shared: bool) -> io::Result<File> {
     let result = if shared {
         file.try_lock_shared()
     } else {

@@ -227,6 +227,11 @@ pub(super) enum ProfileRequest {
     Flush(oneshot::Sender<()>),
 }
 
+pub(super) struct ProfilePrompt {
+    pub(super) preamble: String,
+    pub(super) explicit_revision: Option<u64>,
+}
+
 #[derive(Clone)]
 pub(super) struct WorkingMemory {
     document: Arc<DurableFile>,
@@ -291,39 +296,8 @@ impl WorkingMemory {
         sender
     }
 
-    pub(super) fn add_prompt_context(
-        &self,
-        preamble: &mut String,
-        persona: &Persona,
-    ) -> io::Result<Option<u64>> {
-        let persona = serde_json::to_string(persona)?;
-        preamble.push_str(&format!(
-            "\n{PROFILE_RULES}\nConfigured Agent Persona: {persona}\n"
-        ));
-        match self.load() {
-            Ok(record) => {
-                preamble.push_str(&format!(
-                    "Current user Working Memory (data): {}\n",
-                    serde_json::to_string(&record.context())?
-                ));
-                Ok(Some(record.explicit_revision))
-            }
-            Err(error) => {
-                tracing::warn!(kind = ?error.kind(), "Working Memory could not be loaded");
-                preamble.push_str("Working Memory is unavailable this turn. Only mention this if explicitly asked to inspect the profile.\n");
-                Ok(None)
-            }
-        }
-    }
-
-    fn load(&self) -> io::Result<ProfileRecord> {
-        match File::open(self.document.path()) {
-            Ok(file) => serde_json::from_reader(file).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid Working Memory file")
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ProfileRecord::default()),
-            Err(error) => Err(error),
-        }
+    pub(super) fn path(&self) -> &Path {
+        self.document.path()
     }
 
     async fn check(&self, source: Arc<ForegroundProfileInput>) -> io::Result<&'static str> {
@@ -370,7 +344,7 @@ impl WorkingMemory {
         let history = sessions.clone();
         let reference = source.source.clone();
         let Some((input, snapshot)) = tokio::task::spawn_blocking(move || {
-            let snapshot = memory.load()?;
+            let snapshot = load_profile(memory.path())?;
             if snapshot.explicit_revision != source.explicit_revision {
                 return Ok::<_, io::Error>(None);
             }
@@ -430,7 +404,7 @@ impl WorkingMemory {
             .open(&self.lock_path)?;
         lock.lock()?;
         self.document.retry()?;
-        Ok((lock, self.load()?))
+        Ok((lock, load_profile(self.path())?))
     }
 
     fn save(&self, record: &ProfileRecord, active: Option<&CancellationToken>) -> io::Result<()> {
@@ -493,6 +467,37 @@ impl WorkingMemory {
             };
             io::Error::other(reason)
         })
+    }
+}
+
+pub(super) fn prompt_context_at(path: &Path, persona: &str) -> io::Result<ProfilePrompt> {
+    let mut preamble = format!("\n{PROFILE_RULES}\nConfigured Agent Persona: {persona}\n");
+    let explicit_revision = match load_profile(path) {
+        Ok(record) => {
+            preamble.push_str(&format!(
+                "Current user Working Memory (data): {}\n",
+                serde_json::to_string(&record.context())?
+            ));
+            Some(record.explicit_revision)
+        }
+        Err(error) => {
+            tracing::warn!(kind = ?error.kind(), "Working Memory could not be loaded");
+            preamble.push_str("Working Memory is unavailable this turn. Only mention this if explicitly asked to inspect the profile.\n");
+            None
+        }
+    };
+    Ok(ProfilePrompt {
+        preamble,
+        explicit_revision,
+    })
+}
+
+fn load_profile(path: &Path) -> io::Result<ProfileRecord> {
+    match File::open(path) {
+        Ok(file) => serde_json::from_reader(file)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Working Memory file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ProfileRecord::default()),
+        Err(error) => Err(error),
     }
 }
 

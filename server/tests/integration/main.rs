@@ -7,3 +7,6 @@ mod voice_33;
 mod voice_34;
 mod voice_35;
 mod voice_36;
+mod voice_60;
+mod voice_64;
+mod voice_71;
