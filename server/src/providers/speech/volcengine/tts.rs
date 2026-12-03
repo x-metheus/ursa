@@ -1,6 +1,10 @@
 //! Volcengine Seed-TTS 2.0 bidirectional WebSocket synthesis.
 
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{
+    future::pending,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -25,6 +29,25 @@ use super::protocol::{TtsClientEvent, TtsServerEvent, build_tts_request, parse_t
 pub(in crate::providers::speech) const DEFAULT_VOLC_TTS_VOICE: &str = "zh_female_vv_uranus_bigtts";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Shares one idle WebSocket across sessions for the same endpoint.
+#[derive(Clone, Debug, Default)]
+pub(in crate::providers::speech) struct ConnectionPool {
+    idle: Arc<Mutex<Option<Socket>>>,
+}
+
+impl ConnectionPool {
+    fn take(&self) -> Option<Socket> {
+        self.idle.lock().expect("connection pool lock poisoned").take()
+    }
+
+    fn park(&self, socket: Socket) {
+        let mut idle = self.idle.lock().expect("connection pool lock poisoned");
+        if idle.is_none() {
+            *idle = Some(socket);
+        }
+    }
+}
 
 pub(in crate::providers::speech) struct VolcTtsEndpoint {
     pub url: String,
@@ -71,6 +94,7 @@ fn build_volc_headers(api_key: &str, resource_id: &str) -> Result<HeaderMap, Syn
 
 pub(in crate::providers::speech) fn open(
     endpoint: Arc<VolcTtsEndpoint>,
+    pool: ConnectionPool,
     context: SynthesisContext,
     timeouts: SynthesisTimeouts,
 ) -> SynthesisSession {
@@ -79,15 +103,17 @@ pub(in crate::providers::speech) fn open(
             segment = context.segment,
             "opening Volcengine synthesis session"
         );
-        // Each spoken segment opens a fresh connection until #65 adds reuse.
-        let mut socket = timeout(timeouts.connect, connect(&endpoint))
-            .await
-            .map_err(|_| {
-                SynthesisError::new(
-                    SynthesisErrorKind::Connect,
-                    "timed out waiting for ConnectionStarted",
-                )
-            })??;
+        let mut socket = match pool.take() {
+            Some(socket) => socket,
+            None => timeout(timeouts.connect, connect(&endpoint))
+                .await
+                .map_err(|_| {
+                    SynthesisError::new(
+                        SynthesisErrorKind::Connect,
+                        "timed out waiting for ConnectionStarted",
+                    )
+                })??,
+        };
         let session_id = uuid::Uuid::new_v4().to_string();
         let deadline = Deadline::new(SynthesisErrorKind::FirstAudio, timeouts.first_audio);
         deadline
@@ -116,8 +142,9 @@ pub(in crate::providers::speech) fn open(
             &timeouts,
         )
         .await?;
-        // SessionFinished is already confirmed, so closing the physical socket is best effort.
-        let _ = timeout(timeouts.finish, socket.close(None)).await;
+        if !audio.is_closed() {
+            pool.park(socket);
+        }
         Ok(())
     })
 }
@@ -265,9 +292,9 @@ async fn stream_session(
             }
             event = receive_event(socket, Some(id)) => match event? {
                 TtsServerEvent::Audio(pcm) => {
-                    if audio.send(Ok(pcm)).await.is_err() {
-                        return Ok(());
-                    }
+                    audio.send(Ok(pcm)).await.map_err(|_| {
+                        SynthesisError::new(SynthesisErrorKind::Protocol, "synthesis audio stream closed")
+                    })?;
                     heard_audio = true;
                     deadline = Some(if input_finished {
                         Deadline::new(SynthesisErrorKind::Finish, timeouts.finish)

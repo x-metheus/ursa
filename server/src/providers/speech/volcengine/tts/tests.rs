@@ -43,8 +43,40 @@ impl Callback for VerifyUpgrade {
     }
 }
 
+struct LoopbackConnections {
+    listener: TcpListener,
+    connections: usize,
+    handshakes: usize,
+}
+
+impl LoopbackConnections {
+    async fn accept(&mut self) -> Peer {
+        let (tcp, _) = self.listener.accept().await.unwrap();
+        self.connections += 1;
+        let mut peer = accept_hdr_async(tcp, VerifyUpgrade).await.unwrap();
+        start_connection(&mut peer).await;
+        self.handshakes += 1;
+        peer
+    }
+
+    fn assert_counts(&self, expected: usize) {
+        assert_eq!(self.connections, expected, "physical connections");
+        assert_eq!(self.handshakes, expected, "StartConnection handshakes");
+    }
+}
+
 async fn loopback<Fut: Future<Output = ()> + Send>(
     script: impl FnOnce(Peer) -> Fut + Send + 'static,
+) -> (Endpoint, JoinHandle<()>) {
+    loopback_connections(|fixture| async move {
+        let (tcp, _) = fixture.listener.accept().await.unwrap();
+        script(accept_hdr_async(tcp, VerifyUpgrade).await.unwrap()).await;
+    })
+    .await
+}
+
+async fn loopback_connections<Fut: Future<Output = ()> + Send>(
+    script: impl FnOnce(LoopbackConnections) -> Fut + Send + 'static,
 ) -> (Endpoint, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!(
@@ -52,11 +84,14 @@ async fn loopback<Fut: Future<Output = ()> + Send>(
         listener.local_addr().unwrap()
     );
     let server = tokio::spawn(async move {
-        timeout(LIMIT, async {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let peer = accept_hdr_async(tcp, VerifyUpgrade).await.unwrap();
-            script(peer).await;
-        })
+        timeout(
+            LIMIT,
+            script(LoopbackConnections {
+                listener,
+                connections: 0,
+                handshakes: 0,
+            }),
+        )
         .await
         .expect("loopback protocol stalled");
     });
@@ -111,9 +146,17 @@ async fn event(peer: &mut Peer, event: u32, id: &str, payload: &[u8]) {
         .unwrap();
 }
 
-async fn start_session(peer: &mut Peer) -> String {
+async fn start_connection(peer: &mut Peer) {
     assert_eq!(request(peer, 1, false).await.1, json!({}));
     event(peer, 50, "connection-id", b"{}").await;
+}
+
+async fn start_session(peer: &mut Peer) -> String {
+    start_connection(peer).await;
+    start_next_session(peer).await
+}
+
+async fn start_next_session(peer: &mut Peer) -> String {
     let (id, start) = request(peer, 100, true).await;
     assert!(
         uuid::Uuid::parse_str(&id).is_ok(),
@@ -134,6 +177,71 @@ async fn start_session(peer: &mut Peer) -> String {
     id
 }
 
+async fn task_request(peer: &mut Peer, id: &str, text: &str) {
+    let (task_id, body) = request(peer, 200, true).await;
+    assert_eq!(task_id, id);
+    assert_eq!(body["req_params"]["text"], text);
+}
+
+async fn complete_segment(peer: &mut Peer, text: &str, pcm: [u8; 2]) -> String {
+    let id = start_next_session(peer).await;
+    task_request(peer, &id, text).await;
+    finish_request(peer, &id).await;
+    event(peer, 352, &id, &pcm).await;
+    event(peer, 152, &id, b"{}").await;
+    id
+}
+
+async fn assert_segment(session: SynthesisSession, text: &str, sample: i16) {
+    session.speak(text);
+    let mut audio = session.finish();
+    assert_eq!(receive(&mut audio).await, Some(Ok(vec![sample])));
+    assert!(receive(&mut audio).await.is_none());
+}
+
+#[tokio::test]
+async fn bidirectional_reuses_a_clean_connection_for_the_next_segment() {
+    let (endpoint, server) = loopback_connections(|mut fixture| async move {
+        let mut peer = fixture.accept().await;
+        let first = complete_segment(&mut peer, "first", [1, 0]).await;
+        let second = complete_segment(&mut peer, "second", [0xfe, 0xff]).await;
+        assert_ne!(first, second);
+        fixture.assert_counts(1);
+    })
+    .await;
+    let open = synthesize_streaming(
+        reqwest::Client::new(),
+        endpoint,
+        Some("fixture-voice".into()),
+    );
+    assert_segment(open(SynthesisContext::default()), "first", 1).await;
+    assert_segment(open(SynthesisContext::default()), "second", -2).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn bidirectional_reconnects_after_the_idle_ttl() {
+    let (endpoint, server) = loopback_connections(|mut fixture| async move {
+        let mut first = fixture.accept().await;
+        let first_id = complete_segment(&mut first, "first", [1, 0]).await;
+        assert_disconnected(&mut first).await;
+        let mut second = fixture.accept().await;
+        let second_id = complete_segment(&mut second, "second", [2, 0]).await;
+        assert_ne!(first_id, second_id);
+        fixture.assert_counts(2);
+    })
+    .await;
+    let open = synthesize_streaming(
+        reqwest::Client::new(),
+        endpoint,
+        Some("fixture-voice".into()),
+    );
+    assert_segment(open(SynthesisContext::default()), "first", 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_segment(open(SynthesisContext::default()), "second", 2).await;
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
     let (mut endpoint, server) = loopback(|mut peer| async move {
@@ -148,7 +256,7 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
         }
         assert_eq!(request(&mut peer, 102, true).await, (id.clone(), json!({})));
         event(&mut peer, 152, &id, b"{}").await;
-        assert!(matches!(peer.next().await, Some(Ok(Message::Close(_)))));
+        assert_disconnected(&mut peer).await;
     }).await;
     endpoint.base_url = endpoint.base_url.replacen("ws://", "http://", 1);
     let open = synthesize_streaming(
@@ -165,6 +273,7 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
     }
     let audio = session.finish();
     let chunks: Vec<Vec<i16>> = timeout(LIMIT, audio.try_collect()).await.unwrap().unwrap();
+    drop(open);
     server.await.unwrap();
     assert_eq!(
         chunks,
@@ -180,6 +289,7 @@ fn open(endpoint: Endpoint, timeouts: SynthesisTimeouts) -> SynthesisSession {
             resource_id: endpoint.model,
             voice_type: "fixture-voice".into(),
         }),
+        Default::default(),
         SynthesisContext::default(),
         timeouts,
     )
@@ -212,6 +322,14 @@ async fn assert_error(audio: &mut SynthesisStream, expected: SynthesisErrorKind)
 
 async fn finish_request(peer: &mut Peer, id: &str) {
     assert_eq!(request(peer, 102, true).await, (id.to_owned(), json!({})));
+}
+
+async fn assert_disconnected(peer: &mut Peer) {
+    let message = peer.next().await;
+    assert!(
+        matches!(message, None | Some(Ok(Message::Close(_)) | Err(_))),
+        "expected disconnect, got {message:?}"
+    );
 }
 
 async fn wait_for_disconnect(mut peer: Peer) {

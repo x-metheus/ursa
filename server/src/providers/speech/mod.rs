@@ -63,7 +63,10 @@ pub fn synthesize_streaming(
             resource_id: endpoint.model,
             voice_type: voice.unwrap_or_else(|| tts::DEFAULT_VOLC_TTS_VOICE.to_owned()),
         });
-        return Arc::new(move |context| tts::open(endpoint.clone(), context, Default::default()));
+        let pool = tts::ConnectionPool::default();
+        return Arc::new(move |context| {
+            tts::open(endpoint.clone(), pool.clone(), context, Default::default())
+        });
     }
     Arc::new(move |_| {
         let http = http.clone();
