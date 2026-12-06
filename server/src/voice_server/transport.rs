@@ -67,16 +67,24 @@ pub(super) fn confirmed_cursor_samples(
     written: u64,
     staged: Option<PlaybackWrite>,
 ) -> Option<u64> {
-    let pending = match staged {
+    let pending = staged_audio_samples(staged, epoch, segment);
+    (cursor.segment == segment && (1..=written + pending).contains(&cursor.played_samples))
+        .then_some(cursor.played_samples)
+}
+
+pub(super) fn staged_audio_samples(
+    staged: Option<PlaybackWrite>,
+    epoch: TurnEpoch,
+    segment: u64,
+) -> u64 {
+    match staged {
         Some(PlaybackWrite::Audio {
             epoch: writing_epoch,
             segment: writing_segment,
             samples,
         }) if epoch == writing_epoch && segment == writing_segment => samples as u64,
         _ => 0,
-    };
-    (cursor.segment == segment && (1..=written + pending).contains(&cursor.played_samples))
-        .then_some(cursor.played_samples)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

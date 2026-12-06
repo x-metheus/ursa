@@ -38,6 +38,8 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "background_settlement_tests.rs"]
+mod background_settlement;
 #[path = "playout_tests.rs"]
 mod playout;
 
@@ -599,9 +601,8 @@ async fn stalled_and_rejected_upgrades_do_not_interrupt_the_active_device() {
     let outcome = time::timeout(Duration::from_secs(4), async {
         let (mut active, _) = connect_async(upgrade_request(&address)).await.unwrap();
         let control = |event: DeviceEvent| Message::Text(event.encode_text().unwrap().into());
-        let read_control = |frame: Message| {
-            VoiceEvent::decode_text(frame.to_text().unwrap().as_bytes()).unwrap()
-        };
+        let read_control =
+            |frame: Message| VoiceEvent::decode_text(frame.to_text().unwrap().as_bytes()).unwrap();
         active.send(control(acquire(USER))).await.unwrap();
         assert_eq!(
             read_control(active.next().await.unwrap().unwrap()),
@@ -1375,7 +1376,7 @@ async fn replacement_owns_the_only_lease_for_a_pending_report() {
     assert_eq!(lease.id(), &id);
     assert!(live.next_idle().is_none());
     assert_eq!(agent.history(&conversation).await.unwrap().len(), 1);
-    assert_eq!(lease.accept(text), Some(id.clone()));
+    assert_eq!(lease.accept(Some(text)), Some(id.clone()));
     agent.offer_result_for_test(origin, id.clone(), speech);
     assert!(live.next_idle().is_none());
 
@@ -1393,6 +1394,55 @@ async fn replacement_owns_the_only_lease_for_a_pending_report() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_retries_a_revoked_lease_and_ignores_its_old_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let conversation = ConversationId::default();
+    let (_, history) = seed_prewarm_history(
+        directory.path(),
+        &conversation,
+        [RigMessage::user("Check the reading.")],
+    );
+    let origin = SourceRef {
+        conversation: conversation.clone(),
+        message_id: history.entries().next().unwrap().id,
+    };
+    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
+    let id = BackgroundResultId::ScheduledExecution(17);
+    let speech = "The reading is 12.";
+    agent.offer_result_for_test(origin, id.clone(), speech);
+
+    let connection = ConnectionId(uuid::Uuid::new_v4());
+    let old = agent.result_delivery(conversation.clone(), connection);
+    let (_, stale) = claim_idle_result(&agent, &old).await;
+    let live = agent.result_delivery(conversation.clone(), connection);
+    assert!(live.next_idle().is_none(), "a revoked lease backs off");
+    time::advance(Duration::from_secs(1)).await;
+    let (text, lease) = claim_idle_result(&agent, &live).await;
+    old.close();
+    assert_eq!(stale.accept(Some("Late old evidence.".into())), None);
+    assert!(
+        live.next_idle().is_none(),
+        "the replacement still holds its lease"
+    );
+    assert_eq!(agent.history(&conversation).await.unwrap().len(), 1);
+    assert_eq!(lease.accept(Some(text)), Some(id));
+}
+
+async fn claim_idle_result(agent: &Agent, delivery: &ResultDelivery) -> (String, ResultPlayback) {
+    let result = delivery.next_idle().expect("eligible background result");
+    let mut replies = agent
+        .announce_background_result(delivery, result, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(Reply::Background(prepared)) = replies.recv().await else {
+        panic!("expected a prepared result");
+    };
+    delivery
+        .claim(prepared)
+        .expect("the device can claim playback")
 }
 
 #[tokio::test]

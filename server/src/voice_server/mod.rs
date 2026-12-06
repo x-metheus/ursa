@@ -37,6 +37,7 @@ use tracing::{Instrument, Span};
 use crate::agent::{
     Agent, BackgroundResultId, ConnectionId, ConversationId, PlaybackSettlement, Preheat,
     PreparedResult, Reply, ResultDelivery, ResultPlayback, ResultSegment, SpokenTurn,
+    UnconfirmedPlayback,
 };
 
 pub use self::alignment::{AlignmentBoundary, AlignmentKind};
@@ -45,7 +46,7 @@ use self::{
     alignment::SegmentAlignment,
     transport::{
         DeviceTransport, DownlinkFrame, PlaybackWrite, TransportError, UplinkEvent, UplinkFrame,
-        confirmed_cursor_samples,
+        confirmed_cursor_samples, staged_audio_samples,
     },
     turn_coordinator::{Decision, Event, Terminal, TranscriptOutcome, TurnCoordinator},
     websocket_transport::WebSocketTransport,
@@ -629,6 +630,14 @@ enum SegmentPlayback {
 }
 
 impl SegmentPlayback {
+    fn into_source(self) -> Option<SegmentSource> {
+        match self {
+            Self::Idle => None,
+            Self::Streaming { segment } => Some(segment.source),
+            Self::AwaitingAcknowledgment { source, .. } => Some(source),
+        }
+    }
+
     async fn next(&mut self, span: &Span) -> Work {
         let Self::Streaming { segment } = self else {
             return pending().await;
@@ -734,6 +743,9 @@ impl Playback {
         };
         debug_assert!(segment.write_started.is_none());
         segment.write_started = Some(started);
+        if let SegmentSource::Result(result) = &mut segment.source {
+            result.pcm_queued();
+        }
     }
 
     /// Apply write completion and return the total samples for a newly written segment end.
@@ -845,7 +857,7 @@ impl Playback {
                 settlement.accept(text);
                 None
             }
-            SegmentSource::Result(result) => result.accept(text),
+            SegmentSource::Result(result) => result.accept(Some(text)),
         };
         Some((sent_at.elapsed(), audio_frames, result))
     }
@@ -885,22 +897,54 @@ impl Playback {
         let staged = in_flight.filter(|_| complete.is_none());
         let played = confirmed_cursor_samples(cursor, epoch, id, written, staged)?;
         let prefix = alignment.prefix(text, played, complete);
-        let source = match std::mem::replace(&mut self.segment, SegmentPlayback::Idle) {
-            SegmentPlayback::Streaming { segment } => segment.source,
-            SegmentPlayback::AwaitingAcknowledgment { source, .. } => source,
-            SegmentPlayback::Idle => unreachable!("cursor matched the active segment"),
-        };
+        let source = std::mem::replace(&mut self.segment, SegmentPlayback::Idle)
+            .into_source()
+            .expect("cursor matched the active segment");
         Some((source, prefix))
     }
 
-    fn active_segment(&self) -> Option<(u64, &SegmentSource)> {
+    fn active_segment(&self) -> Option<u64> {
         match &self.segment {
             SegmentPlayback::Idle => None,
-            SegmentPlayback::Streaming { segment } => Some((segment.id, &segment.source)),
-            SegmentPlayback::AwaitingAcknowledgment {
-                segment, source, ..
-            } => Some((*segment, source)),
+            SegmentPlayback::Streaming { segment } => Some(segment.id),
+            SegmentPlayback::AwaitingAcknowledgment { segment, .. } => Some(*segment),
         }
+    }
+
+    /// Give back a lease only after accounting for any PCM the transport may have sent.
+    fn release_background(
+        &mut self,
+        cursor: Option<PlayoutCursor>,
+        in_flight: Option<PlaybackWrite>,
+        epoch: TurnEpoch,
+    ) {
+        let (id, written) = match &self.segment {
+            SegmentPlayback::Streaming { segment }
+                if matches!(segment.source, SegmentSource::Result(_)) =>
+            {
+                (segment.id, segment.audio_samples)
+            }
+            SegmentPlayback::AwaitingAcknowledgment {
+                segment,
+                source: SegmentSource::Result(_),
+                audio_samples,
+                ..
+            } => (*segment, *audio_samples),
+            _ => return,
+        };
+        let zero = cursor.is_some_and(|cursor| cursor.segment == id && cursor.played_samples == 0);
+        let evidence = if zero || (written == 0 && staged_audio_samples(in_flight, epoch, id) == 0)
+        {
+            UnconfirmedPlayback::Unheard
+        } else {
+            UnconfirmedPlayback::Unknown
+        };
+        let Some(SegmentSource::Result(result)) =
+            std::mem::replace(&mut self.segment, SegmentPlayback::Idle).into_source()
+        else {
+            unreachable!("only an active background result can release playback");
+        };
+        result.release(evidence);
     }
 }
 
@@ -927,9 +971,14 @@ enum Work {
 impl Phase {
     async fn next(&mut self, results: &ResultDelivery) -> Work {
         match self {
-            Phase::Idle => match results.next_idle() {
-                Some(segment) => Work::Announce(segment),
-                None => pending().await,
+            Phase::Idle => loop {
+                if let Some(segment) = results.next_idle() {
+                    return Work::Announce(segment);
+                }
+                match results.idle_retry_at() {
+                    Some(at) => time::sleep_until(at).await,
+                    None => return pending().await,
+                }
             },
             Phase::Recording(recording) => Work::Transcript(recording.transcript.as_mut().await),
             Phase::Transcribing { transcript, .. } => Work::Transcript(transcript.await),
@@ -966,11 +1015,11 @@ async fn session(
                 if let Decision::End { epoch, terminal } = turns.apply(Event::Tick, clock.elapsed()) {
                     let turn = timing.take().expect("timed-out turn has timing");
                     tracing::warn!(target: "ursa::voice", parent: &turn.span, "playback acknowledgment timed out");
-                    finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
+                    finish_turn(&mut transport, &mut phase, epoch, terminal)?;
                 }
             }
-            uplink = transport.recv() => match uplink? {
-                Some(UplinkEvent::Frame(UplinkFrame::Control(event))) => {
+            uplink = transport.recv() => match uplink {
+                Ok(Some(UplinkEvent::Frame(UplinkFrame::Control(event)))) => {
                     let ack = match event {
                         DeviceEvent::PlaybackAck { epoch, segment } => Some((epoch, segment)),
                         _ => None,
@@ -988,21 +1037,26 @@ async fn session(
                                 };
                                 let segment = match &mut phase {
                                     Phase::Reply(playback) => {
-                                        let active = playback.active_segment();
-                                        let segment = active.map(|(segment, _)| segment);
-                                        if matches!(active, Some((_, SegmentSource::Reply(_))))
-                                            && let Some(cursor) = interrupted
-                                            && let Some((SegmentSource::Reply(settlement), Some(played_text))) =
-                                                playback.interrupt(cursor, transport.in_flight_playback(), previous)
-                                        {
-                                            settlement.accept(played_text);
+                                        let segment = playback.active_segment();
+                                        let in_flight = transport.in_flight_playback();
+                                        match interrupted.and_then(|cursor| playback.interrupt(cursor, in_flight, previous)) {
+                                            Some((SegmentSource::Reply(settlement), Some(played_text))) => {
+                                                settlement.accept(played_text);
+                                            }
+                                            Some((SegmentSource::Result(result), prefix)) => {
+                                                if let Some(result) = result.accept(prefix) {
+                                                    tracing::debug!(target: "ursa::voice", parent: &turn.span, segment, ?result, "Settled interrupted background result delivery");
+                                                }
+                                            }
+                                            Some((SegmentSource::Reply(_), None)) => {},
+                                            None => playback.release_background(interrupted, in_flight, previous),
                                         }
                                         segment
                                     }
                                     _ => None,
                                 };
                                 let unconfirmed_count = usize::from(segment.is_some());
-                                finish_turn(&mut transport, &mut phase, turn, previous, Terminal::Ended)?;
+                                finish_turn(&mut transport, &mut phase, previous, Terminal::Ended)?;
                                 tracing::debug!(target: "ursa::voice", parent: &turn.span,
                                     interrupting_epoch = u64::from(epoch), ?interrupted, segment,
                                     unconfirmed_count, signal_ms = pressed_at.elapsed().as_millis(),
@@ -1042,8 +1096,8 @@ async fn session(
                                 ack_ms = after.as_millis(), sent_audio_frames, "playback acknowledged");
                         }
                         Decision::End { epoch, terminal } => {
-                            let turn = timing.take().expect("ending turn has timing");
-                            finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
+                            timing = None;
+                            finish_turn(&mut transport, &mut phase, epoch, terminal)?;
                         }
                         Decision::Ignore => {
                             if let Some((epoch, segment)) = ack {
@@ -1054,7 +1108,7 @@ async fn session(
                         _ => unreachable!("unexpected control decision"),
                     }
                 }
-                Some(UplinkEvent::Frame(UplinkFrame::Audio(bytes))) => {
+                Ok(Some(UplinkEvent::Frame(UplinkFrame::Audio(bytes)))) => {
                     let Some(epoch) = UplinkAudio::epoch(&bytes) else { continue };
                     let pcm = UplinkAudio::decode(&bytes).ok().map(|audio| audio.pcm);
                     let mut decision = turns.apply(Event::RecordingAudio { epoch, bytes: pcm.map(|pcm| pcm.len()) }, clock.elapsed());
@@ -1067,11 +1121,11 @@ async fn session(
                         }
                     }
                     if let Decision::End { epoch, terminal } = decision {
-                        let turn = timing.take().expect("ending turn has timing");
-                        finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
+                        timing = None;
+                        finish_turn(&mut transport, &mut phase, epoch, terminal)?;
                     }
                 }
-                Some(UplinkEvent::Written(write)) => {
+                Ok(Some(UplinkEvent::Written(write))) => {
                     if let Phase::Reply(playback) = &mut phase
                         && let Some(samples) = playback.written(write, timing.as_ref().expect("playback has timing"))
                         && let PlaybackWrite::SegmentEnd { epoch, segment } = write
@@ -1080,8 +1134,14 @@ async fn session(
                         debug_assert_eq!(decision, Decision::AwaitAcknowledgment);
                     }
                 }
-                Some(UplinkEvent::Writable) => {},
-                None => {
+                Ok(Some(UplinkEvent::Writable)) => {},
+                end => {
+                    if let Phase::Reply(playback) = &mut phase
+                        && let Some(turn) = &timing
+                    {
+                        playback.release_background(None, transport.in_flight_playback(), turn.epoch);
+                    }
+                    let _ = end?;
                     tracing::debug!(target: "ursa::voice", parent: &connection_span, "device connection ended");
                     transport.close().await?;
                     return Ok(());
@@ -1121,8 +1181,8 @@ async fn session(
                             };
                         }
                         Decision::End { epoch, terminal } => {
-                            let turn = timing.take().expect("ending turn has timing");
-                            finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
+                            timing = None;
+                            finish_turn(&mut transport, &mut phase, epoch, terminal)?;
                         }
                         _ => unreachable!("unexpected transcript decision"),
                     }
@@ -1332,7 +1392,7 @@ async fn session(
                     let Decision::End { epoch, terminal } = turns.apply(Event::Finish {
                         epoch: turn.epoch, terminal: Terminal::Ended,
                     }, clock.elapsed()) else { unreachable!("only an active turn finishes") };
-                    finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
+                    finish_turn(&mut transport, &mut phase, epoch, terminal)?;
                 }
                 Work::Failed(stage) => {
                     let turn = timing.as_ref().expect("playback has timing");
@@ -1378,14 +1438,11 @@ fn start_segment(
 fn finish_turn(
     transport: &mut impl DeviceTransport,
     phase: &mut Phase,
-    turn: &TurnTiming,
     epoch: TurnEpoch,
     terminal: Terminal,
 ) -> Result<(), TransportError> {
-    if let Phase::Reply(playback) = std::mem::replace(phase, Phase::Idle)
-        && let Some((segment, SegmentSource::Result(result))) = playback.active_segment()
-    {
-        tracing::debug!(target: "ursa::voice", parent: &turn.span, segment, result = ?result.id(), "Abandoned background result delivery");
+    if let Phase::Reply(mut playback) = std::mem::replace(phase, Phase::Idle) {
+        playback.release_background(None, transport.in_flight_playback(), epoch);
     }
     transport.discard_queued_playback(epoch);
     write_control(transport, terminal.event(epoch))
@@ -1409,5 +1466,5 @@ fn fail_playback(
     ) else {
         unreachable!("playback failure requires an active turn");
     };
-    finish_turn(transport, phase, turn, epoch, terminal)
+    finish_turn(transport, phase, epoch, terminal)
 }

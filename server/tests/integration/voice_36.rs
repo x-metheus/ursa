@@ -2,6 +2,7 @@ use std::{io, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, future::BoxFuture};
+use protocol::voice::PlayoutCursor;
 use serde_json::{Value, json};
 use server::{
     agent::scheduled_tasks::{CompletedOccurrence, ScheduleClock},
@@ -281,8 +282,13 @@ async fn offline_recurrences_announce_to_the_current_connection_and_remain_query
         .await;
         observed(&mut trace, first.id, "Offered").await;
         let interrupted = hear(&mut f, &mut device, "North station at ten.").await;
-        device.press().await;
-        observed(&mut trace, first.id, "Abandoned").await;
+        device
+            .press_with_cursor(Some(PlayoutCursor {
+                segment: interrupted,
+                played_samples: 1,
+            }))
+            .await;
+        observed(&mut trace, first.id, "Settled interrupted").await;
         device.acknowledge(interrupted).await;
         device.cancel().await;
         quiet_device(&mut device).await;

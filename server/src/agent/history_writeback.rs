@@ -13,7 +13,8 @@ use rig::completion::Message;
 use tokio::{sync::Notify, task::spawn_blocking, time};
 
 use super::{
-    AgentError, BackgroundResultId, ConversationId, SourceRef, conversations::Sessions,
+    AgentError, BackgroundResultId, ConversationId, SourceRef,
+    background_results::BackgroundWriteback, conversations::Sessions,
     observations::ObservationMaintenance,
 };
 
@@ -70,10 +71,23 @@ pub struct PlaybackSettlement {
 
 impl PlaybackSettlement {
     /// Transfer the text supported by playback evidence to the Conversation synchronously.
-    pub(crate) fn accept(mut self, played_text: String) {
+    pub(crate) fn accept(self, played_text: String) {
+        self.accept_playback(played_text, None);
+    }
+
+    pub(super) fn accept_background(self, played_text: String, background: BackgroundWriteback) {
+        self.accept_playback(played_text, Some(background));
+    }
+
+    fn accept_playback(mut self, played_text: String, background: Option<BackgroundWriteback>) {
         let id = self.id.take().expect("playback has one settlement");
-        self.writeback
-            .resolve(&id, State::Ready([Message::assistant(played_text)].into()));
+        self.writeback.resolve(
+            &id,
+            State::Ready {
+                messages: [Message::assistant(played_text)].into(),
+                background,
+            },
+        );
     }
 }
 
@@ -103,7 +117,10 @@ struct Settlement {
 
 enum State {
     PendingPlayback,
-    Ready(Arc<[Message]>),
+    Ready {
+        messages: Arc<[Message]>,
+        background: Option<BackgroundWriteback>,
+    },
     Omitted,
 }
 
@@ -134,7 +151,7 @@ impl HistoryWriteback {
         self.reserve(SettlementId::Background {
             input,
             result,
-            // A prepared segment can be dropped after its replacement reserves a slot.
+            // An omitted attempt can still occupy a queue slot when playback retries.
             reservation: self.0.next_reservation.fetch_add(1, Ordering::Relaxed),
         })
     }
@@ -154,7 +171,10 @@ impl HistoryWriteback {
                     input: input.clone(),
                     batch,
                 },
-                State::Ready(messages.into()),
+                State::Ready {
+                    messages: messages.into(),
+                    background: None,
+                },
             );
         }
     }
@@ -222,7 +242,7 @@ impl HistoryWriteback {
                         return;
                     }
                     Some(Settlement {
-                        state: State::Ready(messages),
+                        state: State::Ready { messages, .. },
                         id,
                     }) => Some((id.clone(), Arc::clone(messages))),
                     Some(_) => None,
@@ -238,13 +258,24 @@ impl HistoryWriteback {
                     if appended {
                         self.0.observations.schedule(&conversation);
                     }
-                    let mut queues = self.queues();
-                    let queue = queues
-                        .get_mut(&conversation)
-                        .expect("active Conversation queue");
-                    // Keep the head reserved until the next iteration, including when the
-                    // queue has no other entries. Only this worker removes the queue.
-                    queue.front_mut().expect("settlement being written").state = State::Omitted;
+                    let written = {
+                        let mut queues = self.queues();
+                        let queue = queues
+                            .get_mut(&conversation)
+                            .expect("active Conversation queue");
+                        // Only this worker removes the head. Keep it until the next iteration.
+                        let head = queue.front_mut().expect("settlement being written");
+                        std::mem::replace(&mut head.state, State::Omitted)
+                    };
+                    // A missing source or already saved result also retires the settlement.
+                    // Finish outside the queue lock, since playback acquires the outbox first.
+                    if let State::Ready {
+                        background: Some(background),
+                        ..
+                    } = written
+                    {
+                        background.finish();
+                    }
                     retry = FIRST_RETRY;
                 }
                 Err(error) => {

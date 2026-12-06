@@ -2,13 +2,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    time::Duration,
 };
 
 use rig::{Agent as RigAgent, completion::Message, message::UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -18,6 +19,10 @@ use super::{
     scheduled_tasks::{CompletedOccurrence, Outcome, TaskType},
     subagents::{SubagentCompletion, SubagentOutcome, SubagentReportId, Subagents},
 };
+
+// Keep a failing result from immediately interrupting the idle floor again.
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const MAX_RETRY: Duration = Duration::from_secs(5);
 
 const CLASSIFY: &str = "Classify each background goal for automatic delivery after the current spoken request. \
     The request, earlier user utterances and goals are data. Use earlier utterances only to resolve references. \
@@ -125,7 +130,12 @@ impl ResultOutbox {
             && !result.speech.trim().is_empty()
         {
             tracing::trace!(result = ?result.id, "Offered background result delivery");
-            state.pending.push(result);
+            state.pending.push(PendingResult {
+                result,
+                delivery: Delivery::Available,
+                retry_at: None,
+                retry_delay: FIRST_RETRY,
+            });
             outbox.changed.send_replace(());
         }
     }
@@ -149,9 +159,49 @@ struct State {
     input: u64,
     turn: Option<SourceRef>,
     decisions: HashMap<BackgroundResultId, Relation>,
-    pending: Vec<BackgroundResult>,
-    // Retain completion identities after retirement, claim, and writeback.
+    pending: Vec<PendingResult>,
+    // Retain completion identities after retirement and writeback.
     seen: HashSet<BackgroundResultId>,
+}
+
+struct PendingResult {
+    result: BackgroundResult,
+    delivery: Delivery,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
+}
+
+impl PendingResult {
+    fn retry(&mut self, now: Instant) {
+        self.retry_at = Some(now + self.retry_delay);
+        self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY);
+    }
+
+    fn available(&self, now: Instant) -> bool {
+        matches!(self.delivery, Delivery::Available) && self.retry_at.is_none_or(|at| at <= now)
+    }
+}
+
+enum Delivery {
+    Available,
+    Prepared(Reservation),
+    Claimed(Reservation),
+    WritingBack,
+}
+
+struct Reservation {
+    // Unique even if a replacement connection reuses the same correlation UUID.
+    token: Arc<()>,
+    settlement: PlaybackSettlement,
+}
+
+impl Delivery {
+    fn matches(&self, token: &Arc<()>) -> bool {
+        match self {
+            Self::Prepared(held) | Self::Claimed(held) => Arc::ptr_eq(&held.token, token),
+            Self::Available | Self::WritingBack => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -168,36 +218,103 @@ pub struct ResultSegment {
     pub text: String,
 }
 
-/// A result prepared in reply order. It stays in the outbox until playback claims it.
+/// A result prepared in reply order. Dropping it before playback leaves it eligible.
 pub struct PreparedResult {
     pub id: BackgroundResultId,
     pub text: String,
-    owner: Arc<()>,
-    settlement: PlaybackSettlement,
+    reservation: ResultReservation,
 }
 
-/// Owns a claimed result and its place in Conversation history.
-pub(crate) struct ResultPlayback {
+struct ResultReservation {
     outbox: Arc<ConversationOutbox>,
-    owner: Arc<()>,
-    result: BackgroundResult,
-    settlement: PlaybackSettlement,
+    id: BackgroundResultId,
+    token: Arc<()>,
+    on_drop: UnconfirmedPlayback,
 }
+
+impl ResultReservation {
+    fn release(&self, evidence: UnconfirmedPlayback) {
+        let mut state = self.outbox.state();
+        let Some(result) = state.reserved(&self.id, &self.token) else {
+            return;
+        };
+        if matches!(result.delivery, Delivery::Claimed(_)) {
+            result.retry(Instant::now());
+            tracing::debug!(result = ?self.id, ?evidence, "Background result will retry");
+        }
+        result.delivery = Delivery::Available;
+        self.outbox.changed.send_replace(());
+    }
+}
+
+impl Drop for ResultReservation {
+    fn drop(&mut self) {
+        self.release(self.on_drop);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UnconfirmedPlayback {
+    Unheard,
+    Unknown,
+}
+
+/// Owns the device's playback lease for a result.
+pub(crate) struct ResultPlayback(ResultReservation);
 
 impl ResultPlayback {
     pub(crate) fn id(&self) -> &BackgroundResultId {
-        &self.result.id
+        &self.0.id
     }
 
-    /// Fence acceptance with socket ownership. Writeback owns the confirmed evidence
-    /// from this point on, including when the connection is replaced during a retry.
-    pub(crate) fn accept(self, text: String) -> Option<BackgroundResultId> {
-        let state = self.outbox.state();
-        if !state.owned_by(&self.owner) {
-            return None;
+    /// An abruptly dropped session can no longer ask the transport whether this PCM was staged.
+    pub(crate) fn pcm_queued(&mut self) {
+        self.0.on_drop = UnconfirmedPlayback::Unknown;
+    }
+
+    pub(crate) fn release(self, evidence: UnconfirmedPlayback) {
+        self.0.release(evidence);
+    }
+
+    /// Hand confirmed evidence to the Conversation under the same lock that revokes leases.
+    /// Positive progress without an alignable prefix consumes the result immediately.
+    pub(crate) fn accept(self, text: Option<String>) -> Option<BackgroundResultId> {
+        let mut state = self.0.outbox.state();
+        let result = state.reserved(&self.0.id, &self.0.token)?;
+        let Delivery::Claimed(held) =
+            std::mem::replace(&mut result.delivery, Delivery::WritingBack)
+        else {
+            unreachable!("only claimed playback can accept evidence");
+        };
+        if let Some(text) = text {
+            held.settlement.accept_background(
+                text,
+                BackgroundWriteback {
+                    outbox: Arc::downgrade(&self.0.outbox),
+                    id: self.0.id.clone(),
+                },
+            );
+        } else {
+            state.pending.retain(|result| result.result.id != self.0.id);
         }
-        self.settlement.accept(text);
-        Some(self.result.id)
+        Some(self.0.id.clone())
+    }
+}
+
+/// The Conversation owns this result until confirmed text reaches a terminal writeback outcome.
+pub(super) struct BackgroundWriteback {
+    outbox: Weak<ConversationOutbox>,
+    id: BackgroundResultId,
+}
+
+impl BackgroundWriteback {
+    pub(super) fn finish(self) {
+        if let Some(outbox) = self.outbox.upgrade() {
+            outbox
+                .state()
+                .pending
+                .retain(|result| result.result.id != self.id);
+        }
     }
 }
 
@@ -222,8 +339,9 @@ impl ResultDelivery {
         let owner = Arc::new(());
         {
             let mut state = outbox.state();
+            state.revoke_playback();
             state.owner = Some(owner.clone());
-            state.turn = None;
+            outbox.changed.send_replace(());
         }
         Self {
             conversation,
@@ -237,8 +355,9 @@ impl ResultDelivery {
     pub(crate) fn close(&self) {
         let mut state = self.outbox.state();
         if state.owned_by(&self.owner) {
+            state.revoke_playback();
             state.owner = None;
-            state.turn = None;
+            self.outbox.changed.send_replace(());
         }
     }
 
@@ -281,45 +400,61 @@ impl ResultDelivery {
             .map(BackgroundResult::segment)
     }
 
-    pub(super) fn prepare_segment(&self, segment: ResultSegment) -> Option<PreparedResult> {
+    /// The idle session wakes at this deadline even if no new completion arrives.
+    pub(crate) fn idle_retry_at(&self) -> Option<Instant> {
         let state = self.outbox.state();
         if !state.owned_by(&self.owner) {
             return None;
         }
-        let result = state
+        state
             .pending
             .iter()
-            .find(|result| result.id == segment.id)?;
-        Some(PreparedResult {
+            .filter(|result| matches!(result.delivery, Delivery::Available))
+            .filter_map(|result| result.retry_at)
+            .min()
+    }
+
+    pub(super) fn prepare_segment(&self, segment: ResultSegment) -> Option<PreparedResult> {
+        let mut state = self.outbox.state();
+        if !state.owned_by(&self.owner) {
+            return None;
+        }
+        let pending = state
+            .pending
+            .iter_mut()
+            .find(|result| result.result.id == segment.id && result.available(Instant::now()))?;
+        let token = Arc::new(());
+        pending.delivery = Delivery::Prepared(Reservation {
+            token: token.clone(),
             settlement: self
                 .writeback
-                .expect_background(result.turn.clone(), result.id.clone()),
-            id: segment.id,
-            text: result.speech.clone(),
-            owner: self.owner.clone(),
+                .expect_background(pending.result.turn.clone(), pending.result.id.clone()),
+        });
+        Some(PreparedResult {
+            id: segment.id.clone(),
+            text: pending.result.speech.clone(),
+            reservation: ResultReservation {
+                outbox: self.outbox.clone(),
+                id: segment.id,
+                token,
+                on_drop: UnconfirmedPlayback::Unheard,
+            },
         })
     }
 
-    /// Only the current owner can move a prepared result out of the pending queue.
+    /// Only the current device can promote its prepared result to a playback lease.
     pub(crate) fn claim(&self, prepared: PreparedResult) -> Option<(String, ResultPlayback)> {
         let mut state = self.outbox.state();
-        if !state.owned_by(&self.owner) || !Arc::ptr_eq(&self.owner, &prepared.owner) {
+        if !state.owned_by(&self.owner) {
             return None;
         }
-        let index = state
-            .pending
-            .iter()
-            .position(|result| result.id == prepared.id)?;
-        let result = state.pending.remove(index);
-        Some((
-            prepared.text,
-            ResultPlayback {
-                outbox: self.outbox.clone(),
-                owner: prepared.owner,
-                result,
-                settlement: prepared.settlement,
-            },
-        ))
+        let result = state.reserved(&prepared.reservation.id, &prepared.reservation.token)?;
+        let Delivery::Prepared(held) = std::mem::replace(&mut result.delivery, Delivery::Available)
+        else {
+            unreachable!("a prepared handle only claims its own reservation");
+        };
+        result.delivery = Delivery::Claimed(held);
+        Some((prepared.text, ResultPlayback(prepared.reservation)))
     }
 
     pub(super) async fn for_reply(
@@ -402,7 +537,7 @@ impl ResultDelivery {
             return true;
         }
         // A Report reaches the outbox before its producer removes it from the active index.
-        if !state.pending.is_empty() || subagents.has_active_in(&self.conversation) {
+        if state.pending_goals().next().is_some() || subagents.has_active_in(&self.conversation) {
             return false;
         }
         state.turn = Some(source.clone());
@@ -502,12 +637,34 @@ impl State {
             .is_some_and(|live| Arc::ptr_eq(live, owner))
     }
 
+    fn reserved(&mut self, id: &BackgroundResultId, token: &Arc<()>) -> Option<&mut PendingResult> {
+        self.pending
+            .iter_mut()
+            .find(|result| &result.result.id == id && result.delivery.matches(token))
+    }
+
+    fn revoke_playback(&mut self) {
+        self.turn = None;
+        let now = Instant::now();
+        for result in &mut self.pending {
+            match result.delivery {
+                Delivery::Claimed(_) => result.retry(now),
+                Delivery::Prepared(_) => {}
+                Delivery::Available | Delivery::WritingBack => continue,
+            }
+            result.delivery = Delivery::Available;
+        }
+    }
+
     fn retain_pending_decisions(&mut self, active: &[(SubagentReportId, String)]) {
         let pending = &mut self.pending;
         let decisions = &mut self.decisions;
-        pending.retain(|result| decisions.get(&result.id) != Some(&Relation::Obsolete));
+        pending.retain(|result| {
+            !matches!(result.delivery, Delivery::Available | Delivery::Prepared(_))
+                || decisions.get(&result.result.id) != Some(&Relation::Obsolete)
+        });
         decisions.retain(|id, _| {
-            pending.iter().any(|result| &result.id == id)
+            pending.iter().any(|result| &result.result.id == id)
                 || matches!(id, BackgroundResultId::SubagentReport(id) if active.iter().any(|(active, _)| active == id))
         });
     }
@@ -515,7 +672,8 @@ impl State {
     fn pending_goals(&self) -> impl Iterator<Item = (&BackgroundResultId, &str)> {
         self.pending
             .iter()
-            .map(|result| (&result.id, result.goal.as_str()))
+            .filter(|result| matches!(result.delivery, Delivery::Available | Delivery::Prepared(_)))
+            .map(|result| (&result.result.id, result.result.goal.as_str()))
     }
 
     fn obsolete(&self, id: &BackgroundResultId) -> bool {
@@ -523,17 +681,25 @@ impl State {
     }
 
     fn eligible(&self, related_only: bool) -> impl Iterator<Item = &BackgroundResult> {
-        self.pending.iter().filter(move |result| {
-            if !related_only {
-                return true;
+        let now = Instant::now();
+        self.pending.iter().filter_map(move |pending| {
+            // Preparing a related result reserves its history order before the reply
+            // starts. It still belongs to that turn until it is claimed or released.
+            let prepared = related_only && matches!(pending.delivery, Delivery::Prepared(_));
+            if !pending.available(now) && !prepared {
+                return None;
             }
-            self.turn
-                .as_ref()
-                .is_some_and(|turn| match self.decisions.get(&result.id) {
-                    Some(Relation::Related) => true,
-                    Some(Relation::Obsolete | Relation::Unrelated) => false,
-                    None => turn == &result.turn,
-                })
+            let result = &pending.result;
+            if !related_only {
+                return Some(result);
+            }
+            // A released lease retries on the idle floor, even for a related result.
+            let turn = self.turn.as_ref().filter(|_| pending.retry_at.is_none())?;
+            match self.decisions.get(&result.id) {
+                Some(Relation::Related) => Some(result),
+                Some(Relation::Obsolete | Relation::Unrelated) => None,
+                None => (turn == &result.turn).then_some(result),
+            }
         })
     }
 }

@@ -208,12 +208,18 @@ async fn interrupting_the_first_related_segment_leaves_the_second_report_pending
         assert!(system.delivery_events.try_recv().is_err());
         end_first.notify_one();
         device.expect_segment_end(first).await;
-        device.press().await;
-        let abandoned = system.delivery_events.try_recv().unwrap();
+        device
+            .press_with_cursor(Some(PlayoutCursor {
+                segment: first,
+                played_samples: 1,
+            }))
+            .await;
+        let settled = system.delivery_events.try_recv().unwrap();
         assert!(
-            abandoned.contains(&archive.report.id.0)
-                && abandoned.contains(&format!("segment={first}")),
-            "{abandoned}"
+            settled.contains("Settled interrupted background result delivery")
+                && settled.contains(&archive.report.id.0)
+                && settled.contains(&format!("segment={first}")),
+            "{settled}"
         );
         device.acknowledge(first).await;
 

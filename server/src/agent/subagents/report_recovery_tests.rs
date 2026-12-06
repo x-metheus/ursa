@@ -18,7 +18,7 @@ use super::{
     fixture::{self, Fixture, HANDOFF, ask, handoff, segment, tool},
 };
 use crate::{
-    agent::{Agent, ConversationId, conversations::SourceRef},
+    agent::{Agent, BackgroundResultId, ConnectionId, ConversationId, conversations::SourceRef},
     agent_only::run_agent_only,
 };
 
@@ -337,12 +337,24 @@ async fn rejected_acceptance_and_stop_are_rolled_back_before_report_and_reopen()
         assert!(fixture.calls.try_recv().is_err());
         assert_eq!(fixture.mcp_call_count(), normal_mcp_calls);
 
+        let conversation = completion.origin.turn.conversation.clone();
+        let connection = ConnectionId(uuid::Uuid::new_v4());
+        let before = agent.result_delivery(conversation.clone(), connection);
+        assert_eq!(
+            before.next_idle().unwrap().id,
+            BackgroundResultId::SubagentReport(completion.report.id.clone())
+        );
+        before.close();
+        drop(before);
         let owner = Arc::downgrade(&agent.subagents.0);
         drop(agent);
         while owner.strong_count() > 0 {
             tokio::task::yield_now().await;
         }
         let reopened = fixture.agent().await;
+        let after = reopened.result_delivery(conversation, connection);
+        assert!(after.next_idle().is_none(), "the live outbox starts empty");
+        after.close();
         let reopened_completions = reopened.subagent_reports();
         let saved = query_status(&mut fixture, &reopened, &id, "finished").await;
         assert_eq!(

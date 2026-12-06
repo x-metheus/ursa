@@ -46,8 +46,8 @@ mod turn_cache;
 mod turn_context;
 mod working_memory;
 
-pub(crate) use background_results::ResultPlayback;
 pub use background_results::{BackgroundResultId, PreparedResult, ResultDelivery, ResultSegment};
+pub(crate) use background_results::{ResultPlayback, UnconfirmedPlayback};
 pub use conversations::{ConversationId, Original, SourceRef};
 pub use history_writeback::{PlaybackSettlement, ReplySource};
 pub use observations::Observation;

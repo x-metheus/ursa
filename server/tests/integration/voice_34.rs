@@ -12,7 +12,7 @@ use server::{
 
 use std::{io, sync::Arc, time::Duration};
 
-use protocol::voice::{TurnEpoch, TurnOrigin, VoiceEvent};
+use protocol::voice::{PlayoutCursor, TurnEpoch, TurnOrigin, VoiceEvent};
 use serde_json::{Value, json};
 use server::agent::{
     Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState,
@@ -179,7 +179,7 @@ async fn a_short_press_ends_before_a_waiting_proactive_turn_starts() {
 }
 
 #[tokio::test]
-async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_terminal() {
+async fn unrelated_reply_finishes_before_idle_delivery_and_positive_interruption_is_terminal() {
     timeout(TIMEOUT, async {
         let mut system = System::start().await;
         let mut device = system.connect().await;
@@ -207,8 +207,13 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
             }
         );
         let interrupted = system.spoken(&mut device, ARCHIVED).await;
-        device.press().await;
-        system.delivery_event(&completed, "Abandoned");
+        device
+            .press_with_cursor(Some(PlayoutCursor {
+                segment: interrupted,
+                played_samples: 1,
+            }))
+            .await;
+        system.delivery_event(&completed, "Settled interrupted");
         device.acknowledge(interrupted).await;
         assert!(system.delivery_events.try_recv().is_err());
         device.record_sample(7).await;
