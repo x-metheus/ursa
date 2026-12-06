@@ -70,7 +70,6 @@ async fn a_stale_prewarm_never_reintroduces_a_message_deleted_during_recording()
             .ask(server::agent::SpokenTurn::new(
                 id.clone(),
                 FOLLOW_UP,
-                vec![],
                 CancellationToken::new(),
             ))
             .await
@@ -137,7 +136,6 @@ async fn a_prewarm_survives_no_deletion_failure_marker() {
             .ask(server::agent::SpokenTurn::new(
                 id.clone(),
                 FOLLOW_UP,
-                vec![],
                 CancellationToken::new(),
             ))
             .await
@@ -219,7 +217,6 @@ async fn submit(agent: &Agent, id: &ConversationId, preheat: Preheat) -> mpsc::R
             server::agent::SpokenTurn::delivering(
                 results,
                 CURRENT_INPUT,
-                vec![],
                 CancellationToken::new(),
             )
             .with_preheat(preheat),

@@ -1,8 +1,7 @@
 use std::pin::pin;
 
 use super::{
-    CancellationToken, ConversationId, DeliverySource, Reply, SourceRef, SpokenReply, mpsc,
-    send_reply,
+    CancellationToken, ConversationId, Reply, ReplySource, SourceRef, SpokenReply, mpsc, send_reply,
 };
 
 #[tokio::test]
@@ -13,7 +12,7 @@ async fn tool_preamble_and_followup_have_distinct_stable_spoken_sources() {
         conversation: ConversationId::default(),
         message_id: "m12".parse().unwrap(),
     };
-    let mut spoken = SpokenReply::new(&sender, &cancel, input);
+    let mut spoken = SpokenReply::new(&sender, &cancel, input.clone(), None);
     spoken.publish("Checking").await;
     spoken.publish(" now.").await;
     spoken.end().await;
@@ -21,18 +20,24 @@ async fn tool_preamble_and_followup_have_distinct_stable_spoken_sources() {
     spoken.publish("Found it.").await;
     drop(sender);
 
-    let mut descriptions = Vec::new();
+    let mut sources = Vec::new();
     while let Some(reply) = replies.recv().await {
         if let Reply::Segment { source, .. } = reply {
-            descriptions.push(DeliverySource::Reply(source).describe());
+            sources.push(source);
         }
     }
     assert_eq!(
-        descriptions,
+        sources,
         [
-            "reply to m12, spoken reply 1",
-            "reply to m12, spoken reply 1",
-            "reply to m12, spoken reply 2",
+            ReplySource {
+                input: input.clone(),
+                ordinal: 1
+            },
+            ReplySource {
+                input: input.clone(),
+                ordinal: 1
+            },
+            ReplySource { input, ordinal: 2 },
         ]
     );
 }

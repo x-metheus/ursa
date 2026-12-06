@@ -29,32 +29,7 @@ impl PartialHistory {
         if !text.trim().is_empty() {
             content.push(AssistantContent::text(text));
         }
-        let calls = std::mem::take(&mut *observations.0.lock().expect("run tool observations"));
-        let mut results = Vec::new();
-        for call in calls {
-            let Some(effect) = call.effect else {
-                continue;
-            };
-            let result = match effect.result {
-                Some(outcome) => call.call.answer(&outcome),
-                None => {
-                    let mut result = call.call.result(vec![ToolResultContent::text(
-                        "Tool outcome unknown after interruption.",
-                    )]);
-                    result.is_error = true;
-                    result
-                }
-            };
-            results.push(result);
-            content.push(AssistantContent::ToolCall(call.call));
-        }
-        if !content.is_empty() {
-            self.messages
-                .push(Message::Assistant(AssistantMessage::new(content)));
-        }
-        if !results.is_empty() {
-            self.messages.push(Message::tool_results(results));
-        }
+        self.messages.extend(observations.take_messages(content));
     }
 
     pub(super) fn finish(mut self, observations: &ToolObservations) -> Vec<Message> {
@@ -79,6 +54,40 @@ struct ObservedEffect {
 }
 
 impl ToolObservations {
+    pub(super) fn take_exchanges(&self) -> Vec<Message> {
+        self.take_messages(Vec::new())
+    }
+
+    fn take_messages(&self, mut content: Vec<AssistantContent>) -> Vec<Message> {
+        let calls = std::mem::take(&mut *self.0.lock().expect("run tool observations"));
+        let mut results = Vec::new();
+        for call in calls {
+            let Some(effect) = call.effect else {
+                continue;
+            };
+            let result = match effect.result {
+                Some(outcome) => call.call.answer(&outcome),
+                None => {
+                    let mut result = call.call.result(vec![ToolResultContent::text(
+                        "Tool outcome unknown after interruption.",
+                    )]);
+                    result.is_error = true;
+                    result
+                }
+            };
+            results.push(result);
+            content.push(AssistantContent::ToolCall(call.call));
+        }
+        let mut messages = Vec::new();
+        if !content.is_empty() {
+            messages.push(Message::Assistant(AssistantMessage::new(content)));
+        }
+        if !results.is_empty() {
+            messages.push(Message::tool_results(results));
+        }
+        messages
+    }
+
     fn observe_calls(&self, turn: usize, calls: impl Iterator<Item = ToolCall>) {
         self.0
             .lock()

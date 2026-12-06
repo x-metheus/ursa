@@ -321,7 +321,6 @@ impl Fixture {
             .ask(SpokenTurn::new(
                 ConversationId::default(),
                 text,
-                vec![],
                 CancellationToken::new(),
             ))
             .await

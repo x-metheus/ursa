@@ -54,7 +54,6 @@ async fn check_report_relatedness(fragments: &[&str], expected: &[&str]) {
             .ask(SpokenTurn::delivering(
                 results.clone(),
                 fixture::HANDOFF,
-                vec![],
                 CancellationToken::new(),
             ))
             .await
@@ -77,7 +76,6 @@ async fn check_report_relatedness(fragments: &[&str], expected: &[&str]) {
             .ask(SpokenTurn::delivering(
                 results.clone(),
                 CONTINUE,
-                vec![],
                 CancellationToken::new(),
             ))
             .await

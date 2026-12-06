@@ -223,7 +223,6 @@ async fn failed_input_save_stops_before_calling_the_provider() {
         .ask(SpokenTurn::new(
             conversation.clone(),
             TARGET,
-            Vec::new(),
             CancellationToken::new(),
         ))
         .await
@@ -270,7 +269,6 @@ async fn ask(agent: &Agent, conversation: &ConversationId, text: &str) {
         .ask(SpokenTurn::new(
             conversation.clone(),
             text,
-            Vec::new(),
             CancellationToken::new(),
         ))
         .await

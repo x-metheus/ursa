@@ -39,7 +39,7 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
         let results = agent.result_delivery(id.clone(), connection);
         let mut reports = agent.subagent_reports();
         let mut handoff = agent
-            .ask(SpokenTurn::delivering(results.clone(), HANDOFF, Vec::new(), CancellationToken::new()))
+            .ask(SpokenTurn::delivering(results.clone(), HANDOFF, CancellationToken::new()))
             .await
             .unwrap();
         assert!(matches!(handoff.recv().await, Some(Reply::Segment { .. })), "handoff must be acknowledged");
@@ -56,7 +56,6 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
             .ask(SpokenTurn::new(
                 id.clone(),
                 UNANSWERED,
-                Vec::new(),
                 CancellationToken::new(),
             ))
             .await
@@ -90,7 +89,7 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
 
         results.await_input();
         let mut replies = agent
-            .ask(SpokenTurn::delivering(results.clone(), FOLLOW_UP, Vec::new(), CancellationToken::new()))
+            .ask(SpokenTurn::delivering(results.clone(), FOLLOW_UP, CancellationToken::new()))
             .await
             .unwrap();
         let reply = replies.recv().await;
@@ -286,7 +285,6 @@ async fn unpaired_result_stops_the_turn_before_calling_the_provider() {
         .ask(SpokenTurn::new(
             id,
             FOLLOW_UP,
-            Vec::new(),
             CancellationToken::new(),
         ))
         .await

@@ -16,7 +16,6 @@ pub(super) async fn run_agent_only(
         .ask(SpokenTurn::new(
             conversation,
             text,
-            Vec::new(),
             CancellationToken::new(),
         ))
         .await?;

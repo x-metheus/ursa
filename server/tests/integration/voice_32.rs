@@ -278,7 +278,7 @@ async fn automatic_profile_does_not_delay_replies_or_explicit_updates() {
         assert!(!profile.exists());
         assert_eq!(ask(&agent, &room, PROBE).await, "资料中没有这项偏好");
         assert_eq!(ask(&agent, &room, AUTOMATIC_NOTE).await, "收到");
-        let mut replies = agent.ask(SpokenTurn::new(room.clone(), CLEAR_INTERESTS, vec![], CancellationToken::new())).await.unwrap();
+        let mut replies = agent.ask(SpokenTurn::new(room.clone(), CLEAR_INTERESTS, CancellationToken::new())).await.unwrap();
         explicit.started.notified().await;
         assert!(matches!(replies.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
         assert!(!profile.exists());
@@ -327,7 +327,6 @@ async fn ask(agent: &Agent, conversation: &ConversationId, input: &str) -> Strin
         .ask(SpokenTurn::new(
             conversation.clone(),
             input,
-            vec![],
             CancellationToken::new(),
         ))
         .await

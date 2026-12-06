@@ -151,7 +151,8 @@ async fn button_discards_synthesis_prepared_for_the_next_segment() {
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
         let request = fixture.events.recv().await.unwrap();
         assert!(has_message(&request["model"], "user", FOLLOW_UP));
-        assert!(has_message(&request["model"], "assistant", SLOW_REPLY));
+        assert!(!has_message(&request["model"], "assistant", SLOW_OPENING));
+        assert!(!has_message(&request["model"], "assistant", SLOW_REPLY));
         assert!(has_message(&request["model"], "tool", RESULT));
         let (follow_session, text) = fixture.synthesis.recv().await.unwrap();
         assert_ne!(follow_session, prepared_session);
@@ -277,7 +278,7 @@ async fn interrupted_history_survives_voice_server_restart_and_device_reconnect(
             let messages = &request["model"];
             assert!(has_message(messages, "user", INPUT));
             assert!(has_message(messages, "assistant", OPENING));
-            assert!(has_message(messages, "assistant", SECOND));
+            assert!(!has_message(messages, "assistant", SECOND));
             assert_tool_exchange(messages);
             let follow_ups: usize = messages.as_array().unwrap().iter()
                 .filter(|message| message["role"] == "user")
@@ -288,7 +289,7 @@ async fn interrupted_history_survives_voice_server_restart_and_device_reconnect(
             device.disconnect().await;
         }
         server.kill().await.unwrap();
-        println!("{}", json!({"voice_process_restarted":true,"device_connections_after_restart":2,"persisted": ["accepted input", "both generated segments", "paired MCP call and result"]}));
+        println!("{}", json!({"voice_process_restarted":true,"device_connections_after_restart":2,"persisted": ["accepted input", "confirmed spoken segment", "paired MCP call and result"]}));
     })
     .await
     .unwrap();
@@ -343,29 +344,39 @@ async fn scenario(fixture: &mut Fixture) {
     let context = &follow_request["model"];
     assert!(has_message(context, "user", INPUT));
     assert!(has_message(context, "assistant", OPENING));
-    assert!(has_message(context, "assistant", SECOND));
+    assert!(!has_message(context, "assistant", SECOND));
     assert_tool_exchange(context);
     assert!(has_message(context, "user", FOLLOW_UP));
-    let request_text = context.to_string();
+    let ordered = context.as_array().unwrap();
+    let opening = ordered
+        .iter()
+        .position(|message| {
+            message["role"] == "assistant" && message["content"].to_string().contains(OPENING)
+        })
+        .unwrap();
+    let call = ordered
+        .iter()
+        .position(|message| {
+            message["tool_calls"]
+                .to_string()
+                .contains("station_reading")
+        })
+        .unwrap();
+    let result = ordered
+        .iter()
+        .position(|message| message["role"] == "tool")
+        .unwrap();
+    let follow_up = ordered
+        .iter()
+        .position(|message| {
+            message["role"] == "user" && message["content"].to_string().contains(FOLLOW_UP)
+        })
+        .unwrap();
     assert!(
-        request_text.contains(&format!("Segment {first}: playback confirmed")),
+        opening <= call && call < result && result < follow_up,
         "{context}"
     );
-    assert!(
-        request_text.contains(&format!("Segment {second}: playback unconfirmed")),
-        "{context}"
-    );
-    for (segment, ordinal) in [(first, 1), (second, 2)] {
-        let (_, after_id) = request_text
-            .split_once(&format!("Segment {segment}:"))
-            .unwrap();
-        let (fact, _) = after_id.split_once(')').unwrap();
-        assert!(
-            fact.ends_with(&format!(", spoken reply {ordinal}")),
-            "{fact}"
-        );
-    }
-    assert!(!request_text.contains("obsolete model tail"));
+    assert!(!context.to_string().contains("obsolete model tail"));
     fixture.gates.model_tail.notify_one();
 
     let next = audio(&mut device).await;

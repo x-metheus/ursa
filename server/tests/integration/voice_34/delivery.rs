@@ -49,7 +49,6 @@ async fn report_published_to_the_inbox_before_the_voice_turn_cutoff_is_classifie
             .ask(SpokenTurn::delivering(
                 results.clone(),
                 fixture::HANDOFF,
-                Vec::new(),
                 CancellationToken::new(),
             ))
             .await
@@ -67,7 +66,6 @@ async fn report_published_to_the_inbox_before_the_voice_turn_cutoff_is_classifie
             .ask(SpokenTurn::delivering(
                 results.clone(),
                 "Tell me more about that archive.",
-                Vec::new(),
                 CancellationToken::new(),
             ))
             .await

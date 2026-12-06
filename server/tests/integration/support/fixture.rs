@@ -404,7 +404,6 @@ pub async fn ask(agent: &Agent, text: &str, cancel: CancellationToken) -> mpsc::
         .ask(SpokenTurn::new(
             ConversationId::default(),
             text,
-            vec![],
             cancel,
         ))
         .await

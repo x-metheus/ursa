@@ -27,8 +27,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, Span};
 
 use crate::agent::{
-    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, DeliveryPoint,
-    DeliverySource, Preheat, Reply, ResultDelivery, ResultSegment, SpokenTurn,
+    Agent, BackgroundResultId, ConnectionId, ConversationId, PlaybackSettlement, Preheat, Reply,
+    ResultDelivery, ResultSegment, SpokenTurn,
 };
 
 use self::{
@@ -371,34 +371,6 @@ impl LiveConnection {
     }
 }
 
-/// Delivery facts for the spoken segments the next model turn reports.
-/// They survive intermediary announcement turns, and a turn cancelled before it
-/// reaches the model still reports them.
-#[derive(Default)]
-struct DeliveryLedger {
-    pending: Vec<Delivery>,
-}
-
-impl DeliveryLedger {
-    /// The facts a foreground turn that is starting reports.
-    fn pending(&self) -> Vec<Delivery> {
-        self.pending.clone()
-    }
-
-    /// End the current phase and retain its playback facts for the next foreground turn.
-    fn finish_playback(&mut self, phase: &mut Phase, span: &Span) {
-        let Phase::Reply(playback) = std::mem::replace(phase, Phase::Idle) else {
-            return;
-        };
-        playback.log_abandoned_result(span);
-        if playback.announcement {
-            self.pending.extend(playback.facts);
-        } else if !playback.facts.is_empty() {
-            self.pending = playback.facts;
-        }
-    }
-}
-
 struct TurnTiming {
     epoch: TurnEpoch,
     span: Span,
@@ -434,7 +406,6 @@ enum Phase {
         request: ReplyRequest,
         cancel_on_drop: DropGuard,
         turn_text: String,
-        announcement: bool,
     },
     Reply(Box<Playback>),
 }
@@ -473,8 +444,7 @@ struct Playback {
     replies: mpsc::Receiver<Reply>,
     _cancel_on_drop: DropGuard,
     turn_text: String,
-    announcement: bool,
-    facts: Vec<Delivery>,
+    first_segment: bool,
     segment: SegmentPlayback,
     queued: Option<QueuedReply>,
     related_request: Option<(ReplyRequest, DropGuard)>,
@@ -486,10 +456,15 @@ enum QueuedReply {
     Failed,
 }
 
+enum SegmentSource {
+    Reply(PlaybackSettlement),
+    Result(BackgroundResultId),
+}
+
 struct SegmentAudio {
     id: u64,
-    source: DeliverySource,
-    point: DeliveryPoint,
+    source: SegmentSource,
+    text: String,
     input: Option<SynthesisText>,
     audio: stream::Peekable<SynthesisStream>,
     started_at: Instant,
@@ -505,7 +480,7 @@ impl SegmentAudio {
     fn new(
         next_segment: &mut u64,
         text: String,
-        source: DeliverySource,
+        source: SegmentSource,
         turn_text: &str,
         connection: ConnectionId,
         epoch: TurnEpoch,
@@ -520,12 +495,12 @@ impl SegmentAudio {
             turn_text: turn_text.to_owned(),
             segment: id,
         });
-        session.speak(text)?;
+        session.speak(text.clone())?;
         let SynthesisSession { input, audio } = session;
         Ok(Self {
             id,
             source,
-            point: DeliveryPoint::Selected,
+            text,
             input: Some(input),
             audio: audio.peekable(),
             started_at,
@@ -554,6 +529,14 @@ impl SegmentAudio {
         self.audio.next().await
     }
 
+    fn speak(&mut self, text: String) -> Result<(), SynthesisError> {
+        self.text.push_str(&text);
+        self.input
+            .as_ref()
+            .expect("segment accepts text")
+            .speak(text)
+    }
+
     fn end_input(&mut self) {
         if let Some(input) = self.input.take() {
             input.finish();
@@ -569,7 +552,8 @@ enum SegmentPlayback {
     /// Synthesis finished. A matching acknowledgment is valid once SegmentEnd is written.
     AwaitingAcknowledgment {
         segment: u64,
-        source: DeliverySource,
+        source: SegmentSource,
+        text: String,
         started_at: Instant,
         sent_at: Option<time::Instant>,
         audio_frames: u64,
@@ -607,8 +591,7 @@ impl Playback {
             replies,
             _cancel_on_drop: cancel_on_drop,
             turn_text,
-            announcement: false,
-            facts: Vec::new(),
+            first_segment: true,
             segment: SegmentPlayback::Idle,
             queued: None,
             related_request: None,
@@ -669,14 +652,8 @@ impl Playback {
         }
     }
 
-    fn play(&mut self, mut audio: SegmentAudio) {
+    fn play(&mut self, audio: SegmentAudio) {
         debug_assert!(matches!(self.segment, SegmentPlayback::Idle));
-        audio.point = DeliveryPoint::Delivering;
-        self.facts.push(Delivery {
-            segment: audio.id,
-            source: audio.source.clone(),
-            point: audio.point,
-        });
         self.segment = SegmentPlayback::Streaming { segment: audio };
     }
 
@@ -707,17 +684,13 @@ impl Playback {
                 segment.playback_tail = Some(tail + pcm_duration(samples as u64));
                 segment.audio_frames += 1;
                 segment.audio_samples += samples as u64;
-                if segment.point < DeliveryPoint::FirstAudioWritten {
-                    segment.point = DeliveryPoint::FirstAudioWritten;
-                    self.facts
-                        .last_mut()
-                        .expect("active segment has delivery facts")
-                        .point = segment.point;
+                if segment.audio_frames == 1 {
+                    let first_segment = std::mem::take(&mut self.first_segment);
                     let after = segment
                         .prefetched_at
                         .unwrap_or(started - segment.started_at);
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment = id,
-                        first_segment = self.facts.len() == 1, pcm_samples = samples,
+                        first_segment, pcm_samples = samples,
                         ttfa_ms = after.as_millis(), send_ms = started.elapsed().as_millis(),
                         since_button_up_ms = turn.since_submit_ms(), "first audio sent");
                 }
@@ -751,13 +724,16 @@ impl Playback {
     }
 
     fn end_segment(&mut self) {
-        let SegmentPlayback::Streaming { segment } = &self.segment else {
+        let SegmentPlayback::Streaming { segment } =
+            std::mem::replace(&mut self.segment, SegmentPlayback::Idle)
+        else {
             unreachable!("SegmentEnd is queued only after streaming");
         };
         debug_assert!(segment.write_started.is_none());
         self.segment = SegmentPlayback::AwaitingAcknowledgment {
             segment: segment.id,
-            source: segment.source.clone(),
+            source: segment.source,
+            text: segment.text,
             started_at: segment.started_at,
             sent_at: None,
             audio_frames: segment.audio_frames,
@@ -785,42 +761,37 @@ impl Playback {
     }
 
     fn acknowledge(&mut self, id: u64) -> Option<(Duration, u64, Option<BackgroundResultId>)> {
+        if !matches!(self.segment, SegmentPlayback::AwaitingAcknowledgment { segment, sent_at: Some(_), .. } if segment == id)
+        {
+            return None;
+        }
         let SegmentPlayback::AwaitingAcknowledgment {
-            segment,
             source,
+            text,
             sent_at: Some(sent_at),
             audio_frames,
             ..
-        } = &self.segment
+        } = std::mem::replace(&mut self.segment, SegmentPlayback::Idle)
         else {
-            return None;
+            unreachable!("playback is awaiting the matching acknowledgment");
         };
-        if id != *segment {
-            return None;
-        }
-        self.facts
-            .last_mut()
-            .expect("active segment has delivery facts")
-            .point = DeliveryPoint::Acknowledged;
         let result = match source {
-            DeliverySource::Reply(_) => None,
-            DeliverySource::Result(result) => Some(result.clone()),
+            SegmentSource::Reply(settlement) => {
+                settlement.accept(text);
+                None
+            }
+            SegmentSource::Result(result) => Some(result),
         };
-        let acknowledged = (sent_at.elapsed(), *audio_frames, result);
-        self.segment = SegmentPlayback::Idle;
-        Some(acknowledged)
+        Some((sent_at.elapsed(), audio_frames, result))
     }
 
-    fn log_abandoned_result(&self, span: &Span) {
-        let (segment, source) = match &self.segment {
-            SegmentPlayback::Idle => return,
-            SegmentPlayback::Streaming { segment } => (segment.id, &segment.source),
+    fn active_segment(&self) -> Option<(u64, &SegmentSource)> {
+        match &self.segment {
+            SegmentPlayback::Idle => None,
+            SegmentPlayback::Streaming { segment } => Some((segment.id, &segment.source)),
             SegmentPlayback::AwaitingAcknowledgment {
                 segment, source, ..
-            } => (*segment, source),
-        };
-        if let DeliverySource::Result(result) = source {
-            tracing::debug!(target: "ursa::voice", parent: span, segment, ?result, "Abandoned background result delivery");
+            } => Some((*segment, source)),
         }
     }
 }
@@ -874,7 +845,6 @@ async fn session(
     let clock = time::Instant::now();
     let mut turns = TurnCoordinator::default();
     let mut phase = Phase::Idle;
-    let mut ledger = DeliveryLedger::default();
     let mut next_segment = 1;
     let mut timing: Option<TurnTiming> = None;
     loop {
@@ -887,7 +857,7 @@ async fn session(
                 if let Decision::End { epoch, terminal } = turns.apply(Event::Tick, clock.elapsed()) {
                     let turn = timing.take().expect("timed-out turn has timing");
                     tracing::warn!(target: "ursa::voice", parent: &turn.span, "playback acknowledgment timed out");
-                    finish_turn(&mut transport, &mut phase, &mut ledger, &turn, epoch, terminal)?;
+                    finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
                 }
             }
             uplink = transport.recv() => match uplink? {
@@ -907,14 +877,12 @@ async fn session(
                                     Phase::Reply(_) | Phase::StartingReply { .. } => "playback interrupted",
                                     _ => "recording interrupted",
                                 };
-                                let (segment, unconfirmed_count) = match &phase {
-                                    Phase::Reply(playback) => (
-                                        playback.facts.last().map(|fact| fact.segment),
-                                        playback.facts.iter().filter(|fact| !fact.is_confirmed()).count(),
-                                    ),
-                                    _ => (None, 0),
+                                let segment = match &phase {
+                                    Phase::Reply(playback) => playback.active_segment().map(|(segment, _)| segment),
+                                    _ => None,
                                 };
-                                finish_turn(&mut transport, &mut phase, &mut ledger, turn, previous, Terminal::Ended)?;
+                                let unconfirmed_count = usize::from(segment.is_some());
+                                finish_turn(&mut transport, &mut phase, turn, previous, Terminal::Ended)?;
                                 tracing::debug!(target: "ursa::voice", parent: &turn.span,
                                     interrupting_epoch = u64::from(epoch), ?interrupted, segment,
                                     unconfirmed_count, signal_ms = pressed_at.elapsed().as_millis(),
@@ -955,7 +923,7 @@ async fn session(
                         }
                         Decision::End { epoch, terminal } => {
                             let turn = timing.take().expect("ending turn has timing");
-                            finish_turn(&mut transport, &mut phase, &mut ledger, &turn, epoch, terminal)?;
+                            finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
                         }
                         Decision::Ignore => {
                             if let Some((epoch, segment)) = ack {
@@ -981,7 +949,7 @@ async fn session(
                     if let Decision::End { epoch, terminal } = decision {
                         connection.results.await_input();
                         let turn = timing.take().expect("ending turn has timing");
-                        finish_turn(&mut transport, &mut phase, &mut ledger, &turn, epoch, terminal)?;
+                        finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
                     }
                 }
                 Some(UplinkEvent::Written(write)) => {
@@ -1024,14 +992,13 @@ async fn session(
                             let text = result.expect("reply requires final transcript text");
                             let cancel = CancellationToken::new();
                             let request = SpokenTurn::delivering(
-                                connection.results.clone(), text.clone(), ledger.pending(), cancel.clone(),
+                                connection.results.clone(), text.clone(), cancel.clone(),
                             ).with_preheat(preheat);
                             let agent = agent.clone();
                             phase = Phase::StartingReply {
                                 request: Box::pin(async move { agent.ask(request).await }.instrument(turn.span.clone())),
                                 cancel_on_drop: cancel.drop_guard(),
                                 turn_text: text,
-                                announcement: false,
                             };
                         }
                         Decision::End { epoch, terminal } => {
@@ -1039,7 +1006,7 @@ async fn session(
                                 connection.results.await_input();
                             }
                             let turn = timing.take().expect("ending turn has timing");
-                            finish_turn(&mut transport, &mut phase, &mut ledger, &turn, epoch, terminal)?;
+                            finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
                         }
                         _ => unreachable!("unexpected transcript decision"),
                     }
@@ -1048,15 +1015,13 @@ async fn session(
                     let turn = timing.as_ref().expect("reply has timing");
                     match result {
                         Ok(replies) => {
-                            let Phase::StartingReply { cancel_on_drop, turn_text, announcement, .. } =
+                            let Phase::StartingReply { cancel_on_drop, turn_text, .. } =
                                 std::mem::replace(&mut phase, Phase::Idle) else { unreachable!() };
-                            let mut playback = Playback::new(replies, cancel_on_drop, turn_text, turn.span.clone());
-                            playback.announcement = announcement;
-                            phase = Phase::Reply(Box::new(playback));
+                            phase = Phase::Reply(Box::new(Playback::new(replies, cancel_on_drop, turn_text, turn.span.clone())));
                         }
                         Err(error) => {
                             tracing::warn!(target: "ursa::voice", parent: &turn.span, error, "agent reply failed to start");
-                            fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), "agent")?;
+                            fail_playback(&mut transport, &mut phase, &mut turns, turn, clock.elapsed(), "agent")?;
                             timing = None;
                         }
                     }
@@ -1072,7 +1037,7 @@ async fn session(
                         }
                         Err(error) => {
                             tracing::warn!(target: "ursa::voice", parent: &turn.span, error, "agent reply failed to start");
-                            fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), "agent")?;
+                            fail_playback(&mut transport, &mut phase, &mut turns, turn, clock.elapsed(), "agent")?;
                             timing = None;
                         }
                     }
@@ -1101,7 +1066,6 @@ async fn session(
                             request: Box::pin(request.instrument(turn.span.clone())),
                             cancel_on_drop: cancel.drop_guard(),
                             turn_text: String::new(),
-                            announcement: true,
                         };
                         timing = Some(turn);
                     }
@@ -1110,9 +1074,10 @@ async fn session(
                     let failure = 'reply: {
                         let Phase::Reply(playback) = &mut phase else { unreachable!() };
                         match reply {
-                            Reply::Segment { text, source } => {
+                            Reply::Segment { text, settlement, .. } => {
                                 if let Some(segment) = playback.input_segment() {
-                                    if let Err(error) = segment.input.as_ref().expect("segment accepts text").speak(text) {
+                                    debug_assert!(settlement.is_none(), "only the first increment reserves a settlement");
+                                    if let Err(error) = segment.speak(text) {
                                         let segment = segment.id;
                                         tracing::warn!(target: "ursa::voice", parent: &playback.span, segment, %error, "speech synthesis failed");
                                         break 'reply Some("synthesis");
@@ -1125,7 +1090,9 @@ async fn session(
                                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
                                         since_button_up_ms = turn.since_submit_ms(), "{message}");
                                     let audio = match SegmentAudio::new(
-                                        &mut next_segment, text, DeliverySource::Reply(source), &playback.turn_text,
+                                        &mut next_segment, text,
+                                        SegmentSource::Reply(settlement.expect("device segment has a settlement")),
+                                        &playback.turn_text,
                                         connection.trace_id, turn.epoch, open_synthesis,
                                     ) {
                                         Ok(audio) => audio,
@@ -1153,7 +1120,7 @@ async fn session(
                     };
                     if let Some(stage) = failure {
                         let turn = timing.as_ref().expect("playback has timing");
-                        fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), stage)?;
+                        fail_playback(&mut transport, &mut phase, &mut turns, turn, clock.elapsed(), stage)?;
                         timing = None;
                     }
                 }
@@ -1169,14 +1136,14 @@ async fn session(
                 }
                 Work::PlayReport(ResultSegment { id, text, .. }) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    // Reports are claimed only at point 2, when they become the current segment.
+                    // Reports are claimed when they become the current segment.
                     let Some(result) = connection.results.take_for_segment(&id) else { continue };
                     let turn = timing.as_ref().expect("playback has timing");
                     let segment = next_segment;
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
                         ?result, since_button_up_ms = turn.since_submit_ms(), "synthesis started");
                     match SegmentAudio::new(
-                        &mut next_segment, text, DeliverySource::Result(result), &playback.turn_text,
+                        &mut next_segment, text, SegmentSource::Result(result), &playback.turn_text,
                         connection.trace_id, turn.epoch, open_synthesis,
                     ) {
                         Ok(mut audio) => {
@@ -1185,7 +1152,7 @@ async fn session(
                         }
                         Err(error) => {
                             tracing::warn!(target: "ursa::voice", parent: &turn.span, segment, %error, "speech synthesis failed");
-                            fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), "synthesis")?;
+                            fail_playback(&mut transport, &mut phase, &mut turns, turn, clock.elapsed(), "synthesis")?;
                             timing = None;
                         }
                     }
@@ -1193,7 +1160,7 @@ async fn session(
                 Work::Audio(samples) => {
                     let turn = timing.as_ref().expect("playback has timing");
                     if samples.is_empty() {
-                        fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), "missing_samples")?;
+                        fail_playback(&mut transport, &mut phase, &mut turns, turn, clock.elapsed(), "missing_samples")?;
                         timing = None;
                         continue;
                     }
@@ -1203,7 +1170,7 @@ async fn session(
                     let audio = DownlinkAudio { epoch: turn.epoch, segment, samples };
                     if let Err(error) = transport.write(DownlinkFrame::Audio(audio)) {
                         tracing::warn!(target: "ursa::voice", parent: &turn.span, segment, %error, "audio write failed");
-                        fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), "audio_write")?;
+                        fail_playback(&mut transport, &mut phase, &mut turns, turn, clock.elapsed(), "audio_write")?;
                         timing = None;
                         continue;
                     }
@@ -1217,7 +1184,7 @@ async fn session(
                     };
                     if let Err(error) = write_control(&mut transport, VoiceEvent::SegmentEnd { epoch: turn.epoch, segment }) {
                         tracing::warn!(target: "ursa::voice", parent: &turn.span, segment, %error, "segment end write failed");
-                        fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), "segment_end_write")?;
+                        fail_playback(&mut transport, &mut phase, &mut turns, turn, clock.elapsed(), "segment_end_write")?;
                         timing = None;
                         continue;
                     }
@@ -1230,11 +1197,11 @@ async fn session(
                     let Decision::End { epoch, terminal } = turns.apply(Event::Finish {
                         epoch: turn.epoch, terminal: Terminal::Ended,
                     }, clock.elapsed()) else { unreachable!("only an active turn finishes") };
-                    finish_turn(&mut transport, &mut phase, &mut ledger, &turn, epoch, terminal)?;
+                    finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
                 }
                 Work::Failed(stage) => {
                     let turn = timing.as_ref().expect("playback has timing");
-                    fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), stage)?;
+                    fail_playback(&mut transport, &mut phase, &mut turns, turn, clock.elapsed(), stage)?;
                     timing = None;
                 }
             }
@@ -1272,12 +1239,15 @@ fn start_segment(
 fn finish_turn(
     transport: &mut impl DeviceTransport,
     phase: &mut Phase,
-    ledger: &mut DeliveryLedger,
     turn: &TurnTiming,
     epoch: TurnEpoch,
     terminal: Terminal,
 ) -> Result<(), TransportError> {
-    ledger.finish_playback(phase, &turn.span);
+    if let Phase::Reply(playback) = std::mem::replace(phase, Phase::Idle)
+        && let Some((segment, SegmentSource::Result(result))) = playback.active_segment()
+    {
+        tracing::debug!(target: "ursa::voice", parent: &turn.span, segment, ?result, "Abandoned background result delivery");
+    }
     transport.discard_queued_playback();
     write_control(transport, terminal.event(epoch))
 }
@@ -1285,7 +1255,6 @@ fn finish_turn(
 fn fail_playback(
     transport: &mut impl DeviceTransport,
     phase: &mut Phase,
-    ledger: &mut DeliveryLedger,
     turns: &mut TurnCoordinator,
     turn: &TurnTiming,
     now: Duration,
@@ -1301,5 +1270,5 @@ fn fail_playback(
     ) else {
         unreachable!("playback failure requires an active turn");
     };
-    finish_turn(transport, phase, ledger, turn, epoch, terminal)
+    finish_turn(transport, phase, turn, epoch, terminal)
 }
