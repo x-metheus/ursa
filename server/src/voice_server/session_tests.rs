@@ -1195,21 +1195,27 @@ async fn spoken_segments_stream_in_order_and_only_accept_acknowledgments_after_e
             vec![-123; protocol::SAMPLES_PER_FRAME],
         )
         .await;
-        expect_audio(&mut device, USER, 1, vec![456, -789]).await;
+        assert_eq!(
+            next_playback_frame(&mut device, USER).await,
+            Some(DownlinkFrame::Audio(DownlinkAudio {
+                epoch: USER,
+                segment: 1,
+                samples: vec![456, -789]
+            })),
+        );
         time::timeout(Duration::from_secs(5), second_ready.notified())
             .await
             .expect("lookahead should synthesize before the first segment ends");
-        assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert_no_playback(&mut device, USER);
         send_ack(&device, USER, 1).await;
         finish_first.notify_one();
-        expect_control(
-            &mut device,
-            VoiceEvent::SegmentEnd {
+        assert_eq!(
+            next_playback_frame(&mut device, USER).await,
+            Some(DownlinkFrame::Control(VoiceEvent::SegmentEnd {
                 epoch: USER,
-                segment: 1,
-            },
-        )
-        .await;
+                segment: 1
+            }))
+        );
         send_ack(&device, USER, 99).await;
         send_ack(&device, USER, 1).await;
 
@@ -1862,6 +1868,26 @@ async fn control(device: &MemoryDevice, event: DeviceEvent) {
 
 async fn expect_control(device: &mut MemoryDevice, event: VoiceEvent) {
     assert_eq!(device.recv().await, Some(DownlinkFrame::Control(event)));
+}
+
+fn is_working(frame: &DownlinkFrame, epoch: TurnEpoch) -> bool {
+    matches!(frame, DownlinkFrame::Control(VoiceEvent::TurnState { epoch: working, phase: super::TurnPhase::Working }) if *working == epoch)
+}
+
+async fn next_playback_frame(device: &mut MemoryDevice, epoch: TurnEpoch) -> Option<DownlinkFrame> {
+    loop {
+        let frame = device.recv().await?;
+        if !is_working(&frame, epoch) {
+            return Some(frame);
+        }
+    }
+}
+
+fn assert_no_playback(device: &mut MemoryDevice, epoch: TurnEpoch) {
+    if let Ok(frame) = device.try_recv() {
+        assert!(is_working(&frame, epoch), "unexpected frame {frame:?}");
+    }
+    assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 }
 
 async fn expect_audio(

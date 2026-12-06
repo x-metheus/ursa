@@ -87,24 +87,24 @@ async fn a_held_tool_reports_working_between_streamed_segments() {
             expect_audio(&mut device, USER, 1, reading_frame()).await;
             permit_tool_call.notify_one();
             held.entered.notified().await;
-            expect_control(
-                &mut device,
-                VoiceEvent::SegmentEnd {
-                    epoch: USER,
-                    segment: 1,
-                },
-            )
-            .await;
-            send_ack(&device, USER, 1).await;
-            expect_control(
-                &mut device,
-                VoiceEvent::TurnState {
-                    epoch: USER,
-                    phase: TurnPhase::Working,
-                },
-            )
-            .await;
+            let mut ended = false;
+            let mut working = false;
+            for _ in 0..2 {
+                match device.recv().await.expect("progress or segment end") {
+                    DownlinkFrame::Control(VoiceEvent::SegmentEnd {
+                        epoch: USER,
+                        segment: 1,
+                    }) => ended = true,
+                    frame if is_working(&frame, USER) => working = true,
+                    frame => panic!("unexpected frame while ACK is held: {frame:?}"),
+                }
+            }
+            assert!(
+                ended && working,
+                "Working reaches the device before it releases the ACK"
+            );
             assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            send_ack(&device, USER, 1).await;
             held.release.notify_one();
             expect_audio(&mut device, USER, 2, reading_frame()).await;
             expect_control(
@@ -173,16 +173,15 @@ async fn barge_in_cancels_prefetched_audio_before_the_next_user_turn() {
             expect_control(&mut device, started(USER)).await;
             submit_recording(&device, USER).await;
             expect_audio(&mut device, USER, 1, reading_frame()).await;
-            expect_control(
-                &mut device,
-                VoiceEvent::SegmentEnd {
+            assert_eq!(
+                next_playback_frame(&mut device, USER).await,
+                Some(DownlinkFrame::Control(VoiceEvent::SegmentEnd {
                     epoch: USER,
-                    segment: 1,
-                },
-            )
-            .await;
+                    segment: 1
+                }))
+            );
             prefetched.notified().await;
-            assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            assert_no_playback(&mut device, USER);
             interrupt_recording(&mut device, USER, NEXT_USER).await;
             dropped.notified().await;
             send_ack(&device, USER, 1).await;
@@ -191,6 +190,81 @@ async fn barge_in_cancels_prefetched_audio_before_the_next_user_turn() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn lookahead_input_failure_preserves_the_current_segment_until_its_ack() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = test_agent_with_model(
+        directory.path(),
+        ModelHttp {
+            requests: mpsc::unbounded_channel().0,
+            tool: Some("manage_scheduled_tasks"),
+            permit_tool_call: None,
+        },
+    );
+    let attempted = Arc::new(Notify::new());
+    let synthesis: OpenSynthesis = {
+        let attempted = attempted.clone();
+        Arc::new(move |context| {
+            if context.segment == 2 {
+                let (input, receiver) = mpsc::channel(1);
+                drop(receiver);
+                attempted.notify_one();
+                return SynthesisSession {
+                    input: super::super::SynthesisText(input),
+                    audio: Box::pin(futures::stream::empty()),
+                };
+            }
+            SynthesisSession::spawn(|mut input, output| async move {
+                while let Some(SynthesisInput::Text(_)) = input.recv().await {}
+                output.send(Ok(reading_frame())).await.unwrap();
+                Ok(())
+            })
+        })
+    };
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &synthesis,
+        async |mut device| {
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            submit_recording(&device, USER).await;
+            expect_audio(&mut device, USER, 1, reading_frame()).await;
+            assert_eq!(
+                next_playback_frame(&mut device, USER).await,
+                Some(DownlinkFrame::Control(VoiceEvent::SegmentEnd {
+                    epoch: USER,
+                    segment: 1
+                }))
+            );
+            attempted.notified().await;
+            assert_no_playback(&mut device, USER);
+            send_ack(&device, USER, 1).await;
+            expect_control(&mut device, VoiceEvent::TurnFailed { epoch: USER }).await;
+        },
+    )
+    .await;
+    time::timeout(Duration::from_secs(2), async {
+        loop {
+            let history = agent.history(&ConversationId::default()).await.unwrap();
+            if history
+                .iter()
+                .any(|entry| entry.message == RigMessage::assistant("First reading."))
+            {
+                assert!(
+                    history
+                        .iter()
+                        .all(|entry| entry.message != RigMessage::assistant("Second reading."))
+                );
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the acknowledged first segment should be persisted");
 }
 
 #[derive(Default)]

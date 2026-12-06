@@ -510,7 +510,7 @@ struct Playback {
 enum QueuedReply {
     Prepared(SegmentAudio),
     Background(PreparedResult),
-    Failed,
+    Failed(&'static str),
 }
 
 enum SegmentSource {
@@ -679,14 +679,22 @@ impl Playback {
         if let Some((request, _)) = &mut self.related_request {
             return Work::RelatedReplyStarted(request.await);
         }
-        if matches!(self.segment, SegmentPlayback::Idle) {
-            if std::mem::take(&mut self.working_pending) {
-                return Work::Working;
+        // Write progress after the current segment's first PCM so the device will keep
+        // it through hardware drain. The acknowledgment may arrive much later.
+        let can_show_working = match &self.segment {
+            SegmentPlayback::Streaming { segment } => {
+                segment.audio_frames > 0 || segment.write_started.is_some()
             }
+            _ => true,
+        };
+        if can_show_working && std::mem::take(&mut self.working_pending) {
+            return Work::Working;
+        }
+        if matches!(self.segment, SegmentPlayback::Idle) {
             return match self.queued.take() {
                 Some(QueuedReply::Prepared(segment)) => Work::PlayPrepared(segment),
                 Some(QueuedReply::Background(segment)) => Work::PlayReport(segment),
-                Some(QueuedReply::Failed) => Work::Failed("agent"),
+                Some(QueuedReply::Failed(stage)) => Work::Failed(stage),
                 None => match self.replies.recv().await {
                     Some(Reply::Background(segment)) => Work::PlayReport(segment),
                     Some(Reply::Failed) => Work::Failed("agent"),
@@ -1252,12 +1260,17 @@ async fn session(
                         match reply {
                             Reply::Segment { text, settlement, .. } => {
                                 playback.working_pending = false;
+                                let feeding_lookahead = matches!(playback.queued, Some(QueuedReply::Prepared(_)));
                                 if let Some(segment) = playback.input_segment() {
                                     debug_assert!(settlement.is_none(), "only the first increment reserves a settlement");
                                     if let Err(error) = segment.speak(text) {
                                         let segment = segment.id;
                                         tracing::warn!(target: "ursa::voice", parent: &playback.span, segment, %error, "speech synthesis failed");
-                                        break 'reply Some("synthesis");
+                                        if feeding_lookahead {
+                                            playback.queued = Some(QueuedReply::Failed("synthesis"));
+                                        } else {
+                                            break 'reply Some("synthesis");
+                                        }
                                     }
                                 } else {
                                     let turn = timing.as_ref().expect("playback has timing");
@@ -1280,7 +1293,11 @@ async fn session(
                                         Ok(audio) => audio,
                                         Err(error) => {
                                             tracing::warn!(target: "ursa::voice", parent: &turn.span, segment, %error, "speech synthesis failed");
-                                            break 'reply Some("synthesis");
+                                            if current {
+                                                break 'reply Some("synthesis");
+                                            }
+                                            playback.queued = Some(QueuedReply::Failed("synthesis"));
+                                            break 'reply None;
                                         }
                                     };
                                     if current {
@@ -1302,7 +1319,7 @@ async fn session(
                             }
                             Reply::Failed => {
                                 playback.working_pending = false;
-                                playback.queued = Some(QueuedReply::Failed);
+                                playback.queued = Some(QueuedReply::Failed("agent"));
                             }
                         }
                         None
