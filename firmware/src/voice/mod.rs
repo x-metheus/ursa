@@ -469,6 +469,7 @@ impl Session {
         self.latest_segment = Some(segment);
         self.receiving_segment = Some(segment);
         self.playback_segment = Some(segment);
+        self.working = false;
         self.reset_playback_milestones();
         true
     }
@@ -597,6 +598,9 @@ impl Session {
         while let Some(segment) = self.playback.poll_drained_end(completed) {
             if self.playback_segment == Some(segment) {
                 self.playback_segment = None;
+                self.audible = false;
+                // A confirmed drain is a presentation transition, separate from underrun.
+                self.input_serial = self.input_serial.wrapping_add(1);
             }
             self.queue.push_back(Outgoing::PlaybackAck {
                 playback,

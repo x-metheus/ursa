@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use super::{Device, DownlinkMessage, MessageReassembly, Session, Uplink};
 use crate::audio::{PlaybackFrame, CAPACITY_SAMPLES};
 use protocol::voice::{
-    DeviceEvent, DownlinkAudio, TurnEpoch, UplinkAudio, VoiceEvent, MAX_DOWNLINK_AUDIO_BYTES,
+    DeviceEvent, DownlinkAudio, TurnEpoch, TurnPhase, UplinkAudio, VoiceEvent,
+    MAX_DOWNLINK_AUDIO_BYTES,
 };
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 use uuid::Uuid;
@@ -113,7 +114,6 @@ fn segment(session: &mut Session, connection: u64, epoch: TurnEpoch, segment: u6
     assert!(receive_audio(
         session,
         connection,
-        PROACTIVE,
         epoch,
         segment,
         vec![1234; SAMPLES_PER_FRAME]
@@ -831,6 +831,69 @@ fn old_terminal_and_pcm_cannot_reopen_the_floor_or_clear_a_newer_press() {
         VoiceEvent::TurnEnded { epoch }
     ));
     assert_eq!(session.status(), BusinessState::Idle);
+}
+
+#[test]
+fn working_is_visible_between_audible_segments_and_terminals_settle_immediately() {
+    for failed in [false, true] {
+        let mut session = Session::new();
+        let connection = session.begin_connection(Uuid::nil(), || {});
+        assert!(session.connected(connection));
+        assert!(session.button(true, || {}));
+        assert_eq!(session.status(), BusinessState::Listening);
+        assert!(session.push_capture(session.capture_token().unwrap(), &[42]));
+        assert!(session.button(false, || {}));
+        assert_eq!(session.status(), BusinessState::Thinking);
+        for _ in 0..3 {
+            assert!(session.begin_send(connection).is_some());
+        }
+
+        segment(&mut session, connection, USER, 1);
+        drain(&mut session, 0..SAMPLES_PER_FRAME as u64);
+        assert!(session.playback_frame(Instant::now(), 0, true).is_none());
+        assert_eq!(session.status(), BusinessState::Speaking);
+        let playing = session.presentation_serial();
+        assert!(session.playback_frame(Instant::now(), 0, false).is_none());
+        assert_eq!(session.presentation_serial(), playing, "only an underrun");
+        assert!(session.playback_frame(Instant::now(), 0, true).is_none());
+        assert!(session
+            .playback_frame(Instant::now(), SAMPLES_PER_FRAME as u64, true)
+            .is_none());
+        assert_ne!(
+            session.presentation_serial(),
+            playing,
+            "confirmed drain settles the face"
+        );
+        assert_playback_ack(&mut session, connection, USER, 1);
+        assert!(receive(
+            &mut session,
+            connection,
+            VoiceEvent::TurnState {
+                epoch: USER,
+                phase: TurnPhase::Working,
+            }
+        ));
+        assert_eq!(session.status(), BusinessState::Working);
+
+        segment(&mut session, connection, USER, 2);
+        drain(
+            &mut session,
+            SAMPLES_PER_FRAME as u64..(2 * SAMPLES_PER_FRAME) as u64,
+        );
+        assert!(session
+            .playback_frame(Instant::now(), SAMPLES_PER_FRAME as u64, true)
+            .is_none());
+        assert_eq!(session.status(), BusinessState::Speaking);
+        let playing = session.presentation_serial();
+        let (event, state) = if failed {
+            (VoiceEvent::TurnFailed { epoch: USER }, BusinessState::Error)
+        } else {
+            (VoiceEvent::TurnEnded { epoch: USER }, BusinessState::Idle)
+        };
+        assert!(receive(&mut session, connection, event));
+        assert_eq!(session.status(), state);
+        assert_ne!(session.presentation_serial(), playing);
+    }
 }
 
 #[test]

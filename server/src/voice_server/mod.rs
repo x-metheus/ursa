@@ -17,7 +17,9 @@ use std::{
 };
 
 use futures::{Stream, StreamExt, future::BoxFuture, stream};
-use protocol::voice::{DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, UplinkAudio, VoiceEvent};
+use protocol::voice::{
+    DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, TurnPhase, UplinkAudio, VoiceEvent,
+};
 use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -34,7 +36,6 @@ use crate::agent::{
 use self::{
     transport::{
         DeviceTransport, DownlinkFrame, PlaybackWrite, TransportError, UplinkEvent, UplinkFrame,
-        WRITE_CONTROL_HEADROOM,
     },
     turn_coordinator::{Decision, Event, Terminal, TranscriptOutcome, TurnCoordinator},
     websocket_transport::WebSocketTransport,
@@ -43,15 +44,6 @@ use self::{
 /// Allow 160 ms of provider PCM per segment and bound the number of tiny blocks.
 const SYNTHESIS_AUDIO_QUEUE_SAMPLES: usize = 8 * protocol::SAMPLES_PER_FRAME;
 const SYNTHESIS_AUDIO_QUEUE_BLOCKS: usize = 32;
-
-/// Leave room in the device's 500 ms playback buffer for prebuffering and jitter.
-const PLAYBACK_HEADROOM: Duration = Duration::from_millis(200);
-
-fn pcm_duration(samples: u64) -> Duration {
-    let rate = u64::from(protocol::SAMPLE_RATE_HZ);
-    let nanos = (samples % rate) * 1_000_000_000 / rate;
-    Duration::new(samples / rate, nanos as u32)
-}
 
 /// Text increments queued for one synthesis session. The provider sends one
 /// protocol frame per increment and drains this queue as it writes, so 256
@@ -62,10 +54,6 @@ const SYNTHESIS_TEXT_QUEUE_INCREMENTS: usize = 256;
 /// Uplink PCM frames accepted from the device before transcription must catch
 /// up: 256 frames of `protocol::FRAME_MS` is 5.12 s of recorded audio.
 const RECORDING_QUEUE_FRAMES: usize = 256;
-
-/// Playback acknowledgment budget beyond the audio a segment sent: time for the
-/// device to drain its buffer, play the tail, and report it.
-const ACK_DRAIN_MARGIN: Duration = Duration::from_secs(2);
 
 /// Ordered 16 kHz mono signed 16-bit little-endian PCM frames. Dropping the
 /// sender finishes the recording.
@@ -477,6 +465,7 @@ struct Playback {
     facts: Vec<Delivery>,
     segment: SegmentPlayback,
     queued: Option<QueuedReply>,
+    working_pending: bool,
     related_request: Option<(ReplyRequest, DropGuard)>,
 }
 
@@ -495,7 +484,6 @@ struct SegmentAudio {
     started_at: Instant,
     prefetched_at: Option<Duration>,
     write_started: Option<Instant>,
-    playback_tail: Option<time::Instant>,
     audio_frames: u64,
     audio_samples: u64,
 }
@@ -531,7 +519,6 @@ impl SegmentAudio {
             started_at,
             prefetched_at: None,
             write_started: None,
-            playback_tail: None,
             audio_frames: 0,
             audio_samples: 0,
         })
@@ -540,16 +527,6 @@ impl SegmentAudio {
     async fn next_audio(&mut self) -> Option<PcmBlock> {
         if self.write_started.is_some() {
             return pending().await;
-        }
-        if let Some(tail) = self.playback_tail
-            && let Some(Ok(samples)) = Pin::new(&mut self.audio).peek().await
-        {
-            let wait_until = tail + pcm_duration(samples.len() as u64);
-            if let Some(ready_at) = wait_until.checked_sub(PLAYBACK_HEADROOM)
-                && ready_at > time::Instant::now()
-            {
-                time::sleep_until(ready_at).await;
-            }
         }
         self.audio.next().await
     }
@@ -611,6 +588,7 @@ impl Playback {
             facts: Vec::new(),
             segment: SegmentPlayback::Idle,
             queued: None,
+            working_pending: false,
             related_request: None,
         }
     }
@@ -620,6 +598,9 @@ impl Playback {
             return Work::RelatedReplyStarted(request.await);
         }
         if matches!(self.segment, SegmentPlayback::Idle) {
+            if std::mem::take(&mut self.working_pending) {
+                return Work::Working;
+            }
             return match self.queued.take() {
                 Some(QueuedReply::Prepared(segment)) => Work::PlayPrepared(segment),
                 Some(QueuedReply::Background(segment)) => Work::PlayReport(segment),
@@ -701,10 +682,6 @@ impl Playback {
                 },
             ) if epoch == turn.epoch && segment.id == id => {
                 let started = segment.write_started.take()?;
-                // A delayed write drains the previous lead. Only completed writes
-                // contribute, so stalls cannot accumulate a backlog of ready PCM.
-                let tail = segment.playback_tail.map_or(now, |tail| tail.max(now));
-                segment.playback_tail = Some(tail + pcm_duration(samples as u64));
                 segment.audio_frames += 1;
                 segment.audio_samples += samples as u64;
                 if segment.point < DeliveryPoint::FirstAudioWritten {
@@ -772,7 +749,7 @@ impl Playback {
             let ready = Pin::new(&mut segment.audio)
                 .peek()
                 .await
-                .is_some_and(Result::is_ok);
+                .is_some_and(|block| block.as_ref().is_ok_and(|pcm| !pcm.is_empty()));
             let after = segment.started_at.elapsed();
             segment.prefetched_at = Some(after);
             return Work::Prefetched {
@@ -830,6 +807,7 @@ enum Work {
     ReplyStarted(Result<mpsc::Receiver<Reply>, &'static str>),
     RelatedReplyStarted(Result<mpsc::Receiver<Reply>, &'static str>),
     Reply(Reply),
+    Working,
     PlayPrepared(SegmentAudio),
     PlayReport(ResultSegment),
     Prefetched {
@@ -879,8 +857,8 @@ async fn session(
     let mut timing: Option<TurnTiming> = None;
     loop {
         let ack_deadline = turns.ack_deadline();
-        let can_advance = !matches!(phase, Phase::Idle | Phase::Reply(_))
-            || transport.write_room() > WRITE_CONTROL_HEADROOM;
+        let can_advance =
+            !matches!(phase, Phase::Idle | Phase::Reply(_)) || transport.playback_room();
         tokio::select! {
             biased;
             () = async { time::sleep_until(clock + ack_deadline.expect("ACK deadline")).await }, if ack_deadline.is_some() => {
@@ -1111,6 +1089,7 @@ async fn session(
                         let Phase::Reply(playback) = &mut phase else { unreachable!() };
                         match reply {
                             Reply::Segment { text, source } => {
+                                playback.working_pending = false;
                                 if let Some(segment) = playback.input_segment() {
                                     if let Err(error) = segment.input.as_ref().expect("segment accepts text").speak(text) {
                                         let segment = segment.id;
@@ -1122,6 +1101,11 @@ async fn session(
                                     let current = matches!(playback.segment, SegmentPlayback::Idle);
                                     let message = if current { "synthesis started" } else { "synthesis started ahead of playback" };
                                     let segment = next_segment;
+                                    if !current && turns.apply(Event::PrepareSegment {
+                                        epoch: turn.epoch, segment,
+                                    }, clock.elapsed()) != Decision::PrepareSegment {
+                                        break 'reply Some("segment_order");
+                                    }
                                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
                                         since_button_up_ms = turn.since_submit_ms(), "{message}");
                                     let audio = match SegmentAudio::new(
@@ -1146,8 +1130,15 @@ async fn session(
                                     segment.end_input();
                                 }
                             }
-                            Reply::Background(segment) => playback.queued = Some(QueuedReply::Background(segment)),
-                            Reply::Failed => playback.queued = Some(QueuedReply::Failed),
+                            Reply::Working => playback.working_pending = true,
+                            Reply::Background(segment) => {
+                                playback.working_pending = false;
+                                playback.queued = Some(QueuedReply::Background(segment));
+                            }
+                            Reply::Failed => {
+                                playback.working_pending = false;
+                                playback.queued = Some(QueuedReply::Failed);
+                            }
                         }
                         None
                     };
@@ -1156,6 +1147,13 @@ async fn session(
                         fail_playback(&mut transport, &mut phase, &mut ledger, &mut turns, turn, clock.elapsed(), stage)?;
                         timing = None;
                     }
+                }
+                Work::Working => {
+                    let turn = timing.as_ref().expect("tool progress has timing");
+                    write_control(&mut transport, VoiceEvent::TurnState {
+                        epoch: turn.epoch,
+                        phase: TurnPhase::Working,
+                    })?;
                 }
                 Work::Prefetched { segment, after, ready } => {
                     let turn = timing.as_ref().expect("playback has timing");
@@ -1265,7 +1263,11 @@ fn start_segment(
         },
         now,
     );
-    debug_assert_eq!(decision, Decision::StartSegment);
+    assert_eq!(
+        decision,
+        Decision::StartSegment,
+        "play only the coordinator's current segment"
+    );
     playback.play(audio);
 }
 
@@ -1278,7 +1280,7 @@ fn finish_turn(
     terminal: Terminal,
 ) -> Result<(), TransportError> {
     ledger.finish_playback(phase, &turn.span);
-    transport.discard_queued_playback();
+    transport.discard_queued_playback(epoch);
     write_control(transport, terminal.event(epoch))
 }
 

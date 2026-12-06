@@ -24,6 +24,7 @@ pub(super) async fn run_agent_only(
         match reply {
             Reply::Segment { text, .. } => print!("{text}"),
             Reply::SegmentEnd => println!(),
+            Reply::Working => {}
             Reply::Background(segment) => println!("{}", segment.text),
             Reply::Failed => return Err("Agent turn failed".into()),
         }

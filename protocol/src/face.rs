@@ -34,7 +34,7 @@ const BLINK_GAP_MIN: f64 = 3.;
 const BLINK_GAP_SECONDS: f64 = 4.;
 /// The second start of a double blink; it never overlaps the first.
 const DOUBLE_BLINK_GAP: f64 = 0.32;
-/// Quiet Listening rests 2-6 s between small actions.
+/// Idle rests 2-6 s between actions.
 const QUIET_PAUSE_MIN: f64 = 2.;
 const QUIET_PAUSE_SECONDS: f64 = 4.;
 /// A visible stretch may not start again before this much quiet time.
@@ -55,8 +55,9 @@ const BUSINESS_STATES: [BusinessState; 8] = [
 fn bag_len(state: BusinessState) -> usize {
     match state {
         BusinessState::Offline | BusinessState::Error => 3,
-        BusinessState::Idle | BusinessState::Listening => clips::QUIET_SMALL_CLIPS,
-        BusinessState::Connecting
+        BusinessState::Idle => 1,
+        BusinessState::Listening
+        | BusinessState::Connecting
         | BusinessState::Thinking
         | BusinessState::Working
         | BusinessState::Speaking => 4,
@@ -68,8 +69,7 @@ fn bag_len(state: BusinessState) -> usize {
 pub enum ActionFamily {
     /// Scheduled natural blink; not a clip.
     Blink,
-    GlanceHold,
-    CuriousPeer,
+    Rest,
     HeadTilt,
     EarSettle,
     Stretch,
@@ -415,7 +415,7 @@ impl Bag {
                 let j = ((splitmix32(rng) * (i + 1) as f32) as usize).min(i);
                 self.order.swap(i, j);
             }
-            if self.order[0] == self.last {
+            if self.len > 1 && self.order[0] == self.last {
                 self.order.swap(0, 1);
             }
             self.index = 0;
@@ -500,10 +500,10 @@ pub struct FaceAnimation {
     bag: [Bag; BUSINESS_STATES.len()],
     clock: f64,
     blink: BlinkPlan,
-    /// Hold before the loaded quiet action starts moving; Listening only.
+    /// Hold before the loaded Idle action starts moving.
     rest: f64,
     rest_rng: u32,
-    /// Quiet Listening seconds since the last stretch became visible.
+    /// Idle seconds since the last stretch became visible.
     quiet: f64,
     clip: &'static Clip,
     clip_time: f64,
@@ -626,7 +626,7 @@ impl FaceAnimation {
         if let Some(state) = self.pending_state.take() {
             self.state = state;
             self.gaze_gain.target = gain(state);
-            if matches!(state, BusinessState::Idle | BusinessState::Listening) {
+            if state == BusinessState::Idle {
                 // A brief interruption must not swallow the settle in front of the next
                 // quiet action, and it does not count as quiet time either.
                 self.begin_pause(self.clock);
@@ -642,7 +642,7 @@ impl FaceAnimation {
         for _ in 0..steps {
             let old_clock = self.clock;
             let next_clock = old_clock + delta;
-            if matches!(self.state, BusinessState::Idle | BusinessState::Listening) {
+            if self.state == BusinessState::Idle {
                 self.quiet += delta;
             }
             self.update_blink(old_clock);
@@ -699,22 +699,14 @@ impl FaceAnimation {
             None
         };
     }
-    /// Picks the next action. Quiet Listening rotates its four small families and
-    /// inserts the stretch when its future visible start meets the 12 s minimum.
-    /// `rest` is consumed before stretch_visible resets quiet and record_action logs
-    /// that start; checking quiet alone would delay selection by another full action.
+    /// Schedules an idle stretch when its visible start meets the quiet interval.
     fn select_clip(&mut self) -> &'static Clip {
         let all = clips::clips(self.state);
         let index = state_index(self.state);
         let bag = &mut self.bag[index];
-        if matches!(self.state, BusinessState::Idle | BusinessState::Listening)
-            && self.quiet + self.rest >= STRETCH_INTERVAL_MIN
-        {
-            // The stretch stays out of the bag, so it never lands twice in a row.
-            return all
-                .iter()
-                .find(|clip| clip.family == ActionFamily::Stretch)
-                .expect("the quiet set has a stretch clip");
+        if self.state == BusinessState::Idle && self.quiet + self.rest >= STRETCH_INTERVAL_MIN {
+            // The bag skips the stretch so it stays on the idle timer.
+            return &all[1];
         }
         &all[bag.next(&mut self.rng)]
     }
@@ -753,7 +745,7 @@ impl FaceAnimation {
             self.quiet = 0.;
         }
     }
-    /// Quiet Listening holds the settled pose before each action; the gaze drift in
+    /// Idle holds the settled pose before each action; the gaze drift in
     /// `frame` keeps small eye movement alive during the settle.
     fn begin_pause(&mut self, at: f64) {
         self.rest =
@@ -814,7 +806,7 @@ impl FaceAnimation {
             let end_clock = start_clock + until_end;
             // maxAdvance is 0.1s; the shortest clip is 1.2s and the shortest settle is
             // 2.0s, so one end-of-clip decision per advance is enough.
-            if matches!(self.state, BusinessState::Idle | BusinessState::Listening) {
+            if self.state == BusinessState::Idle {
                 self.begin_pause(end_clock);
             }
             self.load_action(false, end_clock);
@@ -955,7 +947,7 @@ impl FaceAnimation {
     pub fn action_starts(&self) -> &[(f64, ActionFamily, f64)] {
         &self.action_starts
     }
-    /// Quiet pauses: settle time and length. Listening only.
+    /// Idle pauses: settle time and length.
     #[cfg(test)]
     pub fn pauses(&self) -> &[(f64, f64)] {
         &self.pauses

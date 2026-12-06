@@ -188,15 +188,15 @@ fn clips_are_replayable_finite_and_keep_capsules_inside_the_bear() {
     let mut saw_occlusion = false;
     let mut saw_partial_opacity = false;
     let mut saw_overshoot = false;
-    for state in STATES {
+    for state in STATES.into_iter().chain([BusinessState::Idle]) {
         let mut visited = std::collections::BTreeSet::new();
         for random_dt in [false, true] {
             let mut animation = FaceAnimation::new(state, SEED);
             let mut twin = FaceAnimation::new(state, SEED);
             let mut rng = 0x1020_3040;
             let mut elapsed = 0.;
-            // Quiet Listening spaces its five families with pauses.
-            let span = if state == BusinessState::Listening {
+            // Idle spaces its stretches with rest periods.
+            let span = if state == BusinessState::Idle {
                 80.
             } else {
                 40.
@@ -545,26 +545,18 @@ fn settle_before(actions: &[(f64, ActionFamily, f64)], index: usize) -> f64 {
 }
 
 #[test]
-fn quiet_listening_replays_all_quiet_families_with_visible_settles_and_blinks() {
+fn idle_rests_stretches_and_blinks() {
     for seed in [SEED, 3, 0x1234_5678] {
-        let trace = quiet_trace(BusinessState::Listening, seed, 180.);
+        let trace = quiet_trace(BusinessState::Idle, seed, 180.);
         let actions = &trace.actions;
         assert!(
             actions.len() >= 18,
             "seed {seed}: {} actions",
             actions.len()
         );
-        let mut seen: std::collections::BTreeSet<ActionFamily> =
+        let seen: std::collections::BTreeSet<ActionFamily> =
             actions.iter().map(|(_, family, _)| *family).collect();
-        assert_eq!(
-            seen,
-            authored_families(BusinessState::Listening),
-            "seed {seed}"
-        );
-        assert_eq!(seen.len(), 5, "seed {seed}: five authored quiet actions");
-        // 第六类安静动作是自然眨眼；只有眼睑真的合上才算。
-        seen.insert(ActionFamily::Blink);
-        assert_eq!(seen.len(), 6, "seed {seed}");
+        assert_eq!(seen, [ActionFamily::Rest, ActionFamily::Stretch].into());
         assert!(
             trace.visible_blinks >= 20,
             "seed {seed}: {} visible blinks",
@@ -588,10 +580,10 @@ fn quiet_listening_replays_all_quiet_families_with_visible_settles_and_blinks() 
 }
 
 #[test]
-fn quiet_listening_keeps_its_settle_and_stretch_clock_across_an_interruption() {
+fn idle_keeps_its_settle_and_stretch_clock_across_an_interruption() {
     let mut pause_lengths = [false; 16];
     for seed in [SEED, 5, 0xBEEF].into_iter().chain(0..256) {
-        let mut animation = FaceAnimation::new(BusinessState::Listening, seed);
+        let mut animation = FaceAnimation::new(BusinessState::Idle, seed);
         replay(&mut animation, 30.);
         let stretches_before = animation
             .action_starts()
@@ -608,7 +600,7 @@ fn quiet_listening_keeps_its_settle_and_stretch_clock_across_an_interruption() {
         animation.set_state(BusinessState::Speaking);
         animation.advance(0.);
         replay(&mut animation, 0.3);
-        animation.set_state(BusinessState::Listening);
+        animation.set_state(BusinessState::Idle);
         animation.advance(0.);
         let returned_at = animation.clock;
         replay(&mut animation, 30.);
@@ -619,7 +611,7 @@ fn quiet_listening_keeps_its_settle_and_stretch_clock_across_an_interruption() {
             .find(|(at, _, _)| *at > returned_at)
             .expect("a quiet action follows the interruption");
         // 打断回来后，下一个安静动作前面仍有一次 2–6 秒的停顿；进入时还有 350ms 衔接，
-        // 所以从回到 Listening 到动作开始允许再多出这段衔接时间。
+        // 所以从回到 Idle 到动作开始允许再多出这段衔接时间。
         let entry_settle = animation
             .pauses()
             .iter()
@@ -670,9 +662,6 @@ fn assert_pause_drift(at: f64, range: f32) {
 #[test]
 fn active_states_keep_their_own_rhythm_without_quiet_pauses() {
     for state in STATES {
-        if state == BusinessState::Listening {
-            continue;
-        }
         let mut animation = FaceAnimation::new(state, SEED);
         replay(&mut animation, 60.);
         assert!(animation.pauses().is_empty(), "{state:?}: quiet pause");
@@ -692,8 +681,8 @@ fn active_states_keep_their_own_rhythm_without_quiet_pauses() {
 
 #[test]
 fn quiet_pauses_hold_the_settled_pose_with_only_small_eye_drift() {
-    let mut animation = FaceAnimation::new(BusinessState::Listening, SEED);
-    let baseline = clips::clips(BusinessState::Listening)[0].sample(0.);
+    let mut animation = FaceAnimation::new(BusinessState::Idle, SEED);
+    let baseline = clips::clips(BusinessState::Idle)[0].sample(0.);
     let mut held = 0;
     let mut pause: Option<(f64, (f32, f32))> = None;
     for _ in 0..7200 {
@@ -734,7 +723,7 @@ fn quiet_pauses_hold_the_settled_pose_with_only_small_eye_drift() {
 #[test]
 fn stretch_selection_waits_out_the_pause_before_its_visible_start() {
     for rest in [2.0, 4.0, 6.0] {
-        let mut animation = FaceAnimation::new(BusinessState::Listening, SEED);
+        let mut animation = FaceAnimation::new(BusinessState::Idle, SEED);
         // Represent a quiet decision just below, then exactly at the next visible
         // stretch's minimum interval, including the pause still to be consumed.
         animation.rest = rest;
@@ -782,7 +771,7 @@ fn stretch_selection_waits_out_the_pause_before_its_visible_start() {
 fn gentle_stretches_start_twelve_to_twenty_five_seconds_apart() {
     let mut pause_lengths = [false; 16];
     for seed in [SEED, 5, 0xBEEF].into_iter().chain(0..256) {
-        let mut animation = FaceAnimation::new(BusinessState::Listening, seed);
+        let mut animation = FaceAnimation::new(BusinessState::Idle, seed);
         replay(&mut animation, 180.);
         for &(_, length) in animation.pauses() {
             assert!((2.0..=6.0).contains(&length), "seed {seed}: pause {length}");
@@ -811,16 +800,29 @@ fn gentle_stretches_start_twelve_to_twenty_five_seconds_apart() {
 }
 
 #[test]
-fn quiet_families_rotate_without_repeating_a_neighbour() {
+fn listening_rotates_between_attentive_actions_without_stretching() {
     for seed in [SEED, 0, 1, 9] {
         let mut animation = FaceAnimation::new(BusinessState::Listening, seed);
         replay(&mut animation, 120.);
-        let actions = animation.action_starts();
-        let small = actions
+        let small = animation
+            .action_starts()
             .iter()
-            .filter(|(_, family, _)| *family != ActionFamily::Stretch)
             .map(|(_, family, _)| *family)
             .collect::<Vec<_>>();
+        assert_eq!(animation.expression, Expression::Attentive);
+        assert_eq!(
+            small
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [
+                ActionFamily::Perk,
+                ActionFamily::Notice,
+                ActionFamily::HeadTilt,
+                ActionFamily::EarSettle
+            ]
+            .into()
+        );
         for pair in small.windows(2) {
             assert_ne!(pair[0], pair[1], "seed {seed}: {small:?}");
         }
@@ -832,21 +834,6 @@ fn quiet_families_rotate_without_repeating_a_neighbour() {
         let tail = &small[small.len() - small.len() % 4..];
         let distinct = tail.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(distinct.len(), tail.len(), "seed {seed}: {tail:?}");
-        for pair in actions.windows(2) {
-            assert!(
-                !(pair[0].1 == ActionFamily::Stretch && pair[1].1 == ActionFamily::Stretch),
-                "seed {seed}: stretch must not repeat: {actions:?}"
-            );
-        }
-        // 舒展之间至少隔 12 秒安静时间，而不是紧邻出现。
-        let stretches = actions
-            .iter()
-            .filter(|(_, family, _)| *family == ActionFamily::Stretch)
-            .map(|(at, _, _)| *at)
-            .collect::<Vec<_>>();
-        for pair in stretches.windows(2) {
-            assert!(pair[1] - pair[0] >= 12.0 - 1e-6, "seed {seed}");
-        }
     }
 }
 
@@ -868,7 +855,8 @@ fn every_state_offers_its_specified_number_of_recognizable_families() {
     for (state, minimum) in [
         (BusinessState::Offline, 3),
         (BusinessState::Connecting, 4),
-        (BusinessState::Listening, 5),
+        (BusinessState::Idle, 2),
+        (BusinessState::Listening, 4),
         (BusinessState::Thinking, 4),
         (BusinessState::Working, 4),
         (BusinessState::Speaking, 4),
@@ -897,8 +885,7 @@ fn every_state_offers_its_specified_number_of_recognizable_families() {
         BusinessState::Speaking,
     ] {
         for family in [
-            ActionFamily::GlanceHold,
-            ActionFamily::CuriousPeer,
+            ActionFamily::Rest,
             ActionFamily::HeadTilt,
             ActionFamily::EarSettle,
             ActionFamily::Stretch,
@@ -909,13 +896,7 @@ fn every_state_offers_its_specified_number_of_recognizable_families() {
             );
         }
     }
-    // Quiet Listening reaches six only with the natural blink, and the blink is
-    // verified by eye-lid collapse in `quiet_trace`, not by a scheduler label.
-    assert_eq!(
-        authored_families(BusinessState::Listening).len() + 1,
-        6,
-        "five quiet actions plus the verified natural blink"
-    );
+    assert_eq!(default_expression(BusinessState::Idle), Expression::Calm);
 }
 
 #[test]
@@ -1270,7 +1251,6 @@ fn authored_bag_clips_close_at_a_shared_state_baseline_with_visible_amplitude() 
         let bag = clips::clips(state);
         let expected = match state {
             BusinessState::Offline | BusinessState::Error => 3,
-            BusinessState::Listening => 5,
             _ => 4,
         };
         assert_eq!(
@@ -1313,7 +1293,10 @@ fn authored_bag_clips_close_at_a_shared_state_baseline_with_visible_amplitude() 
             }
         }
         assert!(upper_displacement && upper_scale, "{state:?}: subdued bag");
-        assert!(positive_morph && negative_morph, "{state:?}: morph range");
+        assert!(positive_morph, "{state:?}: positive morph");
+        if state != BusinessState::Listening {
+            assert!(negative_morph, "{state:?}: negative morph");
+        }
     }
 }
 
@@ -1379,30 +1362,18 @@ fn authored_motifs_retain_their_requested_peaks_and_rhythms() {
     assert_eq!(notice.sample(0.3).body.y, -8.);
     assert_eq!(notice.sample(2.1).body.scale_x, 1.02);
 
-    // The quiet Listening set was rechoreographed for the six families in spec
-    // §4.2; these peaks and holds replace the earlier leans and nods.
     let listening = clips::clips(BusinessState::Listening);
-    let glance = &listening[0];
-    assert_eq!(glance.family, ActionFamily::GlanceHold);
-    assert_eq!(glance.sample(0.5).head, [-8., 0., 0.]);
-    assert_eq!(glance.sample(1.9).head, [-8., 0., 0.]);
-    assert_eq!(
-        glance.sample(0.5).body,
-        BodyPose {
-            x: 0.,
-            y: -2.5,
-            scale_x: 0.99,
-            scale_y: 1.01,
-            morph: 0.3
-        }
-    );
-    assert_eq!(glance.sample(1.).lids, 0.25);
-    let peer = &listening[1];
-    assert_eq!(peer.family, ActionFamily::CuriousPeer);
-    assert_eq!(peer.sample(0.6).head[0], 22.);
-    assert_eq!(peer.sample(1.8).head[0], 22.);
-    assert_eq!(peer.sample(0.6).body.x, 6.);
-    assert_eq!(peer.sample(2.9).head, clips::LISTENING_HEAD);
+    let perk = &listening[0];
+    assert_eq!(perk.family, ActionFamily::Perk);
+    assert_eq!(perk.sample(0.28).head, [0., -8., 0.]);
+    assert_eq!(perk.sample(0.28).body.y, -8.);
+    assert_eq!(perk.sample(2.).head, clips::LISTENING_HEAD);
+    let notice = &listening[1];
+    assert_eq!(notice.family, ActionFamily::Notice);
+    assert_eq!(notice.sample(0.6).head[0], 22.);
+    assert_eq!(notice.sample(1.8).head[0], 22.);
+    assert_eq!(notice.sample(0.6).body.x, 6.);
+    assert_eq!(notice.sample(2.9).head, clips::LISTENING_HEAD);
     let tilt = &listening[2];
     assert_eq!(tilt.family, ActionFamily::HeadTilt);
     for at in [0.6, 1.8] {
@@ -1418,7 +1389,7 @@ fn authored_motifs_retain_their_requested_peaks_and_rhythms() {
     assert_eq!(settle.sample(2.7).body.morph, 0.85);
     assert_eq!(settle.sample(1.5).lids, 0.45);
     assert_eq!(settle.sample(3.9).body, listening[0].sample(0.).body);
-    let stretch = &listening[4];
+    let stretch = &clips::clips(BusinessState::Idle)[1];
     assert_eq!(stretch.family, ActionFamily::Stretch);
     assert_eq!(stretch.sample(0.8).body.y, 7.);
     assert_eq!(
@@ -1585,14 +1556,12 @@ fn shuffle_bags_survive_state_exits_and_do_not_repeat_across_refills() {
 
 #[test]
 fn expression_requests_share_an_upcoming_peak_but_wait_after_a_passed_peak() {
-    // Seed 1 enters L_G, which has no expression event to override attentive.
     for (request_at, shares_blink) in [(0.06, true), (0.15, false)] {
         let mut animation = FaceAnimation::with_clock(BusinessState::Offline, 1, 11.);
         animation.blink();
         replay(&mut animation, request_at);
         animation.set_state(BusinessState::Listening);
         animation.advance(0.);
-        assert_eq!(animation.clip.name, "L_G");
         assert_eq!(animation.expression, Expression::Sleepy);
         if shares_blink {
             replay(&mut animation, 0.04);

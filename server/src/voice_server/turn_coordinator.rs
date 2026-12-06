@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use protocol::voice::{DeviceEvent, PlayoutCursor, TurnEpoch, TurnOrigin, VoiceEvent};
 
-use super::{ACK_DRAIN_MARGIN, pcm_duration};
+use super::transport::pcm_duration;
+
+/// Time for a device to drain buffered audio and return its acknowledgment.
+const ACK_DRAIN_MARGIN: Duration = Duration::from_secs(2);
 
 const MAX_RECORDING_BYTES: usize = 60 * protocol::SAMPLE_RATE_HZ as usize * size_of::<i16>();
 
@@ -45,6 +48,10 @@ pub(super) enum Event {
         epoch: TurnEpoch,
         segment: u64,
     },
+    PrepareSegment {
+        epoch: TurnEpoch,
+        segment: u64,
+    },
     SegmentEndWritten {
         epoch: TurnEpoch,
         segment: u64,
@@ -74,6 +81,7 @@ pub(super) enum Decision {
         epoch: TurnEpoch,
     },
     StartSegment,
+    PrepareSegment,
     AwaitAcknowledgment,
     Acknowledge {
         segment: u64,
@@ -90,9 +98,14 @@ struct ActiveTurn {
 }
 
 enum Phase {
-    Recording { bytes: usize },
+    Recording {
+        bytes: usize,
+    },
     Transcribing,
-    Reply { segment: Option<Segment> },
+    Reply {
+        segment: Option<Segment>,
+        lookahead: Option<u64>,
+    },
 }
 
 struct Segment {
@@ -112,6 +125,7 @@ impl TurnCoordinator {
         match &self.active.as_ref()?.phase {
             Phase::Reply {
                 segment: Some(segment),
+                ..
             } => segment.ack_deadline,
             _ => None,
         }
@@ -130,7 +144,7 @@ impl TurnCoordinator {
                 });
                 let interrupted = interrupted.filter(|cursor| {
                     matches!(previous.as_ref().map(|turn| &turn.phase),
-                        Some(Phase::Reply { segment: Some(segment) }) if segment.id == cursor.segment)
+                        Some(Phase::Reply { segment: Some(segment), .. }) if segment.id == cursor.segment)
                 });
                 Decision::StartRecording {
                     epoch,
@@ -149,7 +163,10 @@ impl TurnCoordinator {
                 self.last_proactive = Some(epoch);
                 self.active = Some(ActiveTurn {
                     epoch,
-                    phase: Phase::Reply { segment: None },
+                    phase: Phase::Reply {
+                        segment: None,
+                        lookahead: None,
+                    },
                 });
                 Decision::StartProactive { epoch }
             }
@@ -202,16 +219,37 @@ impl TurnCoordinator {
             (Phase::Transcribing, Event::Transcript { epoch, outcome }) if epoch == turn.epoch => {
                 match outcome {
                     TranscriptOutcome::Text => {
-                        turn.phase = Phase::Reply { segment: None };
+                        turn.phase = Phase::Reply {
+                            segment: None,
+                            lookahead: None,
+                        };
                         Decision::StartReply
                     }
                     TranscriptOutcome::Empty => self.end(Terminal::Ended),
                     TranscriptOutcome::Failed => self.end(Terminal::Failed),
                 }
             }
-            (Phase::Reply { segment: slot }, Event::StartSegment { epoch, segment })
-                if epoch == turn.epoch && slot.is_none() =>
+            (
+                Phase::Reply {
+                    segment: Some(current),
+                    lookahead,
+                },
+                Event::PrepareSegment { epoch, segment },
+            ) if epoch == turn.epoch && segment > current.id && lookahead.is_none() => {
+                *lookahead = Some(segment);
+                Decision::PrepareSegment
+            }
+            (
+                Phase::Reply {
+                    segment: slot,
+                    lookahead,
+                },
+                Event::StartSegment { epoch, segment },
+            ) if epoch == turn.epoch
+                && slot.is_none()
+                && lookahead.is_none_or(|prepared| prepared == segment) =>
             {
+                *lookahead = None;
                 *slot = Some(Segment {
                     id: segment,
                     ack_deadline: None,
@@ -221,6 +259,7 @@ impl TurnCoordinator {
             (
                 Phase::Reply {
                     segment: Some(active),
+                    ..
                 },
                 Event::SegmentEndWritten {
                     epoch,
@@ -232,7 +271,7 @@ impl TurnCoordinator {
                 Decision::AwaitAcknowledgment
             }
             (
-                Phase::Reply { segment: slot },
+                Phase::Reply { segment: slot, .. },
                 Event::Control(DeviceEvent::PlaybackAck { epoch, segment }),
             ) if epoch == turn.epoch
                 && slot.as_ref().is_some_and(|active| {
@@ -442,6 +481,74 @@ mod tests {
                 epoch,
                 terminal: Terminal::Failed
             }
+        );
+    }
+
+    #[test]
+    fn only_one_lookahead_can_start_after_the_current_segment_is_acknowledged() {
+        let mut turns = TurnCoordinator::default();
+        let epoch = TurnEpoch::FIRST_PROACTIVE;
+        turns.apply(Event::StartProactive, NOW);
+        assert_eq!(
+            turns.apply(Event::StartSegment { epoch, segment: 1 }, NOW),
+            Decision::StartSegment
+        );
+        assert_eq!(
+            turns.apply(Event::PrepareSegment { epoch, segment: 2 }, NOW),
+            Decision::PrepareSegment
+        );
+        assert_eq!(
+            turns.apply(Event::PrepareSegment { epoch, segment: 3 }, NOW),
+            Decision::Ignore
+        );
+        assert_eq!(
+            turns.apply(Event::StartSegment { epoch, segment: 2 }, NOW),
+            Decision::Ignore
+        );
+        assert_eq!(
+            turns.apply(control(DeviceEvent::PlaybackAck { epoch, segment: 1 }), NOW),
+            Decision::Ignore
+        );
+
+        assert_eq!(
+            turns.apply(
+                Event::SegmentEndWritten {
+                    epoch,
+                    segment: 1,
+                    samples: 320
+                },
+                NOW
+            ),
+            Decision::AwaitAcknowledgment
+        );
+        assert_eq!(
+            turns.apply(control(DeviceEvent::PlaybackAck { epoch, segment: 1 }), NOW),
+            Decision::Acknowledge { segment: 1 }
+        );
+        assert_eq!(
+            turns.apply(Event::StartSegment { epoch, segment: 3 }, NOW),
+            Decision::Ignore
+        );
+        assert_eq!(
+            turns.apply(Event::StartSegment { epoch, segment: 2 }, NOW),
+            Decision::StartSegment
+        );
+        assert_eq!(
+            turns.apply(Event::PrepareSegment { epoch, segment: 3 }, NOW),
+            Decision::PrepareSegment
+        );
+
+        assert_eq!(
+            turns.apply(acquire(USER), NOW),
+            Decision::StartRecording {
+                epoch: USER,
+                preempted: Some(epoch),
+                interrupted: None,
+            }
+        );
+        assert_eq!(
+            turns.apply(Event::StartSegment { epoch, segment: 3 }, NOW),
+            Decision::Ignore
         );
     }
 

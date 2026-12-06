@@ -109,6 +109,8 @@ pub enum Reply {
     },
     /// The end of the current Spoken segment's text.
     SegmentEnd,
+    /// The current model response requested a tool or delegation.
+    Working,
     /// A Report with its own Spoken segment and delivery claim.
     Background(ResultSegment),
     Failed,
@@ -775,6 +777,7 @@ async fn run_turn(
     let mut partial = PartialHistory::default();
     let mut spoken = SpokenReply::new(&turn.reply, &turn.request.cancel, source.clone());
     let mut model_turn_finished = false;
+    let mut announced_tool_work = false;
     let mut has_model_text = false;
     let mut failed = false;
     let messages = loop {
@@ -792,18 +795,29 @@ async fn run_turn(
                 if std::mem::take(&mut model_turn_finished) {
                     partial.finish_message(&tools);
                 }
-                if let StreamEvent::Text { text, .. } = event {
-                    if !has_model_text && !text.is_empty() {
-                        has_model_text = true;
-                        let ttft_ms = model_started.elapsed().as_millis();
-                        tracing::debug!(target: "ursa::voice", elapsed_ms = ttft_ms, ttft_ms, "first model text received");
+                match event {
+                    StreamEvent::Text { text, .. } => {
+                        if !has_model_text && !text.is_empty() {
+                            has_model_text = true;
+                            let ttft_ms = model_started.elapsed().as_millis();
+                            tracing::debug!(target: "ursa::voice", elapsed_ms = ttft_ms, ttft_ms, "first model text received");
+                        }
+                        partial.append_text(&text);
+                        spoken.publish(&text).await;
                     }
-                    partial.append_text(&text);
-                    spoken.publish(&text).await;
+                    StreamEvent::End { content, .. } if content.as_tool_call().is_some() => {
+                        spoken.end().await;
+                        if turn.request.connection.is_some() && !announced_tool_work {
+                            send_reply(&turn.reply, &turn.request.cancel, Reply::Working).await;
+                            announced_tool_work = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some(Ok(MultiTurnStreamItem::CompletionCall(_))) => {
                 model_turn_finished = true;
+                announced_tool_work = false;
                 spoken.end().await;
             }
             Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {

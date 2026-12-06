@@ -38,15 +38,18 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "playout_tests.rs"]
+mod playout;
+
 use super::{
-    OpenSynthesis, PLAYBACK_HEADROOM, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES, SegmentAudio,
-    SpeechError, SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput,
-    SynthesisSession, Transcribe, TurnTiming, Work,
+    OpenSynthesis, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES, SegmentAudio, SpeechError,
+    SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput, SynthesisSession,
+    Transcribe, TurnTiming,
     memory_transport::{MemoryDevice, pair},
     serve, session,
     transport::{
-        DeviceTransport, DownlinkFrame, PlaybackWrite, TransportError, UplinkEvent, UplinkFrame,
-        WRITE_QUEUE_FRAMES,
+        DeviceTransport, DownlinkFrame, PLAYBACK_HEADROOM, PlaybackWrite, TransportError,
+        UplinkEvent, UplinkFrame, WRITE_CONTROL_HEADROOM, WRITE_QUEUE_FRAMES,
     },
 };
 use crate::agent::{
@@ -1058,74 +1061,36 @@ async fn provider_pcm_reserves_samples_before_queueing_a_large_block() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_delayed_audio_write_resumes_with_only_a_sample_duration_of_headroom() {
-    let samples_per_block = protocol::SAMPLES_PER_FRAME / 2;
-    let block_ms = u64::from(protocol::FRAME_MS) / 2;
-    let source = DeliverySource::reply(&SourceRef {
-        conversation: ConversationId::default(),
-        message_id: "m1".parse().unwrap(),
-    });
-    let synthesis: OpenSynthesis = Arc::new(move |_| {
-        SynthesisSession::spawn(move |_, output| async move {
-            for _ in 0..40 {
-                output.send(Ok(vec![1; samples_per_block])).await.unwrap();
-            }
-            Ok(())
-        })
-    });
-    let mut next_segment = 1;
-    let turn = test_turn_timing();
-    let mut audio = SegmentAudio::new(
-        &mut next_segment,
-        "Reading".into(),
-        source,
-        "turn",
-        ConnectionId(uuid::Uuid::nil()),
-        USER,
-        &synthesis,
-    )
-    .unwrap();
-    audio.end_input();
-    let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
-    let mut playback = Playback::new(
-        replies,
-        CancellationToken::new().drop_guard(),
-        String::new(),
-        tracing::Span::none(),
-    );
-    playback.play(audio);
-
-    assert!(matches!(
-        playback.segment.next(&turn.span).await,
-        Work::Audio(_)
-    ));
-    playback.audio_queued(std::time::Instant::now());
-    time::advance(Duration::from_secs(1)).await;
-    assert!(playback.segment.next(&turn.span).now_or_never().is_none());
-    let resumed = time::Instant::now();
-    let written = PlaybackWrite::Audio {
+async fn a_stalled_transport_resumes_with_at_most_two_hundred_ms_of_pcm() {
+    let (mut transport, mut device) = pair(1, 1);
+    let half_frame = protocol::SAMPLES_PER_FRAME / 2;
+    let audio = DownlinkFrame::Audio(DownlinkAudio {
         epoch: USER,
         segment: 1,
-        samples: samples_per_block,
-    };
-    let _ = playback.written(written, &turn);
-
-    for _ in 0..PLAYBACK_HEADROOM.as_millis() / u128::from(block_ms) - 1 {
-        assert!(matches!(
-            playback.segment.next(&turn.span).await,
-            Work::Audio(_)
-        ));
-        playback.audio_queued(std::time::Instant::now());
-        let _ = playback.written(written, &turn);
+        samples: vec![1; half_frame],
+    });
+    device.pause_writes();
+    for _ in 0..21 {
+        transport.write(audio.clone()).unwrap();
+    }
+    assert!(transport.recv().now_or_never().is_none());
+    time::advance(Duration::from_secs(1)).await;
+    device.resume_writes();
+    let resumed = time::Instant::now();
+    let written = Some(UplinkEvent::Written(PlaybackWrite::Audio {
+        epoch: USER,
+        segment: 1,
+        samples: half_frame,
+    }));
+    for _ in 0..20 {
+        assert_eq!(transport.recv().now_or_never().unwrap().unwrap(), written);
+        assert_eq!(device.try_recv(), Ok(audio.clone()));
     }
     assert_eq!(time::Instant::now(), resumed);
-    assert!(playback.segment.next(&turn.span).now_or_never().is_none());
-    time::advance(Duration::from_millis(block_ms)).await;
-    assert!(matches!(
-        playback.segment.next(&turn.span).await,
-        Work::Audio(_)
-    ));
-    assert!(resumed.elapsed() < Duration::from_millis(block_ms + 2));
+    assert!(transport.recv().now_or_never().is_none());
+    time::advance(Duration::from_millis(10)).await;
+    assert_eq!(transport.recv().now_or_never().unwrap().unwrap(), written);
+    assert_eq!(device.try_recv(), Ok(audio));
 }
 
 #[tokio::test]
@@ -1136,7 +1101,8 @@ async fn spoken_segments_stream_in_order_and_only_accept_acknowledgments_after_e
         directory.path(),
         ModelHttp {
             requests,
-            tool_boundary: true,
+            tool: Some("manage_scheduled_tasks"),
+            permit_tool_call: None,
         },
     );
     let (heard, mut pcm) = mpsc::unbounded_channel();
@@ -1150,10 +1116,13 @@ async fn spoken_segments_stream_in_order_and_only_accept_acknowledgments_after_e
         })
     });
     let finish_first = Arc::new(Notify::new());
+    let second_ready = Arc::new(Notify::new());
     let synthesis: OpenSynthesis = {
         let finish_first = finish_first.clone();
+        let second_ready = second_ready.clone();
         Arc::new(move |context| {
             let finish_first = finish_first.clone();
+            let second_ready = second_ready.clone();
             SynthesisSession::spawn(move |mut input, output| async move {
                 let text = match input.recv().await.unwrap() {
                     SynthesisInput::Text(text) => text,
@@ -1169,6 +1138,7 @@ async fn spoken_segments_stream_in_order_and_only_accept_acknowledgments_after_e
                 } else {
                     assert_eq!(text, "Second reading.");
                     output.send(Ok(vec![32, -64])).await.unwrap();
+                    second_ready.notify_one();
                 }
                 Ok(())
             })
@@ -1199,6 +1169,10 @@ async fn spoken_segments_stream_in_order_and_only_accept_acknowledgments_after_e
         )
         .await;
         expect_audio(&mut device, USER, 1, vec![456, -789]).await;
+        time::timeout(Duration::from_secs(5), second_ready.notified())
+            .await
+            .expect("lookahead should synthesize before the first segment ends");
+        assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         send_ack(&device, USER, 1).await;
         finish_first.notify_one();
         expect_control(
@@ -1734,7 +1708,8 @@ fn test_agent(directory: &Path, requests: mpsc::UnboundedSender<Value>) -> Agent
         directory,
         ModelHttp {
             requests,
-            tool_boundary: false,
+            tool: None,
+            permit_tool_call: None,
         },
     )
 }
@@ -1754,7 +1729,8 @@ fn test_agent_with_model(directory: &Path, model: ModelHttp) -> Agent {
 
 struct ModelHttp {
     requests: mpsc::UnboundedSender<Value>,
-    tool_boundary: bool,
+    tool: Option<&'static str>,
+    permit_tool_call: Option<Arc<Notify>>,
 }
 
 impl HttpClientExt for ModelHttp {
@@ -1788,19 +1764,16 @@ impl HttpClientExt for ModelHttp {
         let _ = self.requests.send(request);
         // A tool call, which ends the model completion, gives the ordering test
         // two Spoken segments in one turn. Newlines stay within a segment.
-        let (delta, finish) = match (self.tool_boundary, after_tool) {
-            (true, false) => (
-                json!({"role":"assistant","content":"First reading.","tool_calls":[{
-                    "index":0,"id":"fixture-list","type":"function",
-                    "function":{"name":"manage_scheduled_tasks","arguments":"{\"action\":\"list\"}"}
-                }]}),
+        let (delta, finish) = match (self.tool, after_tool) {
+            (Some(_), false) => (
+                json!({"role":"assistant","content":"First reading."}),
                 "tool_calls",
             ),
-            (true, true) => (
+            (Some(_), true) => (
                 json!({"role":"assistant","content":"Second reading."}),
                 "stop",
             ),
-            (false, _) => (
+            (None, _) => (
                 json!({"role":"assistant","content":"First reading.\nSecond reading.\n"}),
                 "stop",
             ),
@@ -1814,12 +1787,31 @@ impl HttpClientExt for ModelHttp {
                 })
             )
         };
-        let body = format!(
-            "{}{}data: [DONE]\n\n",
-            chunk(delta, None),
-            chunk(json!({}), Some(finish))
-        );
-        let stream: http_client::BoxedStream = Box::pin(stream::iter([Ok(Bytes::from(body))]));
+        let head = chunk(delta, None);
+        let permit_tool_call = self.permit_tool_call.clone();
+        let tool = self.tool.filter(|_| !after_tool);
+        let tail = async move {
+            let call = if let Some(name) = tool {
+                if let Some(permit) = permit_tool_call {
+                    permit.notified().await;
+                }
+                chunk(
+                    json!({"tool_calls":[{
+                        "index":0,"id":"fixture-list","type":"function",
+                        "function":{"name":name,"arguments":"{\"action\":\"list\"}"}
+                    }]}),
+                    None,
+                )
+            } else {
+                String::new()
+            };
+            Ok(Bytes::from(format!(
+                "{call}{}data: [DONE]\n\n",
+                chunk(json!({}), Some(finish))
+            )))
+        };
+        let stream: http_client::BoxedStream =
+            Box::pin(stream::once(ready(Ok(Bytes::from(head)))).chain(stream::once(tail)));
         Ok(Response::builder()
             .header("content-type", "text/event-stream")
             .body(stream)?)
@@ -1836,18 +1828,24 @@ async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_a
         segment: 1,
         samples: reading_frame(),
     });
-    for _ in 0..WRITE_QUEUE_FRAMES {
+    for _ in 0..WRITE_QUEUE_FRAMES - WRITE_CONTROL_HEADROOM {
         transport.write(audio.clone()).unwrap();
     }
-    assert_eq!(transport.write_room(), 0);
+    assert!(!transport.playback_room());
     assert!(matches!(
         transport.write(audio.clone()),
         Err(TransportError::Overflow)
     ));
     assert!(transport.recv().now_or_never().is_none());
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    transport.discard_queued_playback();
-    assert_eq!(transport.write_room(), WRITE_QUEUE_FRAMES);
+    let previous_terminal = DownlinkFrame::Control(VoiceEvent::TurnEnded {
+        epoch: TurnEpoch::FIRST_PROACTIVE,
+    });
+    transport
+        .write(previous_terminal.clone())
+        .expect("reserved terminal capacity");
+    transport.discard_queued_playback(USER);
+    assert!(transport.playback_room());
 
     let controls = [
         DownlinkFrame::Control(started(USER)),
@@ -1862,7 +1860,7 @@ async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_a
         }))
         .unwrap();
     transport.write(controls[1].clone()).unwrap();
-    transport.discard_queued_playback();
+    transport.discard_queued_playback(USER);
     control(&device, DeviceEvent::CommitFloor { epoch: USER }).await;
     device.resume_writes();
 
@@ -1880,7 +1878,8 @@ async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_a
             event => panic!("unexpected uplink event: {event:?}"),
         }
     }
-    assert_eq!(received, controls);
+    let [started, failed] = controls;
+    assert_eq!(received, [previous_terminal, started, failed]);
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     transport.close().await.unwrap();
     assert_eq!(device.recv().await, None);

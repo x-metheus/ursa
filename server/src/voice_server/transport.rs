@@ -1,6 +1,16 @@
-use std::{error::Error, fmt, io};
+use std::{collections::VecDeque, error::Error, fmt, io, time::Duration};
 
 use protocol::voice::{DeviceEvent, DownlinkAudio, TurnEpoch, VoiceEvent};
+use tokio::time::Instant;
+
+/// Leave room in the device's jitter buffer for its prebuffer and network jitter.
+pub(super) const PLAYBACK_HEADROOM: Duration = Duration::from_millis(200);
+
+pub(super) fn pcm_duration(samples: u64) -> Duration {
+    let rate = u64::from(protocol::SAMPLE_RATE_HZ);
+    let nanos = (samples % rate) * 1_000_000_000 / rate;
+    Duration::new(samples / rate, nanos as u32)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum UplinkFrame {
@@ -15,20 +25,21 @@ pub(super) enum DownlinkFrame {
 }
 
 impl DownlinkFrame {
-    pub(super) fn playback_write(&self) -> Option<PlaybackWrite> {
+    pub(super) fn write_class(&self) -> WriteClass {
         match self {
-            Self::Audio(audio) => Some(PlaybackWrite::Audio {
+            Self::Audio(audio) => WriteClass::Playback(PlaybackWrite::Audio {
                 epoch: audio.epoch,
                 segment: audio.segment,
                 samples: audio.samples.len(),
             }),
             Self::Control(VoiceEvent::SegmentEnd { epoch, segment }) => {
-                Some(PlaybackWrite::SegmentEnd {
+                WriteClass::Playback(PlaybackWrite::SegmentEnd {
                     epoch: *epoch,
                     segment: *segment,
                 })
             }
-            Self::Control(_) => None,
+            Self::Control(VoiceEvent::TurnState { epoch, .. }) => WriteClass::Progress(*epoch),
+            Self::Control(_) => WriteClass::Control,
         }
     }
 }
@@ -63,6 +74,117 @@ pub(super) const WRITE_QUEUE_FRAMES: usize = 56;
 /// throttles synthesis before these control frames exhaust the queue.
 pub(super) const WRITE_CONTROL_HEADROOM: usize = 6;
 
+#[derive(Clone, Copy)]
+pub(super) enum WriteClass {
+    Control,
+    Progress(TurnEpoch),
+    Playback(PlaybackWrite),
+}
+
+impl WriteClass {
+    fn obsolete_for(self, epoch: TurnEpoch) -> bool {
+        match self {
+            Self::Control => false,
+            Self::Progress(written)
+            | Self::Playback(
+                PlaybackWrite::Audio { epoch: written, .. }
+                | PlaybackWrite::SegmentEnd { epoch: written, .. },
+            ) => written == epoch,
+        }
+    }
+
+    pub(super) fn completion(self) -> Option<PlaybackWrite> {
+        match self {
+            Self::Playback(write) => Some(write),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded FIFO shared by the WebSocket and simulated device adapters.
+pub(super) struct WriteQueue<T> {
+    frames: VecDeque<(T, WriteClass)>,
+    tail: Option<(TurnEpoch, u64, Instant)>,
+}
+
+impl<T> WriteQueue<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            tail: None,
+        }
+    }
+
+    pub(super) fn push(&mut self, frame: T, class: WriteClass) -> Result<(), TransportError> {
+        let reserved = matches!(class, WriteClass::Playback(PlaybackWrite::Audio { .. }))
+            && !self.playback_room();
+        if reserved || self.frames.len() == WRITE_QUEUE_FRAMES {
+            return Err(TransportError::Overflow);
+        }
+        self.frames.push_back((frame, class));
+        Ok(())
+    }
+
+    pub(super) fn playback_room(&self) -> bool {
+        self.frames.len() < WRITE_QUEUE_FRAMES - WRITE_CONTROL_HEADROOM
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// An audio frame becomes eligible when sending it would fit the playback lead.
+    pub(super) fn ready_at(&self) -> Option<Instant> {
+        let (
+            _,
+            WriteClass::Playback(PlaybackWrite::Audio {
+                epoch,
+                segment,
+                samples,
+            }),
+        ) = self.frames.front()?
+        else {
+            return None;
+        };
+        let (tail_epoch, tail_segment, tail) = self.tail?;
+        if (*epoch, *segment) != (tail_epoch, tail_segment) {
+            return None;
+        }
+        (tail + pcm_duration(*samples as u64)).checked_sub(PLAYBACK_HEADROOM)
+    }
+
+    pub(super) fn pop(&mut self) -> Option<(T, WriteClass)> {
+        self.frames.pop_front()
+    }
+
+    pub(super) fn written(&mut self, write: PlaybackWrite, now: Instant) {
+        if let PlaybackWrite::Audio {
+            epoch,
+            segment,
+            samples,
+        } = write
+        {
+            // A stalled write drains the previous lead. Completions cannot build a backlog.
+            let start = match self.tail {
+                Some((previous_epoch, previous_segment, tail))
+                    if (epoch, segment) == (previous_epoch, previous_segment) =>
+                {
+                    tail.max(now)
+                }
+                _ => now,
+            };
+            self.tail = Some((epoch, segment, start + pcm_duration(samples as u64)));
+        }
+    }
+
+    pub(super) fn discard_playback(&mut self, epoch: TurnEpoch) {
+        self.frames.retain(|(_, class)| !class.obsolete_for(epoch));
+        if self.tail.is_some_and(|(played, _, _)| played == epoch) {
+            self.tail = None;
+        }
+    }
+}
+
 /// The device side of a Voice Server session, including connection liveness.
 pub(super) trait DeviceTransport: Send {
     /// Device-offered UUID for this socket.
@@ -78,12 +200,12 @@ pub(super) trait DeviceTransport: Send {
     /// device has not accepted enough frames to keep up with this turn.
     fn write(&mut self, frame: DownlinkFrame) -> Result<(), TransportError>;
 
-    /// Frames the queue still accepts.
-    fn write_room(&self) -> usize;
+    /// Whether playback can advance while keeping capacity for floor and terminal signals.
+    fn playback_room(&self) -> bool;
 
-    /// Drop PCM and segment end frames that have not started writing. Keep other
-    /// control frames in order. A frame already writing must finish in wire order.
-    fn discard_queued_playback(&mut self);
+    /// Drop an epoch's queued audio, segment ends and progress. A frame already
+    /// writing must finish in wire order. Floor and terminal signals stay queued.
+    fn discard_queued_playback(&mut self, epoch: TurnEpoch);
 
     /// Finish closing the connection. Cancellation drops the connection.
     fn close(self) -> impl Future<Output = Result<(), TransportError>> + Send;

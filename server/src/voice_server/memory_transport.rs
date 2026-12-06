@@ -1,9 +1,11 @@
-use std::collections::VecDeque;
-
-use tokio::sync::{mpsc, watch};
+use protocol::voice::TurnEpoch;
+use tokio::{
+    sync::{mpsc, watch},
+    time::{self, Instant},
+};
 
 use super::transport::{
-    DeviceTransport, DownlinkFrame, TransportError, UplinkEvent, UplinkFrame, WRITE_QUEUE_FRAMES,
+    DeviceTransport, DownlinkFrame, TransportError, UplinkEvent, UplinkFrame, WriteQueue,
 };
 
 pub(super) struct MemoryTransport {
@@ -11,7 +13,7 @@ pub(super) struct MemoryTransport {
     uplink: mpsc::Receiver<UplinkFrame>,
     downlink: mpsc::Sender<DownlinkFrame>,
     paused: watch::Receiver<bool>,
-    queue: VecDeque<DownlinkFrame>,
+    queue: WriteQueue<DownlinkFrame>,
 }
 
 pub(super) struct MemoryDevice {
@@ -33,7 +35,7 @@ pub(super) fn pair(
             uplink: uplink_rx,
             downlink: downlink_tx,
             paused: pause_rx,
-            queue: VecDeque::new(),
+            queue: WriteQueue::new(),
         },
         MemoryDevice {
             uplink: uplink_tx,
@@ -74,6 +76,7 @@ impl DeviceTransport for MemoryTransport {
     async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
         loop {
             let paused = *self.paused.borrow_and_update();
+            let pacing = self.queue.ready_at().filter(|&at| at > Instant::now());
             tokio::select! {
                 biased;
                 change = self.paused.changed() => {
@@ -81,32 +84,35 @@ impl DeviceTransport for MemoryTransport {
                         return Ok(None);
                     }
                 }
-                permit = self.downlink.reserve(), if !paused && !self.queue.is_empty() => {
+                permit = self.downlink.reserve(), if !paused && pacing.is_none() && !self.queue.is_empty() => {
                     let Ok(permit) = permit else { return Ok(None) };
-                    let frame = self.queue.pop_front().expect("queued frame");
-                    let event = frame.playback_write().map_or(UplinkEvent::Writable, UplinkEvent::Written);
+                    let (frame, class) = self.queue.pop().expect("queued frame");
                     permit.send(frame);
-                    return Ok(Some(event));
+                    return Ok(Some(match class.completion() {
+                        Some(write) => {
+                            self.queue.written(write, Instant::now());
+                            UplinkEvent::Written(write)
+                        }
+                        None => UplinkEvent::Writable,
+                    }));
                 }
                 uplink = self.uplink.recv() => return Ok(uplink.map(UplinkEvent::Frame)),
+                () = time::sleep_until(pacing.unwrap_or_else(Instant::now)), if !paused && pacing.is_some() => {},
             }
         }
     }
 
     fn write(&mut self, frame: DownlinkFrame) -> Result<(), TransportError> {
-        if self.write_room() == 0 {
-            return Err(TransportError::Overflow);
-        }
-        self.queue.push_back(frame);
-        Ok(())
+        let class = frame.write_class();
+        self.queue.push(frame, class)
     }
 
-    fn write_room(&self) -> usize {
-        WRITE_QUEUE_FRAMES - self.queue.len()
+    fn playback_room(&self) -> bool {
+        self.queue.playback_room()
     }
 
-    fn discard_queued_playback(&mut self) {
-        self.queue.retain(|frame| frame.playback_write().is_none());
+    fn discard_queued_playback(&mut self, epoch: TurnEpoch) {
+        self.queue.discard_playback(epoch);
     }
 
     async fn close(self) -> Result<(), TransportError> {

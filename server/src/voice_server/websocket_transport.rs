@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     future::poll_fn,
     io,
     pin::Pin,
@@ -8,7 +7,7 @@ use std::{
 };
 
 use futures::{Sink, SinkExt, Stream};
-use protocol::voice::{CONNECTION_ID_HEADER, DeviceEvent};
+use protocol::voice::{CONNECTION_ID_HEADER, DeviceEvent, TurnEpoch};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -25,7 +24,7 @@ use tokio_tungstenite::{
 
 use super::transport::{
     DeviceTransport, DownlinkFrame, PlaybackWrite, TransportError, UplinkEvent, UplinkFrame,
-    WRITE_QUEUE_FRAMES,
+    WriteQueue,
 };
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,7 +43,7 @@ pub(super) struct WebSocketTransport<Socket = TcpStream> {
     read_idle_at: Instant,
     flush_deadline: Option<Instant>,
     writing: Option<PlaybackWrite>,
-    queue: VecDeque<(Message, Option<PlaybackWrite>)>,
+    queue: WriteQueue<Message>,
     received: Option<Message>,
 }
 
@@ -53,8 +52,8 @@ enum SocketEvent {
     Message(Option<Message>),
 }
 
-impl WebSocketTransport {
-    pub(super) async fn accept(tcp: TcpStream) -> Option<Self> {
+impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
+    pub(super) async fn accept(tcp: Socket) -> Option<Self> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_MESSAGE_BYTES));
@@ -91,9 +90,7 @@ impl WebSocketTransport {
         .ok()?;
         Some(Self::new(socket, correlation_id?))
     }
-}
 
-impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
     fn new(socket: WebSocketStream<Socket>, correlation_id: uuid::Uuid) -> Self {
         let now = Instant::now();
         Self {
@@ -103,7 +100,7 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
             read_idle_at: now + READ_IDLE_TIMEOUT,
             flush_deadline: None,
             writing: None,
-            queue: VecDeque::new(),
+            queue: WriteQueue::new(),
             received: None,
         }
     }
@@ -153,12 +150,14 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocke
 
     async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
         loop {
+            let pacing = self.queue.ready_at().filter(|&at| at > Instant::now());
             if self.received.is_none()
                 && self.flush_deadline.is_none()
-                && let Some((message, completion)) = self.queue.pop_front()
+                && pacing.is_none()
+                && let Some((message, class)) = self.queue.pop()
             {
                 self.stage(message)?;
-                self.writing = completion;
+                self.writing = class.completion();
             }
             let ping_at = self.ping_at;
             let read_idle_at = self.read_idle_at;
@@ -175,13 +174,14 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocke
                     continue;
                 }
                 event = poll_fn(|cx| self.poll_socket(cx)) => event?,
+                () = time::sleep_until(pacing.unwrap_or(read_idle_at)), if pacing.is_some() && flush_deadline.is_none() => continue,
             };
             let message = match event {
-                SocketEvent::Written(completion) => {
-                    return Ok(Some(
-                        completion.map_or(UplinkEvent::Writable, UplinkEvent::Written),
-                    ));
+                SocketEvent::Written(Some(write)) => {
+                    self.queue.written(write, Instant::now());
+                    return Ok(Some(UplinkEvent::Written(write)));
                 }
+                SocketEvent::Written(None) => return Ok(Some(UplinkEvent::Writable)),
                 SocketEvent::Message(None) => return Ok(None),
                 SocketEvent::Message(Some(message)) => message,
             };
@@ -209,10 +209,7 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocke
     }
 
     fn write(&mut self, frame: DownlinkFrame) -> Result<(), TransportError> {
-        if self.write_room() == 0 {
-            return Err(TransportError::Overflow);
-        }
-        let completion = frame.playback_write();
+        let class = frame.write_class();
         let message = match frame {
             DownlinkFrame::Control(event) => event
                 .encode_text()
@@ -223,16 +220,15 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocke
                 .map(|pcm| Message::Binary(pcm.into()))
                 .map_err(|error| TransportError::Encode(Box::new(error)))?,
         };
-        self.queue.push_back((message, completion));
-        Ok(())
+        self.queue.push(message, class)
     }
 
-    fn write_room(&self) -> usize {
-        WRITE_QUEUE_FRAMES - self.queue.len()
+    fn playback_room(&self) -> bool {
+        self.queue.playback_room()
     }
 
-    fn discard_queued_playback(&mut self) {
-        self.queue.retain(|(_, completion)| completion.is_none());
+    fn discard_queued_playback(&mut self, epoch: TurnEpoch) {
+        self.queue.discard_playback(epoch);
     }
 
     async fn close(mut self) -> Result<(), TransportError> {
@@ -302,7 +298,7 @@ mod tests {
             transport.recv().await.unwrap(),
             Some(UplinkEvent::Frame(UplinkFrame::Control(button)))
         );
-        transport.discard_queued_playback();
+        transport.discard_queued_playback(epoch);
         let interrupted = VoiceEvent::TurnEnded { epoch };
         transport
             .write(DownlinkFrame::Control(interrupted.clone()))

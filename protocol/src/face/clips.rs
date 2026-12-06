@@ -24,9 +24,6 @@ macro_rules! clip {
         }
     };
 }
-/// The first four Listening clips rotate as small actions; the fifth is the
-/// stretch, which the quiet interval schedules instead of the bag.
-pub(super) const QUIET_SMALL_CLIPS: usize = 4;
 const OFFLINE: [Clip; 3] = [
     clip!(
         ActionFamily::Doze,
@@ -176,42 +173,35 @@ const CONNECTING: [Clip; 4] = [
         &[]
     ),
 ];
-/// Shared pose every quiet Listening clip starts and ends on.
+/// Shared pose every Listening clip starts and ends on.
 pub(super) const LISTENING_HEAD: [f32; 3] = [0., 2., 0.];
-const LISTENING: [Clip; 5] = [
-    // 视线停留：眼神小幅移开、停住，再回中；身体几乎不动。
+const LISTENING: [Clip; 4] = [
+    // 听到声音时抬眼竖耳，随后回到专注姿态。
     clip!(
-        ActionFamily::GlanceHold,
-        "L_G",
-        4.4,
+        ActionFamily::Perk,
+        "L_P",
+        3.2,
         &[
             k(0., LISTENING_HEAD),
-            k(0.5, [-8., 0., 0.]),
-            k(1.9, [-8., 0., 0.]),
-            k(3., [5., 1., 0.]),
-            k(3.6, [5., 1., 0.]),
-            k(4.4, LISTENING_HEAD)
+            k(0.28, [0., -8., 0.]),
+            k(1.1, [0., -6., 0.]),
+            k(2., LISTENING_HEAD),
+            k(3.2, LISTENING_HEAD)
         ],
         &[
             k(0., EARS),
-            k(0.5, [0., -2.5, 0.99, 1.01, 0.3]),
-            k(1.9, [0., -2.5, 0.99, 1.01, 0.3]),
-            k(3., EARS),
-            k(4.4, EARS)
+            k(0.28, [0., -8., 0.92, 1.08, 0.7]),
+            k(1.1, [0., -5., 0.95, 1.05, 0.5]),
+            k(2., EARS),
+            k(3.2, EARS)
         ],
-        &[
-            k(0., [0.]),
-            k(0.7, [0.25]),
-            k(2.6, [0.25]),
-            k(3.4, [0.]),
-            k(4.4, [0.])
-        ],
+        &[],
         &[]
     ),
-    // 好奇张望：明确看向一侧、短暂停留，再回中；身体只轻轻偏一点。
+    // 留意：看向一侧、短暂停留，再回中。
     clip!(
-        ActionFamily::CuriousPeer,
-        "L_P",
+        ActionFamily::Notice,
+        "L_N",
         4.2,
         &[
             k(0., LISTENING_HEAD),
@@ -274,31 +264,31 @@ const LISTENING: [Clip; 5] = [
             k(5., EARS)
         ],
         &[k(0., [0.]), k(0.9, [0.45]), k(2.8, [0.45]), k(3.9, [0.])],
-        &[
-            e(1.4, EventKind::Expr(Expression::Calm)),
-            e(3.6, EventKind::Expr(Expression::Attentive))
-        ]
+        &[]
     ),
+];
+const IDLE: [Clip; 2] = [
+    clip!(ActionFamily::Rest, "I_R", 4.4, &[], &[], &[], &[]),
     // 轻轻舒展：先压缩，再轻轻拉长，最后回到安定姿态。
     clip!(
         ActionFamily::Stretch,
-        "L_S",
+        "I_S",
         5.2,
         &[
-            k(0., LISTENING_HEAD),
+            k(0., [0.; 3]),
             k(0.8, [0., 7., 0.]),
             k(1.6, [0., -9., 0.]),
             k(3., [0., -9., 0.]),
-            k(4.2, LISTENING_HEAD),
-            k(5.2, LISTENING_HEAD)
+            k(4.2, [0.; 3]),
+            k(5.2, [0.; 3])
         ],
         &[
-            k(0., EARS),
+            k(0., REST),
             k(0.8, [0., 7., 0.92, 1.08, -0.2]),
             k(1.6, [0., -9., 1.08, 0.92, -0.75]),
             k(3., [0., -9., 1.08, 0.92, -0.75]),
-            k(4.2, EARS),
-            k(5.2, EARS)
+            k(4.2, REST),
+            k(5.2, REST)
         ],
         &[k(0., [0.]), k(1.9, [0.3]), k(3.2, [0.3]), k(4.4, [0.])],
         &[]
@@ -723,7 +713,8 @@ pub(super) fn clips(state: BusinessState) -> &'static [Clip] {
     match state {
         BusinessState::Offline => &OFFLINE,
         BusinessState::Connecting => &CONNECTING,
-        BusinessState::Idle | BusinessState::Listening => &LISTENING,
+        BusinessState::Idle => &IDLE,
+        BusinessState::Listening => &LISTENING,
         BusinessState::Thinking => &THINKING,
         BusinessState::Working => &WORKING,
         BusinessState::Speaking => &SPEAKING,
