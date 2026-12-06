@@ -12,14 +12,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(crate) struct Device {
     session: Mutex<Session>,
-    mute: fn(),
+    mute: fn() -> u64,
 }
 
 impl Device {
     /// 就绪条件无截止时间时，保留一次低频复查。
     pub(crate) const IDLE_WAIT: Duration = Duration::from_secs(30);
 
-    pub(crate) fn new(mute: fn()) -> Self {
+    pub(crate) fn new(mute: fn() -> u64) -> Self {
         Self {
             session: Mutex::new(Session::new()),
             mute,
@@ -31,7 +31,7 @@ impl Device {
     }
 
     /// 应用生产者事件，状态变化和唤醒版本一起在会话锁下发布。
-    pub(crate) fn update(&self, event: impl FnOnce(&mut Session, fn()) -> bool) -> bool {
+    pub(crate) fn update(&self, event: impl FnOnce(&mut Session, fn() -> u64) -> bool) -> bool {
         self.with_session(|session| {
             let changed = event(session, self.mute);
             if changed {

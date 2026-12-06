@@ -107,7 +107,7 @@ fn receive_wire(session: &mut Session, connection: u64, opcode: u8, bytes: &[u8]
     let message = MessageReassembly::default()
         .receive(opcode, true, 0, bytes.len(), bytes)
         .expect("complete downlink message");
-    session.receive(connection, message, Instant::now(), || {})
+    session.receive(connection, message, Instant::now(), || 0)
 }
 
 fn segment(session: &mut Session, connection: u64, epoch: TurnEpoch, segment: u64) {
@@ -274,7 +274,7 @@ fn binary_reassembly_reports_complete_oversized_messages_and_discards_misaligned
 #[test]
 fn idle_playback_has_no_frame_to_write() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     for completed in [0, 160, 320] {
         eof(&mut session, completed);
@@ -287,7 +287,7 @@ fn idle_playback_has_no_frame_to_write() {
 fn slow_packets_do_not_postpone_the_first_packet_open_deadline() {
     let t0 = Instant::now();
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     for ms in [0, 70] {
@@ -313,7 +313,7 @@ fn slow_packets_do_not_postpone_the_first_packet_open_deadline() {
 #[test]
 fn odd_pcm_after_valid_audio_invalidates_the_segment_and_its_end() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     let now = Instant::now();
@@ -331,7 +331,10 @@ fn odd_pcm_after_valid_audio_invalidates_the_segment_and_its_end() {
     assert_eq!(message.receive(2, false, 0, header.len(), header), None);
     let malformed = message.receive(0, true, 0, payload.len(), payload).unwrap();
     let mut muted = false;
-    assert!(session.receive(connection, malformed, now, || muted = true));
+    assert!(session.receive(connection, malformed, now, || {
+        muted = true;
+        0
+    }));
     assert!(muted);
     receive(
         &mut session,
@@ -355,7 +358,7 @@ fn odd_pcm_after_valid_audio_invalidates_the_segment_and_its_end() {
 #[test]
 fn malformed_audio_for_an_older_segment_does_not_poison_current_audio() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     segment(&mut session, connection, PROACTIVE, 7);
@@ -392,7 +395,7 @@ fn malformed_audio_for_an_older_segment_does_not_poison_current_audio() {
 #[test]
 fn missing_segment_identity_in_current_pcm_invalidates_unconfirmed_playback() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     segment(&mut session, connection, PROACTIVE, 7);
@@ -401,7 +404,10 @@ fn missing_segment_identity_in_current_pcm_invalidates_unconfirmed_playback() {
         .receive(2, true, 0, 8, &2_u64.to_le_bytes())
         .unwrap();
     let mut muted = false;
-    assert!(session.receive(connection, malformed, Instant::now(), || muted = true));
+    assert!(session.receive(connection, malformed, Instant::now(), || {
+        muted = true;
+        0
+    }));
     assert!(muted);
     assert!(!session.is_current(connection));
     eof(&mut session, 320);
@@ -413,7 +419,7 @@ fn short_press_fences_proactive_audio_until_the_matching_terminal() {
     let first_id = Uuid::from_u128(1);
     let second_id = Uuid::from_u128(2);
     let mut session = Session::new();
-    let first = session.begin_connection(first_id, || {});
+    let first = session.begin_connection(first_id, || 0);
     assert!(session.button(true, || 0));
     assert!(session.connected(first));
     assert!(session.button(false, || 0));
@@ -471,7 +477,7 @@ fn short_press_fences_proactive_audio_until_the_matching_terminal() {
     eof(&mut session, 320);
     assert_playback_ack(&mut session, first, new_proactive, 9);
 
-    let second = session.begin_connection(second_id, || {});
+    let second = session.begin_connection(second_id, || 0);
     assert!(session.connected(second));
     assert!(!receive(&mut session, first, started(PROACTIVE)));
     assert!(session.button(true, || 0));
@@ -484,7 +490,7 @@ fn short_press_fences_proactive_audio_until_the_matching_terminal() {
 fn overflow_fails_the_whole_segment_and_never_acknowledges_it() {
     let t0 = Instant::now();
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     let audio = |segment| {
@@ -507,7 +513,10 @@ fn overflow_fails_the_whole_segment_and_never_acknowledges_it() {
     }
     let mut muted = false;
     let overflow_at = t0 + Duration::from_millis(1);
-    assert!(session.receive(connection, audio(7), overflow_at, || muted = true));
+    assert!(session.receive(connection, audio(7), overflow_at, || {
+        muted = true;
+        0
+    }));
     assert!(muted);
     assert_eq!(session.playback_deadline(), None);
     assert!(!session.receive(connection, audio(7), overflow_at, || {
@@ -521,8 +530,8 @@ fn overflow_fails_the_whole_segment_and_never_acknowledges_it() {
     assert!(session.begin_send(connection).is_none());
 
     let next_at = t0 + Duration::from_millis(20);
-    assert!(session.receive(connection, audio(8), next_at, || {}));
-    assert!(session.receive(connection, end(8), next_at, || {}));
+    assert!(session.receive(connection, audio(8), next_at, || 0));
+    assert!(session.receive(connection, end(8), next_at, || 0));
     let frame = session
         .playback_frame(next_at, 320, false)
         .expect("next Spoken segment plays");
@@ -543,7 +552,7 @@ fn stack_frame_playback_hot_path_reuses_fixed_buffers() {
         SAMPLES_PER_FRAME * size_of::<i16>() + 2 * size_of::<usize>() + size_of::<u64>();
     assert!(!std::mem::needs_drop::<PlaybackFrame>());
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     let audio = || {
@@ -554,7 +563,7 @@ fn stack_frame_playback_hot_path_reuses_fixed_buffers() {
         })
     };
     for _ in 0..4 {
-        assert!(session.receive(connection, audio(), t0, || {}));
+        assert!(session.receive(connection, audio(), t0, || 0));
     }
     for index in 0..64 {
         let now = t0 + Duration::from_millis(index * 20);
@@ -565,14 +574,14 @@ fn stack_frame_playback_hot_path_reuses_fixed_buffers() {
         assert!(size_of_val(&frame) <= frame_size_bound);
         assert_eq!(frame.samples().len(), SAMPLES_PER_FRAME);
         assert!(session.output_written(frame, start..start + SAMPLES_PER_FRAME as u64));
-        assert!(session.receive(connection, audio(), now, || {}));
+        assert!(session.receive(connection, audio(), now, || 0));
     }
 }
 
 #[test]
 fn each_spoken_segment_waits_for_its_own_dma_drain_after_submit() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     segment(&mut session, connection, PROACTIVE, 7);
@@ -594,7 +603,7 @@ fn each_spoken_segment_waits_for_its_own_dma_drain_after_submit() {
 #[test]
 fn final_fifo_eof_without_network_input_sends_one_playback_ack() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     segment(&mut session, connection, PROACTIVE, 7);
@@ -614,7 +623,7 @@ fn final_fifo_eof_without_network_input_sends_one_playback_ack() {
 #[test]
 fn late_segment_end_still_waits_for_the_submitted_audio() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     receive_audio(
@@ -662,7 +671,7 @@ fn late_segment_end_still_waits_for_the_submitted_audio() {
 #[test]
 fn segment_end_after_fifo_drain_is_acknowledged_at_the_next_playback_check() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     session.receive(
@@ -673,7 +682,7 @@ fn segment_end_after_fifo_drain_is_acknowledged_at_the_next_playback_check() {
             samples: vec![3000; 320],
         }),
         Instant::now(),
-        || {},
+        || 0,
     );
     let deadline = session.playback_deadline().expect("pending prebuffer");
     let pcm = session.playback_frame(deadline, 0, false).expect("PCM");
@@ -692,7 +701,7 @@ fn segment_end_after_fifo_drain_is_acknowledged_at_the_next_playback_check() {
             segment: 7
         }),
         Instant::now(),
-        || {},
+        || 0,
     ));
     eof(&mut session, 560);
     assert_playback_ack(&mut session, connection, PROACTIVE, 7);
@@ -703,7 +712,7 @@ fn segment_end_after_fifo_drain_is_acknowledged_at_the_next_playback_check() {
             segment: 7
         }),
         Instant::now(),
-        || {},
+        || 0,
     ));
     eof(&mut session, 560);
     assert!(session.begin_send(connection).is_none());
@@ -712,7 +721,7 @@ fn segment_end_after_fifo_drain_is_acknowledged_at_the_next_playback_check() {
 #[test]
 fn partial_write_cleared_during_submission_cannot_acknowledge_a_spoken_segment() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     segment(&mut session, connection, PROACTIVE, 7);
@@ -724,7 +733,10 @@ fn partial_write_cleared_during_submission_cannot_acknowledge_a_spoken_segment()
         connection,
         DownlinkMessage::Control(VoiceEvent::TurnFailed { epoch: PROACTIVE }),
         Instant::now(),
-        || muted = true,
+        || {
+            muted = true;
+            0
+        },
     );
     assert!(muted);
     assert!(!session.frame_is_current(&frame));
@@ -739,7 +751,7 @@ fn partial_write_cleared_during_submission_cannot_acknowledge_a_spoken_segment()
 #[test]
 fn incomplete_board_write_mutes_and_keeps_the_link_for_the_failure_terminal() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     segment(&mut session, connection, PROACTIVE, 7);
@@ -749,7 +761,10 @@ fn incomplete_board_write_mutes_and_keeps_the_link_for_the_failure_terminal() {
     assert!(session.frame_is_current(&frame));
     assert!(!session.output_written(frame, 0..160));
     let mut muted = false;
-    session.output_failed(|| muted = true);
+    session.output_failed(|| {
+        muted = true;
+        0
+    });
     assert!(muted);
     assert_eq!(session.status(), BusinessState::Error);
     assert!(session.is_current(connection));
@@ -765,7 +780,7 @@ fn incomplete_board_write_mutes_and_keeps_the_link_for_the_failure_terminal() {
 #[test]
 fn old_terminal_and_pcm_cannot_reopen_the_floor_or_clear_a_newer_press() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     segment(&mut session, connection, PROACTIVE, 7);
@@ -849,7 +864,7 @@ fn old_terminal_and_pcm_cannot_reopen_the_floor_or_clear_a_newer_press() {
 fn working_is_visible_between_audible_segments_and_terminals_settle_immediately() {
     for failed in [false, true] {
         let mut session = Session::new();
-        let connection = session.begin_connection(Uuid::nil(), || {});
+        let connection = session.begin_connection(Uuid::nil(), || 0);
         assert!(session.connected(connection));
         assert!(session.button(true, || 0));
         assert_eq!(session.status(), BusinessState::Listening);
@@ -864,6 +879,15 @@ fn working_is_visible_between_audible_segments_and_terminals_settle_immediately(
         drain(&mut session, 0..SAMPLES_PER_FRAME as u64);
         assert!(session.playback_frame(Instant::now(), 0, true).is_none());
         assert_eq!(session.status(), BusinessState::Speaking);
+        assert!(receive(
+            &mut session,
+            connection,
+            VoiceEvent::TurnState {
+                epoch: USER,
+                phase: TurnPhase::Working,
+            }
+        ));
+        assert_eq!(session.status(), BusinessState::Speaking);
         let playing = session.presentation_serial();
         assert!(session.playback_frame(Instant::now(), 0, false).is_none());
         assert_eq!(session.presentation_serial(), playing, "only an underrun");
@@ -876,16 +900,8 @@ fn working_is_visible_between_audible_segments_and_terminals_settle_immediately(
             playing,
             "confirmed drain settles the face"
         );
-        assert_playback_ack(&mut session, connection, USER, 1);
-        assert!(receive(
-            &mut session,
-            connection,
-            VoiceEvent::TurnState {
-                epoch: USER,
-                phase: TurnPhase::Working,
-            }
-        ));
         assert_eq!(session.status(), BusinessState::Working);
+        assert_playback_ack(&mut session, connection, USER, 1);
 
         segment(&mut session, connection, USER, 2);
         drain(
@@ -911,7 +927,7 @@ fn working_is_visible_between_audible_segments_and_terminals_settle_immediately(
 #[test]
 fn failure_while_held_stops_capture_until_a_fresh_press() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(session.button(true, || 0));
     assert_eq!(session.begin_send(connection), Some(acquire(USER)));
@@ -939,7 +955,7 @@ fn failure_while_held_stops_capture_until_a_fresh_press() {
 #[test]
 fn disconnect_clears_output_and_requires_a_fresh_press_even_if_held() {
     let mut session = Session::new();
-    let first = session.begin_connection(Uuid::nil(), || {});
+    let first = session.begin_connection(Uuid::nil(), || 0);
     session.connected(first);
     assert!(receive(&mut session, first, started(PROACTIVE)));
     segment(&mut session, first, PROACTIVE, 7);
@@ -951,10 +967,13 @@ fn disconnect_clears_output_and_requires_a_fresh_press_even_if_held() {
     assert_eq!(session.begin_send(first), Some(acquire(USER)));
     session.push_capture(old_capture, &[555]);
     let mut muted = false;
-    assert!(session.disconnect(first, || muted = true));
+    assert!(session.disconnect(first, || {
+        muted = true;
+        0
+    }));
     assert!(muted);
     assert_eq!(session.status(), BusinessState::Offline);
-    let second = session.begin_connection(Uuid::nil(), || {});
+    let second = session.begin_connection(Uuid::nil(), || 0);
     assert!(!session.connected(first));
     assert_eq!(session.status(), BusinessState::Connecting);
     assert!(session.connected(second));
@@ -996,7 +1015,7 @@ fn disconnect_clears_output_and_requires_a_fresh_press_even_if_held() {
 #[test]
 fn rapid_presses_discard_queued_audio_in_wire_order() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     for _ in 0..3 {
         assert!(session.button(true, || 0));
@@ -1023,7 +1042,7 @@ fn rapid_presses_discard_queued_audio_in_wire_order() {
 
 #[test]
 fn press_during_paused_write_keeps_the_in_flight_ack_first() {
-    let device = Device::new(|| {});
+    let device = Device::new(|| 0);
     let connection = device.begin_connection(Uuid::nil());
     device.update(|session, _| session.connected(connection));
     device.with_session(|session| {
@@ -1089,7 +1108,7 @@ fn press_during_paused_write_keeps_the_in_flight_ack_first() {
 
 #[test]
 fn callbacks_from_a_paused_socket_cannot_use_the_replacement_connection() {
-    let device = Device::new(|| {});
+    let device = Device::new(|| 0);
     let old = device.begin_connection(Uuid::nil());
     assert!(device.update(|session, _| session.connected(old)));
     assert!(device.update(|session, _| session.button(true, || 0)));
@@ -1130,7 +1149,7 @@ fn callbacks_from_a_paused_socket_cannot_use_the_replacement_connection() {
 #[test]
 fn microphone_read_crossing_release_and_press_is_discarded() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert!(session.button(true, || 0));
     let old_token = session.capture_token().unwrap();
@@ -1159,7 +1178,7 @@ fn microphone_read_crossing_release_and_press_is_discarded() {
 fn physical_edges_publish_immediate_listening_and_thinking() {
     let mut session = Session::new();
     let initial_serial = session.presentation_serial();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     assert!(session.connected(connection));
     assert_eq!(session.presentation_serial(), initial_serial);
     assert!(session.button(true, || 0));
@@ -1178,7 +1197,7 @@ fn physical_edges_publish_immediate_listening_and_thinking() {
 #[test]
 fn only_physical_press_sends_little_endian_mono_between_down_and_up() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     // Neither a remote state nor speaker activity can start the microphone uplink.
     receive(&mut session, connection, started(USER));
@@ -1229,7 +1248,7 @@ fn barge_in_reports_only_current_segment_pcm_at_mute() {
     for (completed, ack_queued, expected) in [(320, false, 0), (480, false, 160), (640, true, 320)]
     {
         let mut session = Session::new();
-        let connection = session.begin_connection(Uuid::nil(), || {});
+        let connection = session.begin_connection(Uuid::nil(), || 0);
         assert!(session.connected(connection));
         assert!(receive(&mut session, connection, started(PROACTIVE)));
 
@@ -1264,9 +1283,50 @@ fn barge_in_reports_only_current_segment_pcm_at_mute() {
 }
 
 #[test]
+fn barge_in_after_output_failure_reports_the_latched_cursor_without_acknowledging() {
+    for terminal_before_press in [false, true] {
+        let mut session = Session::new();
+        let connection = session.begin_connection(Uuid::nil(), || 0);
+        assert!(session.connected(connection));
+        assert!(receive(&mut session, connection, started(PROACTIVE)));
+        segment(&mut session, connection, PROACTIVE, 7);
+        drain(&mut session, 0..320);
+        session.output_failed(|| 160);
+        eof(&mut session, 320);
+        assert!(session.begin_send(connection).is_none());
+        assert!(!receive(
+            &mut session,
+            connection,
+            VoiceEvent::SegmentEnd {
+                epoch: PROACTIVE,
+                segment: 7,
+            }
+        ));
+        if terminal_before_press {
+            assert!(receive(
+                &mut session,
+                connection,
+                VoiceEvent::TurnFailed { epoch: PROACTIVE }
+            ));
+        }
+        assert!(session.button(true, || 0));
+        assert_eq!(
+            session.begin_send(connection),
+            Some(uplink(DeviceEvent::AcquireFloor {
+                epoch: USER,
+                interrupted: (!terminal_before_press).then_some(protocol::voice::PlayoutCursor {
+                    segment: 7,
+                    played_samples: 160,
+                }),
+            }))
+        );
+    }
+}
+
+#[test]
 fn overflow_of_next_segment_preserves_prior_drained_segment_ack() {
     let mut session = Session::new();
-    let connection = session.begin_connection(Uuid::nil(), || {});
+    let connection = session.begin_connection(Uuid::nil(), || 0);
     session.connected(connection);
     assert!(receive(&mut session, connection, started(PROACTIVE)));
     let t0 = Instant::now();
@@ -1286,7 +1346,10 @@ fn overflow_of_next_segment_preserves_prior_drained_segment_ack() {
                 samples: vec![1000; SAMPLES_PER_FRAME],
             }),
             t0,
-            || muted = true,
+            || {
+                muted = true;
+                0
+            },
         );
     }
     assert!(muted);
@@ -1297,7 +1360,7 @@ fn overflow_of_next_segment_preserves_prior_drained_segment_ack() {
             segment: 8,
         }),
         t0,
-        || {},
+        || 0,
     );
     eof(&mut session, 10_000);
     assert_playback_ack(&mut session, connection, PROACTIVE, 7);

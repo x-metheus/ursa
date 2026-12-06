@@ -101,6 +101,7 @@ pub struct Session {
     latest_segment: Option<u64>,
     receiving_segment: Option<u64>,
     playback_segment: Option<u64>,
+    failed_playout: Option<PlayoutCursor>,
     segment_pcm_start: u64,
     first_pcm_reported: bool,
     #[cfg(target_os = "espidf")]
@@ -135,6 +136,7 @@ impl Session {
             latest_segment: None,
             receiving_segment: None,
             playback_segment: None,
+            failed_playout: None,
             segment_pcm_start: 0,
             first_pcm_reported: false,
             #[cfg(target_os = "espidf")]
@@ -148,7 +150,7 @@ impl Session {
         }
     }
 
-    pub fn begin_connection(&mut self, correlation_id: Uuid, mute: impl FnOnce()) -> u64 {
+    pub fn begin_connection(&mut self, correlation_id: Uuid, mute: impl FnOnce() -> u64) -> u64 {
         self.reset_link(mute);
         self.correlation_id = correlation_id;
         self.connecting = true;
@@ -168,7 +170,7 @@ impl Session {
         self.connection == connection
     }
 
-    pub fn disconnect(&mut self, connection: u64, mute: impl FnOnce()) -> bool {
+    pub fn disconnect(&mut self, connection: u64, mute: impl FnOnce() -> u64) -> bool {
         if !self.is_current(connection) {
             return false;
         }
@@ -177,7 +179,7 @@ impl Session {
     }
 
     #[cfg(any(target_os = "espidf", test))]
-    pub fn output_failed(&mut self, mute: impl FnOnce()) {
+    pub fn output_failed(&mut self, mute: impl FnOnce() -> u64) {
         if let Some(segment) = self.playback_segment {
             // Invalidate the incomplete segment. Keep the link so the server can
             // finish the turn with TurnFailed when the acknowledgment expires.
@@ -190,7 +192,7 @@ impl Session {
         }
     }
 
-    fn reset_link(&mut self, mute: impl FnOnce()) {
+    fn reset_link(&mut self, mute: impl FnOnce() -> u64) {
         self.connection = self.connection.wrapping_add(1);
         self.correlation_id = Uuid::nil();
         self.linked = false;
@@ -246,7 +248,7 @@ impl Session {
                         }));
                 } else {
                     // A new connection starts a fresh epoch range. Playback is already muted.
-                    self.reset_link(|| {});
+                    self.reset_link(|| 0);
                 }
             }
             let played_samples = interrupted.map(|cursor| cursor.played_samples);
@@ -277,6 +279,7 @@ impl Session {
     }
 
     fn advance_turn(&mut self) {
+        self.failed_playout = None;
         self.turn_generation = self.turn_generation.wrapping_add(1);
         self.capturing = false;
         self.captured_audio = false;
@@ -406,14 +409,11 @@ impl Session {
     }
 
     fn interrupted_playout(&self, completed_pcm: u64) -> Option<PlayoutCursor> {
+        if let Some(cursor) = self.failed_playout {
+            return Some(cursor);
+        }
         if let Some(segment) = self.playback_segment {
-            let played_samples = completed_pcm
-                .saturating_sub(self.segment_pcm_start)
-                .min(self.playback.received_samples() - self.segment_pcm_start);
-            return Some(PlayoutCursor {
-                segment,
-                played_samples,
-            });
+            return Some(self.playout_cursor(segment, completed_pcm));
         }
         // A drained segment can have a queued ACK that the press will invalidate.
         // An ACK already taken by the sole socket writer precedes AcquireFloor on the wire.
@@ -430,6 +430,16 @@ impl Session {
         })
     }
 
+    fn playout_cursor(&self, segment: u64, completed_pcm: u64) -> PlayoutCursor {
+        let played_samples = completed_pcm
+            .saturating_sub(self.segment_pcm_start)
+            .min(self.playback.received_samples() - self.segment_pcm_start);
+        PlayoutCursor {
+            segment,
+            played_samples,
+        }
+    }
+
     /// 作废已静音的缓冲、在途的播放帧和待发送的 Playback acknowledgment。
     /// 保留最近的段号，使被清空的段不能继续接收音频或匹配段尾。
     fn clear_playback(&mut self) {
@@ -444,8 +454,12 @@ impl Session {
 
     /// 当前段失败时静音并清空缓冲，但保留此前已从硬件排空、
     /// 尚在发送队列中的更早段 Playback acknowledgment。
-    fn fail_segment(&mut self, failed_segment: u64, mute: impl FnOnce()) {
-        mute();
+    fn fail_segment(&mut self, failed_segment: u64, mute: impl FnOnce() -> u64) {
+        let completed_pcm = mute();
+        // The server may still be waiting for this segment. Keep its evidence for barge-in.
+        if self.failed_playout.is_none() {
+            self.failed_playout = Some(self.playout_cursor(failed_segment, completed_pcm));
+        }
         self.audible = false;
         self.playback.clear();
         self.receiving_segment = None;
@@ -516,7 +530,7 @@ impl Session {
         connection: u64,
         message: DownlinkMessage,
         now: Instant,
-        mute: impl FnOnce(),
+        mute: impl FnOnce() -> u64,
     ) -> bool {
         if !self.linked || !self.is_current(connection) {
             return false;

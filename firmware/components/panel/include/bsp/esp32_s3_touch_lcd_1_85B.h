@@ -183,7 +183,7 @@ extern "C" {
  */
 esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config, const i2s_event_callbacks_t *tx_callbacks);
 
-/** 读取当前代数并调用 ursa_audio_write_generation。 */
+/** 读取当前代数并调用 ursa_audio_write_pcm_generation。 */
 esp_err_t ursa_audio_write(const int16_t *mono, int samples, ursa_audio_range_t *accepted);
 
 /** 调用方取播放帧时一并读取代数。清空后，旧代数的写入不能继续接收样本。 */
@@ -196,8 +196,8 @@ uint64_t ursa_audio_generation(void);
  * 接收只表示进入播放队列。清空可能丢弃这些样本；排空位置由 ursa_audio_output_position 报告。
  * 播放期间不得并行调用 esp_codec_dev_write。
  */
-esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, int valid_pcm,
-                                      uint64_t generation, ursa_audio_range_t *accepted);
+esp_err_t ursa_audio_write_pcm_generation(const int16_t *mono, int samples, int valid_pcm,
+                                         uint64_t generation, ursa_audio_range_t *accepted);
 
 /** Greatest endpoint proven past GDMA/I2S FIFOs by a subsequent descriptor EOF.
  * Never estimated from time or queue emptiness; adds at most one descriptor's latency.
@@ -213,7 +213,7 @@ uint64_t ursa_audio_output_position(void);
 bool ursa_audio_output_active(void);
 
 /** Mute and discard staged PCM, returning the valid PCM confirmed in the previous generation. */
-uint64_t ursa_audio_clear(void);
+uint64_t ursa_audio_mute_and_latch_pcm(void);
 
 /**
  * @brief Get codec I2S interface (initialized in bsp_audio_init)

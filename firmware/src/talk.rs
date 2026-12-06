@@ -26,7 +26,7 @@ struct AcceptedAudioRange {
 unsafe extern "C" {
     fn ursa_audio_start(rate: i32, volume: i32) -> i32;
     fn ursa_audio_read(data: *mut u8, len: i32) -> i32;
-    fn ursa_audio_write_generation(
+    fn ursa_audio_write_pcm_generation(
         samples: *const i16,
         count: i32,
         valid_pcm: i32,
@@ -38,7 +38,7 @@ unsafe extern "C" {
     fn ursa_audio_output_active() -> bool;
     fn ursa_audio_wait_event(timeout_ms: u32) -> i32;
     fn ursa_audio_notify_playback();
-    fn ursa_audio_clear() -> u64;
+    fn ursa_audio_mute_and_latch_pcm() -> u64;
     fn ursa_button_init() -> i32;
     fn ursa_button_pressed() -> i32;
 }
@@ -87,13 +87,9 @@ fn spawn(name: &str, stack: usize, device: &Arc<Device>, run: fn(Arc<Device>)) {
     }
 }
 
-pub(crate) fn mute() {
-    let _ = mute_and_latch_pcm();
-}
-
-fn mute_and_latch_pcm() -> u64 {
+pub(crate) fn mute_and_latch_pcm() -> u64 {
     // SAFETY: The board owns output state and serializes this snapshot with DMA callbacks.
-    unsafe { ursa_audio_clear() }
+    unsafe { ursa_audio_mute_and_latch_pcm() }
 }
 
 fn notify_playback() {
@@ -112,7 +108,7 @@ fn button(device: Arc<Device>) {
             changed_at = Instant::now();
         } else if raw != held && changed_at.elapsed() >= BUTTON_DEBOUNCE {
             held = raw;
-            device.update(|session, _| session.button(held, mute_and_latch_pcm));
+            device.update(|session, mute| session.button(held, mute));
             screen::note_activity();
         }
         std::thread::sleep(BUTTON_POLL);
@@ -169,7 +165,7 @@ fn playback(device: Arc<Device>) {
         let mut accepted = AcceptedAudioRange::default();
         // SAFETY: PCM 和区间结构在同步调用期间有效。板级在代数变化时取消等待。
         let written = unsafe {
-            ursa_audio_write_generation(
+            ursa_audio_write_pcm_generation(
                 samples.as_ptr(),
                 sample_count as i32,
                 frame.pcm_samples() as i32,

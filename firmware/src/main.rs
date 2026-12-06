@@ -100,7 +100,7 @@ fn main() {
     ui.on_wifi_opened(|| log::info!("配网页已打开"));
     ui.on_wifi_closed(|| log::info!("配网页已关闭"));
 
-    let device = Arc::new(voice::Device::new(talk::mute));
+    let device = Arc::new(voice::Device::new(talk::mute_and_latch_pcm));
     wifi::start(Arc::clone(&device));
     talk::start(&device);
 
