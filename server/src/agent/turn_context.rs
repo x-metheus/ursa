@@ -12,12 +12,12 @@ use tracing::Span;
 use super::{
     AgentError, SpokenTurn,
     background_results::{ResultDelivery, ResultSegment},
-    conversations::{ConversationWriter, Sessions, SourceRef},
+    conversations::{ConversationWriter, Sessions, SourceRef, VisibleConversations},
     turn_cache::{HistorySnapshot, HistoryVersion, TurnCache, TurnCandidate},
     working_memory::{ProfilePrompt, WorkingMemory},
 };
 
-/// Owns the locks that protect prewarm revalidation and the turn through reply publication.
+/// Owns the locks for prewarm revalidation, input, and any direct history writes.
 pub(super) struct TurnContext {
     writer: Option<ConversationWriter>,
     cache: Arc<TurnCache>,
@@ -126,7 +126,15 @@ impl TurnContext {
             .await
     }
 
-    /// Publish the reply history while the turn still owns both locks.
+    /// Release write ownership for playback settlements and keep the model's inputs visible.
+    pub(super) fn release_writer(&mut self) -> VisibleConversations {
+        self.writer
+            .take()
+            .expect("turn owns its Conversation writer")
+            .into_visible()
+    }
+
+    /// Publish the text-mode reply while the turn still owns both locks.
     pub(super) async fn save_reply(
         &mut self,
         messages: Vec<Message>,

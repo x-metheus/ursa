@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     AgentError,
     background_results::{BackgroundResultId, ResultSegment},
+    history_writeback::SettlementId,
     message_history,
     observations::{self, Observation, Observations},
     subagents::SubagentReportId,
@@ -28,6 +29,7 @@ const LOG_PREFIX: &str = "conversation-";
 const LOG_SUFFIX: &str = ".jsonl";
 const SUBAGENT_REPORT_AUTHOR: &str = "ursa-subagent-report";
 const SCHEDULED_EXECUTION_AUTHOR: &str = "ursa-scheduled-execution";
+const SETTLEMENT_AUTHOR: &str = "ursa-history-settlement";
 
 /// Stable within the single user's data directory and independent of device connections.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -384,6 +386,10 @@ impl ConversationWriter {
         &self.history
     }
 
+    pub(super) fn into_visible(self) -> VisibleConversations {
+        self.visible
+    }
+
     pub(super) fn save_input(&mut self, input: Message) -> Result<SourceRef, AgentError> {
         let id = self.history.push(input);
         self.save()?;
@@ -401,6 +407,37 @@ impl ConversationWriter {
         }
         message_history::validate(&self.history)?;
         self.save()
+    }
+
+    /// Apply one observed segment or tool batch under the Conversation writer lock.
+    pub(super) fn save_settlement(
+        &mut self,
+        id: &SettlementId,
+        messages: &[Message],
+    ) -> Result<bool, AgentError> {
+        if self.history.index_of(id.input().message_id).is_none() {
+            return Ok(false);
+        }
+        let author = Author {
+            request: Some(RequestId(id.storage_key())),
+            ..Author::plugin(SETTLEMENT_AUTHOR)
+        };
+        if self
+            .history
+            .entries()
+            .any(|entry| entry.author == Some(&author))
+        {
+            return Ok(false);
+        }
+        // One Rig change keeps the call and result together even if the log append is torn.
+        let end = self.history.messages().len();
+        let entries = messages
+            .iter()
+            .map(|message| Entry::new(message.clone()).by(author.clone()));
+        self.history.splice(end..end, entries, author.clone());
+        message_history::validate(&self.history)?;
+        self.save()?;
+        Ok(true)
     }
 
     /// Store each generated result once per Conversation using its stable origin ID.

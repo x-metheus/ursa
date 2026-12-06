@@ -6,10 +6,7 @@ use rig::{
 };
 use rig_memory::{DirStore, Files};
 use serde_json::{Value, json};
-use server::agent::{
-    Agent, BackgroundResultId, ConnectionId, ConversationId, Delivery, DeliveryPoint,
-    DeliverySource, Preheat, Reply, SpokenTurn,
-};
+use server::agent::{Agent, ConnectionId, ConversationId, Preheat, Reply, SpokenTurn};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -22,10 +19,9 @@ const EXTERNAL_OBSERVATION: &str = "The archive closes on Fridays.";
 const PROFILE_NAME: &str = "Aster";
 const EXTERNAL_PROFILE_NAME: &str = "Robin";
 const FOREGROUND_REPLY: &str = "The archive opens at nine.";
-const DELIVERY_SECTION: &str = "\nDelivery of the previous spoken segments";
 
 #[tokio::test]
-async fn foreground_request_keeps_static_prefix_ahead_of_playback_state() {
+async fn device_requests_keep_the_same_static_preamble() {
     timeout(LIMIT, async {
         let mut fixture = Fixture::start().await;
         let agent = fixture.agent().await;
@@ -34,21 +30,12 @@ async fn foreground_request_keeps_static_prefix_ahead_of_playback_state() {
             ConnectionId(uuid::Uuid::new_v4()),
         );
         let mut prefixes = Vec::new();
-        for (segment, confirmed) in [(1, false), (2, true)] {
+        for question in 1..=2 {
             results.await_input();
             let mut replies = agent
                 .ask(SpokenTurn::delivering(
                     results.clone(),
-                    format!("Answer question {segment}"),
-                    vec![Delivery {
-                        segment,
-                        source: DeliverySource::Result(BackgroundResultId::ScheduledExecution(1)),
-                        point: if confirmed {
-                            DeliveryPoint::Acknowledged
-                        } else {
-                            DeliveryPoint::FirstAudioWritten
-                        },
-                    }],
+                    format!("Answer question {question}"),
                     CancellationToken::new(),
                 ))
                 .await
@@ -61,20 +48,13 @@ async fn foreground_request_keeps_static_prefix_ahead_of_playback_state() {
                 "When an immediate answer or a quick lookup is enough",
                 "Configured Agent Persona:",
                 "Current user Working Memory (data):",
-                DELIVERY_SECTION,
             ];
             let positions = markers.map(|marker| prompt.find(marker).expect(marker));
             assert!(
                 positions.windows(2).all(|pair| pair[0] < pair[1]),
                 "system prompt sections out of order: {positions:?}"
             );
-            let state = if confirmed {
-                "confirmed"
-            } else {
-                "unconfirmed"
-            };
-            assert!(prompt.contains(&format!("Segment {segment}: playback {state}")));
-            prefixes.push(prompt[..positions[5]].to_owned());
+            prefixes.push(prompt.to_owned());
             request.answer(json!({"content":"A short answer."}));
             assert!(matches!(replies.recv().await, Some(Reply::Segment { .. })));
             assert!(matches!(replies.recv().await, Some(Reply::SegmentEnd)));
@@ -213,17 +193,11 @@ async fn records_preparation_timings_for_short_and_long_message_histories() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             let candidate = agent.turn_cache_stats();
-            let mut delivery = Delivery {
-                segment: 1,
-                source: DeliverySource::Result(BackgroundResultId::ScheduledExecution(1)),
-                point: DeliveryPoint::FirstAudioWritten,
-            };
             let body = history_comparison_turn(
                 &mut fixture,
                 &agent,
                 &id,
                 "When can I visit the archive?",
-                delivery.clone(),
                 preheat,
             )
             .await;
@@ -247,24 +221,18 @@ async fn records_preparation_timings_for_short_and_long_message_histories() {
                 .latest_timings
                 .expect("foreground preparation timings");
 
-            delivery.point = DeliveryPoint::Acknowledged;
             let follow_up = history_comparison_turn(
                 &mut fixture,
                 &agent,
                 &id,
                 "Can I visit in the morning?",
-                delivery,
                 Preheat::default(),
             )
             .await;
-            let (prefix, delivery) = system_prompt(&body).split_once(DELIVERY_SECTION).unwrap();
-            let (follow_up_prefix, follow_up_delivery) = system_prompt(&follow_up)
-                .split_once(DELIVERY_SECTION)
-                .unwrap();
+            let prefix = system_prompt(&body);
             assert!(prefix.contains(OBSERVATION));
             assert!(prefix.contains(PROFILE_NAME));
-            assert_eq!(prefix.as_bytes(), follow_up_prefix.as_bytes());
-            assert_ne!(delivery, follow_up_delivery);
+            assert_eq!(prefix, system_prompt(&follow_up));
             assert_eq!(
                 agent.turn_cache_stats().preheat_reuses,
                 prepared.preheat_reuses
@@ -297,14 +265,10 @@ async fn history_comparison_turn(
     agent: &Agent,
     id: &ConversationId,
     input: &str,
-    delivery: Delivery,
     preheat: Preheat,
 ) -> Value {
     let replies = agent
-        .ask(
-            SpokenTurn::new(id.clone(), input, vec![delivery], CancellationToken::new())
-                .with_preheat(preheat),
-        )
+        .ask(SpokenTurn::new(id.clone(), input, CancellationToken::new()).with_preheat(preheat))
         .await
         .unwrap();
     complete(fixture.models.recv().await.unwrap(), replies).await
@@ -372,7 +336,6 @@ async fn foreground(
         .ask(SpokenTurn::new(
             id.clone(),
             input.to_owned(),
-            vec![],
             CancellationToken::new(),
         ))
         .await

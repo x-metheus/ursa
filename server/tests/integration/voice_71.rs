@@ -130,7 +130,7 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
 }
 
 #[tokio::test]
-async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_turn() {
+async fn pressing_during_playback_mutes_and_omits_unconfirmed_speech_from_the_next_turn() {
     timeout(LIMIT, async {
         let tail = Arc::new(TailGate::default());
         let mut fixture = Fixture::start(Some(tail.clone()), None).await;
@@ -177,19 +177,8 @@ async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_tur
         device.record(&PCM_MARKER).await;
         let request = fixture.models.recv().await.unwrap();
         assert_transcript(&request);
-        let preamble = request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|message| message["role"] == "system")
-            .expect("system message carrying the previous Delivery fact")["content"]
-            .to_string();
-        assert!(preamble.contains("Segment 1: playback unconfirmed"));
-        assert!(
-            preamble.contains(
-                "the whole segment is unconfirmed and the device may have heard part of it"
-            )
-        );
+        let history = request["messages"].as_array().unwrap();
+        assert!(history.iter().all(|message| message["role"] != "assistant"));
 
         let (segment, pcm) = device.collect_segment_audio().await;
         assert!(segment >= 2);

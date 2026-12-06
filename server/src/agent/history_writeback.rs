@@ -1,0 +1,252 @@
+//! Orders observed speech and tool exchanges for each Conversation.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use rig::completion::Message;
+use tokio::{sync::Notify, task::spawn_blocking, time};
+
+use super::{
+    AgentError, ConversationId, SourceRef, conversations::Sessions,
+    observations::ObservationMaintenance,
+};
+
+/// A spoken reply is identified by its saved input and its ordinal within that turn.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplySource {
+    pub(super) input: SourceRef,
+    pub(super) ordinal: usize,
+}
+
+impl ReplySource {
+    pub(super) fn first(input: SourceRef) -> Self {
+        Self { input, ordinal: 1 }
+    }
+
+    pub(super) fn advance(&mut self) {
+        self.ordinal += 1;
+    }
+}
+
+/// The caller waits this long for earlier settlements before failing a new User turn.
+pub(super) const WAIT_BUDGET: Duration = Duration::from_secs(2);
+const FIRST_RETRY: Duration = Duration::from_millis(25);
+const MAX_RETRY: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum SettlementId {
+    Speech(ReplySource),
+    Tools { input: SourceRef, batch: usize },
+}
+
+impl SettlementId {
+    pub(super) fn input(&self) -> &SourceRef {
+        match self {
+            Self::Speech(source) => &source.input,
+            Self::Tools { input, .. } => input,
+        }
+    }
+
+    /// The writer scopes this key to the Conversation containing the input.
+    pub(super) fn storage_key(&self) -> String {
+        match self {
+            Self::Speech(source) => {
+                format!("{}:speech:{}", source.input.message_id, source.ordinal)
+            }
+            Self::Tools { input, batch } => format!("{}:tools:{batch}", input.message_id),
+        }
+    }
+}
+
+/// One unresolved place in Message History, owned by the segment until it is played or dropped.
+pub struct PlaybackSettlement {
+    writeback: HistoryWriteback,
+    id: Option<SettlementId>,
+}
+
+impl PlaybackSettlement {
+    /// Transfer the text supported by playback evidence to the Conversation synchronously.
+    pub(crate) fn accept(mut self, played_text: String) {
+        let id = self.id.take().expect("playback has one settlement");
+        self.writeback
+            .resolve(&id, State::Ready([Message::assistant(played_text)].into()));
+    }
+}
+
+impl Drop for PlaybackSettlement {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.writeback.resolve(&id, State::Omitted);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct HistoryWriteback(Arc<Writeback>);
+
+struct Writeback {
+    sessions: Sessions,
+    observations: Arc<ObservationMaintenance>,
+    queues: Mutex<HashMap<ConversationId, VecDeque<Settlement>>>,
+    changed: Notify,
+}
+
+struct Settlement {
+    id: SettlementId,
+    state: State,
+}
+
+enum State {
+    PendingPlayback,
+    Ready(Arc<[Message]>),
+    Omitted,
+}
+
+impl HistoryWriteback {
+    pub(super) fn new(sessions: Sessions, observations: Arc<ObservationMaintenance>) -> Self {
+        Self(Arc::new(Writeback {
+            sessions,
+            observations,
+            queues: Mutex::default(),
+            changed: Notify::new(),
+        }))
+    }
+
+    pub(super) fn sessions(&self) -> &Sessions {
+        &self.0.sessions
+    }
+
+    pub(super) fn expect_playback(&self, source: ReplySource) -> PlaybackSettlement {
+        let id = SettlementId::Speech(source);
+        self.enqueue(id.clone(), State::PendingPlayback);
+        PlaybackSettlement {
+            writeback: self.clone(),
+            id: Some(id),
+        }
+    }
+
+    pub(super) fn record_tools(&self, input: &SourceRef, batch: usize, messages: Vec<Message>) {
+        if !messages.is_empty() {
+            self.enqueue(
+                SettlementId::Tools {
+                    input: input.clone(),
+                    batch,
+                },
+                State::Ready(messages.into()),
+            );
+        }
+    }
+
+    /// All previous turns have finished recording their entries before the Agent admits this turn.
+    /// Existing entries stay in the queue until the Conversation writer releases its lock.
+    pub(super) async fn drained(&self, conversation: &ConversationId) {
+        loop {
+            let changed = self.0.changed.notified();
+            if !self.queues().contains_key(conversation) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    fn queues(&self) -> MutexGuard<'_, HashMap<ConversationId, VecDeque<Settlement>>> {
+        self.0.queues.lock().expect("Conversation settlement queue")
+    }
+
+    fn enqueue(&self, id: SettlementId, state: State) {
+        let conversation = id.input().conversation.clone();
+        let mut queues = self.queues();
+        let queue = queues.entry(conversation.clone()).or_default();
+        let start = queue.is_empty();
+        queue.push_back(Settlement { id, state });
+        drop(queues);
+        if start {
+            let writeback = self.clone();
+            tokio::spawn(async move { writeback.write(conversation).await });
+        }
+    }
+
+    fn resolve(&self, id: &SettlementId, state: State) {
+        let mut queues = self.queues();
+        let slot = queues
+            .get_mut(&id.input().conversation)
+            .and_then(|queue| queue.iter_mut().find(|entry| &entry.id == id))
+            .expect("playback settlement is reserved before publication");
+        debug_assert!(matches!(slot.state, State::PendingPlayback));
+        slot.state = state;
+        drop(queues);
+        self.0.changed.notify_waiters();
+    }
+
+    async fn write(&self, conversation: ConversationId) {
+        let mut retry = FIRST_RETRY;
+        loop {
+            let changed = self.0.changed.notified();
+            let ready = {
+                let mut queues = self.queues();
+                let queue = queues
+                    .get_mut(&conversation)
+                    .expect("active Conversation queue");
+                while matches!(
+                    queue.front().map(|entry| &entry.state),
+                    Some(State::Omitted)
+                ) {
+                    queue.pop_front();
+                }
+                match queue.front() {
+                    None => {
+                        queues.remove(&conversation);
+                        self.0.changed.notify_waiters();
+                        return;
+                    }
+                    Some(Settlement {
+                        state: State::Ready(messages),
+                        id,
+                    }) => Some((id.clone(), Arc::clone(messages))),
+                    Some(_) => None,
+                }
+            };
+            let Some((id, messages)) = ready else {
+                changed.await;
+                continue;
+            };
+            let result = self.persist(id.clone(), messages).await;
+            match result {
+                Ok(appended) => {
+                    if appended {
+                        self.0.observations.schedule(&conversation);
+                    }
+                    let mut queues = self.queues();
+                    let queue = queues
+                        .get_mut(&conversation)
+                        .expect("active Conversation queue");
+                    // Keep the head reserved until the next iteration, including when the
+                    // queue has no other entries. Only this worker removes the queue.
+                    queue.front_mut().expect("settlement being written").state = State::Omitted;
+                    retry = FIRST_RETRY;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %conversation, ?id, "Message History writeback failed");
+                    time::sleep(retry).await;
+                    retry = (retry * 2).min(MAX_RETRY);
+                }
+            }
+        }
+    }
+
+    async fn persist(
+        &self,
+        id: SettlementId,
+        messages: Arc<[Message]>,
+    ) -> Result<bool, AgentError> {
+        let sessions = self.0.sessions.clone();
+        spawn_blocking(move || {
+            let mut writer = sessions.writer(id.input().conversation.clone())?;
+            writer.save_settlement(&id, &messages)
+        })
+        .await?
+    }
+}

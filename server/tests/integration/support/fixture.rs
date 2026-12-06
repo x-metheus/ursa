@@ -404,7 +404,6 @@ pub async fn ask(agent: &Agent, text: &str, cancel: CancellationToken) -> mpsc::
         .ask(SpokenTurn::new(
             ConversationId::default(),
             text,
-            vec![],
             cancel,
         ))
         .await
@@ -417,6 +416,7 @@ pub async fn segment(replies: &mut mpsc::Receiver<Reply>) -> String {
         match replies.recv().await {
             Some(Reply::Segment { text, .. }) => segment.push_str(&text),
             Some(Reply::SegmentEnd) => return segment,
+            Some(Reply::Working) => {}
             Some(Reply::Background(_)) => panic!("Standalone Agent emitted an automatic result"),
             Some(Reply::Failed) => panic!("Agent reply failed"),
             None => panic!("Agent closed before ending the segment"),
@@ -570,8 +570,13 @@ impl Device {
     }
 
     pub async fn receive(&mut self) -> VoiceEvent {
-        let frame = self.voice_frame().await;
-        self.observe_control(&frame)
+        loop {
+            let frame = self.voice_frame().await;
+            let event = self.observe_control(&frame);
+            if !matches!(event, VoiceEvent::TurnState { .. }) {
+                return event;
+            }
+        }
     }
 
     pub async fn expect_end(&mut self) {
@@ -600,11 +605,12 @@ impl Device {
                 );
                 return audio;
             }
-            // A finished user turn can hand the floor to a proactive turn before its PCM.
+            // Tool progress and proactive floor transitions can precede PCM.
             assert!(
                 matches!(
                     self.observe_control(&frame),
-                    VoiceEvent::TurnEnded { .. }
+                    VoiceEvent::TurnState { .. }
+                        | VoiceEvent::TurnEnded { .. }
                         | VoiceEvent::TurnStarted {
                             origin: TurnOrigin::Proactive,
                             ..
@@ -661,7 +667,7 @@ impl Device {
                 Message::Close(_) => return,
                 frame @ Message::Text(_) => assert!(matches!(
                     self.observe_control(&frame),
-                    VoiceEvent::TurnEnded { .. }
+                    VoiceEvent::TurnEnded { .. } | VoiceEvent::TurnState { .. }
                 )),
                 frame => panic!("unexpected message before close: {frame:?}"),
             }

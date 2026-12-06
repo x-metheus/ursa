@@ -42,9 +42,9 @@ use tokio_util::sync::CancellationToken;
 mod playout;
 
 use super::{
-    OpenSynthesis, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES, SegmentAudio, SpeechError,
-    SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput, SynthesisSession,
-    Transcribe, TurnTiming,
+    OpenSynthesis, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES, SegmentAudio, SegmentSource,
+    SpeechError, SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput,
+    SynthesisSession, Transcribe, Work,
     memory_transport::{MemoryDevice, pair},
     serve, session,
     transport::{
@@ -53,9 +53,8 @@ use super::{
     },
 };
 use crate::agent::{
-    Agent, BackgroundResultId, CandidateLatch, ConnectionId, ConversationId, Delivery,
-    DeliveryPoint, DeliverySource, Preheat, REPLY_QUEUE_INCREMENTS, Reply, ResultSegment,
-    SourceRef, SpokenTurn, SubagentReportId,
+    Agent, BackgroundResultId, CandidateLatch, ConnectionId, ConversationId, Preheat, Reply,
+    ResultSegment, SourceRef, SpokenTurn, SubagentReportId,
 };
 
 const USER: TurnEpoch = TurnEpoch::FIRST_USER;
@@ -319,7 +318,6 @@ async fn a_prewarm_released_after_a_concurrent_deletion_never_reaches_the_model(
         .ask(SpokenTurn::new(
             id,
             "Which way should I go next?",
-            vec![],
             CancellationToken::new(),
         ))
         .await
@@ -533,13 +531,8 @@ async fn submit_prewarmed(
     results.await_input();
     agent
         .ask(
-            SpokenTurn::delivering(
-                results,
-                "What should I remember?",
-                vec![],
-                CancellationToken::new(),
-            )
-            .with_preheat(preheat),
+            SpokenTurn::delivering(results, "What should I remember?", CancellationToken::new())
+                .with_preheat(preheat),
         )
         .await
         .unwrap()
@@ -1327,78 +1320,6 @@ async fn recording_beyond_sixty_seconds_sends_turn_failed_and_allows_a_new_press
 }
 
 #[tokio::test]
-async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
-    let source = DeliverySource::reply(&SourceRef {
-        conversation: ConversationId::default(),
-        message_id: "m1".parse().unwrap(),
-    });
-    let mut next_segment = 1;
-    let audio = SegmentAudio::new(
-        &mut next_segment,
-        "First reading.".into(),
-        source.clone(),
-        "turn",
-        ConnectionId(uuid::Uuid::nil()),
-        USER,
-        &stub_open_synthesis(),
-    )
-    .unwrap();
-    assert_eq!(audio.point, DeliveryPoint::Selected);
-
-    let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
-    let mut playback = Playback::new(
-        replies,
-        CancellationToken::new().drop_guard(),
-        String::new(),
-        tracing::Span::none(),
-    );
-    let turn = test_turn_timing();
-    let written = PlaybackWrite::Audio {
-        epoch: USER,
-        segment: 1,
-        samples: 2,
-    };
-    let _ = playback.written(written, &turn);
-    assert!(playback.facts.is_empty());
-    playback.play(audio);
-    assert_eq!(
-        playback.facts,
-        [Delivery {
-            segment: 1,
-            source,
-            point: DeliveryPoint::Delivering,
-        }]
-    );
-    playback.audio_queued(std::time::Instant::now());
-    let _ = playback.written(
-        PlaybackWrite::Audio {
-            epoch: USER,
-            segment: 99,
-            samples: 2,
-        },
-        &turn,
-    );
-    assert_eq!(playback.facts[0].point, DeliveryPoint::Delivering);
-    let _ = playback.written(written, &turn);
-    assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
-    assert!(playback.acknowledge(1).is_none());
-    assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
-    assert_eq!(playback.streaming_segment(), Some(1));
-    playback.end_segment();
-    assert!(playback.acknowledge(1).is_none());
-    let _ = playback.written(
-        PlaybackWrite::SegmentEnd {
-            epoch: USER,
-            segment: 1,
-        },
-        &turn,
-    );
-    assert!(matches!(playback.acknowledge(1), Some((_, 1, None))));
-    assert_eq!(playback.facts[0].point, DeliveryPoint::Acknowledged);
-    assert!(playback.acknowledge(1).is_none());
-}
-
-#[tokio::test]
 async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
     let directory = tempfile::tempdir().unwrap();
     let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
@@ -1427,7 +1348,7 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
         panic!("expected playback work for the pending Report");
     };
     assert_eq!(segment.id, id);
-    assert!(playback.facts.is_empty());
+    assert!(playback.active_segment().is_none());
     assert_eq!(results.next_idle().unwrap().id, id);
     assert!(
         agent.history(&conversation).await.unwrap().is_empty(),
@@ -1440,7 +1361,7 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
     let mut audio = SegmentAudio::new(
         &mut next_segment,
         segment.text,
-        DeliverySource::Result(claimed),
+        SegmentSource::Result(claimed),
         "turn",
         ConnectionId(uuid::Uuid::nil()),
         USER,
@@ -1449,14 +1370,10 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
     .unwrap();
     audio.end_input();
     playback.play(audio);
-    assert_eq!(
-        playback.facts,
-        [Delivery {
-            segment: 1,
-            source: DeliverySource::Result(id),
-            point: DeliveryPoint::Delivering,
-        }]
-    );
+    assert!(matches!(
+        playback.active_segment(),
+        Some((1, SegmentSource::Result(active))) if *active == id
+    ));
 }
 
 #[tokio::test]
@@ -1517,45 +1434,213 @@ async fn assert_interrupted_delivery(after: InterruptAfter) {
         })
     };
 
-    with_session(&agent, &reading_transcription(), &synthesis, async |mut device| {
-        control(&device, acquire(USER)).await;
-        expect_control(&mut device, started(USER)).await;
-        submit_recording(&device, USER).await;
-        model.recv().await.expect("initial foreground request");
-        match after {
-            InterruptAfter::Text => text_arrived.notified().await,
-            InterruptAfter::FirstAudio => expect_audio(&mut device, USER, 1, reading_frame()).await,
-            InterruptAfter::SegmentEnd => {
-                expect_audio(&mut device, USER, 1, reading_frame()).await;
-                expect_control(&mut device, VoiceEvent::SegmentEnd { epoch: USER, segment: 1 }).await;
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &synthesis,
+        async |mut device| {
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            submit_recording(&device, USER).await;
+            model.recv().await.expect("initial foreground request");
+            match after {
+                InterruptAfter::Text => text_arrived.notified().await,
+                InterruptAfter::FirstAudio => {
+                    expect_audio(&mut device, USER, 1, reading_frame()).await
+                }
+                InterruptAfter::SegmentEnd => {
+                    expect_audio(&mut device, USER, 1, reading_frame()).await;
+                    expect_control(
+                        &mut device,
+                        VoiceEvent::SegmentEnd {
+                            epoch: USER,
+                            segment: 1,
+                        },
+                    )
+                    .await;
+                }
             }
-        }
 
-        interrupt_recording(&mut device, USER, NEXT_USER).await;
-        submit_recording(&device, NEXT_USER).await;
-        let request = model.recv().await.expect("follow-up foreground request");
-        let prompt = request["messages"].to_string();
-        // The reply source is the first turn's saved user message; its exact
-        // message ID depends on the conversation log.
-        assert!(
-            prompt.contains(
-                "Segment 1: playback unconfirmed; the whole segment is unconfirmed and the device may have heard part of it (source: reply to m"
-            ),
-            "{prompt}"
-        );
-        assert_eq!(prompt.matches("Segment 1: playback").count(), 1, "{prompt}");
+            interrupt_recording(&mut device, USER, NEXT_USER).await;
+            submit_recording(&device, NEXT_USER).await;
+            let request = model.recv().await.expect("follow-up foreground request");
+            let prompt = request["messages"].to_string();
+            assert!(
+                !prompt.contains("First reading."),
+                "unacknowledged speech: {prompt}"
+            );
 
-        // Close the follow-up turn so the session ends without an in-flight write.
-        expect_audio(&mut device, NEXT_USER, 2, reading_frame()).await;
-        expect_control(&mut device, VoiceEvent::SegmentEnd { epoch: NEXT_USER, segment: 2 }).await;
-        send_ack(&device, NEXT_USER, 2).await;
-        expect_control(&mut device, VoiceEvent::TurnEnded { epoch: NEXT_USER }).await;
-    })
+            // Close the follow-up turn so the session ends without an in-flight write.
+            expect_audio(&mut device, NEXT_USER, 2, reading_frame()).await;
+            expect_control(
+                &mut device,
+                VoiceEvent::SegmentEnd {
+                    epoch: NEXT_USER,
+                    segment: 2,
+                },
+            )
+            .await;
+            send_ack(&device, NEXT_USER, 2).await;
+            expect_control(&mut device, VoiceEvent::TurnEnded { epoch: NEXT_USER }).await;
+        },
+    )
     .await;
 }
 
 #[tokio::test]
-async fn late_and_duplicate_acknowledgments_are_ignored_and_confirm_nothing() {
+async fn a_confirmed_reply_retries_while_the_next_model_waits_for_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let (requests, mut model) = mpsc::unbounded_channel();
+    let agent = test_agent(directory.path(), requests);
+    let id = ConversationId::default();
+    let lock_path = directory.path().join("voice-sessions/.rig-memory.lock");
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &reading_synthesis(),
+        async |mut device| {
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            submit_recording(&device, USER).await;
+            model.recv().await.expect("initial foreground request");
+            expect_audio(&mut device, USER, 1, reading_frame()).await;
+            expect_control(
+                &mut device,
+                VoiceEvent::SegmentEnd {
+                    epoch: USER,
+                    segment: 1,
+                },
+            )
+            .await;
+
+            // Model generation is complete and the segment end reached the device. The
+            // simulated device keeps its ACK gated on the speaker drain.
+            assert_eq!(agent.history(&id).await.unwrap().len(), 1);
+            assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            fs::remove_file(&lock_path).unwrap();
+            fs::create_dir(&lock_path).unwrap();
+            send_ack(&device, USER, 1).await;
+            send_ack(&device, USER, 1).await;
+            expect_control(&mut device, VoiceEvent::TurnEnded { epoch: USER }).await;
+            assert_eq!(agent.history(&id).await.unwrap().len(), 1);
+
+            control(&device, acquire(NEXT_USER)).await;
+            expect_control(&mut device, started(NEXT_USER)).await;
+            submit_recording(&device, NEXT_USER).await;
+            expect_control(&mut device, VoiceEvent::TurnFailed { epoch: NEXT_USER }).await;
+            assert!(
+                model.try_recv().is_err(),
+                "a model ran before writeback recovered"
+            );
+            assert_eq!(agent.history(&id).await.unwrap().len(), 1);
+        },
+    )
+    .await;
+
+    // The failed writeback stays with the Conversation after the original device closes.
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &reading_synthesis(),
+        async |mut device| {
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            wait_for_prewarm(&agent, 3).await;
+            submit_recording(&device, USER).await;
+            fs::remove_dir(&lock_path).unwrap();
+            let next = model.recv().await.expect("model after writeback recovered");
+            assert_eq!(
+                next["messages"]
+                    .to_string()
+                    .matches("First reading.")
+                    .count(),
+                1
+            );
+            let history = agent.history(&id).await.unwrap();
+            assert_eq!(history.len(), 3);
+            assert_eq!(
+                history[1].message,
+                RigMessage::assistant("First reading.\nSecond reading.")
+            );
+            // Disconnect with the replacement device's reply still unacknowledged.
+        },
+    )
+    .await;
+    assert_eq!(agent.history(&id).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_pending_confirmed_reply_cannot_restore_a_deleted_input() {
+    let directory = tempfile::tempdir().unwrap();
+    let (requests, mut model) = mpsc::unbounded_channel();
+    let agent = test_agent(directory.path(), requests);
+    let id = ConversationId::default();
+    let lock_path = directory.path().join("voice-sessions/.rig-memory.lock");
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &reading_synthesis(),
+        async |mut device| {
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            submit_recording(&device, USER).await;
+            model.recv().await.expect("initial foreground request");
+            expect_audio(&mut device, USER, 1, reading_frame()).await;
+            expect_control(
+                &mut device,
+                VoiceEvent::SegmentEnd {
+                    epoch: USER,
+                    segment: 1,
+                },
+            )
+            .await;
+            fs::remove_file(&lock_path).unwrap();
+            fs::create_dir(&lock_path).unwrap();
+            send_ack(&device, USER, 1).await;
+            expect_control(&mut device, VoiceEvent::TurnEnded { epoch: USER }).await;
+        },
+    )
+    .await;
+    let source = agent.history(&id).await.unwrap().remove(0).source;
+    // Deletion publishes its fence before the same storage failure prevents replacing the log.
+    loop {
+        let error = agent
+            .delete_message(&source)
+            .await
+            .expect_err("the store is unavailable");
+        if !error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(agent.history(&id).await.is_err());
+    fs::remove_dir(&lock_path).unwrap();
+    assert!(agent.delete_message(&source).await.unwrap());
+
+    with_session(
+        &agent,
+        &reading_transcription(),
+        &reading_synthesis(),
+        async |mut device| {
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            submit_recording(&device, USER).await;
+            let next = model
+                .recv()
+                .await
+                .expect("foreground request after deletion");
+            assert!(!next["messages"].to_string().contains("First reading."));
+            assert_eq!(agent.history(&id).await.unwrap().len(), 1);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_current_segment_can_enter_history_and_duplicate_acks_commit_once() {
     let directory = tempfile::tempdir().unwrap();
     let (requests, mut model) = mpsc::unbounded_channel();
     let agent = test_agent(directory.path(), requests);
@@ -1605,8 +1690,7 @@ async fn late_and_duplicate_acknowledgments_are_ignored_and_confirm_nothing() {
             submit_recording(&device, NEXT_USER).await;
             let request = model.recv().await.expect("second foreground request");
             let prompt = request["messages"].to_string();
-            assert!(prompt.contains("Segment 1: playback confirmed (source: reply to m"));
-            assert_eq!(prompt.matches("playback confirmed").count(), 1);
+            assert_eq!(prompt.matches("First reading.").count(), 1);
 
             expect_audio(&mut device, NEXT_USER, 2, reading_frame()).await;
             expect_control(
@@ -1622,8 +1706,7 @@ async fn late_and_duplicate_acknowledgments_are_ignored_and_confirm_nothing() {
             submit_recording(&device, THIRD_USER).await;
             let request = model.recv().await.expect("third foreground request");
             let prompt = request["messages"].to_string();
-            assert!(prompt.contains("Segment 2: playback unconfirmed"));
-            assert_eq!(prompt.matches("playback confirmed").count(), 0);
+            assert_eq!(prompt.matches("First reading.").count(), 1, "{prompt}");
 
             // Close the last turn so the session ends without an in-flight write.
             expect_audio(&mut device, THIRD_USER, 3, reading_frame()).await;
@@ -1663,6 +1746,16 @@ fn reading_frame() -> Vec<i16> {
     vec![-123; protocol::SAMPLES_PER_FRAME]
 }
 
+fn reading_synthesis() -> OpenSynthesis {
+    Arc::new(|_| {
+        SynthesisSession::spawn(|mut input, output| async move {
+            while let Some(SynthesisInput::Text(_)) = input.recv().await {}
+            output.send(Ok(reading_frame())).await.unwrap();
+            Ok(())
+        })
+    })
+}
+
 fn reading_transcription() -> Transcribe {
     Arc::new(|mut audio| {
         Box::pin(async move {
@@ -1671,15 +1764,6 @@ fn reading_transcription() -> Transcribe {
             Ok("What is the station reading?".into())
         })
     })
-}
-
-fn test_turn_timing() -> TurnTiming {
-    TurnTiming::new(
-        &tracing::Span::none(),
-        ConnectionId(uuid::Uuid::nil()),
-        USER,
-        std::time::Instant::now(),
-    )
 }
 
 fn stub_open_synthesis() -> OpenSynthesis {

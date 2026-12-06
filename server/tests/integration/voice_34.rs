@@ -58,9 +58,8 @@ async fn waiting_user_hears_completion_after_the_active_spoken_segment() {
         assert!(system.delivery_events.try_recv().is_err());
         let lookup = system.begin_query(&mut device, &completed).await;
         let prompt = lookup.body.to_string();
-        for segment in [waiting, result] {
-            assert!(prompt.contains(&format!("Segment {segment}: playback confirmed")));
-        }
+        assert!(prompt.contains("still checking the archive."));
+        assert!(prompt.contains(ARCHIVED));
         system
             .query_reply(&mut device, &completed, ARCHIVED, lookup)
             .await;
@@ -138,9 +137,10 @@ async fn changed_goal_retires_both_pending_and_finished_reports_from_automatic_d
             device.acknowledge(result).await;
             system.delivery_event(&replacement, "Confirmed");
             let lookup = system.begin_query(&mut device, &retired).await;
-            let prompt = lookup.body.to_string();
-            assert!(prompt.contains(&format!("Segment {acceptance}: playback confirmed")));
-            assert!(prompt.contains(&format!("Segment {result}: playback confirmed")));
+            let messages = lookup.body["messages"].as_array().unwrap();
+            assert!(messages.iter().any(|message| message["role"] == "assistant"
+                && message["content"].to_string().contains("subagent-2")));
+            assert!(lookup.body.to_string().contains(FORECASTED));
             system
                 .query_reply(&mut device, &retired, ARCHIVED, lookup)
                 .await;
@@ -184,15 +184,18 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
         let mut system = System::start().await;
         let mut device = system.connect().await;
         let (subagent, acceptance) = system.submit(&mut device, 1, 1, ARCHIVE).await;
-        // Completion is durable while the acceptance segment still owns playback.
-        // Press before acknowledging it to put both inputs on the same transition.
-        let completed = system.finish(subagent, 1, ARCHIVED).await;
+        // The Subagent's external operation is still in flight when the user interrupts
+        // the acceptance segment. It must finish under the original Subagent ID.
         device.press().await;
         device.acknowledge(acceptance).await;
+        let completed = system.finish(subagent, 1, ARCHIVED).await;
         device.record_sample(7).await;
         system.classify(&[ARCHIVE], &["unrelated"]).await;
         let unrelated = system.model().await;
         assert!(!unrelated.body.to_string().contains(ARCHIVED));
+        let messages = unrelated.body["messages"].as_array().unwrap();
+        assert!(messages.iter().all(|message| message["role"] != "assistant"
+            || !message["content"].to_string().contains("subagent-1")));
         unrelated.answer(text("Four."));
         system.hear(&mut device, "Four.").await;
         device.expect_end().await;
@@ -211,9 +214,7 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
         device.record_sample(7).await;
         let new = system.model().await;
         assert_eq!(new.body["stream"], true);
-        let prompt = new.body.to_string();
-        assert!(prompt.contains(&format!("Segment {interrupted}: playback unconfirmed")));
-        assert!(prompt.contains(ARCHIVED));
+        assert!(new.body.to_string().contains(ARCHIVED));
         new.answer(handoff(FORECAST));
         let later = system.enter_subagent().await;
         system.hear(&mut device, "subagent-2").await;

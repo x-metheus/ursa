@@ -478,7 +478,6 @@ async fn failed_cleanup_fences_reads_and_writers_across_restart_until_same_sourc
             .ask(SpokenTurn::new(
                 id.clone(),
                 FOLLOW_UP,
-                Vec::new(),
                 CancellationToken::new(),
             ))
             .await
@@ -592,7 +591,6 @@ async fn foreground_recall_keeps_deletion_busy_until_reply_history_is_saved() {
             .ask(SpokenTurn::new(
                 turn_id.clone(),
                 TOOL_QUERY,
-                vec![],
                 CancellationToken::new(),
             ))
             .await
@@ -615,7 +613,6 @@ async fn foreground_recall_keeps_deletion_busy_until_reply_history_is_saved() {
             .ask(SpokenTurn::new(
                 turn_id.clone(),
                 TOOL_QUERY,
-                vec![],
                 CancellationToken::new(),
             ))
             .await
@@ -706,7 +703,6 @@ async fn foreground_input_save_allows_the_runtime_to_release_a_contended_store_l
         .ask(SpokenTurn::new(
             id.clone(),
             TARGET,
-            vec![],
             CancellationToken::new(),
         ))
         .await
