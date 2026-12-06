@@ -72,8 +72,8 @@ async fn serve(tcp: TcpStream, transcript: &impl Fn(&[u8]) -> &'static str) -> S
         assert_eq!(&packet[..4], &[0x11, packet[1], 0, 0]);
         let audio = payload(&packet);
         match packet[1] {
-            0x20 => assert_eq!(audio.len(), protocol::MAX_UPLINK_PCM_BYTES),
-            0x22 => assert!((1..=protocol::MAX_UPLINK_PCM_BYTES).contains(&audio.len())),
+            0x20 => assert_eq!(audio.len(), 3_200),
+            0x22 => assert!((1..=3_200).contains(&audio.len())),
             flag => panic!("unexpected client ASR flags {flag:#04x}"),
         }
         pcm.extend_from_slice(audio);

@@ -374,7 +374,7 @@ pub async fn serve(
         tokio::select! {
             biased;
             Some(upgrade) = upgrades.next(), if !upgrades.is_empty() => {
-                let Some(transport) = upgrade else { continue };
+                let Some(transport): Option<WebSocketTransport> = upgrade else { continue };
                 let connection = transport.correlation_id();
                 // Only this loop polls sessions. Dropping the previous session
                 // revokes its events and cancels its turn before the new session

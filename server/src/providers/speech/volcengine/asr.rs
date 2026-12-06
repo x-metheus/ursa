@@ -124,7 +124,8 @@ enum UploadProgress {
     Finishing(Deadline),
 }
 
-const ASR_CHUNK_BYTES: usize = protocol::MAX_UPLINK_PCM_BYTES;
+// Volcengine receives 100 ms packets of raw PCM, independent of device framing.
+const ASR_CHUNK_BYTES: usize = (protocol::SAMPLE_RATE_HZ as usize / 10) * size_of::<i16>();
 
 async fn upload_audio(
     mut write: impl Sink<Message, Error = Error> + Unpin,

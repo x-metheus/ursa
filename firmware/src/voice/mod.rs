@@ -252,9 +252,17 @@ impl Session {
                 }
             }
             let played_samples = interrupted.map(|cursor| cursor.played_samples);
-            log::info!("BOOT 按键稳定沿按下 connection={} epoch={} previous_epoch={} interrupted_segment={} played_samples={played_samples:?} input_serial={} replay={} mute_us={} mute_ms={}",
-                self.correlation_id, self.epoch_number(), previous_epoch, interrupted_segment, self.input_serial,
-                was_playing, muted_after.as_micros(), muted_after.as_millis());
+            log::info!(
+                "BOOT 按键稳定沿按下 connection={} epoch={} previous_epoch={} interrupted_segment={} played_samples={played_samples:?} input_serial={} replay={} mute_us={} mute_ms={}",
+                self.correlation_id,
+                self.epoch_number(),
+                previous_epoch,
+                interrupted_segment,
+                self.input_serial,
+                was_playing,
+                muted_after.as_micros(),
+                muted_after.as_millis()
+            );
         } else {
             if self.capturing {
                 let epoch = self.user_fence.expect("capture holds the user floor");
@@ -583,7 +591,8 @@ impl Session {
                 if !std::mem::replace(&mut self.first_pcm_reported, true) {
                     log::info!(
                         "首个二进制 PCM 收到 connection={} epoch={epoch} segment={segment} samples={}",
-                        self.correlation_id, samples.len()
+                        self.correlation_id,
+                        samples.len()
                     );
                 }
             }

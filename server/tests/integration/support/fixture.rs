@@ -401,11 +401,7 @@ fn transcribe(pcm: &[u8]) -> &'static str {
 
 pub async fn ask(agent: &Agent, text: &str, cancel: CancellationToken) -> mpsc::Receiver<Reply> {
     agent
-        .ask(SpokenTurn::new(
-            ConversationId::default(),
-            text,
-            cancel,
-        ))
+        .ask(SpokenTurn::new(ConversationId::default(), text, cancel))
         .await
         .unwrap()
 }

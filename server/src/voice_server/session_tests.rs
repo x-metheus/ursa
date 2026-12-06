@@ -55,7 +55,7 @@ use super::{
 };
 use crate::agent::{
     Agent, BackgroundResultId, CandidateLatch, ConnectionId, ConversationId, Preheat, Reply,
-    SourceRef, SpokenTurn, SubagentReportId,
+    ResultDelivery, ResultPlayback, SourceRef, SpokenTurn, SubagentReportId,
 };
 
 const USER: TurnEpoch = TurnEpoch::FIRST_USER;
@@ -716,12 +716,12 @@ async fn websocket_paces_a_provider_burst_and_preserves_a_short_tail() {
     let directory = tempfile::tempdir().unwrap();
     let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
     let total = 30 * protocol::SAMPLES_PER_FRAME + 2;
-    let (started, mut burst) = mpsc::channel(1);
+    let (burst_started, mut burst) = mpsc::channel(1);
     let synthesis: OpenSynthesis = Arc::new(move |_| {
-        let started = started.clone();
+        let burst_started = burst_started.clone();
         SynthesisSession::spawn(move |mut input, output| async move {
             while let Some(SynthesisInput::Text(_)) = input.recv().await {}
-            started.send(time::Instant::now()).await.unwrap();
+            burst_started.send(time::Instant::now()).await.unwrap();
             output.send(Ok(vec![42; total])).await.unwrap();
             Ok(())
         })
@@ -827,10 +827,10 @@ async fn websocket_paces_a_provider_burst_and_preserves_a_short_tail() {
 async fn a_paused_device_still_consumes_a_press_a_recording_and_a_disconnect() {
     // The recording runs and reads PCM before the device can accept its signal.
     let directory = tempfile::tempdir().unwrap();
-    let (started, mut recordings) = mpsc::unbounded_channel();
+    let (recording_started, mut recordings) = mpsc::unbounded_channel();
     let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
     let transcribe: Transcribe = Arc::new(move |audio| {
-        started.send(audio).unwrap();
+        recording_started.send(audio).unwrap();
         Box::pin(pending())
     });
     let synthesis = no_synthesis();

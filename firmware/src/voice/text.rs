@@ -1,4 +1,5 @@
-use protocol::voice::{DownlinkAudio, TurnEpoch, VoiceEvent, MAX_DOWNLINK_AUDIO_BYTES};
+use protocol::voice::MAX_DOWNLINK_AUDIO_BYTES;
+use protocol::voice::{DownlinkAudio, TurnEpoch, VoiceEvent};
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 

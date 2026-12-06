@@ -4,11 +4,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Device, DownlinkMessage, MessageReassembly, Session, Uplink};
-use crate::audio::{PlaybackFrame, CAPACITY_SAMPLES};
-use protocol::voice::{
-    DeviceEvent, DownlinkAudio, TurnEpoch, TurnPhase, UplinkAudio, VoiceEvent,
-    MAX_DOWNLINK_AUDIO_BYTES,
-};
+use crate::audio::PlaybackFrame;
+use protocol::voice::MAX_DOWNLINK_AUDIO_BYTES;
+use protocol::voice::{DeviceEvent, DownlinkAudio, TurnEpoch, TurnPhase, UplinkAudio, VoiceEvent};
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 use uuid::Uuid;
 
@@ -133,9 +131,8 @@ fn drain(session: &mut Session, accepted: Range<u64>) {
 }
 
 fn eof(session: &mut Session, completed: u64) {
-    assert!(session
-        .playback_frame(Instant::now(), completed, false)
-        .is_none());
+    let frame = session.playback_frame(Instant::now(), completed, false);
+    assert!(frame.is_none());
 }
 
 fn assert_playback_ack(session: &mut Session, connection: u64, epoch: TurnEpoch, segment: u64) {
@@ -302,9 +299,8 @@ fn slow_packets_do_not_postpone_the_first_packet_open_deadline() {
             || panic!("audio within capacity must not mute"),
         ));
     }
-    assert!(session
-        .playback_frame(t0 + Duration::from_millis(99), 0, false)
-        .is_none());
+    let early_frame = session.playback_frame(t0 + Duration::from_millis(99), 0, false);
+    assert!(early_frame.is_none());
     let deadline = t0 + Duration::from_millis(100);
     assert_eq!(session.playback_deadline(), Some(deadline));
     assert!(session.playback_frame(deadline, 0, false).is_some());
@@ -344,9 +340,8 @@ fn odd_pcm_after_valid_audio_invalidates_the_segment_and_its_end() {
             segment: 7,
         },
     );
-    assert!(session
-        .playback_frame(now + Duration::from_secs(1), 0, false)
-        .is_none());
+    let frame = session.playback_frame(now + Duration::from_secs(1), 0, false);
+    assert!(frame.is_none());
     assert!(session.begin_send(connection).is_none());
 
     segment(&mut session, connection, PROACTIVE, 8);
@@ -506,7 +501,7 @@ fn overflow_fails_the_whole_segment_and_never_acknowledges_it() {
             segment,
         })
     };
-    for _ in 0..(CAPACITY_SAMPLES / SAMPLES_PER_FRAME) {
+    for _ in 0..(crate::audio::CAPACITY_SAMPLES / SAMPLES_PER_FRAME) {
         assert!(session.receive(connection, audio(7), t0, || {
             panic!("audio within capacity must not mute")
         }));
@@ -892,9 +887,8 @@ fn working_is_visible_between_audible_segments_and_terminals_settle_immediately(
         assert!(session.playback_frame(Instant::now(), 0, false).is_none());
         assert_eq!(session.presentation_serial(), playing, "only an underrun");
         assert!(session.playback_frame(Instant::now(), 0, true).is_none());
-        assert!(session
-            .playback_frame(Instant::now(), SAMPLES_PER_FRAME as u64, true)
-            .is_none());
+        let frame = session.playback_frame(Instant::now(), SAMPLES_PER_FRAME as u64, true);
+        assert!(frame.is_none());
         assert_ne!(
             session.presentation_serial(),
             playing,
@@ -908,9 +902,8 @@ fn working_is_visible_between_audible_segments_and_terminals_settle_immediately(
             &mut session,
             SAMPLES_PER_FRAME as u64..(2 * SAMPLES_PER_FRAME) as u64,
         );
-        assert!(session
-            .playback_frame(Instant::now(), SAMPLES_PER_FRAME as u64, true)
-            .is_none());
+        let frame = session.playback_frame(Instant::now(), SAMPLES_PER_FRAME as u64, true);
+        assert!(frame.is_none());
         assert_eq!(session.status(), BusinessState::Speaking);
         let playing = session.presentation_serial();
         let (event, state) = if failed {

@@ -214,12 +214,8 @@ async fn submit(agent: &Agent, id: &ConversationId, preheat: Preheat) -> mpsc::R
     results.await_input();
     agent
         .ask(
-            server::agent::SpokenTurn::delivering(
-                results,
-                CURRENT_INPUT,
-                CancellationToken::new(),
-            )
-            .with_preheat(preheat),
+            server::agent::SpokenTurn::delivering(results, CURRENT_INPUT, CancellationToken::new())
+                .with_preheat(preheat),
         )
         .await
         .unwrap()

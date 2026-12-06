@@ -6,7 +6,6 @@ use std::{
 };
 
 use futures::task::AtomicWaker;
-use protocol::voice::TurnPhase;
 use rig::tool::{Tool, ToolContext};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},

@@ -158,6 +158,7 @@ impl<T> WriteQueue<T> {
         self.frames.len() < WRITE_QUEUE_FRAMES - WRITE_CONTROL_HEADROOM
     }
 
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }

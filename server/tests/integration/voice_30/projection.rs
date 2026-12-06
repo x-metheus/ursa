@@ -282,11 +282,7 @@ async fn unpaired_result_stops_the_turn_before_calling_the_provider() {
             .contains("unpaired tool result")
     );
     let mut reply = agent
-        .ask(SpokenTurn::new(
-            id,
-            FOLLOW_UP,
-            CancellationToken::new(),
-        ))
+        .ask(SpokenTurn::new(id, FOLLOW_UP, CancellationToken::new()))
         .await
         .unwrap();
     assert!(matches!(reply.recv().await, Some(Reply::Failed)));

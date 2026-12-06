@@ -446,14 +446,18 @@ async fn bidirectional_streams_native_16k_pcm_for_each_text_increment() {
         session.speak(increment).unwrap();
     }
     let audio = session.finish();
-    let chunks: Vec<Vec<i16>> = timeout(LIMIT, audio.try_collect()).await.unwrap().unwrap();
+    let chunks: Vec<SynthesisEvent> = timeout(LIMIT, audio.try_collect()).await.unwrap().unwrap();
     drained.send(()).unwrap();
     checked_open.await.unwrap();
     drop(open);
     server.await.unwrap();
     assert_eq!(
         chunks,
-        [vec![1, -2], vec![0x1234, i16::MIN], vec![i16::MAX, 0x1122]]
+        [
+            SynthesisEvent::Pcm(vec![1, -2]),
+            SynthesisEvent::Pcm(vec![0x1234, i16::MIN]),
+            SynthesisEvent::Pcm(vec![i16::MAX, 0x1122]),
+        ]
     );
 }
 
