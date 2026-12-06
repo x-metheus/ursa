@@ -26,11 +26,12 @@ use std::{
 use rig::{Agent as RigAgent, DynModel, operation, tool::rmcp::McpConnection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ConnectionId,
+    background_results::ResultOutbox,
     conversations::{ConversationId, SourceRef},
 };
 use crate::durable::{RecoveryFailure, ReplacementFile, UncertainWrite, WriteFailure};
@@ -173,14 +174,7 @@ impl Record {
 struct State {
     records: Vec<Record>,
     active: HashMap<SubagentId, CancellationToken>,
-    connection_reports: HashMap<ConnectionId, Weak<mpsc::UnboundedSender<SubagentCompletion>>>,
     commit: CommitState,
-}
-
-pub(super) struct ConnectionReports {
-    // Keep the registration alive only while the connection's delivery queue exists.
-    _sender: Arc<mpsc::UnboundedSender<SubagentCompletion>>,
-    pub(super) receiver: mpsc::UnboundedReceiver<SubagentCompletion>,
 }
 
 struct PreparedReport {
@@ -207,7 +201,7 @@ enum Publication {
     Accepted {
         id: SubagentId,
         token: CancellationToken,
-        connection: Option<(ConversationId, ConnectionId)>,
+        conversation: ConversationId,
     },
     Report {
         completion: SubagentCompletion,
@@ -226,7 +220,8 @@ struct Owner {
     _lock: File,
     state: Mutex<State>,
     // Writers take the Subagent store lock before this index. Readers take only the index.
-    active_connections: Mutex<HashMap<(ConversationId, ConnectionId), usize>>,
+    active_conversations: Mutex<HashMap<ConversationId, usize>>,
+    outbox: ResultOutbox,
     completions: broadcast::Sender<SubagentCompletion>,
     state_changed: watch::Sender<()>,
 }
@@ -347,16 +342,11 @@ impl Owner {
             Publication::Accepted {
                 id,
                 token,
-                connection,
+                conversation,
             } => {
                 state.active.insert(id, token);
-                if let Some(connection) = connection {
-                    let mut active = self
-                        .active_connections
-                        .lock()
-                        .expect("active Subagent connections");
-                    *active.entry(connection).or_default() += 1;
-                }
+                let mut active = self.active_conversations.lock().expect("active Subagents");
+                *active.entry(conversation).or_default() += 1;
             }
             Publication::Report { completion, cancel } => {
                 let id = &completion.subagent_id;
@@ -365,43 +355,23 @@ impl Owner {
                     token.cancel();
                 }
                 tracing::info!(subagent = %id, report = %completion.report.id.0, "Subagent finished");
-                let connection = completion
-                    .origin
-                    .connection
-                    .map(|connection| (completion.origin.turn.conversation.clone(), connection));
-                // A turn that sees the index empty must already be able to drain the Report.
-                self.publish_completion(state, completion);
-                if let Some(connection) = connection {
-                    let mut active = self
-                        .active_connections
-                        .lock()
-                        .expect("active Subagent connections");
-                    match active.entry(connection) {
-                        Entry::Occupied(count) if *count.get() == 1 => {
-                            count.remove();
-                        }
-                        Entry::Occupied(mut count) if *count.get() > 1 => *count.get_mut() -= 1,
-                        _ => {
-                            tracing::error!("Missing active connection count on Report publication")
-                        }
+                let conversation = completion.origin.turn.conversation.clone();
+                // A turn that sees the index empty must already be able to find the Report.
+                self.outbox.offer_report(completion.clone());
+                let mut active = self.active_conversations.lock().expect("active Subagents");
+                match active.entry(conversation) {
+                    Entry::Occupied(count) if *count.get() == 1 => {
+                        count.remove();
+                    }
+                    Entry::Occupied(mut count) => *count.get_mut() -= 1,
+                    Entry::Vacant(_) => {
+                        tracing::error!("Missing active count on Report publication")
                     }
                 }
+                let _ = self.completions.send(completion);
                 self.state_changed.send_replace(());
             }
         }
-    }
-
-    fn publish_completion(&self, state: &State, completion: SubagentCompletion) {
-        // A Report leaves the active snapshot and enters the inbox under the same lock.
-        if let Some(connection) = completion.origin.connection
-            && let Some(sender) = state
-                .connection_reports
-                .get(&connection)
-                .and_then(Weak::upgrade)
-        {
-            let _ = sender.send(completion.clone());
-        }
-        let _ = self.completions.send(completion);
     }
 }
 
@@ -465,7 +435,8 @@ impl Subagents {
                 records,
                 ..State::default()
             }),
-            active_connections: Mutex::default(),
+            active_conversations: Mutex::default(),
+            outbox: ResultOutbox::default(),
             completions: broadcast::channel(32).0,
             state_changed: watch::channel(()).0,
         });
@@ -498,25 +469,23 @@ impl Subagents {
             .map(|record| record.subagent.clone())
     }
 
-    /// Check a connection's active Subagents without taking the store lock or scanning records.
-    pub(super) fn has_active_for_connection(
-        &self,
-        conversation: &ConversationId,
-        connection: ConnectionId,
-    ) -> bool {
-        let key = (conversation.clone(), connection);
+    pub(super) fn outbox(&self) -> &ResultOutbox {
+        &self.0.outbox
+    }
+
+    /// Check a Conversation's active Subagents without taking the store lock or scanning records.
+    pub(super) fn has_active_in(&self, conversation: &ConversationId) -> bool {
         self.0
-            .active_connections
+            .active_conversations
             .lock()
-            .expect("active Subagent connections")
-            .contains_key(&key)
+            .expect("active Subagents")
+            .contains_key(conversation)
     }
 
     /// Include active subagents so a changed goal can retire their eventual Report.
-    pub(super) fn active_goals_for_connection(
+    pub(super) fn active_goals_in(
         &self,
         conversation: &ConversationId,
-        connection: ConnectionId,
     ) -> Vec<(SubagentReportId, String)> {
         self.0
             .state
@@ -526,28 +495,11 @@ impl Subagents {
             .iter()
             .map(|record| &record.subagent)
             .filter(|subagent| {
-                subagent.origin.connection == Some(connection)
-                    && &subagent.origin.turn.conversation == conversation
+                &subagent.origin.turn.conversation == conversation
                     && !matches!(subagent.state, SubagentState::Finished { .. })
             })
             .map(|subagent| (subagent.id.report_id(), subagent.request.goal.clone()))
             .collect()
-    }
-
-    pub(super) fn connection_reports(&self, connection: ConnectionId) -> ConnectionReports {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let sender = Arc::new(sender);
-        let mut state = self.0.state.lock().expect("Subagent state");
-        state
-            .connection_reports
-            .retain(|_, sender| sender.strong_count() != 0);
-        state
-            .connection_reports
-            .insert(connection, Arc::downgrade(&sender));
-        ConnectionReports {
-            _sender: sender,
-            receiver,
-        }
     }
 
     fn recent(&self) -> Vec<Subagent> {
@@ -628,10 +580,7 @@ impl Subagents {
             Publication::Accepted {
                 id: subagent.id.clone(),
                 token: token.clone(),
-                connection: subagent
-                    .origin
-                    .connection
-                    .map(|connection| (subagent.origin.turn.conversation.clone(), connection)),
+                conversation: subagent.origin.turn.conversation.clone(),
             },
         )?;
         tracing::info!(subagent = %subagent.id, conversation = %subagent.origin.turn.conversation, "Task accepted");

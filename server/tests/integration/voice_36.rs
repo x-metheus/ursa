@@ -5,7 +5,7 @@ use futures::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
 use server::{
     agent::scheduled_tasks::{CompletedOccurrence, ScheduleClock},
-    agent::{Agent, ConversationId},
+    agent::{Agent, BackgroundResultId, ConversationId},
 };
 use tokio::{
     net::TcpListener,
@@ -33,7 +33,7 @@ const CURRENT: &str = "Read the current station";
 const NORTH: &str = "Read the north station";
 
 #[tokio::test]
-async fn only_explicit_announcement_plays_when_idle_on_the_originating_connection() {
+async fn only_explicit_announcement_plays_when_the_conversation_is_idle() {
     timeout(LIMIT, async {
         let mut f = Fixture::start().await;
         let voice = Voice::start(&f, 0).await;
@@ -133,12 +133,9 @@ async fn only_explicit_announcement_plays_when_idle_on_the_originating_connectio
             json!(original.source)
         );
         assert!(
-            uuid::Uuid::parse_str(
-                saved[0]["announcement"]["origin"]["connection"]
-                    .as_str()
-                    .unwrap()
-            )
-            .is_ok()
+            saved[0]["announcement"]["origin"]
+                .get("connection")
+                .is_none()
         );
         assert_eq!(saved[0]["announcement"]["goal"], ARCHIVE);
         quiet_device(&mut device).await;
@@ -248,7 +245,7 @@ async fn recording_and_open_classification_merge_related_results_and_retire_chan
 }
 
 #[tokio::test]
-async fn interrupted_and_offline_recurrences_remain_queryable_without_reconnect_replay() {
+async fn offline_recurrences_announce_to_the_current_connection_and_remain_queryable() {
     timeout(LIMIT, async {
         let mut f = Fixture::start().await;
         let voice = Voice::start(&f, 0).await;
@@ -302,8 +299,9 @@ async fn interrupted_and_offline_recurrences_remain_queryable_without_reconnect_
         )
         .await;
         let mut reconnected = voice.connect().await;
-        reconnected.acknowledge(interrupted).await;
-        quiet_device(&mut reconnected).await;
+        let segment = hear(&mut f, &mut reconnected, "North station offline.").await;
+        reconnected.acknowledge(segment).await;
+        reconnected.expect_end().await;
         voice.advance(30);
         let other_connection = finish(
             &mut f,
@@ -314,7 +312,13 @@ async fn interrupted_and_offline_recurrences_remain_queryable_without_reconnect_
             30,
         )
         .await;
-        quiet_device(&mut reconnected).await;
+        let segment = hear(
+            &mut f,
+            &mut reconnected,
+            "North station on another connection.",
+        )
+        .await;
+        reconnected.acknowledge(segment).await;
         let saved = lookup(&mut f, &mut reconnected, 1).await;
         assert_eq!(saved, json!([other_connection, offline, first]));
         for occurrence in saved.as_array().unwrap() {
@@ -332,7 +336,7 @@ async fn interrupted_and_offline_recurrences_remain_queryable_without_reconnect_
 }
 
 #[tokio::test]
-async fn scheduler_restart_skips_misses_and_never_replays_saved_announcements() {
+async fn restart_reads_old_announcement_origins_and_voices_each_new_occurrence() {
     timeout(LIMIT, async {
         let mut f = Fixture::start().await;
         let voice = Voice::start(&f, 0).await;
@@ -365,12 +369,16 @@ async fn scheduler_restart_skips_misses_and_never_replays_saved_announcements() 
             10,
         )
         .await;
+        let mut reports = voice.agent.subagent_reports();
         voice.stop().await;
         assert!(completed.recv().await.is_err());
+        assert!(reports.recv().await.is_err());
+        add_old_connection_fields(&f);
 
         let restarted = Voice::start(&f, 35).await;
         let mut completed = restarted.agent.subscribe_scheduled_executions();
         let mut device = restarted.connect().await;
+        quiet_device(&mut device).await;
         begin(&mut device, 14).await;
         manage(&mut f, json!({"action":"list"})).await;
         let list = f.models.recv().await.unwrap();
@@ -384,17 +392,43 @@ async fn scheduler_restart_skips_misses_and_never_replays_saved_announcements() 
         assert_eq!(lookup(&mut f, &mut device, 1).await, json!([saved]));
         assert!(f.models.try_recv().is_err());
 
-        restarted.advance(40);
-        let next = finish(
-            &mut f,
-            &mut completed,
-            CURRENT,
-            "Reading after restart.",
-            1,
-            40,
-        )
-        .await;
-        assert_eq!(lookup(&mut f, &mut device, 1).await, json!([next, saved]));
+        let mut occurrences = vec![saved];
+        for due in [40, 50] {
+            restarted.advance(due);
+            let next = finish(
+                &mut f,
+                &mut completed,
+                CURRENT,
+                "Reading after restart.",
+                1,
+                due,
+            )
+            .await;
+            let segment = hear(&mut f, &mut device, "Reading after restart.").await;
+            device.acknowledge(segment).await;
+            device.acknowledge(segment).await;
+            device.expect_end().await;
+            assert_eq!(next.announcement, occurrences[0].announcement);
+            assert_ne!(next.id, occurrences[0].id);
+            occurrences.insert(0, next);
+        }
+        assert_eq!(lookup(&mut f, &mut device, 1).await, json!(occurrences));
+        let history = restarted
+            .agent
+            .history(&ConversationId::default())
+            .await
+            .unwrap();
+        let delivered: Vec<_> = history
+            .into_iter()
+            .filter_map(|entry| entry.background_result)
+            .collect();
+        assert_eq!(
+            delivered,
+            [
+                BackgroundResultId::ScheduledExecution(occurrences[1].id),
+                BackgroundResultId::ScheduledExecution(occurrences[0].id),
+            ]
+        );
         assert!(completed.try_recv().is_err());
         quiet_device(&mut device).await;
     })
@@ -443,6 +477,27 @@ async fn headless_agent_schedules_quiet_work_without_a_speech_adapter() {
     })
     .await
     .unwrap();
+}
+
+fn add_old_connection_fields(f: &Fixture) {
+    let db = rusqlite::Connection::open(f.data().join("scheduled-tasks.sqlite3")).unwrap();
+    let previous_connection = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        db.execute(
+            "UPDATE task SET spec = json_set(spec, '$.announcement_origin.connection', ?1)",
+            [&previous_connection],
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE execution SET announcement = json_set(announcement, '$.origin.connection', ?1)",
+            [&previous_connection],
+        )
+        .unwrap(),
+        1
+    );
 }
 
 struct Voice {

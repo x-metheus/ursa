@@ -218,6 +218,9 @@ async fn device_reconnects_can_look_up_and_stop_an_in_flight_subagent() {
         let mut second = Device::connect(&address).await;
         second.acknowledge(old).await;
         second.ask(2).await;
+        let policy = fixture.models.recv().await.unwrap();
+        assert_ne!(policy.body["stream"], true);
+        policy.answer(json!({"content":"[\"related\"]"}));
         let lookup = fixture.models.recv().await.unwrap();
         assert!(lookup.body["messages"].to_string().contains(LOOKUP));
         lookup.answer(json!({"tool_calls":[subagent_tool("task_status")]}));
@@ -231,6 +234,9 @@ async fn device_reconnects_can_look_up_and_stop_an_in_flight_subagent() {
         assert_eq!(second.finish_segment().await, 1);
 
         second.ask(3).await;
+        let policy = fixture.models.recv().await.unwrap();
+        assert_ne!(policy.body["stream"], true);
+        policy.answer(json!({"content":"[\"obsolete\"]"}));
         let cancel = fixture.models.recv().await.unwrap();
         assert!(cancel.body["messages"].to_string().contains(CANCEL));
         cancel.answer(json!({"tool_calls":[subagent_tool("task_stop")]}));
@@ -318,7 +324,7 @@ async fn subagent_finishes_after_button_interrupt_and_reports_to_the_next_voice_
 }
 
 #[tokio::test]
-async fn subagent_can_complete_offline_and_be_queried_on_a_new_connection() {
+async fn report_completed_offline_is_queryable_without_automatic_playback_after_restart() {
     timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut voice, address) = fixture.voice_with_stderr(SERVER_BINARY).await;
@@ -339,8 +345,15 @@ async fn subagent_can_complete_offline_and_be_queried_on_a_new_connection() {
         wait_for_finished_event(&mut process_events).await;
         let completed = stored_subagent(&fixture);
         assert!(matches!(completed.state, SubagentState::Finished { .. }));
+        voice.kill().await.unwrap();
 
+        let (_restarted, address) = fixture.voice(SERVER_BINARY).await;
         let mut device = Device::connect(&address).await;
+        assert!(
+            timeout(Duration::from_millis(50), device.receive())
+                .await
+                .is_err()
+        );
         device.ask(2).await;
         fixture
             .models

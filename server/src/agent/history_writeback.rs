@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -10,7 +13,7 @@ use rig::completion::Message;
 use tokio::{sync::Notify, task::spawn_blocking, time};
 
 use super::{
-    AgentError, ConversationId, SourceRef, conversations::Sessions,
+    AgentError, BackgroundResultId, ConversationId, SourceRef, conversations::Sessions,
     observations::ObservationMaintenance,
 };
 
@@ -39,24 +42,22 @@ const MAX_RETRY: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SettlementId {
     Speech(ReplySource),
-    Tools { input: SourceRef, batch: usize },
+    Tools {
+        input: SourceRef,
+        batch: usize,
+    },
+    Background {
+        input: SourceRef,
+        result: BackgroundResultId,
+        reservation: u64,
+    },
 }
 
 impl SettlementId {
     pub(super) fn input(&self) -> &SourceRef {
         match self {
             Self::Speech(source) => &source.input,
-            Self::Tools { input, .. } => input,
-        }
-    }
-
-    /// The writer scopes this key to the Conversation containing the input.
-    pub(super) fn storage_key(&self) -> String {
-        match self {
-            Self::Speech(source) => {
-                format!("{}:speech:{}", source.input.message_id, source.ordinal)
-            }
-            Self::Tools { input, batch } => format!("{}:tools:{batch}", input.message_id),
+            Self::Tools { input, .. } | Self::Background { input, .. } => input,
         }
     }
 }
@@ -92,6 +93,7 @@ struct Writeback {
     observations: Arc<ObservationMaintenance>,
     queues: Mutex<HashMap<ConversationId, VecDeque<Settlement>>>,
     changed: Notify,
+    next_reservation: AtomicU64,
 }
 
 struct Settlement {
@@ -112,6 +114,7 @@ impl HistoryWriteback {
             observations,
             queues: Mutex::default(),
             changed: Notify::new(),
+            next_reservation: AtomicU64::default(),
         }))
     }
 
@@ -120,7 +123,23 @@ impl HistoryWriteback {
     }
 
     pub(super) fn expect_playback(&self, source: ReplySource) -> PlaybackSettlement {
-        let id = SettlementId::Speech(source);
+        self.reserve(SettlementId::Speech(source))
+    }
+
+    pub(super) fn expect_background(
+        &self,
+        input: SourceRef,
+        result: BackgroundResultId,
+    ) -> PlaybackSettlement {
+        self.reserve(SettlementId::Background {
+            input,
+            result,
+            // A prepared segment can be dropped after its replacement reserves a slot.
+            reservation: self.0.next_reservation.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
+    fn reserve(&self, id: SettlementId) -> PlaybackSettlement {
         self.enqueue(id.clone(), State::PendingPlayback);
         PlaybackSettlement {
             writeback: self.clone(),

@@ -42,9 +42,8 @@ use tokio_util::sync::CancellationToken;
 mod playout;
 
 use super::{
-    OpenSynthesis, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES, SegmentAudio, SegmentSource,
-    SpeechError, SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput,
-    SynthesisSession, Transcribe, Work,
+    OpenSynthesis, SYNTHESIS_AUDIO_QUEUE_SAMPLES, SpeechError, SpeechErrorKind, SynthesisError,
+    SynthesisErrorKind, SynthesisInput, SynthesisSession, Transcribe,
     memory_transport::{MemoryDevice, pair},
     serve, session,
     transport::{
@@ -54,7 +53,7 @@ use super::{
 };
 use crate::agent::{
     Agent, BackgroundResultId, CandidateLatch, ConnectionId, ConversationId, Preheat, Reply,
-    ResultSegment, SourceRef, SpokenTurn, SubagentReportId,
+    SourceRef, SpokenTurn, SubagentReportId,
 };
 
 const USER: TurnEpoch = TurnEpoch::FIRST_USER;
@@ -1320,60 +1319,74 @@ async fn recording_beyond_sixty_seconds_sends_turn_failed_and_allows_a_new_press
 }
 
 #[tokio::test]
-async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
+async fn replacement_owns_the_only_lease_for_a_pending_report() {
     let directory = tempfile::tempdir().unwrap();
-    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
     let conversation = ConversationId::default();
-    let results = agent.result_delivery(conversation.clone(), ConnectionId(uuid::Uuid::nil()));
+    let (_, history) = seed_prewarm_history(
+        directory.path(),
+        &conversation,
+        [RigMessage::user("Check the reading.")],
+    );
+    let origin = SourceRef {
+        conversation: conversation.clone(),
+        message_id: history.entries().next().unwrap().id,
+    };
+    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
     let id = BackgroundResultId::SubagentReport(SubagentReportId("subagent-7".into()));
-    // The queued Report remembers that its history was saved, even though that
-    // entry is now absent from Message History.
-    let report = ResultSegment::for_test(id.clone(), "The reading is 12.");
-    results.offer_for_test(&report);
-    let pending = results.next_idle().expect("pending Report is eligible");
-    assert_eq!(pending.id, id);
+    let speech = "The reading is 12.";
+    agent.offer_result_for_test(origin.clone(), id.clone(), speech);
+    agent.offer_result_for_test(origin.clone(), id.clone(), speech);
 
-    let cancel = CancellationToken::new();
-    let replies = agent
-        .announce_background_result(&results, pending, cancel.clone())
+    let other = agent.result_delivery("other".parse().unwrap(), ConnectionId(uuid::Uuid::new_v4()));
+    assert!(other.next_idle().is_none());
+    let connection = ConnectionId(uuid::Uuid::nil());
+    let old = agent.result_delivery(conversation.clone(), connection);
+    let first = old.next_idle().expect("pending Report is eligible");
+    let mut old_replies = agent
+        .announce_background_result(&old, first, CancellationToken::new())
         .await
         .unwrap();
-    let mut playback = Playback::new(
-        replies,
-        cancel.drop_guard(),
-        String::new(),
-        tracing::Span::none(),
-    );
-    let Work::PlayReport(segment) = playback.next(&results).await else {
-        panic!("expected playback work for the pending Report");
+    let Some(Reply::Background(stale)) = old_replies.recv().await else {
+        panic!("expected a prepared result");
     };
-    assert_eq!(segment.id, id);
-    assert!(playback.active_segment().is_none());
-    assert_eq!(results.next_idle().unwrap().id, id);
-    assert!(
-        agent.history(&conversation).await.unwrap().is_empty(),
-        "announcing a previously saved Report must not recreate absent history"
-    );
 
-    let claimed = results.take_for_segment(&segment.id).expect("claim Report");
-    assert!(results.next_idle().is_none());
-    let mut next_segment = 1;
-    let mut audio = SegmentAudio::new(
-        &mut next_segment,
-        segment.text,
-        SegmentSource::Result(claimed),
-        "turn",
-        ConnectionId(uuid::Uuid::nil()),
-        USER,
-        &stub_open_synthesis(),
-    )
+    // A replacement can even reuse the transport correlation UUID.
+    let live = agent.result_delivery(conversation.clone(), connection);
+    let next = live.next_idle().expect("the prepared Report has no lease");
+    let mut live_replies = agent
+        .announce_background_result(&live, next, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(Reply::Background(prepared)) = live_replies.recv().await else {
+        panic!("expected a prepared result on the replacement");
+    };
+    assert!(old.claim(stale).is_none());
+    old.close();
+    let (text, lease) = live
+        .claim(prepared)
+        .expect("the replacement can claim the result");
+    assert_eq!(text, speech);
+    assert_eq!(lease.id(), &id);
+    assert!(live.next_idle().is_none());
+    assert_eq!(agent.history(&conversation).await.unwrap().len(), 1);
+    assert_eq!(lease.accept(text), Some(id.clone()));
+    agent.offer_result_for_test(origin, id.clone(), speech);
+    assert!(live.next_idle().is_none());
+
+    time::timeout(Duration::from_secs(2), async {
+        loop {
+            let history = agent.history(&conversation).await.unwrap();
+            if history.len() > 1 {
+                assert_eq!(history.len(), 2);
+                assert_eq!(history[1].background_result.as_ref(), Some(&id));
+                assert_eq!(history[1].message, RigMessage::assistant(speech));
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
     .unwrap();
-    audio.end_input();
-    playback.play(audio);
-    assert!(matches!(
-        playback.active_segment(),
-        Some((1, SegmentSource::Result(active))) if *active == id
-    ));
 }
 
 #[tokio::test]

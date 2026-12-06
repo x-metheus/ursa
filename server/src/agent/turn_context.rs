@@ -11,7 +11,6 @@ use tracing::Span;
 
 use super::{
     AgentError, SpokenTurn,
-    background_results::{ResultDelivery, ResultSegment},
     conversations::{ConversationWriter, Sessions, SourceRef, VisibleConversations},
     turn_cache::{HistorySnapshot, HistoryVersion, TurnCache, TurnCandidate},
     working_memory::{ProfilePrompt, WorkingMemory},
@@ -115,17 +114,6 @@ impl TurnContext {
         &writer.history().messages()[..self.previous_len]
     }
 
-    /// Publish selected background segments under this turn's locks.
-    pub(super) async fn prepare_background_segments(
-        &mut self,
-        results: &ResultDelivery,
-        segments: Vec<ResultSegment>,
-    ) -> Result<Vec<ResultSegment>, AgentError> {
-        let results = results.clone();
-        self.write_history(move |writer| results.prepare_segments(writer, &segments))
-            .await
-    }
-
     /// Release write ownership for playback settlements and keep the model's inputs visible.
     pub(super) fn release_writer(&mut self) -> VisibleConversations {
         self.writer
@@ -149,21 +137,6 @@ impl TurnContext {
         tracing::debug!(target: "ursa::voice", elapsed_ms = save_started.elapsed().as_millis(),
             ok = saved.is_ok(), turn_ms = started_at.elapsed().as_millis(), "reply history saved");
         saved
-    }
-
-    /// Publish a standalone background segment with the same lock order as a turn.
-    pub(super) async fn prepare_background_segment(
-        sessions: &Sessions,
-        results: &ResultDelivery,
-        segment: ResultSegment,
-    ) -> Result<Vec<ResultSegment>, AgentError> {
-        let sessions = sessions.clone();
-        let results = results.clone();
-        spawn_blocking(move || {
-            let mut writer = sessions.writer(results.conversation.clone())?;
-            results.prepare_segments(&mut writer, std::slice::from_ref(&segment))
-        })
-        .await?
     }
 
     async fn write_history<T: Send + 'static>(

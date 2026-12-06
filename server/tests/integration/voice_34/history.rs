@@ -8,13 +8,27 @@ const REPORT: &str = "The station reading is 12.";
 const LOG: &str = "conversation-default";
 
 #[tokio::test]
-async fn interrupted_reports_keep_one_history_entry_per_result() {
+async fn confirmed_reports_with_identical_text_have_distinct_history_entries() {
     timeout(TIMEOUT, async {
-        let (mut system, mut device, first, archive, forecast) = interrupt_selected_reports().await;
-        play_remaining_report(&mut system, &mut device, first).await;
+        let (mut system, mut device, foreground, archive, forecast) = select_reports().await;
+        foreground.answer(text("Four."));
+        let first = system.spoken(&mut device, REPORT).await;
+        device.acknowledge(first).await;
+        let second = system.spoken(&mut device, REPORT).await;
+        assert_ne!(first, second);
+        device.acknowledge(first).await;
+        device.acknowledge(second).await;
+        system.hear(&mut device, "Four.").await;
+        device.expect_end().await;
 
         let conversation = ConversationId::default();
-        let history = system.agent.history(&conversation).await.unwrap();
+        let history = loop {
+            let history = system.agent.history(&conversation).await.unwrap();
+            if report_entries(&history).len() == 2 {
+                break history;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         let deliveries: Vec<_> = history
             .iter()
             .filter(|entry| entry.background_result.is_some())
@@ -114,47 +128,34 @@ async fn interrupted_reports_keep_one_history_entry_per_result() {
 }
 
 #[tokio::test]
-async fn queued_report_does_not_recreate_its_deleted_history_entry() {
+async fn prepared_reports_stay_out_of_history_until_playback_is_confirmed() {
     timeout(TIMEOUT, async {
-        let (mut system, mut device, first, _, forecast) = interrupt_selected_reports().await;
-        let conversation = ConversationId::default();
-        let id = BackgroundResultId::SubagentReport(forecast.report.id);
-        let history = system.agent.history(&conversation).await.unwrap();
-        let source = &history
-            .iter()
-            .find(|entry| entry.background_result.as_ref() == Some(&id))
-            .expect("the selected Report already has a history entry")
-            .source;
-        loop {
-            match system.agent.delete_message(source).await {
-                Ok(deleted) => {
-                    assert!(deleted);
-                    break;
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock) =>
-                {
-                    tokio::task::yield_now().await
-                }
-                Err(error) => panic!("cannot delete Report history: {error}"),
-            }
-        }
-        play_remaining_report(&mut system, &mut device, first).await;
-        let history = system.agent.history(&conversation).await.unwrap();
-        assert!(
-            history
-                .iter()
-                .all(|entry| entry.background_result.as_ref() != Some(&id))
-        );
+        let (mut system, mut device, foreground, _, _) = select_reports().await;
+        let first = system.spoken(&mut device, REPORT).await;
+        let history = system
+            .agent
+            .history(&ConversationId::default())
+            .await
+            .unwrap();
+        assert!(report_entries(&history).is_empty());
+        device.acknowledge(first).await;
+        foreground.answer(text("Both stations were checked."));
+        system.hear(&mut device, REPORT).await;
+        system
+            .hear(&mut device, "Both stations were checked.")
+            .await;
     })
     .await
     .unwrap();
 }
 
-async fn interrupt_selected_reports()
--> (System, Device, u64, SubagentCompletion, SubagentCompletion) {
+async fn select_reports() -> (
+    System,
+    Device,
+    Request,
+    SubagentCompletion,
+    SubagentCompletion,
+) {
     let mut system = System::start().await;
     let mut device = system.connect().await;
     let archive = system.handoff(&mut device, 1, 1, ARCHIVE).await;
@@ -181,22 +182,7 @@ async fn interrupt_selected_reports()
         2,
         "both Reports should be selected in the same reply"
     );
-    let first = system.spoken(&mut device, REPORT).await;
-    device.press().await;
-    device.acknowledge(first).await;
-    drop(foreground);
-    (system, device, first, archive, forecast)
-}
-
-async fn play_remaining_report(system: &mut System, device: &mut Device, first: u64) {
-    device.record_sample(7).await;
-    system.classify(&[FORECAST], &["unrelated"]).await;
-    let reply = system.model().await;
-    reply.answer(text("Four."));
-    system.hear(device, "Four.").await;
-    let second = system.spoken(device, REPORT).await;
-    assert_ne!(first, second);
-    device.acknowledge(second).await;
+    (system, device, foreground, archive, forecast)
 }
 
 fn report_entries(history: &[Original]) -> Vec<&Original> {

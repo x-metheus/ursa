@@ -33,8 +33,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, Span};
 
 use crate::agent::{
-    Agent, BackgroundResultId, ConnectionId, ConversationId, PlaybackSettlement, Preheat, Reply,
-    ResultDelivery, ResultSegment, SpokenTurn,
+    Agent, BackgroundResultId, ConnectionId, ConversationId, PlaybackSettlement, Preheat,
+    PreparedResult, Reply, ResultDelivery, ResultPlayback, ResultSegment, SpokenTurn,
 };
 
 use self::{
@@ -388,6 +388,12 @@ impl LiveConnection {
     }
 }
 
+impl Drop for LiveConnection {
+    fn drop(&mut self) {
+        self.results.close();
+    }
+}
+
 struct TurnTiming {
     epoch: TurnEpoch,
     span: Span,
@@ -470,13 +476,13 @@ struct Playback {
 
 enum QueuedReply {
     Prepared(SegmentAudio),
-    Background(ResultSegment),
+    Background(PreparedResult),
     Failed,
 }
 
 enum SegmentSource {
     Reply(PlaybackSettlement),
-    Result(BackgroundResultId),
+    Result(ResultPlayback),
 }
 
 struct SegmentAudio {
@@ -786,7 +792,7 @@ impl Playback {
                 settlement.accept(text);
                 None
             }
-            SegmentSource::Result(result) => Some(result),
+            SegmentSource::Result(result) => result.accept(text),
         };
         Some((sent_at.elapsed(), audio_frames, result))
     }
@@ -809,7 +815,7 @@ enum Work {
     Reply(Reply),
     Working,
     PlayPrepared(SegmentAudio),
-    PlayReport(ResultSegment),
+    PlayReport(PreparedResult),
     Prefetched {
         segment: u64,
         after: Duration,
@@ -895,6 +901,7 @@ async fn session(
                                     unconfirmed_count, signal_ms = pressed_at.elapsed().as_millis(),
                                     since_button_up_ms = turn.since_submit_ms(), "{message}");
                             }
+                            connection.results.await_input();
                             let turn = TurnTiming::new(&connection_span, connection.trace_id, epoch, pressed_at);
                             tracing::debug!(target: "ursa::voice", parent: &turn.span, "button down");
                             let preheat = agent.preheat(conversation.clone());
@@ -913,7 +920,6 @@ async fn session(
                             turn.submitted_at = Some(Instant::now());
                             tracing::debug!(target: "ursa::voice", parent: &turn.span,
                                 bytes, recording_ms = turn.started_at.elapsed().as_millis(), "button up");
-                            connection.results.await_input();
                             let (transcript, preheat) = recording.finish();
                             phase = Phase::Transcribing { transcript, preheat };
                         }
@@ -954,7 +960,6 @@ async fn session(
                         }
                     }
                     if let Decision::End { epoch, terminal } = decision {
-                        connection.results.await_input();
                         let turn = timing.take().expect("ending turn has timing");
                         finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
                     }
@@ -1009,9 +1014,6 @@ async fn session(
                             };
                         }
                         Decision::End { epoch, terminal } => {
-                            if matches!(phase, Phase::Recording(_)) {
-                                connection.results.await_input();
-                            }
                             let turn = timing.take().expect("ending turn has timing");
                             finish_turn(&mut transport, &mut phase, &turn, epoch, terminal)?;
                         }
@@ -1161,14 +1163,13 @@ async fn session(
                     let turn = timing.as_ref().expect("playback has timing");
                     start_segment(playback, audio, &mut turns, turn.epoch, clock.elapsed());
                 }
-                Work::PlayReport(ResultSegment { id, text, .. }) => {
+                Work::PlayReport(prepared) => {
                     let Phase::Reply(playback) = &mut phase else { unreachable!() };
-                    // Reports are claimed when they become the current segment.
-                    let Some(result) = connection.results.take_for_segment(&id) else { continue };
+                    let Some((text, result)) = connection.results.claim(prepared) else { continue };
                     let turn = timing.as_ref().expect("playback has timing");
                     let segment = next_segment;
                     tracing::debug!(target: "ursa::voice", parent: &turn.span, segment,
-                        ?result, since_button_up_ms = turn.since_submit_ms(), "synthesis started");
+                        result = ?result.id(), since_button_up_ms = turn.since_submit_ms(), "synthesis started");
                     match SegmentAudio::new(
                         &mut next_segment, text, SegmentSource::Result(result), &playback.turn_text,
                         connection.trace_id, turn.epoch, open_synthesis,
@@ -1277,7 +1278,7 @@ fn finish_turn(
     if let Phase::Reply(playback) = std::mem::replace(phase, Phase::Idle)
         && let Some((segment, SegmentSource::Result(result))) = playback.active_segment()
     {
-        tracing::debug!(target: "ursa::voice", parent: &turn.span, segment, ?result, "Abandoned background result delivery");
+        tracing::debug!(target: "ursa::voice", parent: &turn.span, segment, result = ?result.id(), "Abandoned background result delivery");
     }
     transport.discard_queued_playback(epoch);
     write_control(transport, terminal.event(epoch))
