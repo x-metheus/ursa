@@ -185,7 +185,9 @@ pub(super) struct ConversationWriter {
 
 impl Sessions {
     pub(super) fn open(data_dir: &Path) -> Result<Self, SessionError> {
-        let sessions = Self::peek(data_dir.join("voice-sessions"))?;
+        let root = data_dir.join("voice-sessions");
+        fs::create_dir_all(&root)?;
+        let sessions = Self::peek(root.canonicalize()?)?;
         fs::create_dir_all(sessions.turn_locks())?;
         fs::create_dir_all(sessions.observation_locks())?;
         open_or_create_lock_file(&sessions.visibility_lock())?;

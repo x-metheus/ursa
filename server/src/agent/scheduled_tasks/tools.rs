@@ -116,7 +116,7 @@ impl Tool for Management {
         A rejected request makes no changes. \
         Tasks run in the background and record results quietly by default. In a device turn, use \
         the announce type only when the current user explicitly asks to be reminded or hear the \
-        result. It can be spoken on the originating connection when delivery is possible. \
+        result. It can be spoken on the active device in the same Conversation when delivery is possible. \
         List to find task IDs and next times. Edit with an ID and new instruction or rule. \
         An instruction change keeps the next time. A timing change starts a new schedule. \
         Cancel with an ID to stop future occurrences. A claimed execution can still finish. \

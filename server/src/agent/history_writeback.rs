@@ -2,15 +2,20 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, LazyLock, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use rig::completion::Message;
-use tokio::{sync::Notify, task::spawn_blocking, time};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard},
+    task::spawn_blocking,
+    time,
+};
 
 use super::{
     AgentError, BackgroundResultId, ConversationId, SourceRef,
@@ -100,19 +105,25 @@ impl Drop for PlaybackSettlement {
 }
 
 #[derive(Clone)]
-pub(super) struct HistoryWriteback(Arc<Writeback>);
+pub(super) struct HistoryWriteback {
+    store: Arc<Writeback>,
+    observations: Arc<ObservationMaintenance>,
+}
 
 struct Writeback {
     sessions: Sessions,
-    observations: Arc<ObservationMaintenance>,
+    admissions: Mutex<HashMap<ConversationId, Weak<AsyncMutex<()>>>>,
     queues: Mutex<HashMap<ConversationId, VecDeque<Settlement>>>,
     changed: Notify,
     next_reservation: AtomicU64,
 }
 
+static STORES: LazyLock<Mutex<HashMap<PathBuf, Weak<Writeback>>>> = LazyLock::new(Mutex::default);
+
 struct Settlement {
     id: SettlementId,
     state: State,
+    observations: Arc<ObservationMaintenance>,
 }
 
 enum State {
@@ -126,17 +137,50 @@ enum State {
 
 impl HistoryWriteback {
     pub(super) fn new(sessions: Sessions, observations: Arc<ObservationMaintenance>) -> Self {
-        Self(Arc::new(Writeback {
-            sessions,
+        let mut stores = STORES.lock().expect("Message History store registry");
+        stores.retain(|_, store| store.strong_count() != 0);
+        let registration = stores.entry(sessions.root().to_path_buf()).or_default();
+        let store = registration.upgrade().unwrap_or_else(|| {
+            let store = Arc::new(Writeback {
+                sessions,
+                admissions: Mutex::default(),
+                queues: Mutex::default(),
+                changed: Notify::new(),
+                next_reservation: AtomicU64::default(),
+            });
+            *registration = Arc::downgrade(&store);
+            store
+        });
+        Self {
+            store,
             observations,
-            queues: Mutex::default(),
-            changed: Notify::new(),
-            next_reservation: AtomicU64::default(),
-        }))
+        }
+    }
+
+    /// Serialize Agent turns through the point where they finish reserving and recording history.
+    /// Then the next turn can wait for those settlements before taking the file writer lock.
+    pub(super) async fn admit(&self, conversation: &ConversationId) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut admissions = self
+                .store
+                .admissions
+                .lock()
+                .expect("Conversation admission registry");
+            admissions.retain(|_, lock| lock.strong_count() != 0);
+            let registration = admissions.entry(conversation.clone()).or_default();
+            registration.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(AsyncMutex::new(()));
+                *registration = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let admission = lock.lock_owned().await;
+        self.drained(conversation).await;
+        admission
     }
 
     pub(super) fn sessions(&self) -> &Sessions {
-        &self.0.sessions
+        &self.store.sessions
     }
 
     pub(super) fn expect_playback(&self, source: ReplySource) -> PlaybackSettlement {
@@ -152,7 +196,7 @@ impl HistoryWriteback {
             input,
             result,
             // An omitted attempt can still occupy a queue slot when playback retries.
-            reservation: self.0.next_reservation.fetch_add(1, Ordering::Relaxed),
+            reservation: self.store.next_reservation.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -179,11 +223,10 @@ impl HistoryWriteback {
         }
     }
 
-    /// All previous turns have finished recording their entries before the Agent admits this turn.
     /// Existing entries stay in the queue until the Conversation writer releases its lock.
-    pub(super) async fn drained(&self, conversation: &ConversationId) {
+    async fn drained(&self, conversation: &ConversationId) {
         loop {
-            let changed = self.0.changed.notified();
+            let changed = self.store.changed.notified();
             if !self.queues().contains_key(conversation) {
                 return;
             }
@@ -192,7 +235,10 @@ impl HistoryWriteback {
     }
 
     fn queues(&self) -> MutexGuard<'_, HashMap<ConversationId, VecDeque<Settlement>>> {
-        self.0.queues.lock().expect("Conversation settlement queue")
+        self.store
+            .queues
+            .lock()
+            .expect("Conversation settlement queue")
     }
 
     fn enqueue(&self, id: SettlementId, state: State) {
@@ -200,7 +246,11 @@ impl HistoryWriteback {
         let mut queues = self.queues();
         let queue = queues.entry(conversation.clone()).or_default();
         let start = queue.is_empty();
-        queue.push_back(Settlement { id, state });
+        queue.push_back(Settlement {
+            id,
+            state,
+            observations: Arc::clone(&self.observations),
+        });
         drop(queues);
         if start {
             let writeback = self.clone();
@@ -217,13 +267,13 @@ impl HistoryWriteback {
         debug_assert!(matches!(slot.state, State::PendingPlayback));
         slot.state = state;
         drop(queues);
-        self.0.changed.notify_waiters();
+        self.store.changed.notify_waiters();
     }
 
     async fn write(&self, conversation: ConversationId) {
         let mut retry = FIRST_RETRY;
         loop {
-            let changed = self.0.changed.notified();
+            let changed = self.store.changed.notified();
             let ready = {
                 let mut queues = self.queues();
                 let queue = queues
@@ -238,17 +288,18 @@ impl HistoryWriteback {
                 match queue.front() {
                     None => {
                         queues.remove(&conversation);
-                        self.0.changed.notify_waiters();
+                        self.store.changed.notify_waiters();
                         return;
                     }
                     Some(Settlement {
                         state: State::Ready { messages, .. },
                         id,
-                    }) => Some((id.clone(), Arc::clone(messages))),
+                        observations,
+                    }) => Some((id.clone(), Arc::clone(messages), Arc::clone(observations))),
                     Some(_) => None,
                 }
             };
-            let Some((id, messages)) = ready else {
+            let Some((id, messages, observations)) = ready else {
                 changed.await;
                 continue;
             };
@@ -256,7 +307,7 @@ impl HistoryWriteback {
             match result {
                 Ok(appended) => {
                     if appended {
-                        self.0.observations.schedule(&conversation);
+                        observations.schedule(&conversation);
                     }
                     let written = {
                         let mut queues = self.queues();
@@ -292,7 +343,7 @@ impl HistoryWriteback {
         id: SettlementId,
         messages: Arc<[Message]>,
     ) -> Result<bool, AgentError> {
-        let sessions = self.0.sessions.clone();
+        let sessions = self.store.sessions.clone();
         spawn_blocking(move || {
             let mut writer = sessions.writer(id.input().conversation.clone())?;
             writer.save_settlement(&id, &messages)

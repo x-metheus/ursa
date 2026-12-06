@@ -414,6 +414,54 @@ async fn assert_writeback_retries(partial: bool, expected: &str) {
 }
 
 #[tokio::test]
+async fn a_second_agent_reads_confirmed_playback_before_calling_the_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let (first, origin) = offer(directory.path(), mpsc::unbounded_channel().0);
+    let (requests, mut model) = mpsc::unbounded_channel();
+    let alias = directory.path().join("alias");
+    fs::create_dir(&alias).unwrap();
+    let second = test_agent(&alias.join(".."), requests);
+    let lock = directory.path().join("voice-sessions/.rig-memory.lock");
+    let delivery = first.result_delivery(
+        origin.conversation.clone(),
+        ConnectionId(uuid::Uuid::new_v4()),
+    );
+    let (text, lease) = claim_idle_result(&first, &delivery).await;
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    assert_eq!(lease.accept(Some(text)), Some(ID));
+    delivery.close();
+
+    let mut replies = second
+        .ask(SpokenTurn::new(
+            origin.conversation,
+            "What was the reading?",
+            CancellationToken::new(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        time::timeout(Duration::from_millis(150), replies.recv())
+            .await
+            .is_err()
+    );
+    assert!(model.try_recv().is_err());
+    fs::remove_dir(&lock).unwrap();
+
+    let request = time::timeout(Duration::from_secs(2), model.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(request["messages"].to_string().contains(SPEECH));
+    let history = first.history(&ConversationId::default()).await.unwrap();
+    assert_eq!(history[1].message, RigMessage::assistant(SPEECH));
+    assert_eq!(
+        history[2].message,
+        RigMessage::user("What was the reading?")
+    );
+}
+
+#[tokio::test]
 async fn a_deleted_origin_retires_a_pending_result_without_restoring_its_history() {
     let directory = tempfile::tempdir().unwrap();
     let (requests, mut model) = mpsc::unbounded_channel();

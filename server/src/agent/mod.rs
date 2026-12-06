@@ -611,13 +611,13 @@ async fn run_turn(
 ) -> Result<Option<ProfileSource>, AgentError> {
     let started_at = Instant::now();
     tracing::debug!(target: "ursa::voice", queue_ms = turn.queued_at.elapsed().as_millis(), "Agent turn started");
-    tokio::select! {
+    let _admission = tokio::select! {
         biased;
-        result = tokio::time::timeout(WAIT_BUDGET, writeback.drained(&turn.request.conversation)) => {
-            result.map_err(|_| "waiting for Conversation history writeback timed out")?;
-        }
         () = turn.request.cancel.cancelled() => return Ok(None),
-    }
+        result = tokio::time::timeout(WAIT_BUDGET, writeback.admit(&turn.request.conversation)) => {
+            result.map_err(|_| "waiting for Conversation history writeback timed out")?
+        }
+    };
     let abort = turn
         .request
         .preheat
