@@ -181,9 +181,9 @@ fn playback(device: Arc<Device>) {
             if session.first_dma_write() {
                 let milestone = session.milestone();
                 log::info!(
-                    "首个有效 DMA 写入 connection={} turn={} segment={} samples={} output_end={}",
+                    "首个有效 DMA 写入 connection={} epoch={} segment={} samples={} output_end={}",
                     milestone.connection,
-                    milestone.turn,
+                    milestone.epoch,
                     milestone.segment.unwrap_or(0),
                     sample_count,
                     accepted.end

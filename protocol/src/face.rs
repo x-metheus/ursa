@@ -40,7 +40,7 @@ const QUIET_PAUSE_SECONDS: f64 = 4.;
 /// A visible stretch may not start again before this much quiet time.
 const STRETCH_INTERVAL_MIN: f64 = 12.;
 
-const BUSINESS_STATES: [BusinessState; 7] = [
+const BUSINESS_STATES: [BusinessState; 8] = [
     BusinessState::Offline,
     BusinessState::Connecting,
     BusinessState::Listening,
@@ -48,13 +48,14 @@ const BUSINESS_STATES: [BusinessState; 7] = [
     BusinessState::Working,
     BusinessState::Speaking,
     BusinessState::Error,
+    BusinessState::Idle,
 ];
 
 /// Clips that rotate in one state's bag; the quiet set keeps its stretch separate.
 fn bag_len(state: BusinessState) -> usize {
     match state {
         BusinessState::Offline | BusinessState::Error => 3,
-        BusinessState::Listening => clips::QUIET_SMALL_CLIPS,
+        BusinessState::Idle | BusinessState::Listening => clips::QUIET_SMALL_CLIPS,
         BusinessState::Connecting
         | BusinessState::Thinking
         | BusinessState::Working
@@ -134,6 +135,7 @@ fn default_expression(state: BusinessState) -> Expression {
     match state {
         BusinessState::Offline => Expression::Sleepy,
         BusinessState::Connecting => Expression::Searching,
+        BusinessState::Idle => Expression::Calm,
         BusinessState::Listening => Expression::Attentive,
         BusinessState::Thinking => Expression::Focus,
         BusinessState::Working => Expression::Busy,
@@ -157,6 +159,7 @@ fn state_index(state: BusinessState) -> usize {
         BusinessState::Working => 4,
         BusinessState::Speaking => 5,
         BusinessState::Error => 6,
+        BusinessState::Idle => 7,
     }
 }
 
@@ -494,7 +497,7 @@ pub struct FaceAnimation {
     rng: u32,
     working_rng: u32,
     working_turn: f32,
-    bag: [Bag; 7],
+    bag: [Bag; BUSINESS_STATES.len()],
     clock: f64,
     blink: BlinkPlan,
     /// Hold before the loaded quiet action starts moving; Listening only.
@@ -623,7 +626,7 @@ impl FaceAnimation {
         if let Some(state) = self.pending_state.take() {
             self.state = state;
             self.gaze_gain.target = gain(state);
-            if state == BusinessState::Listening {
+            if matches!(state, BusinessState::Idle | BusinessState::Listening) {
                 // A brief interruption must not swallow the settle in front of the next
                 // quiet action, and it does not count as quiet time either.
                 self.begin_pause(self.clock);
@@ -639,7 +642,7 @@ impl FaceAnimation {
         for _ in 0..steps {
             let old_clock = self.clock;
             let next_clock = old_clock + delta;
-            if self.state == BusinessState::Listening {
+            if matches!(self.state, BusinessState::Idle | BusinessState::Listening) {
                 self.quiet += delta;
             }
             self.update_blink(old_clock);
@@ -704,7 +707,8 @@ impl FaceAnimation {
         let all = clips::clips(self.state);
         let index = state_index(self.state);
         let bag = &mut self.bag[index];
-        if self.state == BusinessState::Listening && self.quiet + self.rest >= STRETCH_INTERVAL_MIN
+        if matches!(self.state, BusinessState::Idle | BusinessState::Listening)
+            && self.quiet + self.rest >= STRETCH_INTERVAL_MIN
         {
             // The stretch stays out of the bag, so it never lands twice in a row.
             return all
@@ -810,7 +814,7 @@ impl FaceAnimation {
             let end_clock = start_clock + until_end;
             // maxAdvance is 0.1s; the shortest clip is 1.2s and the shortest settle is
             // 2.0s, so one end-of-clip decision per advance is enough.
-            if self.state == BusinessState::Listening {
+            if matches!(self.state, BusinessState::Idle | BusinessState::Listening) {
                 self.begin_pause(end_clock);
             }
             self.load_action(false, end_clock);

@@ -1,57 +1,129 @@
-//! Push-to-talk messages for the Voice Server and its device.
-//!
-//! The device sends [`DeviceEvent`] as JSON text and sends 16 kHz signed
-//! little-endian mono PCM in binary messages between `button_down` and
-//! `button_up`. The server sends [`VoiceEvent`] as JSON text and Spoken segment
-//! PCM as binary [`DownlinkAudio`] messages of up to one nominal batch. A
-//! `segment_end` follows that Spoken segment's PCM. The device sends its Playback
-//! acknowledgment (`playback_ack`) after playing all of it. Segment IDs increase
-//! strictly within a connection. A new press or disconnect invalidates unconfirmed
-//! playback and pending acknowledgments.
-//!
-//! A device can offer a fresh connection UUID in the WebSocket upgrade. On that
-//! connection, foreground turn IDs are the one-based ordinal of ButtonDown
-//! messages in socket order. Idle announcement turns use a separate ID range
-//! and are announced before their audio. Control messages and PCM otherwise keep
-//! their existing wire format.
+//! Epoch-fenced control and 16 kHz mono signed little-endian PCM for push-to-talk.
 
 use std::{error::Error, fmt, mem::size_of};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{SAMPLES_PER_FRAME, decode_pcm, encode_pcm};
+use crate::{SAMPLE_RATE_HZ, SAMPLES_PER_FRAME, decode_pcm};
 
-const SEGMENT_HEADER_BYTES: usize = size_of::<u64>();
+const EPOCH_BYTES: usize = size_of::<u64>();
+const SEGMENT_BYTES: usize = size_of::<u64>();
+const DOWNLINK_HEADER_BYTES: usize = EPOCH_BYTES + SEGMENT_BYTES;
+// A device message can hold up to one 100 ms ASR upload unit.
+const MAX_UPLINK_PCM_BYTES: usize = (SAMPLE_RATE_HZ as usize / 10) * size_of::<i16>();
 const MAX_DOWNLINK_PCM_BYTES: usize = SAMPLES_PER_FRAME * size_of::<i16>();
 
-/// Maximum total size of one binary downlink message, including its segment ID.
-pub const MAX_DOWNLINK_AUDIO_BYTES: usize = SEGMENT_HEADER_BYTES + MAX_DOWNLINK_PCM_BYTES;
-
-/// Maximum size of an uplink PCM message, matching the server socket's limit.
-pub const MAX_UPLINK_AUDIO_BYTES: usize = 64 * 1024;
-
-/// WebSocket request header carrying a fresh device-generated UUID v4.
+/// Maximum downlink binary message length including epoch and segment headers.
+pub const MAX_DOWNLINK_AUDIO_BYTES: usize = DOWNLINK_HEADER_BYTES + MAX_DOWNLINK_PCM_BYTES;
+/// Maximum uplink binary message length including the epoch header.
+pub const MAX_UPLINK_AUDIO_BYTES: usize = EPOCH_BYTES + MAX_UPLINK_PCM_BYTES;
+/// WebSocket upgrade header containing the fresh connection UUID.
 pub const CONNECTION_ID_HEADER: &str = "x-ursa-connection-id";
+/// Maximum epoch that can be represented exactly as a JSON integer.
+pub const MAX_TURN_EPOCH: u64 = (1 << 53) - 1;
 
-/// The high bit distinguishes idle announcement turns from foreground presses.
-pub const IDLE_TURN_BIT: u64 = 1 << 63;
+/// A connection-local turn identifier within the exact JSON integer range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct TurnEpoch(u64);
+
+impl TurnEpoch {
+    pub const FIRST_USER: Self = Self(1);
+    pub const FIRST_PROACTIVE: Self = Self(2);
+
+    pub const fn new(value: u64) -> Option<Self> {
+        if value > 0 && value <= MAX_TURN_EPOCH {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    pub fn next(self) -> Option<Self> {
+        Self::new(self.0 + 2)
+    }
+
+    pub fn origin(self) -> TurnOrigin {
+        if self.0 & 1 == 1 {
+            TurnOrigin::User
+        } else {
+            TurnOrigin::Proactive
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), AudioFrameError> {
+        let (epoch, rest) = bytes
+            .split_first_chunk()
+            .ok_or(AudioFrameError::TruncatedHeader)?;
+        Ok((Self::try_from(u64::from_le_bytes(*epoch))?, rest))
+    }
+}
+
+impl TryFrom<u64> for TurnEpoch {
+    type Error = AudioFrameError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::new(value).ok_or(AudioFrameError::InvalidEpoch)
+    }
+}
+
+impl From<TurnEpoch> for u64 {
+    fn from(epoch: TurnEpoch) -> Self {
+        epoch.0
+    }
+}
+
+impl fmt::Display for TurnEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOrigin {
+    User,
+    Proactive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnPhase {
+    Working,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayoutCursor {
+    pub segment: u64,
+    pub played_samples: u64,
+}
 
 /// Text control events sent by the device.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DeviceEvent {
-    ButtonDown,
-    ButtonUp,
-    PlaybackAck { segment: u64 },
+    AcquireFloor {
+        epoch: TurnEpoch,
+        interrupted: Option<PlayoutCursor>,
+    },
+    CommitFloor {
+        epoch: TurnEpoch,
+    },
+    CancelFloor {
+        epoch: TurnEpoch,
+    },
+    PlaybackAck {
+        epoch: TurnEpoch,
+        segment: u64,
+    },
 }
 
 impl DeviceEvent {
-    /// Encodes one JSON text message.
     pub fn encode_text(&self) -> serde_json::Result<String> {
         serde_json::to_string(self)
     }
 
-    /// Decodes one complete JSON text message.
     pub fn decode_text(bytes: &[u8]) -> serde_json::Result<Self> {
         serde_json::from_slice(bytes)
     }
@@ -59,91 +131,112 @@ impl DeviceEvent {
 
 /// Text control events sent by the Voice Server.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum VoiceEvent {
-    Recording,
-    /// Begins an idle announcement on a connection that offered a UUID.
     TurnStarted {
-        turn: u64,
+        epoch: TurnEpoch,
+        origin: TurnOrigin,
+    },
+    TurnState {
+        epoch: TurnEpoch,
+        phase: TurnPhase,
     },
     SegmentEnd {
+        epoch: TurnEpoch,
         segment: u64,
     },
-    PlaybackConfirmed {
-        segment: u64,
+    TurnEnded {
+        epoch: TurnEpoch,
     },
-    PlaybackAckIgnored {
-        segment: u64,
+    TurnFailed {
+        epoch: TurnEpoch,
     },
-    Interrupted {
-        unconfirmed: Vec<u64>,
-    },
-    TurnFailed,
 }
 
 impl VoiceEvent {
-    /// Encodes one JSON text message.
     pub fn encode_text(&self) -> serde_json::Result<String> {
         serde_json::to_string(self)
     }
 
-    /// Decodes one complete JSON text message.
     pub fn decode_text(bytes: &[u8]) -> serde_json::Result<Self> {
         serde_json::from_slice(bytes)
     }
 }
 
-/// One block of PCM belonging to a Spoken segment.
+/// One device recording block with its user epoch and raw PCM for ASR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UplinkAudio<'a> {
+    pub epoch: TurnEpoch,
+    pub pcm: &'a [u8],
+}
+
+impl<'a> UplinkAudio<'a> {
+    pub fn encode(self) -> Result<Vec<u8>, AudioFrameError> {
+        validate_pcm(self.pcm, MAX_UPLINK_PCM_BYTES)?;
+        let mut bytes = Vec::with_capacity(EPOCH_BYTES + self.pcm.len());
+        bytes.extend_from_slice(&self.epoch.0.to_le_bytes());
+        bytes.extend_from_slice(self.pcm);
+        Ok(bytes)
+    }
+
+    /// Frames recorded samples without an intermediate raw PCM allocation.
+    pub fn encode_samples(epoch: TurnEpoch, samples: &[i16]) -> Result<Vec<u8>, AudioFrameError> {
+        encode_samples(&[epoch.0], samples, MAX_UPLINK_PCM_BYTES / size_of::<i16>())
+    }
+
+    /// Identifies the turn even if its PCM is malformed.
+    pub fn epoch(bytes: &[u8]) -> Option<TurnEpoch> {
+        TurnEpoch::decode(bytes).ok().map(|(epoch, _)| epoch)
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, AudioFrameError> {
+        let (epoch, pcm) = TurnEpoch::decode(bytes)?;
+        validate_pcm(pcm, MAX_UPLINK_PCM_BYTES)?;
+        Ok(Self { epoch, pcm })
+    }
+}
+
+/// One server PCM block with its turn epoch and Spoken segment ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownlinkAudio {
+    pub epoch: TurnEpoch,
     pub segment: u64,
     pub samples: Vec<i16>,
 }
 
 impl DownlinkAudio {
-    /// Encodes the little-endian segment ID followed by the PCM samples.
-    ///
-    /// # Errors
-    /// Returns an error for an empty block or one exceeding a nominal batch.
     pub fn encode(&self) -> Result<Vec<u8>, AudioFrameError> {
-        if self.samples.len() > SAMPLES_PER_FRAME {
-            return Err(AudioFrameError::PayloadTooLong);
-        }
-        if self.samples.is_empty() {
-            return Err(AudioFrameError::EmptyPayload);
-        }
-        let pcm = encode_pcm(&self.samples);
-        let mut bytes = Vec::with_capacity(SEGMENT_HEADER_BYTES + pcm.len());
-        bytes.extend_from_slice(&self.segment.to_le_bytes());
-        bytes.extend_from_slice(&pcm);
-        Ok(bytes)
+        encode_samples(
+            &[self.epoch.0, self.segment],
+            &self.samples,
+            SAMPLES_PER_FRAME,
+        )
     }
 
-    /// Reads the segment ID even when the PCM payload is invalid.
-    pub fn segment_id(bytes: &[u8]) -> Option<u64> {
-        bytes.first_chunk().copied().map(u64::from_le_bytes)
+    /// Identifies the turn and, if present, the segment even for malformed PCM.
+    pub fn identity(bytes: &[u8]) -> Option<(TurnEpoch, Option<u64>)> {
+        let (epoch, rest) = TurnEpoch::decode(bytes).ok()?;
+        Some((epoch, rest.first_chunk().copied().map(u64::from_le_bytes)))
     }
 
-    /// Decodes a complete binary WebSocket message.
-    ///
-    /// # Errors
-    /// Returns an error for a truncated header or an invalid PCM payload.
     pub fn decode(bytes: &[u8]) -> Result<Self, AudioFrameError> {
-        let (header, pcm) = bytes
+        let (epoch, rest) = TurnEpoch::decode(bytes)?;
+        let (segment, pcm) = rest
             .split_first_chunk()
             .ok_or(AudioFrameError::TruncatedHeader)?;
         validate_pcm(pcm, MAX_DOWNLINK_PCM_BYTES)?;
         Ok(Self {
-            segment: u64::from_le_bytes(*header),
+            epoch,
+            segment: u64::from_le_bytes(*segment),
             samples: decode_pcm(pcm).ok_or(AudioFrameError::OddPayloadLength)?,
         })
     }
 }
 
-/// Why a binary voice message cannot be interpreted as a PCM frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioFrameError {
     TruncatedHeader,
+    InvalidEpoch,
     EmptyPayload,
     OddPayloadLength,
     PayloadTooLong,
@@ -152,7 +245,8 @@ pub enum AudioFrameError {
 impl fmt::Display for AudioFrameError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::TruncatedHeader => "truncated Spoken segment header",
+            Self::TruncatedHeader => "truncated voice frame header",
+            Self::InvalidEpoch => "turn epoch outside the exact JSON integer range",
             Self::EmptyPayload => "empty PCM payload",
             Self::OddPayloadLength => "odd PCM payload length",
             Self::PayloadTooLong => "PCM payload exceeds the frame limit",
@@ -162,15 +256,25 @@ impl fmt::Display for AudioFrameError {
 
 impl Error for AudioFrameError {}
 
-/// Validates the device's raw PCM message without allocating or decoding samples.
-///
-/// Shares the single uplink PCM frame bound ([`crate::MAX_UPLINK_PCM_BYTES`]) with
-/// [`crate::validate_uplink_pcm`].
-///
-/// # Errors
-/// Returns an error for an empty, odd-length, or oversized PCM payload.
-pub fn validate_uplink_audio(bytes: &[u8]) -> Result<(), AudioFrameError> {
-    validate_pcm(bytes, crate::MAX_UPLINK_PCM_BYTES)
+fn encode_samples(
+    header: &[u64],
+    samples: &[i16],
+    limit: usize,
+) -> Result<Vec<u8>, AudioFrameError> {
+    if samples.is_empty() {
+        return Err(AudioFrameError::EmptyPayload);
+    }
+    if samples.len() > limit {
+        return Err(AudioFrameError::PayloadTooLong);
+    }
+    let mut bytes = Vec::with_capacity(size_of_val(header) + size_of_val(samples));
+    for value in header {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    Ok(bytes)
 }
 
 fn validate_pcm(bytes: &[u8], limit: usize) -> Result<(), AudioFrameError> {
@@ -188,121 +292,176 @@ fn validate_pcm(bytes: &[u8], limit: usize) -> Result<(), AudioFrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SAMPLES_PER_FRAME;
-
-    const SHORT_FRAME: [u8; 12] = [8, 7, 6, 5, 4, 3, 2, 1, 0x85, 0xff, 0xc8, 0x01];
 
     #[test]
-    fn spoken_segment_round_trips_a_nominal_pcm_batch() {
-        let frame = DownlinkAudio {
-            segment: 0x0102_0304_0506_0708,
-            samples: (0..SAMPLES_PER_FRAME as i16)
-                .map(|sample| -sample)
-                .collect(),
-        };
-        let bytes = frame.encode().unwrap();
-        assert_eq!(bytes.len(), 648);
-        assert_eq!(&bytes[..8], &SHORT_FRAME[..8]);
-        assert_eq!(DownlinkAudio::decode(&bytes), Ok(frame));
-    }
-
-    #[test]
-    fn spoken_segment_accepts_a_short_tail_block() {
-        let frame = DownlinkAudio {
-            segment: 0x0102_0304_0506_0708,
-            samples: vec![-123, 456],
-        };
-        assert_eq!(frame.encode().unwrap(), SHORT_FRAME);
-        assert_eq!(DownlinkAudio::decode(&SHORT_FRAME), Ok(frame));
-    }
-
-    #[test]
-    fn spoken_segment_requires_a_complete_header_before_decoding() {
-        let (first, last) = SHORT_FRAME.split_at(5);
-        assert_eq!(
-            DownlinkAudio::decode(first),
-            Err(AudioFrameError::TruncatedHeader)
+    fn the_control_contract_has_epoch_fenced_json_in_both_directions() {
+        let epoch = TurnEpoch::FIRST_USER;
+        for (event, json) in [
+            (
+                DeviceEvent::AcquireFloor {
+                    epoch,
+                    interrupted: None,
+                },
+                r#"{"type":"acquire_floor","epoch":1,"interrupted":null}"#,
+            ),
+            (
+                DeviceEvent::AcquireFloor {
+                    epoch,
+                    interrupted: Some(PlayoutCursor {
+                        segment: 9,
+                        played_samples: 123,
+                    }),
+                },
+                r#"{"type":"acquire_floor","epoch":1,"interrupted":{"segment":9,"played_samples":123}}"#,
+            ),
+            (
+                DeviceEvent::CommitFloor { epoch },
+                r#"{"type":"commit_floor","epoch":1}"#,
+            ),
+            (
+                DeviceEvent::CancelFloor { epoch },
+                r#"{"type":"cancel_floor","epoch":1}"#,
+            ),
+            (
+                DeviceEvent::PlaybackAck { epoch, segment: 9 },
+                r#"{"type":"playback_ack","epoch":1,"segment":9}"#,
+            ),
+        ] {
+            assert_eq!(event.encode_text().unwrap(), json);
+            assert_eq!(DeviceEvent::decode_text(json.as_bytes()).unwrap(), event);
+        }
+        for (event, json) in [
+            (
+                VoiceEvent::TurnStarted {
+                    epoch,
+                    origin: TurnOrigin::User,
+                },
+                r#"{"type":"turn_started","epoch":1,"origin":"user"}"#,
+            ),
+            (
+                VoiceEvent::TurnStarted {
+                    epoch: TurnEpoch::FIRST_PROACTIVE,
+                    origin: TurnOrigin::Proactive,
+                },
+                r#"{"type":"turn_started","epoch":2,"origin":"proactive"}"#,
+            ),
+            (
+                VoiceEvent::TurnState {
+                    epoch,
+                    phase: TurnPhase::Working,
+                },
+                r#"{"type":"turn_state","epoch":1,"phase":"working"}"#,
+            ),
+            (
+                VoiceEvent::SegmentEnd { epoch, segment: 9 },
+                r#"{"type":"segment_end","epoch":1,"segment":9}"#,
+            ),
+            (
+                VoiceEvent::TurnEnded { epoch },
+                r#"{"type":"turn_ended","epoch":1}"#,
+            ),
+            (
+                VoiceEvent::TurnFailed { epoch },
+                r#"{"type":"turn_failed","epoch":1}"#,
+            ),
+        ] {
+            assert_eq!(event.encode_text().unwrap(), json);
+            assert_eq!(VoiceEvent::decode_text(json.as_bytes()).unwrap(), event);
+        }
+        assert!(DeviceEvent::decode_text(br#"{"type":"button_down"}"#).is_err());
+        assert!(DeviceEvent::decode_text(br#"{"type":"playback_ack","segment":9}"#).is_err());
+        assert!(
+            VoiceEvent::decode_text(br#"{"type":"audio","segment":9,"samples":[1,2]}"#).is_err()
         );
-        assert_eq!(
-            DownlinkAudio::decode(&[first, last].concat())
-                .unwrap()
-                .samples,
-            [-123, 456]
-        );
     }
 
     #[test]
-    fn spoken_segment_id_can_be_read_from_malformed_pcm() {
-        assert_eq!(DownlinkAudio::segment_id(&SHORT_FRAME[..7]), None);
-        for length in [8, 9] {
+    fn epoch_preserves_the_exact_json_range() {
+        let last = TurnEpoch::new(9_007_199_254_740_991).unwrap();
+        assert_eq!(last.origin(), TurnOrigin::User);
+        assert_eq!(last.next(), None);
+        let event = VoiceEvent::TurnEnded { epoch: last };
+        let json = event.encode_text().unwrap();
+        assert_eq!(VoiceEvent::decode_text(json.as_bytes()).unwrap(), event);
+        for invalid in [0_u64, 9_007_199_254_740_992] {
+            let json = format!(r#"{{"type":"turn_ended","epoch":{invalid}}}"#);
+            assert!(VoiceEvent::decode_text(json.as_bytes()).is_err());
             assert_eq!(
-                DownlinkAudio::segment_id(&SHORT_FRAME[..length]),
-                Some(0x0102_0304_0506_0708)
+                UplinkAudio::decode(&invalid.to_le_bytes()),
+                Err(AudioFrameError::InvalidEpoch)
             );
         }
     }
 
     #[test]
-    fn idle_turn_signal_round_trips_its_reserved_id() {
-        let event = VoiceEvent::TurnStarted {
-            turn: IDLE_TURN_BIT | 1,
+    fn pcm_headers_and_signed_samples_have_the_specified_byte_order() {
+        let epoch = TurnEpoch::new(0x0102_0304_0507).unwrap();
+        let uplink_wire = [7, 5, 4, 3, 2, 1, 0, 0, 0x85, 0xff, 0xc8, 0x01];
+        let uplink = UplinkAudio {
+            epoch,
+            pcm: &[0x85, 0xff, 0xc8, 0x01],
         };
-        let wire = r#"{"type":"turn_started","turn":9223372036854775809}"#;
-        assert_eq!(event.encode_text().unwrap(), wire);
-        assert_eq!(VoiceEvent::decode_text(wire.as_bytes()).unwrap(), event);
-    }
-
-    #[test]
-    fn spoken_segment_rejects_empty_odd_and_over_limit_payloads() {
+        assert_eq!(uplink.encode().unwrap(), uplink_wire);
         assert_eq!(
-            DownlinkAudio::decode(&SHORT_FRAME[..8]),
+            UplinkAudio::encode_samples(epoch, &[-123, 456]).unwrap(),
+            uplink_wire
+        );
+        assert_eq!(UplinkAudio::decode(&uplink_wire), Ok(uplink));
+
+        let downlink_wire = [
+            7, 5, 4, 3, 2, 1, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1, 0x85, 0xff, 0xc8, 0x01,
+        ];
+        let downlink = DownlinkAudio {
+            epoch,
+            segment: 0x0102_0304_0506_0708,
+            samples: vec![-123, 456],
+        };
+        assert_eq!(downlink.encode().unwrap(), downlink_wire);
+        assert_eq!(DownlinkAudio::decode(&downlink_wire), Ok(downlink));
+        assert_eq!(
+            DownlinkAudio::identity(&downlink_wire[..15]),
+            Some((epoch, None))
+        );
+        assert_eq!(
+            DownlinkAudio::identity(&downlink_wire[..17]),
+            Some((epoch, Some(0x0102_0304_0506_0708)))
+        );
+        assert_eq!(
+            DownlinkAudio::decode(&downlink_wire[..15]),
+            Err(AudioFrameError::TruncatedHeader)
+        );
+        assert_eq!(
+            DownlinkAudio::decode(&downlink_wire[..16]),
             Err(AudioFrameError::EmptyPayload)
         );
         assert_eq!(
-            DownlinkAudio::decode(&SHORT_FRAME[..9]),
+            DownlinkAudio::decode(&downlink_wire[..17]),
             Err(AudioFrameError::OddPayloadLength)
-        );
-        let oversized = DownlinkAudio {
-            segment: 7,
-            samples: vec![0; SAMPLES_PER_FRAME + 1],
-        };
-        assert_eq!(oversized.encode(), Err(AudioFrameError::PayloadTooLong));
-        assert_eq!(
-            DownlinkAudio::decode(&[0; 650]),
-            Err(AudioFrameError::PayloadTooLong)
-        );
-        let empty = DownlinkAudio {
-            segment: 7,
-            samples: vec![],
-        };
-        assert_eq!(empty.encode(), Err(AudioFrameError::EmptyPayload));
-    }
-
-    #[test]
-    fn spoken_segment_pcm_is_rejected_as_a_text_event() {
-        assert!(
-            VoiceEvent::decode_text(br#"{"type":"audio","segment":7,"samples":[1,2]}"#).is_err()
         );
     }
 
     #[test]
-    fn uplink_pcm_has_no_segment_header_and_is_bounded() {
-        assert_eq!(validate_uplink_audio(&SHORT_FRAME[8..]), Ok(()));
+    fn pcm_frame_limits_include_each_header() {
+        let epoch = TurnEpoch::FIRST_USER;
+        let pcm = [0; MAX_UPLINK_PCM_BYTES + 2];
+        let uplink = UplinkAudio {
+            epoch,
+            pcm: &pcm[..MAX_UPLINK_PCM_BYTES],
+        };
+        assert_eq!(uplink.encode().unwrap().len(), MAX_UPLINK_AUDIO_BYTES);
         assert_eq!(
-            validate_uplink_audio(&[]),
-            Err(AudioFrameError::EmptyPayload)
-        );
-        assert_eq!(
-            validate_uplink_audio(&[0]),
-            Err(AudioFrameError::OddPayloadLength)
-        );
-        assert_eq!(
-            validate_uplink_audio(&[0; crate::MAX_UPLINK_PCM_BYTES]),
-            Ok(())
-        );
-        assert_eq!(
-            validate_uplink_audio(&[0; crate::MAX_UPLINK_PCM_BYTES + 2]),
+            UplinkAudio { epoch, pcm: &pcm }.encode(),
             Err(AudioFrameError::PayloadTooLong)
         );
+        let mut downlink = DownlinkAudio {
+            epoch,
+            segment: 1,
+            samples: vec![0; SAMPLES_PER_FRAME],
+        };
+        let bytes = downlink.encode().unwrap();
+        assert_eq!(bytes.len(), MAX_DOWNLINK_AUDIO_BYTES);
+        assert_eq!(DownlinkAudio::decode(&bytes), Ok(downlink.clone()));
+        downlink.samples.push(0);
+        assert_eq!(downlink.encode(), Err(AudioFrameError::PayloadTooLong));
     }
 }

@@ -186,13 +186,8 @@ async fn interrupt_selected_reports()
         "both Reports should be selected in the same reply"
     );
     let first = system.spoken(&mut device, REPORT).await;
-    device.send(json!({"type":"button_down"})).await;
-    assert_eq!(
-        device.receive().await,
-        json!({"type":"interrupted","unconfirmed":[first]})
-    );
-    assert_eq!(device.receive().await, json!({"type":"recording"}));
-    ack(&mut device, first, false).await;
+    device.press().await;
+    device.acknowledge(first).await;
     drop(foreground);
     (system, device, first, archive, forecast)
 }
@@ -211,7 +206,7 @@ async fn play_remaining_report(system: &mut System, device: &mut Device, first: 
     system.hear(device, "Four.").await;
     let second = system.spoken(device, REPORT).await;
     assert_ne!(first, second);
-    ack(device, second, true).await;
+    device.acknowledge(second).await;
     second
 }
 

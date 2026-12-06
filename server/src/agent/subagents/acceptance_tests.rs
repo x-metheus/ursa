@@ -82,12 +82,7 @@ async fn accepts_task_after(end_turn: EndTurn) {
 
     let recording = match end_turn {
         EndTurn::ButtonDown => {
-            device.send(json!({"type":"button_down"})).await;
-            assert_eq!(
-                device.receive().await,
-                json!({"type":"interrupted","unconfirmed":[]})
-            );
-            assert_eq!(device.receive().await, json!({"type":"recording"}));
+            device.press().await;
             Some(device)
         }
         EndTurn::SocketClose => {

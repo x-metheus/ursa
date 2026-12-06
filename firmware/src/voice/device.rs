@@ -82,16 +82,17 @@ impl Device {
                     break;
                 }
                 let kind = match milestone.kind {
-                    UplinkKind::ButtonDown => "ButtonDown",
-                    UplinkKind::ButtonUp => "ButtonUp",
+                    UplinkKind::AcquireFloor => "AcquireFloor",
+                    UplinkKind::CommitFloor => "CommitFloor",
+                    UplinkKind::CancelFloor => "CancelFloor",
                     UplinkKind::PlaybackAck => "PlaybackAck",
                     UplinkKind::Audio => continue,
                 };
                 log::info!(
-                    "上行 {} 已发送 connection={} turn={} segment={} rx_dropped={} tx_underruns={}",
+                    "上行 {} 已发送 connection={} epoch={} segment={} rx_dropped={} tx_underruns={}",
                     kind,
                     milestone.connection,
-                    milestone.turn,
+                    milestone.epoch,
                     milestone.segment.unwrap_or(0),
                     milestone.rx_dropped,
                     milestone.tx_underruns

@@ -8,14 +8,15 @@ use axum::{
     routing::post,
 };
 use futures::{SinkExt, StreamExt, stream};
+use protocol::voice::{DeviceEvent, TurnEpoch};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     process::{Child, Command},
     sync::{Notify, mpsc},
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 
 const INPUT: &str = "What is the test station reading?";
 const OPENING: &str = "I'll look up the reading from the test station.";
@@ -31,21 +32,18 @@ const SLOW_REPLY: &str = "The slow station reports 17 degrees.";
 const SLOW_OPENING: &str = "I'll look up the reading from the slow station.";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
 mod asr;
 
-use crate::support::{asr_ws, profile, tts_ws};
+use crate::support::{asr_ws, fixture::Device, profile, tts_ws};
 
 #[tokio::test]
 async fn button_preserves_completed_tool_while_its_batch_is_pending() {
     tokio::time::timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut server, url) = fixture.voice().await;
-        let (mut device, _) = connect_async(url).await.unwrap();
-        send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"})).await;
-        record(&mut device, 23).await;
+        let mut device = Device::connect(&url).await;
+        device.press().await;
+        device.record_sample(23).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":23}));
         assert!(has_message(
             &fixture.events.recv().await.unwrap()["model"],
@@ -59,10 +57,8 @@ async fn button_preserves_completed_tool_while_its_batch_is_pending() {
             );
         }
 
-        send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"interrupted","unconfirmed":[]})).await;
-        expect(&mut device, json!({"type":"recording"})).await;
-        record(&mut device, 22).await;
+        device.press().await;
+        device.record_sample(22).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
         let request = fixture.events.recv().await.unwrap();
         assert_tool_exchange(&request["model"]);
@@ -83,26 +79,17 @@ async fn model_opens_before_tool_and_result_synthesis_overlaps_playback() {
     tokio::time::timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut server, url) = fixture.voice().await;
-        let (mut device, _) = connect_async(url).await.unwrap();
+        let mut device = Device::connect(&url).await;
         let (opening, _) = prepare_slow_station(&mut device, &mut fixture).await;
         fixture.gates.slow_reply.notify_one();
 
         // Both the tool and the next synthesis advanced while playback was unconfirmed.
-        ack(&mut device, opening).await;
-        expect(
-            &mut device,
-            json!({"type":"playback_confirmed","segment":opening}),
-        )
-        .await;
+        device.acknowledge(opening).await;
         let result = audio(&mut device).await;
         assert_ne!(result, opening);
-        expect(&mut device, json!({"type":"segment_end","segment":result})).await;
-        ack(&mut device, result).await;
-        expect(
-            &mut device,
-            json!({"type":"playback_confirmed","segment":result}),
-        )
-        .await;
+        device.expect_segment_end(result).await;
+        device.acknowledge(result).await;
+        device.expect_end().await;
         server.kill().await.unwrap();
     })
     .await
@@ -114,10 +101,9 @@ async fn streams_multiple_sentences_without_newlines_in_one_spoken_segment() {
     tokio::time::timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut server, url) = fixture.voice().await;
-        let (mut device, _) = connect_async(url).await.unwrap();
-        send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"})).await;
-        record(&mut device, 25).await;
+        let mut device = Device::connect(&url).await;
+        device.press().await;
+        device.record_sample(25).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":25}));
         assert!(has_message(
             &fixture.events.recv().await.unwrap()["model"],
@@ -139,19 +125,10 @@ async fn streams_multiple_sentences_without_newlines_in_one_spoken_segment() {
         assert_eq!(second, format!(" {SECOND}"));
 
         fixture.gates.model_tail.notify_one();
-        expect(&mut device, json!({"type":"segment_end","segment":segment})).await;
-        ack(&mut device, segment).await;
-        expect(
-            &mut device,
-            json!({"type":"playback_confirmed","segment":segment}),
-        )
-        .await;
-        ack(&mut device, segment).await;
-        expect(
-            &mut device,
-            json!({"type":"playback_ack_ignored","segment":segment}),
-        )
-        .await;
+        device.expect_segment_end(segment).await;
+        device.acknowledge(segment).await;
+        device.expect_end().await;
+        device.acknowledge(segment).await;
         assert!(fixture.synthesis.try_recv().is_err());
         server.kill().await.unwrap();
     })
@@ -164,24 +141,13 @@ async fn button_discards_synthesis_prepared_for_the_next_segment() {
     tokio::time::timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut server, url) = fixture.voice().await;
-        let (mut device, _) = connect_async(url).await.unwrap();
+        let mut device = Device::connect(&url).await;
         let (opening, prepared_session) = prepare_slow_station(&mut device, &mut fixture).await;
 
-        send(&mut device, json!({"type":"button_down"})).await;
-        expect(
-            &mut device,
-            json!({"type":"interrupted","unconfirmed":[opening]}),
-        )
-        .await;
-        expect(&mut device, json!({"type":"recording"})).await;
+        device.press().await;
         fixture.gates.slow_reply.notify_one();
-        ack(&mut device, opening).await;
-        expect(
-            &mut device,
-            json!({"type":"playback_ack_ignored","segment":opening}),
-        )
-        .await;
-        record(&mut device, 22).await;
+        device.acknowledge(opening).await;
+        device.record_sample(22).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
         let request = fixture.events.recv().await.unwrap();
         assert!(has_message(&request["model"], "user", FOLLOW_UP));
@@ -190,17 +156,13 @@ async fn button_discards_synthesis_prepared_for_the_next_segment() {
         let (follow_session, text) = fixture.synthesis.recv().await.unwrap();
         assert_ne!(follow_session, prepared_session);
         assert_eq!(text, FOLLOW_REPLY);
-        let frame = receive_audio(&mut device).await;
+        let frame = device.receive_audio().await;
         assert_eq!(frame.samples, [16384, 16384]);
         let follow = frame.segment;
         assert_ne!(follow, opening);
-        expect(&mut device, json!({"type":"segment_end","segment":follow})).await;
-        ack(&mut device, follow).await;
-        expect(
-            &mut device,
-            json!({"type":"playback_confirmed","segment":follow}),
-        )
-        .await;
+        device.expect_segment_end(follow).await;
+        device.acknowledge(follow).await;
+        device.expect_end().await;
         server.kill().await.unwrap();
     })
     .await
@@ -208,9 +170,8 @@ async fn button_discards_synthesis_prepared_for_the_next_segment() {
 }
 
 async fn prepare_slow_station(device: &mut Device, fixture: &mut Fixture) -> (u64, String) {
-    send(device, json!({"type":"button_down"})).await;
-    expect(device, json!({"type":"recording"})).await;
-    record(device, 24).await;
+    device.press().await;
+    device.record_sample(24).await;
     assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":24}));
     let first_request = fixture.events.recv().await.unwrap();
     assert!(has_message(&first_request["model"], "user", SLOW_INPUT));
@@ -220,7 +181,7 @@ async fn prepare_slow_station(device: &mut Device, fixture: &mut Fixture) -> (u6
     fixture.gates.slow_opening.notify_one();
     let tool = fixture.events.recv().await.unwrap();
     assert_eq!(tool["mcp"]["arguments"]["station"], "slow");
-    expect(device, json!({"type":"segment_end","segment":opening})).await;
+    device.expect_segment_end(opening).await;
     fixture.gates.mcp_tail.notify_one();
     let completed_tool_context = fixture.events.recv().await.unwrap();
     assert!(has_message(
@@ -244,22 +205,18 @@ async fn production_voice_connection_exchanges_heartbeats_while_idle() {
     tokio::time::timeout(TIMEOUT, async {
         let fixture = Fixture::start().await;
         let (mut server, url) = fixture.voice().await;
-        let (mut device, _) = connect_async(url).await.unwrap();
+        let mut device = Device::connect(&url).await;
 
         let probe = b"ursa".as_slice().into();
-        device.send(Message::Ping(probe)).await.unwrap();
+        device.send_frame(Message::Ping(probe)).await;
         assert_eq!(
-            device.next().await.unwrap().unwrap(),
+            device.next_frame().await,
             Message::Pong(b"ursa".as_slice().into())
         );
-        assert!(matches!(
-            device.next().await.unwrap().unwrap(),
-            Message::Ping(_)
-        ));
-        device.flush().await.unwrap();
+        assert!(matches!(device.next_frame().await, Message::Ping(_)));
+        device.flush().await;
 
-        send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"})).await;
+        device.press().await;
         server.kill().await.unwrap();
     })
     .await
@@ -312,10 +269,9 @@ async fn interrupted_history_survives_voice_server_restart_and_device_reconnect(
 
         let (mut server, url) = fixture.voice().await;
         for connection in 1..=2 {
-            let (mut device, _) = connect_async(&url).await.unwrap();
-            send(&mut device, json!({"type":"button_down"})).await;
-            expect(&mut device, json!({"type":"recording"})).await;
-            record(&mut device, 22).await;
+            let mut device = Device::connect(&url).await;
+            device.press().await;
+            device.record_sample(22).await;
             assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
             let request = fixture.events.recv().await.unwrap();
             let messages = &request["model"];
@@ -329,7 +285,7 @@ async fn interrupted_history_survives_voice_server_restart_and_device_reconnect(
                 .sum();
             assert_eq!(follow_ups, connection + 1, "{messages}");
             assert!(!messages.to_string().contains("obsolete model tail"));
-            device.close(None).await.unwrap();
+            device.disconnect().await;
         }
         server.kill().await.unwrap();
         println!("{}", json!({"voice_process_restarted":true,"device_connections_after_restart":2,"persisted": ["accepted input", "both generated segments", "paired MCP call and result"]}));
@@ -340,16 +296,16 @@ async fn interrupted_history_survives_voice_server_restart_and_device_reconnect(
 
 async fn scenario(fixture: &mut Fixture) {
     let (mut server, url) = fixture.voice().await;
-    let (mut device, _) = connect_async(url).await.unwrap();
+    let mut device = Device::connect(&url).await;
 
+    device.send_audio(TurnEpoch::FIRST_USER, &[99, 0]).await;
     device
-        .send(Message::Binary(vec![99, 0].into()))
-        .await
-        .unwrap();
-    send(&mut device, json!({"type":"button_up"})).await;
-    send(&mut device, json!({"type":"button_down"})).await;
-    expect(&mut device, json!({"type":"recording"})).await;
-    record(&mut device, 21).await;
+        .send_event(DeviceEvent::CommitFloor {
+            epoch: TurnEpoch::FIRST_USER,
+        })
+        .await;
+    device.press().await;
+    device.record_sample(21).await;
 
     let first_recording = fixture.events.recv().await.unwrap();
     assert_eq!(first_recording, json!({"asr":21}));
@@ -369,32 +325,16 @@ async fn scenario(fixture: &mut Fixture) {
     assert_tool_exchange(&tool_context["model"]);
 
     let first = audio(&mut device).await;
-    expect(&mut device, json!({"type":"segment_end","segment":first})).await;
-    ack(&mut device, first).await;
-    expect(
-        &mut device,
-        json!({"type":"playback_confirmed","segment":first}),
-    )
-    .await;
+    device.expect_segment_end(first).await;
+    device.acknowledge(first).await;
     let second = audio(&mut device).await;
     assert_ne!(first, second);
 
-    send(&mut device, json!({"type":"button_down"})).await;
-    expect(
-        &mut device,
-        json!({"type":"interrupted","unconfirmed":[second]}),
-    )
-    .await;
-    expect(&mut device, json!({"type":"recording"})).await;
+    device.press().await;
     // Deliver the old ack after interruption, while the earlier audio and model tails are gated.
-    ack(&mut device, second).await;
-    expect(
-        &mut device,
-        json!({"type":"playback_ack_ignored","segment":second}),
-    )
-    .await;
+    device.acknowledge(second).await;
     fixture.gates.tts_tail.notify_one();
-    record(&mut device, 22).await;
+    device.record_sample(22).await;
 
     let next_recording = fixture.events.recv().await.unwrap();
     assert_eq!(next_recording, json!({"asr":22}));
@@ -431,20 +371,11 @@ async fn scenario(fixture: &mut Fixture) {
     let next = audio(&mut device).await;
     assert_ne!(first, next);
     assert_ne!(second, next);
-    expect(&mut device, json!({"type":"segment_end","segment":next})).await;
+    device.expect_segment_end(next).await;
     // Replay the old ack again while a new segment is eligible for acknowledgment.
-    ack(&mut device, second).await;
-    expect(
-        &mut device,
-        json!({"type":"playback_ack_ignored","segment":second}),
-    )
-    .await;
-    ack(&mut device, next).await;
-    expect(
-        &mut device,
-        json!({"type":"playback_confirmed","segment":next}),
-    )
-    .await;
+    device.acknowledge(second).await;
+    device.acknowledge(next).await;
+    device.expect_end().await;
     server.kill().await.unwrap();
 }
 
@@ -475,55 +406,8 @@ fn assert_tool_exchange(messages: &Value) {
     assert!(result["content"].to_string().contains(RESULT));
 }
 
-async fn record(device: &mut Device, sample: u8) {
-    device
-        .send(Message::Binary(vec![sample, 0].into()))
-        .await
-        .unwrap();
-    send(device, json!({"type":"button_up"})).await;
-}
-
-async fn send(device: &mut Device, event: Value) {
-    device
-        .send(Message::Text(event.to_string().into()))
-        .await
-        .unwrap();
-}
-
-async fn ack(device: &mut Device, segment: u64) {
-    send(device, json!({"type":"playback_ack","segment":segment})).await;
-}
-
-async fn receive_voice_frame(device: &mut Device) -> Message {
-    loop {
-        match device.next().await.unwrap().unwrap() {
-            Message::Ping(_) => device.flush().await.unwrap(),
-            Message::Pong(_) => {}
-            voice => return voice,
-        }
-    }
-}
-
-async fn receive(device: &mut Device) -> Value {
-    let wire = receive_voice_frame(device).await;
-    serde_json::from_str(wire.to_text().unwrap()).unwrap()
-}
-
-async fn expect(device: &mut Device, expected: Value) {
-    assert_eq!(receive(device).await, expected);
-}
-
-async fn receive_audio(device: &mut Device) -> protocol::voice::DownlinkAudio {
-    let wire = receive_voice_frame(device).await;
-    let Message::Binary(bytes) = wire else {
-        panic!("expected binary PCM for the Spoken segment, got {wire:?}");
-    };
-    protocol::voice::DownlinkAudio::decode(&bytes).unwrap()
-}
-
 async fn audio(device: &mut Device) -> u64 {
-    let audio = receive_audio(device).await;
-    audio.segment
+    device.receive_audio().await.segment
 }
 
 #[derive(Default)]

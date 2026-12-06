@@ -12,7 +12,7 @@ use server::{
 
 use std::{io, sync::Arc, time::Duration};
 
-use protocol::voice::{CONNECTION_ID_HEADER, IDLE_TURN_BIT};
+use protocol::voice::{TurnEpoch, TurnOrigin, VoiceEvent};
 use serde_json::{Value, json};
 use server::agent::{
     Agent, ConversationId, SubagentCompletion, SubagentId, SubagentState,
@@ -24,7 +24,6 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -49,13 +48,13 @@ async fn waiting_user_hears_completion_after_the_active_spoken_segment() {
             .spoken(&mut device, "I’m still checking the archive.")
             .await;
         let completed = system.finish(subagent, 1, ARCHIVED).await;
-        ack(&mut device, waiting, true).await;
+        device.acknowledge(waiting).await;
         let result = system.spoken(&mut device, ARCHIVED).await;
-        ack(&mut device, waiting, false).await;
+        device.acknowledge(waiting).await;
         assert!(system.delivery_events.try_recv().is_err());
-        ack(&mut device, result, true).await;
+        device.acknowledge(result).await;
         system.delivery_event(&completed, "Confirmed");
-        ack(&mut device, result, false).await;
+        device.acknowledge(result).await;
         assert!(system.delivery_events.try_recv().is_err());
         let lookup = system.begin_query(&mut device, &completed).await;
         let prompt = lookup.body.to_string();
@@ -80,7 +79,7 @@ async fn recording_wins_and_supplemental_reply_reuses_completed_facts() {
         // The device stays recording until the #33 post-persistence event arrives.
         // Any early result audio precedes the expected result below and fails the test.
         let completed = system.finish(subagent, 1, ARCHIVED).await;
-        ack(&mut device, 90_000, false).await;
+        device.acknowledge(90_000).await;
         device.record_sample(5).await;
         system.classify(&[ARCHIVE], &["related"]).await;
         let foreground = system.model().await;
@@ -94,7 +93,7 @@ async fn recording_wins_and_supplemental_reply_reuses_completed_facts() {
         next.answer(text("That reading was recorded at 08:00 UTC."));
         let result = system.spoken(&mut device, ARCHIVED).await;
         assert!(system.delivery_events.try_recv().is_err());
-        ack(&mut device, result, true).await;
+        device.acknowledge(result).await;
         system.delivery_event(&completed, "Confirmed");
         system
             .hear(&mut device, "That reading was recorded at 08:00 UTC.")
@@ -134,9 +133,9 @@ async fn changed_goal_retires_both_pending_and_finished_reports_from_automatic_d
                 Err(mcp) => system.finish(mcp, 1, ARCHIVED).await,
             };
             let replacement = system.finish(new, 2, FORECASTED).await;
-            ack(&mut device, acceptance, true).await;
+            device.acknowledge(acceptance).await;
             let result = system.spoken(&mut device, FORECASTED).await;
-            ack(&mut device, result, true).await;
+            device.acknowledge(result).await;
             system.delivery_event(&replacement, "Confirmed");
             let lookup = system.begin_query(&mut device, &retired).await;
             let prompt = lookup.body.to_string();
@@ -152,45 +151,62 @@ async fn changed_goal_retires_both_pending_and_finished_reports_from_automatic_d
 }
 
 #[tokio::test]
+async fn a_short_press_ends_before_a_waiting_proactive_turn_starts() {
+    timeout(TIMEOUT, async {
+        let mut system = System::start().await;
+        let mut device = system.connect().await;
+        let subagent = system.handoff(&mut device, 1, 1, ARCHIVE).await;
+        device.press().await;
+        let completed = system.finish(subagent, 1, ARCHIVED).await;
+        let offered = system.offered_events.recv().await.unwrap();
+        assert!(offered.contains(&completed.report.id.0));
+
+        device.cancel().await;
+        assert_eq!(
+            device.receive().await,
+            VoiceEvent::TurnStarted {
+                epoch: TurnEpoch::FIRST_PROACTIVE,
+                origin: TurnOrigin::Proactive,
+            }
+        );
+        let segment = system.spoken(&mut device, ARCHIVED).await;
+        device.acknowledge(segment).await;
+        device.expect_end().await;
+        system.delivery_event(&completed, "Confirmed");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_terminal() {
     timeout(TIMEOUT, async {
         let mut system = System::start().await;
-        let mut request = system.address.as_str().into_client_request().unwrap();
-        request.headers_mut().insert(
-            CONNECTION_ID_HEADER,
-            uuid::Uuid::new_v4().to_string().parse().unwrap(),
-        );
-        let mut device = Device::connect_request(request).await;
+        let mut device = system.connect().await;
         let (subagent, acceptance) = system.submit(&mut device, 1, 1, ARCHIVE).await;
         // Completion is durable while the acceptance segment still owns playback.
         // Press before acknowledging it to put both inputs on the same transition.
         let completed = system.finish(subagent, 1, ARCHIVED).await;
-        device.send(json!({"type":"button_down"})).await;
-        assert_eq!(
-            device.receive().await,
-            json!({"type":"interrupted","unconfirmed":[acceptance]})
-        );
-        assert_eq!(device.receive().await, json!({"type":"recording"}));
-        ack(&mut device, acceptance, false).await;
+        device.press().await;
+        device.acknowledge(acceptance).await;
         device.record_sample(7).await;
         system.classify(&[ARCHIVE], &["unrelated"]).await;
         let unrelated = system.model().await;
         assert!(!unrelated.body.to_string().contains(ARCHIVED));
         unrelated.answer(text("Four."));
         system.hear(&mut device, "Four.").await;
+        device.expect_end().await;
         assert_eq!(
             device.receive().await,
-            json!({"type":"turn_started", "turn": IDLE_TURN_BIT | 1})
+            VoiceEvent::TurnStarted {
+                epoch: TurnEpoch::FIRST_PROACTIVE,
+                origin: TurnOrigin::Proactive,
+            }
         );
         let interrupted = system.spoken(&mut device, ARCHIVED).await;
-        device.send(json!({"type":"button_down"})).await;
-        assert_eq!(
-            device.receive().await,
-            json!({"type":"interrupted","unconfirmed":[interrupted]})
-        );
-        assert_eq!(device.receive().await, json!({"type":"recording"}));
+        device.press().await;
         system.delivery_event(&completed, "Abandoned");
-        ack(&mut device, interrupted, false).await;
+        device.acknowledge(interrupted).await;
         assert!(system.delivery_events.try_recv().is_err());
         device.record_sample(7).await;
         let new = system.model().await;
@@ -202,18 +218,22 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
         let later = system.enter_subagent().await;
         system.hear(&mut device, "subagent-2").await;
         let later = system.finish(later, 2, FORECASTED).await;
+        device.expect_end().await;
         assert_eq!(
             device.receive().await,
-            json!({"type":"turn_started", "turn": IDLE_TURN_BIT | 2})
+            VoiceEvent::TurnStarted {
+                epoch: TurnEpoch::FIRST_PROACTIVE.next().unwrap(),
+                origin: TurnOrigin::Proactive,
+            }
         );
         let active = system.spoken(&mut device, FORECASTED).await;
-        ack(&mut device, interrupted, false).await;
+        device.acknowledge(interrupted).await;
         assert!(system.delivery_events.try_recv().is_err());
-        ack(&mut device, active, true).await;
+        device.acknowledge(active).await;
         system.delivery_event(&later, "Confirmed");
         device.disconnect_confirmed().await;
         let mut device = system.connect().await;
-        ack(&mut device, interrupted, false).await;
+        device.acknowledge(interrupted).await;
         system.query(&mut device, &completed, ARCHIVED).await;
     })
     .await
@@ -251,7 +271,7 @@ async fn offline_and_disconnected_results_remain_queryable_without_reconnect_rep
         reconnected.disconnect_confirmed().await;
 
         let mut reconnected = system.connect().await;
-        ack(&mut reconnected, lost, false).await;
+        reconnected.acknowledge(lost).await;
         system
             .query(
                 &mut reconnected,
@@ -471,7 +491,7 @@ impl System {
 
     async fn handoff(&mut self, device: &mut Device, sample: u8, id: u8, goal: &str) -> Request {
         let (subagent, acceptance) = self.submit(device, sample, id, goal).await;
-        ack(device, acceptance, true).await;
+        device.acknowledge(acceptance).await;
         subagent
     }
 
@@ -513,7 +533,7 @@ impl System {
 
     async fn hear(&mut self, device: &mut Device, contains: &str) {
         let id = self.spoken(device, contains).await;
-        ack(device, id, true).await;
+        device.acknowledge(id).await;
     }
 
     async fn begin_query(
@@ -558,30 +578,12 @@ impl System {
 }
 
 async fn press(device: &mut Device) {
-    device.send(json!({"type":"button_down"})).await;
-    let mut event = device.receive().await;
-    if event == json!({"type":"interrupted","unconfirmed":[]}) {
-        event = device.receive().await;
-    }
-    assert_eq!(event, json!({"type":"recording"}));
+    device.press().await;
 }
 
 async fn begin(device: &mut Device, sample: u8) {
     press(device).await;
     device.record_sample(sample).await;
-}
-
-async fn ack(device: &mut Device, id: u64, confirmed: bool) {
-    device
-        .send(json!({"type":"playback_ack","segment":id}))
-        .await;
-    let event = if confirmed {
-        "playback_confirmed"
-    } else {
-        "playback_ack_ignored"
-    };
-    assert_eq!(device.receive().await, json!({"type":event,"segment":id}));
-    eprintln!("{event} for segment {id}");
 }
 
 fn handoff(goal: &str) -> Value {

@@ -6,6 +6,7 @@ use std::{
 };
 
 use futures::{FutureExt, StreamExt};
+use protocol::voice::TurnEpoch;
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -166,7 +167,7 @@ impl VolcTtsClient {
 #[derive(Clone, Copy)]
 struct SynthesisTiming {
     connection: Option<ConnectionId>,
-    turn: u64,
+    epoch: Option<TurnEpoch>,
     segment: u64,
     started: Instant,
 }
@@ -186,18 +187,18 @@ pub(in crate::providers::speech) fn open(
 ) -> SynthesisSession {
     let timing = SynthesisTiming {
         connection: context.connection,
-        turn: context.turn,
+        epoch: context.epoch,
         segment: context.segment,
         started: Instant::now(),
     };
     SynthesisSession::spawn(move |input, audio| async move {
         let mut buffer = [0; uuid::fmt::Hyphenated::LENGTH];
         let connection = timing.connection(&mut buffer);
-        tracing::debug!(connection = %connection, turn = timing.turn, segment = timing.segment,
+        tracing::debug!(connection = %connection, epoch = timing.epoch.map(u64::from), segment = timing.segment,
             "opening Volcengine synthesis session");
         let connect_started = Instant::now();
         let (mut socket, session_id, reused) = client.begin_session().await?;
-        tracing::debug!(target: "ursa::voice", connection = %connection, turn = timing.turn, segment = timing.segment,
+        tracing::debug!(target: "ursa::voice", connection = %connection, epoch = timing.epoch.map(u64::from), segment = timing.segment,
             reused, connect_ms = connect_started.elapsed().as_millis(), "TTS session started");
         let end = stream_session(
             &mut socket,
@@ -346,7 +347,7 @@ async fn stream_session(
                     if !heard_audio {
                         let mut buffer = [0; uuid::fmt::Hyphenated::LENGTH];
                         tracing::debug!(target: "ursa::voice", connection = %timing.connection(&mut buffer),
-                            turn = timing.turn, segment = timing.segment,
+                            epoch = timing.epoch.map(u64::from), segment = timing.segment,
                             ttfa_ms = timing.started.elapsed().as_millis(), "first TTS audio received");
                     }
                     if audio.send(Ok(pcm)).await.is_err() {

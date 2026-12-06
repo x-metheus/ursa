@@ -1,3 +1,5 @@
+use protocol::voice::VoiceEvent;
+
 use super::*;
 
 #[tokio::test]
@@ -5,19 +7,20 @@ async fn malformed_uplink_pcm_fails_the_recording_and_allows_a_new_turn() {
     tokio::time::timeout(TIMEOUT, async {
         let mut fixture = Fixture::start().await;
         let (mut server, url) = fixture.voice().await;
-        let (mut device, _) = connect_async(url).await.unwrap();
+        let mut device = Device::connect(&url).await;
 
         for frame in [vec![0x34], vec![0; 3_202]] {
-            send(&mut device, json!({"type":"button_down"})).await;
-            expect(&mut device, json!({"type":"recording"})).await;
-            device.send(Message::Binary(frame.into())).await.unwrap();
-            expect(&mut device, json!({"type":"turn_failed"})).await;
-            send(&mut device, json!({"type":"button_up"})).await;
+            device.press().await;
+            let epoch = device.user_epoch();
+            let mut malformed = u64::from(epoch).to_le_bytes().to_vec();
+            malformed.extend(frame);
+            device.send_frame(Message::Binary(malformed.into())).await;
+            assert_eq!(device.receive().await, VoiceEvent::TurnFailed { epoch });
+            device.send_event(DeviceEvent::CommitFloor { epoch }).await;
         }
 
-        send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"})).await;
-        record(&mut device, 22).await;
+        device.press().await;
+        device.record_sample(22).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
         server.kill().await.unwrap();
     })
@@ -67,25 +70,25 @@ async fn sends_audio_to_asr_before_button_up_and_only_submits_final_text() {
     });
 
     let (mut server, url) = voice_with_asr(&fixture, asr_address).await;
-    let (mut device, _) = connect_async(url).await.unwrap();
-    send(&mut device, json!({"type":"button_down"})).await;
-    expect(&mut device, json!({"type":"recording"})).await;
+    let mut device = Device::connect(&url).await;
+    device.press().await;
     let pcm: Vec<_> = std::iter::repeat_n([21, 0], 1_600)
         .flatten()
         .chain([42, 0])
         .collect();
     // The device sends one nominal 20 ms batch per binary frame.
     for frame in pcm.chunks(protocol::SAMPLES_PER_FRAME * size_of::<i16>()) {
-        device
-            .send(Message::Binary(frame.to_vec().into()))
-            .await
-            .unwrap();
+        device.send_audio(device.user_epoch(), frame).await;
     }
     tokio::time::timeout(Duration::from_secs(2), early_audio)
         .await
         .expect("audio must reach ASR while BOOT is still held")
         .unwrap();
-    send(&mut device, json!({"type":"button_up"})).await;
+    device
+        .send_event(DeviceEvent::CommitFloor {
+            epoch: device.user_epoch(),
+        })
+        .await;
     tokio::time::timeout(TIMEOUT, final_audio)
         .await
         .unwrap()
@@ -103,7 +106,7 @@ async fn sends_audio_to_asr_before_button_up_and_only_submits_final_text() {
     assert!(has_message(&request["model"], "user", FOLLOW_UP));
     assert!(!request.to_string().contains("partial transcript"));
     let segment = audio(&mut device).await;
-    expect(&mut device, json!({"type":"segment_end","segment":segment})).await;
+    device.expect_segment_end(segment).await;
     server.kill().await.unwrap();
     asr.await.unwrap();
 }
@@ -148,19 +151,20 @@ async fn repressing_boot_discards_the_pending_final_transcript() {
                 .unwrap();
         });
         let (mut server, url) = voice_with_asr(&fixture, asr_address).await;
-        let (mut device, _) = connect_async(url).await.unwrap();
-        send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"})).await;
+        let mut device = Device::connect(&url).await;
+        device.press().await;
         device
-            .send(Message::Binary([21, 0].repeat(1_600).into()))
-            .await
-            .unwrap();
-        send(&mut device, json!({"type":"button_up"})).await;
+            .send_audio(device.user_epoch(), &[21, 0].repeat(1_600))
+            .await;
+        device
+            .send_event(DeviceEvent::CommitFloor {
+                epoch: device.user_epoch(),
+            })
+            .await;
         first_finished.await.unwrap();
 
-        send(&mut device, json!({"type":"button_down"})).await;
-        expect(&mut device, json!({"type":"recording"})).await;
-        record(&mut device, 22).await;
+        device.press().await;
+        device.record_sample(22).await;
         let request = fixture.events.recv().await.unwrap();
         assert!(has_message(&request["model"], "user", FOLLOW_UP));
         assert!(!request.to_string().contains("obsolete ASR result"));

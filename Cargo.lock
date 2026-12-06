@@ -6096,6 +6096,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures",
+ "log",
  "protocol",
  "reqwest 0.13.5",
  "rig",

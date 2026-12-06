@@ -216,13 +216,7 @@ async fn device_reconnects_can_look_up_and_stop_an_in_flight_subagent() {
         first.disconnect().await;
 
         let mut second = Device::connect(&address).await;
-        second
-            .send(json!({"type":"playback_ack","segment":old}))
-            .await;
-        assert_eq!(
-            second.receive().await,
-            json!({"type":"playback_ack_ignored","segment":old})
-        );
+        second.acknowledge(old).await;
         second.ask(2).await;
         let lookup = fixture.models.recv().await.unwrap();
         assert!(lookup.body["messages"].to_string().contains(LOOKUP));
@@ -234,7 +228,7 @@ async fn device_reconnects_can_look_up_and_stop_an_in_flight_subagent() {
             fixture.speech.recv().await.unwrap(),
             "Subagent one is still running."
         );
-        assert!(second.finish_segment().await > old);
+        assert_eq!(second.finish_segment().await, 1);
 
         second.ask(3).await;
         let cancel = fixture.models.recv().await.unwrap();
@@ -298,11 +292,8 @@ async fn subagent_finishes_after_button_interrupt_and_reports_to_the_next_voice_
         let old = device.segment_end().await;
         let background = fixture.models.recv().await.unwrap();
 
-        device.send(json!({"type":"button_down"})).await;
-        assert_eq!(device.receive().await, json!({"type":"interrupted","unconfirmed":[old]}));
-        assert_eq!(device.receive().await, json!({"type":"recording"}));
-        device.send(json!({"type":"playback_ack","segment":old})).await;
-        assert_eq!(device.receive().await, json!({"type":"playback_ack_ignored","segment":old}));
+        device.press().await;
+        device.acknowledge(old).await;
         background.answer(conclusion("insufficient_information", "Which year should I check?"));
         wait_for_finished_event(&mut process_events).await;
         let completed = stored_subagent(&fixture);
@@ -322,7 +313,7 @@ async fn subagent_finishes_after_button_interrupt_and_reports_to_the_next_voice_
         assert_eq!(fixture.speech.recv().await.unwrap(), "I can continue once you tell me the year.");
         let next = device.finish_segment().await;
         assert!(next > old);
-        evidence("button_interrupt", json!({"interrupted_segment":old,"late_ack_ignored":old,"lookup_segment_confirmed":next}));
+        evidence("button_interrupt", json!({"interrupted_segment":old,"late_ack_sent":old,"lookup_segment_confirmed":next}));
     }).await.unwrap();
 }
 

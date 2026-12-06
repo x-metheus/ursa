@@ -1,6 +1,6 @@
 use std::{error::Error, fmt, io};
 
-use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
+use protocol::voice::{DeviceEvent, DownlinkAudio, TurnEpoch, VoiceEvent};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum UplinkFrame {
@@ -18,11 +18,15 @@ impl DownlinkFrame {
     pub(super) fn playback_write(&self) -> Option<PlaybackWrite> {
         match self {
             Self::Audio(audio) => Some(PlaybackWrite::Audio {
+                epoch: audio.epoch,
                 segment: audio.segment,
                 samples: audio.samples.len(),
             }),
-            Self::Control(VoiceEvent::SegmentEnd { segment }) => {
-                Some(PlaybackWrite::SegmentEnd { segment: *segment })
+            Self::Control(VoiceEvent::SegmentEnd { epoch, segment }) => {
+                Some(PlaybackWrite::SegmentEnd {
+                    epoch: *epoch,
+                    segment: *segment,
+                })
             }
             Self::Control(_) => None,
         }
@@ -32,8 +36,15 @@ impl DownlinkFrame {
 /// Segment frames whose completed writes advance playback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlaybackWrite {
-    Audio { segment: u64, samples: usize },
-    SegmentEnd { segment: u64 },
+    Audio {
+        epoch: TurnEpoch,
+        segment: u64,
+        samples: usize,
+    },
+    SegmentEnd {
+        epoch: TurnEpoch,
+        segment: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,18 +59,14 @@ pub(super) enum UplinkEvent {
 /// A session waits for each PCM write to complete before queuing another.
 pub(super) const WRITE_QUEUE_FRAMES: usize = 56;
 
-/// Room kept for the control frames one turn needs (Interrupted, Recording,
-/// SegmentEnd, TurnFailed, PlaybackConfirmed, PlaybackAckIgnored). Audio is only
-/// produced while the queue still has more room than this, so a slow device
-/// throttles synthesis instead of racing the queue.
+/// Reserve room for floor transitions and terminal signals. A slow device
+/// throttles synthesis before these control frames exhaust the queue.
 pub(super) const WRITE_CONTROL_HEADROOM: usize = 6;
 
 /// The device side of a Voice Server session, including connection liveness.
 pub(super) trait DeviceTransport: Send {
-    /// Device-offered trace ID for this socket, when correlation is supported.
-    fn correlation_id(&self) -> Option<uuid::Uuid> {
-        None
-    }
+    /// Device-offered UUID for this socket.
+    fn correlation_id(&self) -> uuid::Uuid;
 
     /// Wait for the next device event, writing queued frames while it waits.
     /// `Written` reports a playback frame flushed to the connection, before any

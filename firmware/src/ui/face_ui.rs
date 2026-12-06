@@ -12,6 +12,7 @@ impl From<BusinessState> for UiBusinessState {
         match state {
             BusinessState::Offline => Self::Offline,
             BusinessState::Connecting => Self::Connecting,
+            BusinessState::Idle => Self::Idle,
             BusinessState::Listening => Self::Listening,
             BusinessState::Thinking => Self::Thinking,
             BusinessState::Working => Self::Working,
@@ -26,6 +27,7 @@ impl From<UiBusinessState> for BusinessState {
         match state {
             UiBusinessState::Offline => Self::Offline,
             UiBusinessState::Connecting => Self::Connecting,
+            UiBusinessState::Idle => Self::Idle,
             UiBusinessState::Listening => Self::Listening,
             UiBusinessState::Thinking => Self::Thinking,
             UiBusinessState::Working => Self::Working,

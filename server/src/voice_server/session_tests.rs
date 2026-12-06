@@ -11,7 +11,10 @@ use std::{
 };
 
 use futures::{FutureExt, SinkExt, StreamExt, stream};
-use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent};
+use protocol::voice::{
+    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, UplinkAudio,
+    VoiceEvent,
+};
 use rig::{
     AgentBuilder,
     completion::Message as RigMessage,
@@ -29,12 +32,15 @@ use tokio::{
     task::spawn_blocking,
     time,
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ACK_DRAIN_MARGIN, OpenSynthesis, PLAYBACK_HEADROOM, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES,
-    SegmentAudio, SpeechError, SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput,
+    OpenSynthesis, PLAYBACK_HEADROOM, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES, SegmentAudio,
+    SpeechError, SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput,
     SynthesisSession, Transcribe, TurnTiming, Work,
     memory_transport::{MemoryDevice, pair},
     serve, session,
@@ -48,6 +54,37 @@ use crate::agent::{
     DeliveryPoint, DeliverySource, Preheat, REPLY_QUEUE_INCREMENTS, Reply, ResultSegment,
     SourceRef, SpokenTurn, SubagentReportId,
 };
+
+const USER: TurnEpoch = TurnEpoch::FIRST_USER;
+const NEXT_USER: TurnEpoch = TurnEpoch::new(3).unwrap();
+const THIRD_USER: TurnEpoch = TurnEpoch::new(5).unwrap();
+
+fn acquire(epoch: TurnEpoch) -> DeviceEvent {
+    DeviceEvent::AcquireFloor {
+        epoch,
+        interrupted: None,
+    }
+}
+
+fn started(epoch: TurnEpoch) -> VoiceEvent {
+    VoiceEvent::TurnStarted {
+        epoch,
+        origin: TurnOrigin::User,
+    }
+}
+
+fn uplink(epoch: TurnEpoch, pcm: &[u8]) -> Vec<u8> {
+    UplinkAudio { epoch, pcm }.encode().unwrap()
+}
+
+fn upgrade_request(address: &str) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = address.into_client_request().unwrap();
+    request.headers_mut().insert(
+        CONNECTION_ID_HEADER,
+        uuid::Uuid::new_v4().to_string().parse().unwrap(),
+    );
+    request
+}
 
 const PREHEAT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -67,23 +104,12 @@ async fn pressing_the_button_preheats_without_writing_and_an_empty_recording_dis
     let (transport, mut device) = pair(2, 1);
     let conversation = ConversationId::default();
     let synthesis = no_synthesis();
-    let mut next_segment = 1;
-    let run = session(
-        transport,
-        &agent,
-        &conversation,
-        &transcribe,
-        &synthesis,
-        &mut next_segment,
-    );
+    let run = session(transport, &agent, &conversation, &transcribe, &synthesis);
     tokio::pin!(run);
 
-    control(&device, DeviceEvent::ButtonDown).await;
+    control(&device, acquire(USER)).await;
     assert!(futures::poll!(&mut run).is_pending());
-    assert_eq!(
-        device.try_recv(),
-        Ok(DownlinkFrame::Control(VoiceEvent::Recording))
-    );
+    assert_eq!(device.try_recv(), Ok(DownlinkFrame::Control(started(USER))));
     wait_for_prewarm(&agent, 1).await;
     assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     let root = data.join("voice-sessions");
@@ -91,9 +117,14 @@ async fn pressing_the_button_preheats_without_writing_and_an_empty_recording_dis
     assert!(!root.join("files/observations/default.json").exists());
     assert!(!root.join("turn-locks/default.lock").exists());
 
-    control(&device, DeviceEvent::ButtonUp).await;
+    control(&device, DeviceEvent::CancelFloor { epoch: USER }).await;
     assert!(futures::poll!(&mut run).is_pending());
-    assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(
+        device.try_recv(),
+        Ok(DownlinkFrame::Control(VoiceEvent::TurnEnded {
+            epoch: USER
+        }))
+    );
     assert_eq!(agent.turn_cache_stats().preheat_reuses, 0);
     assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     drop(device);
@@ -116,29 +147,18 @@ async fn a_submitted_recording_reuses_the_prewarm_instead_of_reading_storage_aga
     let (transport, mut device) = pair(2, 1);
     let conversation = ConversationId::default();
     let synthesis = no_synthesis();
-    let mut next_segment = 1;
-    let run = session(
-        transport,
-        &agent,
-        &conversation,
-        &transcribe,
-        &synthesis,
-        &mut next_segment,
-    );
+    let run = session(transport, &agent, &conversation, &transcribe, &synthesis);
     tokio::pin!(run);
 
-    control(&device, DeviceEvent::ButtonDown).await;
+    control(&device, acquire(USER)).await;
     assert!(futures::poll!(&mut run).is_pending());
-    assert_eq!(
-        device.try_recv(),
-        Ok(DownlinkFrame::Control(VoiceEvent::Recording))
-    );
+    assert_eq!(device.try_recv(), Ok(DownlinkFrame::Control(started(USER))));
     wait_for_prewarm(&agent, 1).await;
     let recorded = agent.turn_cache_stats();
     assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
-    device.send(UplinkFrame::Audio(vec![1, 0])).await;
-    control(&device, DeviceEvent::ButtonUp).await;
+    device.send(UplinkFrame::Audio(uplink(USER, &[1, 0]))).await;
+    control(&device, DeviceEvent::CommitFloor { epoch: USER }).await;
     let request = time::timeout(Duration::from_secs(10), async {
         // Stop driving the session as soon as the model receives the request.
         tokio::select! {
@@ -322,29 +342,23 @@ async fn a_cancelled_recording_discards_an_in_flight_candidate() {
     let (transport, mut device) = pair(2, 1);
     let conversation = ConversationId::default();
     let synthesis = no_synthesis();
-    let mut next_segment = 1;
-    let run = session(
-        transport,
-        &agent,
-        &conversation,
-        &transcribe,
-        &synthesis,
-        &mut next_segment,
-    );
+    let run = session(transport, &agent, &conversation, &transcribe, &synthesis);
     tokio::pin!(run);
 
-    control(&device, DeviceEvent::ButtonDown).await;
+    control(&device, acquire(USER)).await;
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(device.try_recv(), Ok(DownlinkFrame::Control(started(USER))));
+    let reached = wait_for_candidate_latch(reached).await;
+    assert_eq!(agent.turn_cache_stats().preheat_candidates, 0);
+    control(&device, DeviceEvent::CancelFloor { epoch: USER }).await;
+    // Drive cancellation through the session before releasing the in-flight capture.
     assert!(futures::poll!(&mut run).is_pending());
     assert_eq!(
         device.try_recv(),
-        Ok(DownlinkFrame::Control(VoiceEvent::Recording))
+        Ok(DownlinkFrame::Control(VoiceEvent::TurnEnded {
+            epoch: USER
+        }))
     );
-    let reached = wait_for_candidate_latch(reached).await;
-    assert_eq!(agent.turn_cache_stats().preheat_candidates, 0);
-    control(&device, DeviceEvent::ButtonUp).await;
-    // Drive ButtonUp through the session before releasing the in-flight capture.
-    assert!(futures::poll!(&mut run).is_pending());
-    assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     release.send(()).unwrap();
     wait_for_capture_completion(reached).await;
 
@@ -573,6 +587,55 @@ async fn wait_for_prewarm(agent: &Agent, expected: u64) {
 }
 
 #[tokio::test]
+async fn production_upgrade_requires_a_connection_uuid() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve(
+        listener,
+        agent,
+        ConversationId::default(),
+        Arc::new(|_| Box::pin(pending())),
+        no_synthesis(),
+    ));
+
+    let outcome = time::timeout(Duration::from_secs(5), async {
+        for value in [None, Some("invalid-uuid")] {
+            let mut request = address.as_str().into_client_request().unwrap();
+            if let Some(value) = value {
+                request
+                    .headers_mut()
+                    .insert(CONNECTION_ID_HEADER, value.parse().unwrap());
+            }
+            let error = connect_async(request).await.unwrap_err();
+            let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+                panic!("expected an HTTP upgrade rejection, got {error}");
+            };
+            assert_eq!(response.status().as_u16(), 400);
+        }
+
+        let (mut device, _) = connect_async(upgrade_request(&address)).await.unwrap();
+        for event in [acquire(USER), DeviceEvent::CancelFloor { epoch: USER }] {
+            device
+                .send(Message::Text(event.encode_text().unwrap().into()))
+                .await
+                .unwrap();
+        }
+        for expected in [started(USER), VoiceEvent::TurnEnded { epoch: USER }] {
+            let frame = device.next().await.unwrap().unwrap();
+            assert_eq!(
+                VoiceEvent::decode_text(frame.to_text().unwrap().as_bytes()).unwrap(),
+                expected
+            );
+        }
+    })
+    .await;
+    server.abort();
+    outcome.expect("the listener must still accept a valid device after rejected upgrades");
+}
+
+#[tokio::test]
 async fn read_silent_websocket_releases_the_listener_for_the_next_device() {
     let directory = tempfile::tempdir().unwrap();
     let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
@@ -586,14 +649,15 @@ async fn read_silent_websocket_releases_the_listener_for_the_next_device() {
         transcribe,
         no_synthesis(),
     ));
-    let (mut silent, _) = time::timeout(Duration::from_secs(5), connect_async(&address))
-        .await
-        .unwrap()
-        .unwrap();
+    let (mut silent, _) = time::timeout(
+        Duration::from_secs(5),
+        connect_async(upgrade_request(&address)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     silent
-        .send(Message::Text(
-            DeviceEvent::ButtonDown.encode_text().unwrap().into(),
-        ))
+        .send(Message::Text(acquire(USER).encode_text().unwrap().into()))
         .await
         .unwrap();
     let recording = time::timeout(Duration::from_secs(5), silent.next())
@@ -603,14 +667,18 @@ async fn read_silent_websocket_releases_the_listener_for_the_next_device() {
         .unwrap();
     assert_eq!(
         VoiceEvent::decode_text(recording.to_text().unwrap().as_bytes()).unwrap(),
-        VoiceEvent::Recording
+        started(USER)
     );
 
     // Leave the first TCP connection open without reading or replying to Ping.
     time::pause();
     time::advance(Duration::from_secs(31)).await;
     time::resume();
-    let next = time::timeout(Duration::from_secs(5), connect_async(&address)).await;
+    let next = time::timeout(
+        Duration::from_secs(5),
+        connect_async(upgrade_request(&address)),
+    )
+    .await;
     drop(silent);
     server.abort();
     assert!(
@@ -645,19 +713,41 @@ async fn websocket_paces_a_provider_burst_and_preserves_a_short_tail() {
     ));
 
     let outcome = time::timeout(Duration::from_secs(5), async {
-        let (mut device, _) = connect_async(address).await.unwrap();
+        let (mut device, _) = connect_async(upgrade_request(&address)).await.unwrap();
         let control = |event: DeviceEvent| Message::Text(event.encode_text().unwrap().into());
-        device.send(control(DeviceEvent::ButtonDown)).await.unwrap();
-        let recording = device.next().await.unwrap().unwrap();
+        device.send(control(acquire(USER))).await.unwrap();
+        let read_control = |message: Message| {
+            VoiceEvent::decode_text(message.to_text().unwrap().as_bytes()).unwrap()
+        };
         assert_eq!(
-            VoiceEvent::decode_text(recording.to_text().unwrap().as_bytes()).unwrap(),
-            VoiceEvent::Recording
+            read_control(device.next().await.unwrap().unwrap()),
+            started(USER)
+        );
+        device.send(control(acquire(NEXT_USER))).await.unwrap();
+        assert_eq!(
+            read_control(device.next().await.unwrap().unwrap()),
+            VoiceEvent::TurnEnded { epoch: USER }
+        );
+        assert_eq!(
+            read_control(device.next().await.unwrap().unwrap()),
+            started(NEXT_USER)
         );
         device
-            .send(Message::Binary(vec![0x34, 0x12].into()))
+            .send(Message::Binary(uplink(USER, &[0x99, 0]).into()))
             .await
             .unwrap();
-        device.send(control(DeviceEvent::ButtonUp)).await.unwrap();
+        device
+            .send(control(DeviceEvent::CommitFloor { epoch: USER }))
+            .await
+            .unwrap();
+        device
+            .send(Message::Binary(uplink(NEXT_USER, &[0x34, 0x12]).into()))
+            .await
+            .unwrap();
+        device
+            .send(control(DeviceEvent::CommitFloor { epoch: NEXT_USER }))
+            .await
+            .unwrap();
         let started = burst.recv().await.unwrap();
 
         let mut remaining = total;
@@ -667,6 +757,7 @@ async fn websocket_paces_a_provider_burst_and_preserves_a_short_tail() {
                 panic!("expected audio, got {message:?}")
             };
             let audio = DownlinkAudio::decode(&pcm).unwrap();
+            assert_eq!(audio.epoch, NEXT_USER);
             assert_eq!(audio.segment, 1);
             assert_eq!(
                 audio.samples,
@@ -678,16 +769,29 @@ async fn websocket_paces_a_provider_burst_and_preserves_a_short_tail() {
         let end = device.next().await.unwrap().unwrap();
         assert_eq!(
             VoiceEvent::decode_text(end.to_text().unwrap().as_bytes()).unwrap(),
-            VoiceEvent::SegmentEnd { segment: 1 }
+            VoiceEvent::SegmentEnd {
+                epoch: NEXT_USER,
+                segment: 1
+            }
         );
+        // A matching segment from the old epoch cannot acknowledge this segment.
         device
-            .send(control(DeviceEvent::PlaybackAck { segment: 1 }))
+            .send(control(DeviceEvent::PlaybackAck {
+                epoch: USER,
+                segment: 1,
+            }))
             .await
             .unwrap();
-        let confirmed = device.next().await.unwrap().unwrap();
+        device
+            .send(control(DeviceEvent::PlaybackAck {
+                epoch: NEXT_USER,
+                segment: 1,
+            }))
+            .await
+            .unwrap();
         assert_eq!(
-            VoiceEvent::decode_text(confirmed.to_text().unwrap().as_bytes()).unwrap(),
-            VoiceEvent::PlaybackConfirmed { segment: 1 }
+            read_control(device.next().await.unwrap().unwrap()),
+            VoiceEvent::TurnEnded { epoch: NEXT_USER }
         );
     })
     .await;
@@ -707,36 +811,27 @@ async fn a_paused_device_still_consumes_a_press_a_recording_and_a_disconnect() {
     });
     let synthesis = no_synthesis();
     let (transport, mut device) = pair(2, 1);
-    let mut next_segment = 1;
     let conversation = ConversationId::default();
-    let session = session(
-        transport,
-        &agent,
-        &conversation,
-        &transcribe,
-        &synthesis,
-        &mut next_segment,
-    );
+    let session = session(transport, &agent, &conversation, &transcribe, &synthesis);
     tokio::pin!(session);
 
     device.pause_writes();
-    control(&device, DeviceEvent::ButtonDown).await;
+    control(&device, acquire(USER)).await;
     assert!(futures::poll!(&mut session).is_pending());
     let mut recording = recordings.try_recv().expect("transcription was opened");
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
-    device.send(UplinkFrame::Audio(vec![0x34, 0x12])).await;
+    device
+        .send(UplinkFrame::Audio(uplink(USER, &[0x34, 0x12])))
+        .await;
     assert!(futures::poll!(&mut session).is_pending());
     assert_eq!(recording.try_recv(), Ok(vec![0x34, 0x12]));
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
     device.resume_writes();
     assert!(futures::poll!(&mut session).is_pending());
-    assert_eq!(
-        device.try_recv(),
-        Ok(DownlinkFrame::Control(VoiceEvent::Recording))
-    );
-    control(&device, DeviceEvent::ButtonUp).await;
+    assert_eq!(device.try_recv(), Ok(DownlinkFrame::Control(started(USER))));
+    control(&device, DeviceEvent::CommitFloor { epoch: USER }).await;
     assert!(futures::poll!(&mut session).is_pending());
     assert_eq!(
         recording.try_recv(),
@@ -780,25 +875,14 @@ async fn a_stalled_write_queue_cancels_synthesis_and_never_plays_the_abandoned_a
     let (transport, mut device) = pair(2, 1);
     let transcribe = reading_transcription();
     let conversation = ConversationId::default();
-    let mut next_segment = 1;
-    let run = session(
-        transport,
-        &agent,
-        &conversation,
-        &transcribe,
-        &synthesis,
-        &mut next_segment,
-    );
+    let run = session(transport, &agent, &conversation, &transcribe, &synthesis);
     tokio::pin!(run);
 
-    control(&device, DeviceEvent::ButtonDown).await;
+    control(&device, acquire(USER)).await;
     assert!(futures::poll!(&mut run).is_pending());
-    assert_eq!(
-        device.try_recv(),
-        Ok(DownlinkFrame::Control(VoiceEvent::Recording))
-    );
+    assert_eq!(device.try_recv(), Ok(DownlinkFrame::Control(started(USER))));
     device.pause_writes();
-    submit_recording(&device).await;
+    submit_recording(&device, USER).await;
     time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             biased;
@@ -813,20 +897,20 @@ async fn a_stalled_write_queue_cancels_synthesis_and_never_plays_the_abandoned_a
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     assert_eq!(cancelled.load(Ordering::Relaxed), 0);
 
-    control(&device, DeviceEvent::ButtonDown).await;
+    control(&device, acquire(NEXT_USER)).await;
     assert!(futures::poll!(&mut run).is_pending());
     device.resume_writes();
     assert!(futures::poll!(&mut run).is_pending());
     assert_eq!(
         device.try_recv(),
-        Ok(DownlinkFrame::Control(VoiceEvent::Interrupted {
-            unconfirmed: vec![1]
+        Ok(DownlinkFrame::Control(VoiceEvent::TurnEnded {
+            epoch: USER
         }))
     );
     assert!(futures::poll!(&mut run).is_pending());
     assert_eq!(
         device.try_recv(),
-        Ok(DownlinkFrame::Control(VoiceEvent::Recording))
+        Ok(DownlinkFrame::Control(started(NEXT_USER)))
     );
     assert!(futures::poll!(&mut run).is_pending());
     assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
@@ -881,13 +965,13 @@ async fn assert_mid_segment_failure(fail_synthesis: fn() -> Result<(), Synthesis
         &reading_transcription(),
         &synthesis,
         async |mut device| {
-            control(&device, DeviceEvent::ButtonDown).await;
-            expect_control(&mut device, VoiceEvent::Recording).await;
-            submit_recording(&device).await;
-            expect_audio(&mut device, 1, reading_frame()).await;
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            submit_recording(&device, USER).await;
+            expect_audio(&mut device, USER, 1, reading_frame()).await;
             fail.notify_one();
-            expect_control(&mut device, VoiceEvent::TurnFailed).await;
-            expect_ignored_ack(&mut device, 1).await;
+            expect_control(&mut device, VoiceEvent::TurnFailed { epoch: USER }).await;
+            send_ack(&device, USER, 1).await;
         },
     )
     .await;
@@ -918,17 +1002,24 @@ async fn a_segment_that_never_acks_times_out_and_the_session_stays_usable() {
         &reading_transcription(),
         &synthesis,
         async |mut device| {
-            control(&device, DeviceEvent::ButtonDown).await;
-            expect_control(&mut device, VoiceEvent::Recording).await;
-            submit_recording(&device).await;
-            expect_audio(&mut device, 1, reading_frame()).await;
-            expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 1 }).await;
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            submit_recording(&device, USER).await;
+            expect_audio(&mut device, USER, 1, reading_frame()).await;
+            expect_control(
+                &mut device,
+                VoiceEvent::SegmentEnd {
+                    epoch: USER,
+                    segment: 1,
+                },
+            )
+            .await;
 
             time::pause();
-            expect_control(&mut device, VoiceEvent::TurnFailed).await;
-            control(&device, DeviceEvent::ButtonDown).await;
-            expect_control(&mut device, VoiceEvent::Recording).await;
-            expect_ignored_ack(&mut device, 1).await;
+            expect_control(&mut device, VoiceEvent::TurnFailed { epoch: USER }).await;
+            send_ack(&device, USER, 1).await;
+            control(&device, acquire(NEXT_USER)).await;
+            expect_control(&mut device, started(NEXT_USER)).await;
             time::resume();
         },
     )
@@ -990,7 +1081,7 @@ async fn a_delayed_audio_write_resumes_with_only_a_sample_duration_of_headroom()
         source,
         "turn",
         ConnectionId(uuid::Uuid::nil()),
-        1,
+        USER,
         &synthesis,
     )
     .unwrap();
@@ -998,7 +1089,7 @@ async fn a_delayed_audio_write_resumes_with_only_a_sample_duration_of_headroom()
     let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
     let mut playback = Playback::new(
         replies,
-        CancellationToken::new(),
+        CancellationToken::new().drop_guard(),
         String::new(),
         tracing::Span::none(),
     );
@@ -1013,10 +1104,11 @@ async fn a_delayed_audio_write_resumes_with_only_a_sample_duration_of_headroom()
     assert!(playback.segment.next(&turn.span).now_or_never().is_none());
     let resumed = time::Instant::now();
     let written = PlaybackWrite::Audio {
+        epoch: USER,
         segment: 1,
         samples: samples_per_block,
     };
-    playback.written(written, &turn);
+    let _ = playback.written(written, &turn);
 
     for _ in 0..PLAYBACK_HEADROOM.as_millis() / u128::from(block_ms) - 1 {
         assert!(matches!(
@@ -1024,7 +1116,7 @@ async fn a_delayed_audio_write_resumes_with_only_a_sample_duration_of_headroom()
             Work::Audio(_)
         ));
         playback.audio_queued(std::time::Instant::now());
-        playback.written(written, &turn);
+        let _ = playback.written(written, &turn);
     }
     assert_eq!(time::Instant::now(), resumed);
     assert!(playback.segment.next(&turn.span).now_or_never().is_none());
@@ -1034,60 +1126,6 @@ async fn a_delayed_audio_write_resumes_with_only_a_sample_duration_of_headroom()
         Work::Audio(_)
     ));
     assert!(resumed.elapsed() < Duration::from_millis(block_ms + 2));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_segment_acknowledgment_budget_counts_its_written_samples_and_a_drain_margin() {
-    let source = DeliverySource::reply(&SourceRef {
-        conversation: ConversationId::default(),
-        message_id: "m1".parse().unwrap(),
-    });
-    let mut next_segment = 1;
-    let audio = SegmentAudio::new(
-        &mut next_segment,
-        "First reading.".into(),
-        source,
-        "turn",
-        ConnectionId(uuid::Uuid::nil()),
-        1,
-        &stub_open_synthesis(),
-    )
-    .unwrap();
-    let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
-    let mut playback = Playback::new(
-        replies,
-        CancellationToken::new(),
-        String::new(),
-        tracing::Span::none(),
-    );
-    playback.play(audio);
-    let turn = test_turn_timing();
-    for samples in [80, 160, 1] {
-        playback.audio_queued(std::time::Instant::now());
-        playback.written(
-            PlaybackWrite::Audio {
-                segment: 1,
-                samples,
-            },
-            &turn,
-        );
-    }
-    playback.end_segment();
-    time::advance(ACK_DRAIN_MARGIN + Duration::from_secs(1)).await;
-    assert!(playback.segment.next(&turn.span).now_or_never().is_none());
-    playback.written(PlaybackWrite::SegmentEnd { segment: 1 }, &turn);
-
-    // 241 samples at 16 kHz take 15.0625 ms. Allow for the timer's millisecond resolution.
-    let timeout = playback.segment.next(&turn.span);
-    tokio::pin!(timeout);
-    assert!(futures::poll!(&mut timeout).is_pending());
-    time::advance(ACK_DRAIN_MARGIN + Duration::from_millis(15)).await;
-    assert!(futures::poll!(&mut timeout).is_pending());
-    time::advance(Duration::from_millis(2)).await;
-    assert!(matches!(
-        futures::poll!(&mut timeout),
-        std::task::Poll::Ready(Work::Failed("playback_ack_timeout"))
-    ));
 }
 
 #[tokio::test]
@@ -1138,12 +1176,14 @@ async fn spoken_segments_stream_in_order_and_only_accept_acknowledgments_after_e
     };
 
     with_session(&agent, &transcribe, &synthesis, async |mut device| {
-        control(&device, DeviceEvent::ButtonDown).await;
-        expect_control(&mut device, VoiceEvent::Recording).await;
-        device.send(UplinkFrame::Audio(vec![0x34, 0x12])).await;
+        control(&device, acquire(USER)).await;
+        expect_control(&mut device, started(USER)).await;
+        device
+            .send(UplinkFrame::Audio(uplink(USER, &[0x34, 0x12])))
+            .await;
         assert_eq!(pcm.recv().await.unwrap(), [0x34, 0x12]);
         assert!(model.try_recv().is_err(), "no model input while recording");
-        control(&device, DeviceEvent::ButtonUp).await;
+        control(&device, DeviceEvent::CommitFloor { epoch: USER }).await;
         let request = model.recv().await.unwrap();
         assert!(
             request["messages"]
@@ -1151,32 +1191,41 @@ async fn spoken_segments_stream_in_order_and_only_accept_acknowledgments_after_e
                 .contains("What is the station reading?")
         );
 
-        expect_audio(&mut device, 1, vec![-123; protocol::SAMPLES_PER_FRAME]).await;
-        expect_audio(&mut device, 1, vec![456, -789]).await;
-        control(&device, DeviceEvent::PlaybackAck { segment: 1 }).await;
-        expect_control(&mut device, VoiceEvent::PlaybackAckIgnored { segment: 1 }).await;
+        expect_audio(
+            &mut device,
+            USER,
+            1,
+            vec![-123; protocol::SAMPLES_PER_FRAME],
+        )
+        .await;
+        expect_audio(&mut device, USER, 1, vec![456, -789]).await;
+        send_ack(&device, USER, 1).await;
         finish_first.notify_one();
-        expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 1 }).await;
-        control(&device, DeviceEvent::PlaybackAck { segment: 99 }).await;
-        expect_control(&mut device, VoiceEvent::PlaybackAckIgnored { segment: 99 }).await;
-        control(&device, DeviceEvent::PlaybackAck { segment: 1 }).await;
-        expect_control(&mut device, VoiceEvent::PlaybackConfirmed { segment: 1 }).await;
-
-        expect_audio(&mut device, 2, vec![32, -64]).await;
-        expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 2 }).await;
-        control(&device, DeviceEvent::PlaybackAck { segment: 1 }).await;
-        expect_control(&mut device, VoiceEvent::PlaybackAckIgnored { segment: 1 }).await;
-        control(&device, DeviceEvent::ButtonDown).await;
         expect_control(
             &mut device,
-            VoiceEvent::Interrupted {
-                unconfirmed: vec![2],
+            VoiceEvent::SegmentEnd {
+                epoch: USER,
+                segment: 1,
             },
         )
         .await;
-        expect_control(&mut device, VoiceEvent::Recording).await;
-        control(&device, DeviceEvent::PlaybackAck { segment: 2 }).await;
-        expect_control(&mut device, VoiceEvent::PlaybackAckIgnored { segment: 2 }).await;
+        send_ack(&device, USER, 99).await;
+        send_ack(&device, USER, 1).await;
+
+        expect_audio(&mut device, USER, 2, vec![32, -64]).await;
+        expect_control(
+            &mut device,
+            VoiceEvent::SegmentEnd {
+                epoch: USER,
+                segment: 2,
+            },
+        )
+        .await;
+        send_ack(&device, USER, 1).await;
+        interrupt_recording(&mut device, USER, NEXT_USER).await;
+        send_ack(&device, USER, 2).await;
+        control(&device, DeviceEvent::CancelFloor { epoch: NEXT_USER }).await;
+        expect_control(&mut device, VoiceEvent::TurnEnded { epoch: NEXT_USER }).await;
     })
     .await;
 }
@@ -1188,7 +1237,6 @@ async fn unusable_transcripts_leave_the_device_ready_for_the_next_recording() {
     let agent = test_agent(directory.path(), requests);
     let conversation = ConversationId::default();
     let synthesis = no_synthesis();
-    let mut next_segment = 1;
     for transcript in [
         Ok("  ".into()),
         Err(SpeechError::new(
@@ -1206,36 +1254,26 @@ async fn unusable_transcripts_leave_the_device_ready_for_the_next_recording() {
             })
         });
         let (transport, mut device) = pair(3, 2);
-        let run = session(
-            transport,
-            &agent,
-            &conversation,
-            &transcribe,
-            &synthesis,
-            &mut next_segment,
-        );
+        let run = session(transport, &agent, &conversation, &transcribe, &synthesis);
         tokio::pin!(run);
-        control(&device, DeviceEvent::ButtonDown).await;
-        device.send(UplinkFrame::Audio(vec![1, 0])).await;
-        control(&device, DeviceEvent::ButtonUp).await;
+        control(&device, acquire(USER)).await;
+        device.send(UplinkFrame::Audio(uplink(USER, &[1, 0]))).await;
+        control(&device, DeviceEvent::CommitFloor { epoch: USER }).await;
         assert!(futures::poll!(&mut run).is_pending());
-        assert_eq!(
-            device.try_recv(),
-            Ok(DownlinkFrame::Control(VoiceEvent::Recording))
-        );
-        if failed {
-            assert_eq!(
-                device.try_recv(),
-                Ok(DownlinkFrame::Control(VoiceEvent::TurnFailed))
-            );
-        }
+        assert_eq!(device.try_recv(), Ok(DownlinkFrame::Control(started(USER))));
+        let terminal = if failed {
+            VoiceEvent::TurnFailed { epoch: USER }
+        } else {
+            VoiceEvent::TurnEnded { epoch: USER }
+        };
+        assert_eq!(device.try_recv(), Ok(DownlinkFrame::Control(terminal)));
         assert_eq!(device.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
-        control(&device, DeviceEvent::ButtonDown).await;
+        control(&device, acquire(NEXT_USER)).await;
         assert!(futures::poll!(&mut run).is_pending());
         assert_eq!(
             device.try_recv(),
-            Ok(DownlinkFrame::Control(VoiceEvent::Recording))
+            Ok(DownlinkFrame::Control(started(NEXT_USER)))
         );
         drop(device);
         run.await.unwrap();
@@ -1265,17 +1303,19 @@ async fn recording_beyond_sixty_seconds_sends_turn_failed_and_allows_a_new_press
         })
     });
     with_session(&agent, &transcribe, &no_synthesis(), async |mut device| {
-        control(&device, DeviceEvent::ButtonDown).await;
-        expect_control(&mut device, VoiceEvent::Recording).await;
+        control(&device, acquire(USER)).await;
+        expect_control(&mut device, started(USER)).await;
         for _ in 0..600 {
-            device.send(UplinkFrame::Audio(vec![0; 3_200])).await;
+            device
+                .send(UplinkFrame::Audio(uplink(USER, &[0; 3_200])))
+                .await;
             assert_eq!(accepted.recv().await, Some(3_200));
         }
-        device.send(UplinkFrame::Audio(vec![0, 0])).await;
-        expect_control(&mut device, VoiceEvent::TurnFailed).await;
-        control(&device, DeviceEvent::ButtonUp).await;
-        control(&device, DeviceEvent::ButtonDown).await;
-        expect_control(&mut device, VoiceEvent::Recording).await;
+        device.send(UplinkFrame::Audio(uplink(USER, &[0, 0]))).await;
+        expect_control(&mut device, VoiceEvent::TurnFailed { epoch: USER }).await;
+        control(&device, DeviceEvent::CommitFloor { epoch: USER }).await;
+        control(&device, acquire(NEXT_USER)).await;
+        expect_control(&mut device, started(NEXT_USER)).await;
         assert!(
             model.try_recv().is_err(),
             "failed recording submitted to the model"
@@ -1297,7 +1337,7 @@ async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
         source.clone(),
         "turn",
         ConnectionId(uuid::Uuid::nil()),
-        1,
+        USER,
         &stub_open_synthesis(),
     )
     .unwrap();
@@ -1306,16 +1346,17 @@ async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
     let (_, replies) = mpsc::channel(REPLY_QUEUE_INCREMENTS);
     let mut playback = Playback::new(
         replies,
-        CancellationToken::new(),
+        CancellationToken::new().drop_guard(),
         String::new(),
         tracing::Span::none(),
     );
     let turn = test_turn_timing();
     let written = PlaybackWrite::Audio {
+        epoch: USER,
         segment: 1,
         samples: 2,
     };
-    playback.written(written, &turn);
+    let _ = playback.written(written, &turn);
     assert!(playback.facts.is_empty());
     playback.play(audio);
     assert_eq!(
@@ -1327,22 +1368,29 @@ async fn a_spoken_segment_advances_through_its_four_lifecycle_points() {
         }]
     );
     playback.audio_queued(std::time::Instant::now());
-    playback.written(
+    let _ = playback.written(
         PlaybackWrite::Audio {
+            epoch: USER,
             segment: 99,
             samples: 2,
         },
         &turn,
     );
     assert_eq!(playback.facts[0].point, DeliveryPoint::Delivering);
-    playback.written(written, &turn);
+    let _ = playback.written(written, &turn);
     assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
     assert!(playback.acknowledge(1).is_none());
     assert_eq!(playback.facts[0].point, DeliveryPoint::FirstAudioWritten);
     assert_eq!(playback.streaming_segment(), Some(1));
     playback.end_segment();
     assert!(playback.acknowledge(1).is_none());
-    playback.written(PlaybackWrite::SegmentEnd { segment: 1 }, &turn);
+    let _ = playback.written(
+        PlaybackWrite::SegmentEnd {
+            epoch: USER,
+            segment: 1,
+        },
+        &turn,
+    );
     assert!(matches!(playback.acknowledge(1), Some((_, 1, None))));
     assert_eq!(playback.facts[0].point, DeliveryPoint::Acknowledged);
     assert!(playback.acknowledge(1).is_none());
@@ -1367,7 +1415,12 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
         .announce_background_result(&results, pending, cancel.clone())
         .await
         .unwrap();
-    let mut playback = Playback::new(replies, cancel, String::new(), tracing::Span::none());
+    let mut playback = Playback::new(
+        replies,
+        cancel.drop_guard(),
+        String::new(),
+        tracing::Span::none(),
+    );
     let Work::PlayReport(segment) = playback.next(&results).await else {
         panic!("expected playback work for the pending Report");
     };
@@ -1388,7 +1441,7 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
         DeliverySource::Result(claimed),
         "turn",
         ConnectionId(uuid::Uuid::nil()),
-        1,
+        USER,
         &stub_open_synthesis(),
     )
     .unwrap();
@@ -1463,21 +1516,21 @@ async fn assert_interrupted_delivery(after: InterruptAfter) {
     };
 
     with_session(&agent, &reading_transcription(), &synthesis, async |mut device| {
-        control(&device, DeviceEvent::ButtonDown).await;
-        expect_control(&mut device, VoiceEvent::Recording).await;
-        submit_recording(&device).await;
+        control(&device, acquire(USER)).await;
+        expect_control(&mut device, started(USER)).await;
+        submit_recording(&device, USER).await;
         model.recv().await.expect("initial foreground request");
         match after {
             InterruptAfter::Text => text_arrived.notified().await,
-            InterruptAfter::FirstAudio => expect_audio(&mut device, 1, reading_frame()).await,
+            InterruptAfter::FirstAudio => expect_audio(&mut device, USER, 1, reading_frame()).await,
             InterruptAfter::SegmentEnd => {
-                expect_audio(&mut device, 1, reading_frame()).await;
-                expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 1 }).await;
+                expect_audio(&mut device, USER, 1, reading_frame()).await;
+                expect_control(&mut device, VoiceEvent::SegmentEnd { epoch: USER, segment: 1 }).await;
             }
         }
 
-        interrupt_recording(&mut device, 1).await;
-        submit_recording(&device).await;
+        interrupt_recording(&mut device, USER, NEXT_USER).await;
+        submit_recording(&device, NEXT_USER).await;
         let request = model.recv().await.expect("follow-up foreground request");
         let prompt = request["messages"].to_string();
         // The reply source is the first turn's saved user message; its exact
@@ -1491,10 +1544,10 @@ async fn assert_interrupted_delivery(after: InterruptAfter) {
         assert_eq!(prompt.matches("Segment 1: playback").count(), 1, "{prompt}");
 
         // Close the follow-up turn so the session ends without an in-flight write.
-        expect_audio(&mut device, 2, reading_frame()).await;
-        expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 2 }).await;
-        control(&device, DeviceEvent::PlaybackAck { segment: 2 }).await;
-        expect_control(&mut device, VoiceEvent::PlaybackConfirmed { segment: 2 }).await;
+        expect_audio(&mut device, NEXT_USER, 2, reading_frame()).await;
+        expect_control(&mut device, VoiceEvent::SegmentEnd { epoch: NEXT_USER, segment: 2 }).await;
+        send_ack(&device, NEXT_USER, 2).await;
+        expect_control(&mut device, VoiceEvent::TurnEnded { epoch: NEXT_USER }).await;
     })
     .await;
 }
@@ -1526,77 +1579,82 @@ async fn late_and_duplicate_acknowledgments_are_ignored_and_confirm_nothing() {
         &reading_transcription(),
         &synthesis,
         async |mut device| {
-            control(&device, DeviceEvent::ButtonDown).await;
-            expect_control(&mut device, VoiceEvent::Recording).await;
-            submit_recording(&device).await;
+            control(&device, acquire(USER)).await;
+            expect_control(&mut device, started(USER)).await;
+            submit_recording(&device, USER).await;
             model.recv().await.expect("initial foreground request");
-            expect_audio(&mut device, 1, reading_frame()).await;
-            expect_ignored_ack(&mut device, 1).await;
-            expect_ignored_ack(&mut device, 99).await;
+            expect_audio(&mut device, USER, 1, reading_frame()).await;
+            send_ack(&device, USER, 1).await;
+            send_ack(&device, USER, 99).await;
             finish_first.notify_one();
-            expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 1 }).await;
-            control(&device, DeviceEvent::PlaybackAck { segment: 1 }).await;
-            expect_control(&mut device, VoiceEvent::PlaybackConfirmed { segment: 1 }).await;
-            expect_ignored_ack(&mut device, 1).await;
-
-            control(&device, DeviceEvent::ButtonDown).await;
-            let event = device.recv().await;
-            // Recording may interrupt the turn after its last segment is already confirmed.
-            if event
-                == Some(DownlinkFrame::Control(VoiceEvent::Interrupted {
-                    unconfirmed: vec![],
-                }))
-            {
-                expect_control(&mut device, VoiceEvent::Recording).await;
-            } else {
-                assert_eq!(event, Some(DownlinkFrame::Control(VoiceEvent::Recording)));
-            }
-            submit_recording(&device).await;
+            expect_control(
+                &mut device,
+                VoiceEvent::SegmentEnd {
+                    epoch: USER,
+                    segment: 1,
+                },
+            )
+            .await;
+            send_ack(&device, USER, 1).await;
+            send_ack(&device, USER, 1).await;
+            expect_control(&mut device, VoiceEvent::TurnEnded { epoch: USER }).await;
+            control(&device, acquire(NEXT_USER)).await;
+            expect_control(&mut device, started(NEXT_USER)).await;
+            submit_recording(&device, NEXT_USER).await;
             let request = model.recv().await.expect("second foreground request");
             let prompt = request["messages"].to_string();
             assert!(prompt.contains("Segment 1: playback confirmed (source: reply to m"));
             assert_eq!(prompt.matches("playback confirmed").count(), 1);
 
-            expect_audio(&mut device, 2, reading_frame()).await;
-            expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 2 }).await;
-            expect_ignored_ack(&mut device, 1).await;
-            interrupt_recording(&mut device, 2).await;
-            submit_recording(&device).await;
+            expect_audio(&mut device, NEXT_USER, 2, reading_frame()).await;
+            expect_control(
+                &mut device,
+                VoiceEvent::SegmentEnd {
+                    epoch: NEXT_USER,
+                    segment: 2,
+                },
+            )
+            .await;
+            send_ack(&device, USER, 2).await;
+            interrupt_recording(&mut device, NEXT_USER, THIRD_USER).await;
+            submit_recording(&device, THIRD_USER).await;
             let request = model.recv().await.expect("third foreground request");
             let prompt = request["messages"].to_string();
             assert!(prompt.contains("Segment 2: playback unconfirmed"));
             assert_eq!(prompt.matches("playback confirmed").count(), 0);
 
             // Close the last turn so the session ends without an in-flight write.
-            expect_audio(&mut device, 3, reading_frame()).await;
-            expect_control(&mut device, VoiceEvent::SegmentEnd { segment: 3 }).await;
-            control(&device, DeviceEvent::PlaybackAck { segment: 3 }).await;
-            expect_control(&mut device, VoiceEvent::PlaybackConfirmed { segment: 3 }).await;
+            expect_audio(&mut device, THIRD_USER, 3, reading_frame()).await;
+            expect_control(
+                &mut device,
+                VoiceEvent::SegmentEnd {
+                    epoch: THIRD_USER,
+                    segment: 3,
+                },
+            )
+            .await;
+            send_ack(&device, THIRD_USER, 3).await;
+            expect_control(&mut device, VoiceEvent::TurnEnded { epoch: THIRD_USER }).await;
         },
     )
     .await;
 }
 
-async fn expect_ignored_ack(device: &mut MemoryDevice, segment: u64) {
-    control(device, DeviceEvent::PlaybackAck { segment }).await;
-    expect_control(device, VoiceEvent::PlaybackAckIgnored { segment }).await;
+async fn send_ack(device: &MemoryDevice, epoch: TurnEpoch, segment: u64) {
+    control(device, DeviceEvent::PlaybackAck { epoch, segment }).await;
 }
 
-async fn interrupt_recording(device: &mut MemoryDevice, segment: u64) {
-    control(device, DeviceEvent::ButtonDown).await;
-    expect_control(
-        device,
-        VoiceEvent::Interrupted {
-            unconfirmed: vec![segment],
-        },
-    )
-    .await;
-    expect_control(device, VoiceEvent::Recording).await;
+async fn interrupt_recording(device: &mut MemoryDevice, previous: TurnEpoch, epoch: TurnEpoch) {
+    control(device, acquire(epoch)).await;
+    expect_control(device, VoiceEvent::TurnEnded { epoch: previous }).await;
+    expect_control(device, started(epoch)).await;
 }
 
-async fn submit_recording(device: &MemoryDevice) {
-    device.send(UplinkFrame::Audio(vec![0x34, 0x12])).await;
-    control(device, DeviceEvent::ButtonUp).await;
+async fn submit_recording(device: &MemoryDevice, epoch: TurnEpoch) {
+    device
+        .send(UplinkFrame::Audio(uplink(epoch, &[0x34, 0x12])))
+        .await;
+    control(device, DeviceEvent::CommitFloor { epoch }).await;
 }
 
 fn reading_frame() -> Vec<i16> {
@@ -1617,7 +1675,7 @@ fn test_turn_timing() -> TurnTiming {
     TurnTiming::new(
         &tracing::Span::none(),
         ConnectionId(uuid::Uuid::nil()),
-        1,
+        USER,
         std::time::Instant::now(),
     )
 }
@@ -1634,15 +1692,7 @@ async fn with_session(
 ) {
     let (transport, device) = pair(2, 1);
     let conversation = ConversationId::default();
-    let mut next_segment = 1;
-    let run = session(
-        transport,
-        agent,
-        &conversation,
-        transcribe,
-        synthesis,
-        &mut next_segment,
-    );
+    let run = session(transport, agent, &conversation, transcribe, synthesis);
     let (result, ()) = time::timeout(Duration::from_secs(5), async {
         tokio::join!(run, exercise(device))
     })
@@ -1659,10 +1709,19 @@ async fn expect_control(device: &mut MemoryDevice, event: VoiceEvent) {
     assert_eq!(device.recv().await, Some(DownlinkFrame::Control(event)));
 }
 
-async fn expect_audio(device: &mut MemoryDevice, segment: u64, samples: Vec<i16>) {
+async fn expect_audio(
+    device: &mut MemoryDevice,
+    epoch: TurnEpoch,
+    segment: u64,
+    samples: Vec<i16>,
+) {
     assert_eq!(
         device.recv().await,
-        Some(DownlinkFrame::Audio(DownlinkAudio { segment, samples }))
+        Some(DownlinkFrame::Audio(DownlinkAudio {
+            epoch,
+            segment,
+            samples
+        }))
     );
 }
 
@@ -1773,6 +1832,7 @@ async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_a
     let (mut transport, mut device) = pair(1, 1);
     device.pause_writes();
     let audio = DownlinkFrame::Audio(DownlinkAudio {
+        epoch: USER,
         segment: 1,
         samples: reading_frame(),
     });
@@ -1790,19 +1850,20 @@ async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_a
     assert_eq!(transport.write_room(), WRITE_QUEUE_FRAMES);
 
     let controls = [
-        DownlinkFrame::Control(VoiceEvent::Recording),
-        DownlinkFrame::Control(VoiceEvent::TurnFailed),
+        DownlinkFrame::Control(started(USER)),
+        DownlinkFrame::Control(VoiceEvent::TurnFailed { epoch: USER }),
     ];
     transport.write(controls[0].clone()).unwrap();
     transport.write(audio).unwrap();
     transport
         .write(DownlinkFrame::Control(VoiceEvent::SegmentEnd {
+            epoch: USER,
             segment: 1,
         }))
         .unwrap();
     transport.write(controls[1].clone()).unwrap();
     transport.discard_queued_playback();
-    control(&device, DeviceEvent::ButtonUp).await;
+    control(&device, DeviceEvent::CommitFloor { epoch: USER }).await;
     device.resume_writes();
 
     let mut received = Vec::new();
@@ -1813,7 +1874,9 @@ async fn memory_transport_bounds_the_write_queue_and_keeps_control_frames_when_a
                     received.push(frame);
                 }
             }
-            Some(UplinkEvent::Frame(UplinkFrame::Control(DeviceEvent::ButtonUp))) => break,
+            Some(UplinkEvent::Frame(UplinkFrame::Control(DeviceEvent::CommitFloor {
+                epoch: USER,
+            }))) => break,
             event => panic!("unexpected uplink event: {event:?}"),
         }
     }

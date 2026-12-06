@@ -51,7 +51,7 @@ async fn only_explicit_announcement_plays_when_idle_on_the_originating_connectio
         );
         rejected.answer(text("No announcement was scheduled."));
         let segment = hear(&mut f, &mut device, "No announcement was scheduled").await;
-        ack(&mut device, segment, true).await;
+        device.acknowledge(segment).await;
 
         begin(&mut device, 11).await;
         let mut forged = create(CURRENT, 5, "delay", true);
@@ -67,7 +67,7 @@ async fn only_explicit_announcement_plays_when_idle_on_the_originating_connectio
         assert_eq!(error["content"], "the tool failed");
         rejected.answer(text("No task was created."));
         let segment = hear(&mut f, &mut device, "No task was created").await;
-        ack(&mut device, segment, true).await;
+        device.acknowledge(segment).await;
 
         let quiet = schedule(
             &mut f,
@@ -114,9 +114,9 @@ async fn only_explicit_announcement_plays_when_idle_on_the_originating_connectio
         .await;
         observed(&mut trace, event.id, "Offered").await;
         let segment = hear(&mut f, &mut device, "Archive reading was 28.").await;
-        ack(&mut device, segment, true).await;
+        device.acknowledge(segment).await;
         observed(&mut trace, event.id, "Confirmed").await;
-        ack(&mut device, segment, false).await;
+        device.acknowledge(segment).await;
         let saved = lookup(&mut f, &mut device, 2).await;
         assert_eq!(saved, json!([event]));
         let originals = voice
@@ -231,14 +231,14 @@ async fn recording_and_open_classification_merge_related_results_and_retire_chan
         );
         foreground.answer(text("The archive timestamp was 10:00."));
         let merged = hear(&mut f, &mut device, "Archive reading was 28.").await;
-        ack(&mut device, merged, true).await;
+        device.acknowledge(merged).await;
         observed(&mut trace, first.id, "Confirmed").await;
         let foreground = hear(&mut f, &mut device, "timestamp was 10:00").await;
-        ack(&mut device, merged, false).await;
+        device.acknowledge(merged).await;
         quiet_device(&mut device).await;
-        ack(&mut device, foreground, true).await;
+        device.acknowledge(foreground).await;
         let idle = hear(&mut f, &mut device, "Current reading is 17.").await;
-        ack(&mut device, idle, true).await;
+        device.acknowledge(idle).await;
         observed(&mut trace, after_cutoff.id, "Confirmed").await;
         assert_eq!(lookup(&mut f, &mut device, 2).await, json!([late]));
         quiet_device(&mut device).await;
@@ -270,7 +270,7 @@ async fn interrupted_and_offline_recurrences_remain_queryable_without_reconnect_
         assert_eq!(task["revision"], 2);
         result.answer(text("The north station is now scheduled."));
         let segment = hear(&mut f, &mut device, "now scheduled").await;
-        ack(&mut device, segment, true).await;
+        device.acknowledge(segment).await;
 
         voice.advance(10);
         let first = finish(
@@ -284,15 +284,10 @@ async fn interrupted_and_offline_recurrences_remain_queryable_without_reconnect_
         .await;
         observed(&mut trace, first.id, "Offered").await;
         let interrupted = hear(&mut f, &mut device, "North station at ten.").await;
-        device.send(json!({"type":"button_down"})).await;
-        assert_eq!(
-            device.receive().await,
-            json!({"type":"interrupted","unconfirmed":[interrupted]})
-        );
-        assert_eq!(device.receive().await, json!({"type":"recording"}));
+        device.press().await;
         observed(&mut trace, first.id, "Abandoned").await;
-        ack(&mut device, interrupted, false).await;
-        device.send(json!({"type":"button_up"})).await;
+        device.acknowledge(interrupted).await;
+        device.cancel().await;
         quiet_device(&mut device).await;
         device.disconnect_confirmed().await;
 
@@ -307,7 +302,7 @@ async fn interrupted_and_offline_recurrences_remain_queryable_without_reconnect_
         )
         .await;
         let mut reconnected = voice.connect().await;
-        ack(&mut reconnected, interrupted, false).await;
+        reconnected.acknowledge(interrupted).await;
         quiet_device(&mut reconnected).await;
         voice.advance(30);
         let other_connection = finish(
@@ -384,7 +379,7 @@ async fn scheduler_restart_skips_misses_and_never_replays_saved_announcements() 
         assert_eq!(entries[1]["state"], "skipped");
         list.answer(text("Loaded the schedule after restart."));
         let segment = hear(&mut f, &mut device, "after restart").await;
-        ack(&mut device, segment, true).await;
+        device.acknowledge(segment).await;
         assert_eq!(lookup(&mut f, &mut device, 2).await, json!([]));
         assert_eq!(lookup(&mut f, &mut device, 1).await, json!([saved]));
         assert!(f.models.try_recv().is_err());
@@ -573,7 +568,7 @@ async fn schedule(
     let task = reply.tool_reply(if announce { "announce" } else { "record_only" });
     reply.answer(text("Scheduled successfully."));
     let segment = hear(f, device, "Scheduled successfully").await;
-    ack(device, segment, true).await;
+    device.acknowledge(segment).await;
     task
 }
 
@@ -632,17 +627,12 @@ async fn lookup(f: &mut Fixture, device: &mut Device, task: i64) -> Value {
     let rows = reply.tool_reply("[");
     reply.answer(text("I found the stored results."));
     let segment = hear(f, device, "stored results").await;
-    ack(device, segment, true).await;
+    device.acknowledge(segment).await;
     rows
 }
 
 async fn press(device: &mut Device) {
-    device.send(json!({"type":"button_down"})).await;
-    let mut event = device.receive().await;
-    if event == json!({"type":"interrupted","unconfirmed":[]}) {
-        event = device.receive().await;
-    }
-    assert_eq!(event, json!({"type":"recording"}));
+    device.press().await;
 }
 
 async fn begin(device: &mut Device, sample: u8) {
@@ -661,27 +651,18 @@ async fn hear(f: &mut Fixture, device: &mut Device, expected: &str) -> u64 {
     segment
 }
 
-async fn ack(device: &mut Device, segment: u64, confirmed: bool) {
-    device
-        .send(json!({"type":"playback_ack","segment":segment}))
-        .await;
-    let expected = if confirmed {
-        "playback_confirmed"
-    } else {
-        "playback_ack_ignored"
-    };
-    assert_eq!(
-        device.receive().await,
-        json!({"type":expected,"segment":segment})
-    );
-    eprintln!("{expected} for segment {segment}");
-}
-
 async fn quiet_device(device: &mut Device) {
     assert!(
-        timeout(Duration::from_millis(100), device.receive())
-            .await
-            .is_err(),
+        timeout(Duration::from_millis(100), async {
+            loop {
+                let event = device.receive().await;
+                if !matches!(event, protocol::voice::VoiceEvent::TurnEnded { .. }) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .is_err(),
         "unexpected device output"
     );
 }

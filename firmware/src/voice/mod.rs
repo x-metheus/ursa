@@ -4,7 +4,9 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use protocol::voice::{DeviceEvent, DownlinkAudio, VoiceEvent, IDLE_TURN_BIT};
+use protocol::voice::{
+    DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, TurnPhase, UplinkAudio, VoiceEvent,
+};
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 use uuid::Uuid;
 
@@ -19,21 +21,17 @@ pub use text::{DownlinkMessage, MessageReassembly};
 mod tests;
 
 const MAX_QUEUED_AUDIO: usize = 25;
-const THINKING_TIMEOUT: Duration = Duration::from_secs(15);
 const ERROR_DURATION: Duration = Duration::from_millis(2960);
 
 enum Outgoing {
-    Button {
-        held: bool,
-        turn: u64,
-    },
+    Control(DeviceEvent),
     Audio {
         generation: u64,
         bytes: Vec<u8>,
     },
     PlaybackAck {
         playback: u64,
-        turn: u64,
+        epoch: TurnEpoch,
         segment: u64,
     },
 }
@@ -41,7 +39,7 @@ enum Outgoing {
 impl Outgoing {
     fn is_current(&self, turn_generation: u64, playback_generation: u64) -> bool {
         match self {
-            Self::Button { .. } => true,
+            Self::Control(_) => true,
             Self::Audio { generation, .. } => *generation == turn_generation,
             Self::PlaybackAck { playback, .. } => *playback == playback_generation,
         }
@@ -56,15 +54,16 @@ pub enum Uplink {
 
 pub(crate) struct Milestone {
     pub connection: Uuid,
-    pub turn: u64,
+    pub epoch: u64,
     pub segment: Option<u64>,
     pub rx_dropped: u64,
     pub tx_underruns: u64,
 }
 
 pub(crate) enum UplinkKind {
-    ButtonDown,
-    ButtonUp,
+    AcquireFloor,
+    CommitFloor,
+    CancelFloor,
     Audio,
     PlaybackAck,
 }
@@ -72,29 +71,28 @@ pub(crate) enum UplinkKind {
 pub(crate) struct SendMilestone {
     pub kind: UplinkKind,
     pub connection: Uuid,
-    pub turn: u64,
+    pub epoch: u64,
     pub segment: Option<u64>,
     pub rx_dropped: u64,
     pub tx_underruns: u64,
 }
 
-/// 连接身份（connection identity）隔离 WebSocket 的回调、发送队列和 `Recording` 配对。
-/// 轮次代数（turn generation）在重按或连接失效时递增，作废旧采集令牌和积压 PCM。
-/// 播放随轮次清空，也可单独因下行错误清空。未发送的 ACK 随对应播放一起作废。
-/// 重按保留当前连接的按键线序和 `Recording` 配对。
+/// 连接身份隔离 WebSocket 回调。按键取得的纪元在对应终态前一直阻止主动播报。
+/// 本地采集令牌独立递增，作废跨越按键、终态或重连的采集批次。
 pub struct Session {
     connection: u64,
     correlation_id: Uuid,
     connecting: bool,
     linked: bool,
-    press_ordinal: u64,
-    turn: u64,
+    last_user: Option<TurnEpoch>,
+    last_proactive: Option<TurnEpoch>,
+    turn: Option<TurnEpoch>,
+    user_fence: Option<TurnEpoch>,
     button_held: bool,
     input_serial: u64,
     capturing: bool,
     turn_generation: u64,
     captured_audio: bool,
-    awaiting_recording: usize,
     queue: VecDeque<Outgoing>,
     rx_dropped: u64,
     playback: JitterBuffer,
@@ -107,7 +105,8 @@ pub struct Session {
     #[cfg(target_os = "espidf")]
     first_dma_pending: bool,
     audible: bool,
-    waiting_since: Option<Instant>,
+    committed: bool,
+    working: bool,
     error_since: Option<Instant>,
 }
 
@@ -118,14 +117,15 @@ impl Session {
             correlation_id: Uuid::nil(),
             connecting: false,
             linked: false,
-            press_ordinal: 0,
-            turn: 0,
+            last_user: None,
+            last_proactive: None,
+            turn: None,
+            user_fence: None,
             button_held: false,
             input_serial: 0,
             capturing: false,
             turn_generation: 0,
             captured_audio: false,
-            awaiting_recording: 0,
             queue: VecDeque::new(),
             rx_dropped: 0,
             playback: JitterBuffer::new(),
@@ -138,7 +138,8 @@ impl Session {
             #[cfg(target_os = "espidf")]
             first_dma_pending: false,
             audible: false,
-            waiting_since: None,
+            committed: false,
+            working: false,
             error_since: None,
         }
     }
@@ -171,9 +172,17 @@ impl Session {
         true
     }
 
-    #[cfg(target_os = "espidf")]
+    #[cfg(any(target_os = "espidf", test))]
     pub fn output_failed(&mut self, mute: impl FnOnce()) {
-        self.reset_link(mute);
+        if let Some(segment) = self.playback_segment {
+            // Invalidate the incomplete segment. Keep the link so the server can
+            // finish the turn with TurnFailed when the acknowledgment expires.
+            self.fail_segment(segment, mute);
+            self.error_since = Some(Instant::now());
+            self.input_serial = self.input_serial.wrapping_add(1);
+        } else {
+            self.clear_playback(mute);
+        }
     }
 
     fn reset_link(&mut self, mute: impl FnOnce()) {
@@ -181,13 +190,15 @@ impl Session {
         self.correlation_id = Uuid::nil();
         self.linked = false;
         self.connecting = false;
-        self.press_ordinal = 0;
-        self.turn = 0;
+        self.last_user = None;
+        self.last_proactive = None;
+        self.turn = None;
+        self.user_fence = None;
         self.advance_turn();
-        self.awaiting_recording = 0;
         self.queue.clear();
         self.latest_segment = None;
-        self.waiting_since = None;
+        self.committed = false;
+        self.working = false;
         self.error_since = None;
         self.clear_playback(mute);
     }
@@ -200,43 +211,54 @@ impl Session {
         self.button_held = held;
         self.input_serial = self.input_serial.wrapping_add(1);
         if held {
-            let previous_turn = self.turn;
+            let previous_epoch = self.epoch_number();
             let interrupted_segment = self.playback_segment.unwrap_or(0);
             let was_playing = self.audible || self.playback_segment.is_some();
             self.advance_turn();
             self.clear_playback(mute);
             let muted_after = pressed_at.elapsed();
-            self.waiting_since = None;
+            self.committed = false;
+            self.working = false;
             self.error_since = None;
             if self.linked {
-                // 每条已排队的 ButtonDown 按线序发送，旧的按键事件也不会被重按丢弃。
-                self.press_ordinal += 1;
-                self.turn = self.press_ordinal;
-                self.capturing = true;
-                self.awaiting_recording += 1;
-                self.queue.push_back(Outgoing::Button {
-                    held,
-                    turn: self.turn,
-                });
+                let next = match self.last_user {
+                    Some(last) => last.next(),
+                    None => Some(TurnEpoch::FIRST_USER),
+                };
+                if let Some(epoch) = next {
+                    self.last_user = Some(epoch);
+                    self.turn = Some(epoch);
+                    self.user_fence = Some(epoch);
+                    self.capturing = true;
+                    self.queue
+                        .push_back(Outgoing::Control(DeviceEvent::AcquireFloor {
+                            epoch,
+                            interrupted: None,
+                        }));
+                } else {
+                    // A new connection starts a fresh epoch range. Playback is already muted.
+                    self.reset_link(|| {});
+                }
             }
-            log::info!("BOOT 按键稳定沿按下 connection={} turn={} previous_turn={} interrupted_segment={} input_serial={} replay={} mute_us={} mute_ms={}",
-                self.correlation_id, self.turn, previous_turn, interrupted_segment, self.input_serial,
+            log::info!("BOOT 按键稳定沿按下 connection={} epoch={} previous_epoch={} interrupted_segment={} input_serial={} replay={} mute_us={} mute_ms={}",
+                self.correlation_id, self.epoch_number(), previous_epoch, interrupted_segment, self.input_serial,
                 was_playing, muted_after.as_micros(), muted_after.as_millis());
         } else {
             if self.capturing {
+                let epoch = self.user_fence.expect("capture holds the user floor");
                 self.capturing = false;
-                self.queue.push_back(Outgoing::Button {
-                    held,
-                    turn: self.turn,
-                });
-                if self.captured_audio && self.error_since.is_none() {
-                    self.waiting_since = Some(Instant::now());
-                }
+                self.committed = self.captured_audio;
+                let event = if self.committed {
+                    DeviceEvent::CommitFloor { epoch }
+                } else {
+                    DeviceEvent::CancelFloor { epoch }
+                };
+                self.queue.push_back(Outgoing::Control(event));
             }
             log::info!(
-                "BOOT 按键稳定沿松开 connection={} turn={} input_serial={} captured_audio={}",
+                "BOOT 按键稳定沿松开 connection={} epoch={} input_serial={} captured_audio={}",
                 self.correlation_id,
-                if self.linked { self.turn } else { 0 },
+                self.epoch_number(),
                 self.input_serial,
                 self.captured_audio
             );
@@ -250,8 +272,8 @@ impl Session {
         self.captured_audio = false;
     }
 
-    /// 屏幕用稳定后的按键边沿序号立即应用新状态。
-    pub fn input_serial(&self) -> u64 {
+    /// 屏幕用状态序号立即应用按键边沿和话轮终态。
+    pub fn presentation_serial(&self) -> u64 {
         self.input_serial
     }
 
@@ -265,11 +287,10 @@ impl Session {
         if self.capture_token() != Some(token) || mono.is_empty() {
             return false;
         }
+        let epoch = self.user_fence.expect("capture holds the user floor");
         for samples in mono.chunks(SAMPLES_PER_FRAME) {
-            let mut bytes = Vec::with_capacity(size_of_val(samples));
-            for sample in samples {
-                bytes.extend_from_slice(&sample.to_le_bytes());
-            }
+            let bytes =
+                UplinkAudio::encode_samples(epoch, samples).expect("captured PCM fits one batch");
             if self.queue.len() >= MAX_QUEUED_AUDIO {
                 if let Some(oldest) = self
                     .queue
@@ -289,10 +310,14 @@ impl Session {
         true
     }
 
+    fn epoch_number(&self) -> u64 {
+        self.turn.map_or(0, u64::from)
+    }
+
     pub(crate) fn milestone(&self) -> Milestone {
         Milestone {
             connection: self.correlation_id,
-            turn: self.turn,
+            epoch: self.epoch_number(),
             segment: self.playback_segment,
             rx_dropped: self.rx_dropped,
             tx_underruns: self.playback.underruns(),
@@ -319,31 +344,39 @@ impl Session {
                 continue;
             }
             let current = self.milestone();
-            let (frame, kind, turn, segment) = match item {
-                Outgoing::Button { held, turn } => {
-                    let (event, kind) = if held {
-                        (DeviceEvent::ButtonDown, UplinkKind::ButtonDown)
-                    } else {
-                        (DeviceEvent::ButtonUp, UplinkKind::ButtonUp)
+            let (frame, kind, epoch, segment) = match item {
+                Outgoing::Control(event) => {
+                    let (kind, epoch) = match event {
+                        DeviceEvent::AcquireFloor { epoch, .. } => {
+                            (UplinkKind::AcquireFloor, epoch)
+                        }
+                        DeviceEvent::CommitFloor { epoch } => (UplinkKind::CommitFloor, epoch),
+                        DeviceEvent::CancelFloor { epoch } => (UplinkKind::CancelFloor, epoch),
+                        DeviceEvent::PlaybackAck { .. } => {
+                            unreachable!("ACK uses its own queue entry")
+                        }
                     };
                     (
                         Uplink::Text(event.encode_text().expect("device event")),
                         kind,
-                        turn,
+                        u64::from(epoch),
                         None,
                     )
                 }
-                Outgoing::Audio { bytes, .. } => {
-                    (Uplink::Binary(bytes), UplinkKind::Audio, current.turn, None)
-                }
-                Outgoing::PlaybackAck { turn, segment, .. } => (
+                Outgoing::Audio { bytes, .. } => (
+                    Uplink::Binary(bytes),
+                    UplinkKind::Audio,
+                    current.epoch,
+                    None,
+                ),
+                Outgoing::PlaybackAck { epoch, segment, .. } => (
                     Uplink::Text(
-                        DeviceEvent::PlaybackAck { segment }
+                        DeviceEvent::PlaybackAck { epoch, segment }
                             .encode_text()
                             .expect("playback acknowledgment"),
                     ),
                     UplinkKind::PlaybackAck,
-                    turn,
+                    u64::from(epoch),
                     Some(segment),
                 ),
             };
@@ -352,7 +385,7 @@ impl Session {
                 SendMilestone {
                     kind,
                     connection: current.connection,
-                    turn,
+                    epoch,
                     segment,
                     rx_dropped: current.rx_dropped,
                     tx_underruns: current.tx_underruns,
@@ -383,7 +416,6 @@ impl Session {
         self.playback.clear();
         self.receiving_segment = None;
         self.playback_segment = None;
-        self.waiting_since = None;
         self.reset_playback_milestones();
         let next_playback = self.playback.clear_serial();
         for item in &mut self.queue {
@@ -409,14 +441,29 @@ impl Session {
         }
     }
 
-    fn accept_segment_audio(&mut self, segment: u64) -> bool {
-        if self.button_held {
+    fn accepts_audio(&mut self, epoch: TurnEpoch) -> bool {
+        match epoch.origin() {
+            TurnOrigin::User => self.turn == Some(epoch) && self.committed,
+            TurnOrigin::Proactive if self.user_fence.is_some() => {
+                if self.last_proactive.is_none_or(|last| epoch > last) {
+                    self.last_proactive = Some(epoch);
+                }
+                false
+            }
+            TurnOrigin::Proactive => self.turn == Some(epoch),
+        }
+    }
+
+    fn accept_segment_audio(&mut self, epoch: TurnEpoch, segment: u64) -> bool {
+        if !self.accepts_audio(epoch) {
             return false;
         }
         if let Some(receiving) = self.receiving_segment {
             return receiving == segment;
         }
-        if self.latest_segment.is_some_and(|latest| segment <= latest) {
+        if self.playback_segment.is_some()
+            || self.latest_segment.is_some_and(|latest| segment <= latest)
+        {
             return false;
         }
         self.latest_segment = Some(segment);
@@ -438,77 +485,90 @@ impl Session {
         if !self.linked || !self.is_current(connection) {
             return false;
         }
-        if matches!(message, DownlinkMessage::Control(VoiceEvent::Recording)) {
-            if self.awaiting_recording == 0 {
-                return false;
-            }
-            self.awaiting_recording -= 1;
-            return true;
-        }
-        // 重按时旧轮的下行可能已在途。每个 ButtonDown 的 Recording 回声仍按线序到达。
-        if self.awaiting_recording != 0 {
-            return false;
-        }
         match message {
-            DownlinkMessage::Control(VoiceEvent::TurnStarted { turn })
-                if turn & IDLE_TURN_BIT != 0 && !self.button_held =>
+            DownlinkMessage::Control(VoiceEvent::TurnStarted { epoch, origin })
+                if epoch.origin() == origin =>
             {
-                self.turn = turn;
-                log::info!(
-                    "空闲播报开始 connection={} turn={turn}",
-                    self.correlation_id
-                );
+                match origin {
+                    TurnOrigin::User => return self.user_fence == Some(epoch),
+                    TurnOrigin::Proactive => {
+                        if self.last_proactive.is_some_and(|last| epoch <= last) {
+                            return false;
+                        }
+                        // Remember a discarded proactive epoch even when the local press is
+                        // still queued or a short press has already returned the face to Idle.
+                        self.last_proactive = Some(epoch);
+                        if self.user_fence.is_some() || self.turn.is_some() {
+                            return false;
+                        }
+                        self.turn = Some(epoch);
+                        log::info!(
+                            "空闲播报开始 connection={} epoch={epoch}",
+                            self.correlation_id
+                        );
+                    }
+                }
             }
-            DownlinkMessage::Audio(DownlinkAudio { segment, samples })
-                if self.accept_segment_audio(segment) =>
+            DownlinkMessage::Control(VoiceEvent::TurnState {
+                epoch,
+                phase: TurnPhase::Working,
+            }) if self.turn == Some(epoch)
+                && (self.committed || epoch.origin() == TurnOrigin::Proactive) =>
             {
+                self.working = true;
+            }
+            DownlinkMessage::Audio(DownlinkAudio {
+                epoch,
+                segment,
+                samples,
+            }) if self.accept_segment_audio(epoch, segment) => {
                 if self.playback.enqueue(now, &samples) == EnqueueOutcome::Overflow {
                     log::warn!(
-                        "播放音频超出抖动缓冲容量，整段失败 connection={} turn={} segment={segment}",
-                        self.correlation_id, self.turn
+                        "播放音频超出抖动缓冲容量，整段失败 connection={} epoch={epoch} segment={segment}",
+                        self.correlation_id
                     );
                     self.fail_segment(segment, mute);
                     return true;
                 }
                 if !std::mem::replace(&mut self.first_pcm_reported, true) {
                     log::info!(
-                        "首个二进制 PCM 收到 connection={} turn={} segment={} samples={}",
-                        self.correlation_id,
-                        self.turn,
-                        segment,
-                        samples.len()
+                        "首个二进制 PCM 收到 connection={} epoch={epoch} segment={segment} samples={}",
+                        self.correlation_id, samples.len()
                     );
                 }
             }
             DownlinkMessage::MalformedAudio {
-                segment: Some(segment),
-            } if self.accept_segment_audio(segment) => {
+                identity: Some((epoch, Some(segment))),
+            } if self.accept_segment_audio(epoch, segment) => {
                 log::warn!(
-                    "PCM 格式错误，整段失败 connection={} turn={} segment={segment}",
-                    self.correlation_id,
-                    self.turn
+                    "PCM 格式错误，整段失败 connection={} epoch={epoch} segment={segment}",
+                    self.correlation_id
                 );
                 self.fail_segment(segment, mute);
             }
-            DownlinkMessage::MalformedAudio { segment: None } if !self.button_held => {
-                // 无段号时无法判断哪个播放确认受影响，断开当前连接以作废未确认的播放。
-                log::warn!(
-                    "PCM 缺少段号，语音会话断开 connection={} turn={}",
-                    self.correlation_id,
-                    self.turn
-                );
+            DownlinkMessage::MalformedAudio {
+                identity: Some((epoch, None)),
+            } if self.accepts_audio(epoch) => {
+                // The current turn cannot safely acknowledge audio without a segment ID.
                 self.reset_link(mute);
             }
-            DownlinkMessage::Control(VoiceEvent::SegmentEnd { segment })
-                if self.receiving_segment == Some(segment) =>
+            DownlinkMessage::Control(VoiceEvent::SegmentEnd { epoch, segment })
+                if self.turn == Some(epoch) && self.receiving_segment == Some(segment) =>
             {
                 self.playback.mark_end(segment);
                 self.receiving_segment = None;
             }
-            DownlinkMessage::Control(VoiceEvent::TurnFailed) => {
+            DownlinkMessage::Control(
+                event @ (VoiceEvent::TurnEnded { epoch } | VoiceEvent::TurnFailed { epoch }),
+            ) if self.turn == Some(epoch) => {
+                self.turn = None;
+                self.user_fence = None;
+                self.advance_turn();
                 self.clear_playback(mute);
-                self.waiting_since = None;
-                self.error_since = Some(now);
+                self.committed = false;
+                self.working = false;
+                self.error_since = matches!(event, VoiceEvent::TurnFailed { .. }).then_some(now);
+                self.input_serial = self.input_serial.wrapping_add(1);
             }
             _ => return false,
         }
@@ -522,28 +582,27 @@ impl Session {
         completed: u64,
         audible: bool,
     ) -> Option<PlaybackFrame> {
+        let audible = audible && self.playback_segment.is_some();
         if !self.audible && audible {
             let milestone = self.milestone();
             log::info!(
-                "功放已出声 connection={} turn={} segment={}",
+                "功放已出声 connection={} epoch={} segment={}",
                 milestone.connection,
-                milestone.turn,
+                milestone.epoch,
                 milestone.segment.unwrap_or(0)
             );
         }
         self.audible = audible;
-        if audible {
-            self.waiting_since = None;
-        }
         let playback = self.playback.clear_serial();
         while let Some(segment) = self.playback.poll_drained_end(completed) {
-            self.waiting_since = None;
             if self.playback_segment == Some(segment) {
                 self.playback_segment = None;
             }
             self.queue.push_back(Outgoing::PlaybackAck {
                 playback,
-                turn: self.turn,
+                epoch: self
+                    .turn
+                    .expect("drained segment belongs to an active turn"),
                 segment,
             });
         }
@@ -594,20 +653,19 @@ impl Session {
             .is_some_and(|at| at.elapsed() < ERROR_DURATION)
         {
             BusinessState::Error
-        } else if self.waiting() {
+        } else if self.capturing {
+            BusinessState::Listening
+        } else if self.working {
+            BusinessState::Working
+        } else if self.committed {
             BusinessState::Thinking
         } else {
-            BusinessState::Listening
+            BusinessState::Idle
         }
     }
 
-    fn waiting(&self) -> bool {
-        self.waiting_since
-            .is_some_and(|at| at.elapsed() < THINKING_TIMEOUT)
-    }
-
     pub fn is_active(&self) -> bool {
-        self.button_held || self.waiting() || self.audible
+        self.button_held || self.committed || self.working || self.audible
     }
 
     #[cfg(all(target_os = "espidf", feature = "face-debug"))]

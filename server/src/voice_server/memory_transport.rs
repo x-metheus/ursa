@@ -7,6 +7,7 @@ use super::transport::{
 };
 
 pub(super) struct MemoryTransport {
+    correlation_id: uuid::Uuid,
     uplink: mpsc::Receiver<UplinkFrame>,
     downlink: mpsc::Sender<DownlinkFrame>,
     paused: watch::Receiver<bool>,
@@ -28,6 +29,7 @@ pub(super) fn pair(
     let (pause_tx, pause_rx) = watch::channel(false);
     (
         MemoryTransport {
+            correlation_id: uuid::Uuid::new_v4(),
             uplink: uplink_rx,
             downlink: downlink_tx,
             paused: pause_rx,
@@ -65,6 +67,10 @@ impl MemoryDevice {
 }
 
 impl DeviceTransport for MemoryTransport {
+    fn correlation_id(&self) -> uuid::Uuid {
+        self.correlation_id
+    }
+
     async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
         loop {
             let paused = *self.paused.borrow_and_update();

@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, VecDeque},
     path::Path,
     process::Stdio,
     sync::{
@@ -14,7 +15,10 @@ use axum::{
     routing::post,
 };
 use futures::{SinkExt, StreamExt};
-use protocol::voice::DownlinkAudio;
+use protocol::voice::{
+    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, UplinkAudio,
+    VoiceEvent,
+};
 use rig::{
     AgentBuilder,
     http_client::ReqwestClient,
@@ -36,7 +40,9 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
-    tungstenite::{Message, client::IntoClientRequest},
+    tungstenite::{
+        Message, client::IntoClientRequest, handshake::client::Request as UpgradeRequest,
+    },
 };
 use tokio_util::sync::CancellationToken;
 
@@ -418,80 +424,247 @@ pub async fn segment(replies: &mut mpsc::Receiver<Reply>) -> String {
     }
 }
 
-pub struct Device(WebSocketStream<MaybeTlsStream<TcpStream>>);
+pub fn upgrade_request(address: &str, id: uuid::Uuid) -> UpgradeRequest {
+    let mut request = address.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(CONNECTION_ID_HEADER, id.to_string().parse().unwrap());
+    request
+}
+
+pub struct Device {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    received: VecDeque<Message>,
+    last_user: Option<TurnEpoch>,
+    active: Option<TurnEpoch>,
+    segments: HashMap<u64, TurnEpoch>,
+}
 
 impl Device {
     pub async fn connect(address: &str) -> Self {
-        Self::connect_request(address).await
+        Self::connect_with_id(address, uuid::Uuid::new_v4()).await
     }
 
-    pub async fn connect_request(request: impl IntoClientRequest + Unpin) -> Self {
-        Self(tokio_tungstenite::connect_async(request).await.unwrap().0)
+    pub async fn connect_with_id(address: &str, id: uuid::Uuid) -> Self {
+        let request = upgrade_request(address, id);
+        Self {
+            socket: tokio_tungstenite::connect_async(request).await.unwrap().0,
+            received: VecDeque::new(),
+            last_user: None,
+            active: None,
+            segments: HashMap::new(),
+        }
     }
 
-    pub async fn send(&mut self, event: Value) {
-        self.0
-            .send(Message::Text(event.to_string().into()))
-            .await
-            .unwrap();
+    pub async fn send_frame(&mut self, frame: Message) {
+        self.socket.send(frame).await.unwrap();
     }
 
-    pub async fn receive(&mut self) -> Value {
-        let wire = self.0.next().await.unwrap().unwrap();
-        serde_json::from_str(wire.to_text().unwrap()).unwrap()
+    pub async fn next_frame(&mut self) -> Message {
+        match self.received.pop_front() {
+            Some(frame) => frame,
+            None => self.socket.next().await.unwrap().unwrap(),
+        }
+    }
+
+    pub async fn flush(&mut self) {
+        self.socket.flush().await.unwrap();
+    }
+
+    pub async fn send_event(&mut self, event: DeviceEvent) {
+        self.send_frame(Message::Text(event.encode_text().unwrap().into()))
+            .await;
+    }
+
+    pub fn user_epoch(&self) -> TurnEpoch {
+        self.last_user.expect("the device has pressed BOOT")
+    }
+
+    pub async fn acquire(&mut self) -> TurnEpoch {
+        let epoch = self
+            .last_user
+            .map_or(TurnEpoch::FIRST_USER, |epoch| epoch.next().unwrap());
+        self.last_user = Some(epoch);
+        self.send_event(DeviceEvent::AcquireFloor {
+            epoch,
+            interrupted: None,
+        })
+        .await;
+        epoch
+    }
+
+    pub async fn press(&mut self) {
+        let epoch = self.acquire().await;
+        if let Some(previous) = self.active {
+            assert_eq!(
+                self.receive().await,
+                VoiceEvent::TurnEnded { epoch: previous }
+            );
+        }
+        assert_eq!(
+            self.receive().await,
+            VoiceEvent::TurnStarted {
+                epoch,
+                origin: TurnOrigin::User
+            }
+        );
+    }
+
+    pub async fn cancel(&mut self) {
+        let epoch = self.user_epoch();
+        self.send_event(DeviceEvent::CancelFloor { epoch }).await;
+        assert_eq!(self.receive().await, VoiceEvent::TurnEnded { epoch });
     }
 
     pub async fn ask(&mut self, sample: u8) {
-        self.send(json!({"type":"button_down"})).await;
-        assert_eq!(self.receive().await, json!({"type":"recording"}));
+        self.press().await;
         self.record_sample(sample).await;
     }
 
+    pub async fn send_audio(&mut self, epoch: TurnEpoch, pcm: &[u8]) {
+        self.send_frame(Message::Binary(
+            UplinkAudio { epoch, pcm }.encode().unwrap().into(),
+        ))
+        .await;
+    }
+
     pub async fn record_sample(&mut self, sample: u8) {
-        self.0
-            .send(Message::Binary(vec![sample, 0].into()))
-            .await
-            .unwrap();
-        self.send(json!({"type":"button_up"})).await;
+        self.record(&[sample, 0]).await;
+    }
+
+    pub async fn record(&mut self, pcm: &[u8]) {
+        let epoch = self.user_epoch();
+        self.send_audio(epoch, pcm).await;
+        self.send_event(DeviceEvent::CommitFloor { epoch }).await;
+    }
+
+    async fn voice_frame(&mut self) -> Message {
+        loop {
+            match self.next_frame().await {
+                Message::Ping(_) => self.flush().await,
+                Message::Pong(_) => {}
+                voice => return voice,
+            }
+        }
+    }
+
+    fn observe_control(&mut self, message: &Message) -> VoiceEvent {
+        let event = VoiceEvent::decode_text(message.to_text().unwrap().as_bytes()).unwrap();
+        match event {
+            VoiceEvent::TurnStarted { epoch, origin } => {
+                assert_eq!(origin, epoch.origin());
+                assert_eq!(
+                    self.active.replace(epoch),
+                    None,
+                    "prior turn needs a terminal"
+                );
+            }
+            VoiceEvent::TurnEnded { epoch } | VoiceEvent::TurnFailed { epoch } => {
+                assert_eq!(self.active.take(), Some(epoch));
+            }
+            VoiceEvent::SegmentEnd { epoch, .. } | VoiceEvent::TurnState { epoch, .. } => {
+                assert_eq!(self.active, Some(epoch));
+            }
+        }
+        event
+    }
+
+    pub async fn receive(&mut self) -> VoiceEvent {
+        let frame = self.voice_frame().await;
+        self.observe_control(&frame)
+    }
+
+    pub async fn expect_end(&mut self) {
+        let epoch = self.active.expect("a turn is active");
+        assert_eq!(self.receive().await, VoiceEvent::TurnEnded { epoch });
+    }
+
+    pub async fn expect_segment_end(&mut self, segment: u64) {
+        let epoch = self.active.expect("a turn is active");
+        assert_eq!(
+            self.receive().await,
+            VoiceEvent::SegmentEnd { epoch, segment }
+        );
     }
 
     pub async fn receive_audio(&mut self) -> DownlinkAudio {
-        let wire = self.0.next().await.unwrap().unwrap();
-        let Message::Binary(bytes) = wire else {
-            panic!("expected binary PCM for the Spoken segment, got {wire:?}");
-        };
-        DownlinkAudio::decode(&bytes).unwrap()
+        loop {
+            let frame = self.voice_frame().await;
+            if let Message::Binary(bytes) = frame {
+                let audio = DownlinkAudio::decode(&bytes).unwrap();
+                assert_eq!(self.active, Some(audio.epoch));
+                let previous = self.segments.insert(audio.segment, audio.epoch);
+                assert!(
+                    previous.is_none_or(|epoch| epoch == audio.epoch),
+                    "segment ID reused"
+                );
+                return audio;
+            }
+            // A finished user turn can hand the floor to a proactive turn before its PCM.
+            assert!(
+                matches!(
+                    self.observe_control(&frame),
+                    VoiceEvent::TurnEnded { .. }
+                        | VoiceEvent::TurnStarted {
+                            origin: TurnOrigin::Proactive,
+                            ..
+                        }
+                ),
+                "expected PCM, got {frame:?}"
+            );
+        }
     }
 
     pub async fn segment_end(&mut self) -> u64 {
         let audio = self.receive_audio().await;
         assert_eq!(audio.samples, [1, 2]);
-        let segment = audio.segment;
-        assert_eq!(
-            self.receive().await,
-            json!({"type":"segment_end","segment":segment})
-        );
-        segment
+        self.expect_segment_end(audio.segment).await;
+        audio.segment
+    }
+
+    pub async fn acknowledge(&mut self, segment: u64) {
+        let epoch = self
+            .segments
+            .get(&segment)
+            .copied()
+            .unwrap_or(TurnEpoch::FIRST_USER);
+        self.send_event(DeviceEvent::PlaybackAck { epoch, segment })
+            .await;
+        // The transport observes an earlier ACK before answering the ping.
+        // Preserve subsequent voice frames for the test's next read.
+        let marker = tokio_tungstenite::tungstenite::Bytes::from_static(b"ack barrier");
+        self.send_frame(Message::Ping(marker.clone())).await;
+        loop {
+            match self.socket.next().await.unwrap().unwrap() {
+                Message::Pong(payload) if payload == marker => return,
+                Message::Ping(_) => self.flush().await,
+                frame => self.received.push_back(frame),
+            }
+        }
     }
 
     pub async fn finish_segment(&mut self) -> u64 {
         let segment = self.segment_end().await;
-        self.send(json!({"type":"playback_ack","segment":segment}))
-            .await;
-        assert_eq!(
-            self.receive().await,
-            json!({"type":"playback_confirmed","segment":segment})
-        );
+        self.acknowledge(segment).await;
         segment
     }
 
     pub async fn disconnect(mut self) {
-        self.0.close(None).await.unwrap();
+        self.socket.close(None).await.unwrap();
     }
 
     #[allow(dead_code)] // #34 uses this to fence the connection's close handshake.
     pub async fn disconnect_confirmed(mut self) {
-        self.0.close(None).await.unwrap();
-        assert!(matches!(self.0.next().await, Some(Ok(Message::Close(_)))));
+        self.socket.close(None).await.unwrap();
+        loop {
+            match self.next_frame().await {
+                Message::Close(_) => return,
+                frame @ Message::Text(_) => assert!(matches!(
+                    self.observe_control(&frame),
+                    VoiceEvent::TurnEnded { .. }
+                )),
+                frame => panic!("unexpected message before close: {frame:?}"),
+            }
+        }
     }
 }

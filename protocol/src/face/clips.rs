@@ -723,7 +723,7 @@ pub(super) fn clips(state: BusinessState) -> &'static [Clip] {
     match state {
         BusinessState::Offline => &OFFLINE,
         BusinessState::Connecting => &CONNECTING,
-        BusinessState::Listening => &LISTENING,
+        BusinessState::Idle | BusinessState::Listening => &LISTENING,
         BusinessState::Thinking => &THINKING,
         BusinessState::Working => &WORKING,
         BusinessState::Speaking => &SPEAKING,

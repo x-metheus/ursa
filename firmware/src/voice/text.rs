@@ -1,4 +1,4 @@
-use protocol::voice::{DownlinkAudio, VoiceEvent, MAX_DOWNLINK_AUDIO_BYTES};
+use protocol::voice::{DownlinkAudio, TurnEpoch, VoiceEvent, MAX_DOWNLINK_AUDIO_BYTES};
 
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 
@@ -6,7 +6,9 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub enum DownlinkMessage {
     Control(VoiceEvent),
     Audio(DownlinkAudio),
-    MalformedAudio { segment: Option<u64> },
+    MalformedAudio {
+        identity: Option<(TurnEpoch, Option<u64>)>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -117,7 +119,7 @@ impl MessageReassembly {
                 };
                 Some(audio.map_or_else(
                     || DownlinkMessage::MalformedAudio {
-                        segment: DownlinkAudio::segment_id(&self.bytes),
+                        identity: DownlinkAudio::identity(&self.bytes),
                     },
                     DownlinkMessage::Audio,
                 ))

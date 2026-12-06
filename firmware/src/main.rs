@@ -121,7 +121,7 @@ fn main() {
                 (
                     session.is_active(),
                     session.status(),
-                    session.input_serial(),
+                    session.presentation_serial(),
                 )
             });
             if active {

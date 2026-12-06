@@ -12,7 +12,8 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt, stream};
 use protocol::voice::{
-    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, MAX_DOWNLINK_AUDIO_BYTES, VoiceEvent,
+    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, MAX_DOWNLINK_AUDIO_BYTES, TurnEpoch,
+    TurnOrigin, UplinkAudio, VoiceEvent,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -51,10 +52,10 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
             let (actual_segment, pcm) = device.collect_segment_audio().await;
             assert_eq!(actual_segment, segment);
             assert_eq!(pcm, expected_pcm);
-            // Confirmation has to be the next voice frame after SegmentEnd.
             device.confirm(segment).await;
-            // The confirmed playback can stay in Reply while Agent saves its history.
-            server.wait_for_turn_finished(segment).await;
+            server
+                .wait_for_turn_finished(u64::from(device.epoch()))
+                .await;
             device.expect_no_trailing_voice_frames().await;
         }
 
@@ -70,7 +71,7 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
         reconnected.record(&PCM_MARKER).await;
         assert_transcript(&fixture.models.recv().await.unwrap());
         let (segment, pcm) = reconnected.collect_segment_audio().await;
-        assert_eq!(segment, 3);
+        assert_eq!(segment, 1);
         assert_eq!(pcm, expected_pcm);
         reconnected.confirm(segment).await;
         reconnected.expect_no_trailing_voice_frames().await;
@@ -79,7 +80,7 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
         let lines = server.finish().await;
         let connection = connection(&lines);
         assert_eq!(connection, id.to_string());
-        for (turn, reused) in [(1, "false"), (2, "true")] {
+        for (turn, reused) in [(1, "false"), (3, "true")] {
             assert_completed_milestones(&lines, connection, turn, reused);
         }
         let reconnected_id = reconnected_id.to_string();
@@ -96,7 +97,7 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
                 &reconnected_id,
                 1,
                 message,
-                Some(3),
+                Some(1),
                 &[],
             );
         }
@@ -121,7 +122,7 @@ async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_tur
         assert_eq!(decode_audio(&frame).segment, 1);
         tail.armed.notified().await;
 
-        device.send_event(DeviceEvent::ButtonDown).await;
+        let epoch = device.acquire().await;
         // TCP can already hold more old PCM. Its first control message must interrupt the
         // segment while SessionFinished is gated, even though no SegmentEnd has arrived.
         loop {
@@ -130,20 +131,25 @@ async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_tur
                 frame => {
                     assert_eq!(
                         decode_event(frame),
-                        VoiceEvent::Interrupted {
-                            unconfirmed: vec![1]
+                        VoiceEvent::TurnEnded {
+                            epoch: TurnEpoch::FIRST_USER
                         }
                     );
                     break;
                 }
             }
         }
-        device.expect_event(VoiceEvent::Recording).await;
         device
-            .send_event(DeviceEvent::PlaybackAck { segment: 1 })
+            .expect_event(VoiceEvent::TurnStarted {
+                epoch,
+                origin: TurnOrigin::User,
+            })
             .await;
         device
-            .expect_event(VoiceEvent::PlaybackAckIgnored { segment: 1 })
+            .send_event(DeviceEvent::PlaybackAck {
+                epoch: TurnEpoch::FIRST_USER,
+                segment: 1,
+            })
             .await;
         device.record(&PCM_MARKER).await;
         let request = fixture.models.recv().await.unwrap();
@@ -196,18 +202,18 @@ async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_tur
         );
         let interrupted = find_milestone(&lines, 1, "playback interrupted").1;
         assert_eq!(field(interrupted, "unconfirmed_count"), Some("1"));
-        assert_eq!(field(interrupted, "interrupting_turn"), Some("2"));
+        assert_eq!(field(interrupted, "interrupting_epoch"), Some("3"));
         let ignored = lines
             .iter()
             .find(|line| line.contains("playback acknowledgment ignored"))
             .unwrap();
         assert_eq!(field(ignored, "connection"), Some(connection));
         assert_eq!(field(ignored, "segment"), Some("1"));
-        assert_eq!(field(ignored, "turn"), None);
+        assert_eq!(field(ignored, "epoch"), Some("1"));
         milestone(
             &lines,
             connection,
-            2,
+            3,
             "segment end sent",
             Some(segment),
             &["stream_ms"],
@@ -215,7 +221,7 @@ async fn pressing_during_playback_mutes_and_carries_unconfirmed_fact_to_next_tur
         milestone(
             &lines,
             connection,
-            2,
+            3,
             "playback acknowledged",
             Some(segment),
             &["ack_ms"],
@@ -236,26 +242,31 @@ async fn an_interrupt_before_first_audio_still_correlates_both_turns() {
         device.record(&PCM_MARKER).await;
         assert_transcript(&fixture.models.recv().await.unwrap());
 
-        device.send_event(DeviceEvent::ButtonDown).await;
+        let epoch = device.acquire().await;
         device
-            .expect_event(VoiceEvent::Interrupted {
-                unconfirmed: vec![],
+            .expect_event(VoiceEvent::TurnEnded {
+                epoch: TurnEpoch::FIRST_USER,
             })
             .await;
-        device.expect_event(VoiceEvent::Recording).await;
+        device
+            .expect_event(VoiceEvent::TurnStarted {
+                epoch,
+                origin: TurnOrigin::User,
+            })
+            .await;
         hold_model.notify_one();
 
         let lines = server.finish().await;
         let connection = id.to_string();
         let interrupted = milestone(&lines, &connection, 1, "playback interrupted", None, &[]);
-        assert_eq!(field(&lines[interrupted], "interrupting_turn"), Some("2"));
+        assert_eq!(field(&lines[interrupted], "interrupting_epoch"), Some("3"));
         assert_eq!(field(&lines[interrupted], "unconfirmed_count"), Some("0"));
         assert!(
             lines
                 .iter()
                 .all(|line| !is_milestone(line, 1, "first audio sent"))
         );
-        milestone(&lines, &connection, 2, "button down", None, &[]);
+        milestone(&lines, &connection, 3, "button down", None, &[]);
     })
     .await
     .expect("interrupting a model response before audio should correlate both turns");
@@ -433,7 +444,10 @@ fn assert_transcript(request: &Value) {
     assert!(last["content"].to_string().contains(TRANSCRIPT));
 }
 
-struct Device(WebSocketStream<MaybeTlsStream<TcpStream>>);
+struct Device(
+    WebSocketStream<MaybeTlsStream<TcpStream>>,
+    Option<TurnEpoch>,
+);
 
 impl Device {
     async fn connect(url: &str, id: Uuid) -> Self {
@@ -441,12 +455,33 @@ impl Device {
         request
             .headers_mut()
             .insert(CONNECTION_ID_HEADER, id.to_string().parse().unwrap());
-        Self(connect_async(request).await.unwrap().0)
+        Self(connect_async(request).await.unwrap().0, None)
+    }
+
+    fn epoch(&self) -> TurnEpoch {
+        self.1.expect("device pressed BOOT")
+    }
+
+    async fn acquire(&mut self) -> TurnEpoch {
+        let epoch = self
+            .1
+            .map_or(TurnEpoch::FIRST_USER, |epoch| epoch.next().unwrap());
+        self.1 = Some(epoch);
+        self.send_event(DeviceEvent::AcquireFloor {
+            epoch,
+            interrupted: None,
+        })
+        .await;
+        epoch
     }
 
     async fn begin_recording(&mut self) {
-        self.send_event(DeviceEvent::ButtonDown).await;
-        self.expect_event(VoiceEvent::Recording).await;
+        let epoch = self.acquire().await;
+        self.expect_event(VoiceEvent::TurnStarted {
+            epoch,
+            origin: TurnOrigin::User,
+        })
+        .await;
     }
 
     async fn send_event(&mut self, event: DeviceEvent) {
@@ -458,15 +493,20 @@ impl Device {
 
     async fn record(&mut self, pcm: &[u8]) {
         self.send_audio(pcm).await;
-        self.send_event(DeviceEvent::ButtonUp).await;
+        self.send_event(DeviceEvent::CommitFloor {
+            epoch: self.epoch(),
+        })
+        .await;
     }
 
     async fn send_audio(&mut self, pcm: &[u8]) {
-        protocol::voice::validate_uplink_audio(pcm).unwrap();
-        self.0
-            .send(Message::Binary(pcm.to_vec().into()))
-            .await
-            .unwrap();
+        let wire = UplinkAudio {
+            epoch: self.epoch(),
+            pcm,
+        }
+        .encode()
+        .unwrap();
+        self.0.send(Message::Binary(wire.into())).await.unwrap();
     }
 
     async fn next_frame(&mut self) -> Message {
@@ -484,6 +524,7 @@ impl Device {
     }
 
     async fn collect_segment_audio(&mut self) -> (u64, Vec<u8>) {
+        let epoch = self.epoch();
         let mut spoken_segment = None;
         let mut pcm = Vec::new();
         let mut sizes = Vec::new();
@@ -491,12 +532,17 @@ impl Device {
             match self.next_frame().await {
                 Message::Binary(frame) => {
                     let audio = decode_audio(&frame);
+                    assert_eq!(audio.epoch, epoch);
                     assert_eq!(*spoken_segment.get_or_insert(audio.segment), audio.segment);
                     sizes.push(audio.samples.len());
-                    pcm.extend_from_slice(&frame[size_of::<u64>()..]);
+                    pcm.extend_from_slice(&frame[2 * size_of::<u64>()..]);
                 }
                 frame => match decode_event(frame) {
-                    VoiceEvent::SegmentEnd { segment } => {
+                    VoiceEvent::SegmentEnd {
+                        epoch: ended,
+                        segment,
+                    } => {
+                        assert_eq!(ended, epoch);
                         assert_eq!(spoken_segment, Some(segment));
                         assert_eq!(sizes, [320, 320, 60, 320, 320, 60]);
                         return (segment, pcm);
@@ -508,9 +554,10 @@ impl Device {
     }
 
     async fn confirm(&mut self, segment: u64) {
-        self.send_event(DeviceEvent::PlaybackAck { segment }).await;
-        self.expect_event(VoiceEvent::PlaybackConfirmed { segment })
+        let epoch = self.epoch();
+        self.send_event(DeviceEvent::PlaybackAck { epoch, segment })
             .await;
+        self.expect_event(VoiceEvent::TurnEnded { epoch }).await;
     }
 
     async fn expect_no_trailing_voice_frames(&mut self) {
@@ -599,7 +646,7 @@ fn fields<'a>(line: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
 }
 
 fn is_milestone(line: &str, turn: u64, message: &str) -> bool {
-    field(line, "turn").and_then(|value| value.parse().ok()) == Some(turn)
+    field(line, "epoch").and_then(|value| value.parse().ok()) == Some(turn)
         && line.split_once("ursa::voice: ").is_some_and(|(_, event)| {
             event
                 .strip_prefix(message)
@@ -653,7 +700,7 @@ fn milestone(
 }
 
 fn assert_completed_milestones(lines: &[String], connection: &str, turn: u64, reused: &str) {
-    let segment = Some(turn);
+    let segment = Some(turn.div_ceil(2));
     let milestones: &[(&str, Option<u64>, &[&str])] = &[
         ("button down", None, &[]),
         ("transcription started", None, &[]),

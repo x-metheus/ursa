@@ -10,3 +10,12 @@ mod voice_36;
 mod voice_60;
 mod voice_64;
 mod voice_71;
+mod voice_73;
+
+// Use the firmware's host session in the loopback fixture without linking ESP-IDF.
+#[path = "../../../firmware/src/audio/mod.rs"]
+mod audio;
+#[path = "../../../firmware/src/voice/mod.rs"]
+mod voice;
+#[path = "../../../firmware/src/wake.rs"]
+mod wake;

@@ -8,7 +8,7 @@ use std::{
 };
 
 use futures::{Sink, SinkExt, Stream};
-use protocol::voice::{CONNECTION_ID_HEADER, DeviceEvent, MAX_UPLINK_AUDIO_BYTES};
+use protocol::voice::{CONNECTION_ID_HEADER, DeviceEvent};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -29,6 +29,9 @@ use super::transport::{
 };
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+// Bound both control messages and malformed binary messages. The shared audio
+// decoder applies the tighter PCM limit and can fail the matching turn.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 // Match the Device's heartbeat interval and allow two probes before giving up
 // on a connection that sends neither voice frames nor WebSocket control frames.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -36,7 +39,7 @@ const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct WebSocketTransport<Socket = TcpStream> {
     socket: WebSocketStream<Socket>,
-    correlation_id: Option<uuid::Uuid>,
+    correlation_id: uuid::Uuid,
     ping_at: Instant,
     read_idle_at: Instant,
     flush_deadline: Option<Instant>,
@@ -53,20 +56,30 @@ enum SocketEvent {
 impl WebSocketTransport {
     pub(super) async fn accept(tcp: TcpStream) -> Option<Self> {
         let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_UPLINK_AUDIO_BYTES))
-            .max_frame_size(Some(MAX_UPLINK_AUDIO_BYTES));
+            .max_message_size(Some(MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_MESSAGE_BYTES));
         let mut correlation_id = None;
         #[allow(
             clippy::result_large_err,
             reason = "Tungstenite fixes the error type for upgrade callbacks"
         )]
         let capture_id = |request: &Request, response: Response| {
-            correlation_id = request
-                .headers()
-                .get(CONNECTION_ID_HEADER)
+            let headers = request.headers().get_all(CONNECTION_ID_HEADER);
+            let mut values = headers.iter();
+            correlation_id = values
+                .next()
+                .filter(|_| values.next().is_none())
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                .filter(|id| id.get_version() == Some(uuid::Version::Random));
+                .filter(|id| !id.is_nil());
+            if correlation_id.is_none() {
+                return Err(Response::builder()
+                    .status(400)
+                    .body(Some(format!(
+                        "expected one nonempty UUID in {CONNECTION_ID_HEADER}"
+                    )))
+                    .expect("valid upgrade error response"));
+            }
             Ok(response)
         };
         let socket = time::timeout(
@@ -76,12 +89,12 @@ impl WebSocketTransport {
         .await
         .ok()?
         .ok()?;
-        Some(Self::new(socket, correlation_id))
+        Some(Self::new(socket, correlation_id?))
     }
 }
 
 impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
-    fn new(socket: WebSocketStream<Socket>, correlation_id: Option<uuid::Uuid>) -> Self {
+    fn new(socket: WebSocketStream<Socket>, correlation_id: uuid::Uuid) -> Self {
         let now = Instant::now();
         Self {
             socket,
@@ -134,7 +147,7 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
 }
 
 impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocketTransport<Socket> {
-    fn correlation_id(&self) -> Option<uuid::Uuid> {
+    fn correlation_id(&self) -> uuid::Uuid {
         self.correlation_id
     }
 
@@ -250,7 +263,7 @@ impl From<WebSocketError> for TransportError {
 #[cfg(test)]
 mod tests {
     use futures::{FutureExt, StreamExt};
-    use protocol::voice::{DownlinkAudio, VoiceEvent};
+    use protocol::voice::{DownlinkAudio, TurnEpoch, VoiceEvent};
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::*;
@@ -259,9 +272,11 @@ mod tests {
     async fn a_blocked_websocket_write_allows_interruption_and_keeps_wire_order() {
         let (server, client) = tokio::io::duplex(64);
         let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-        let mut transport = WebSocketTransport::new(server, None);
+        let mut transport = WebSocketTransport::new(server, uuid::Uuid::new_v4());
+        let epoch = TurnEpoch::FIRST_PROACTIVE;
         let mut peer = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let audio = DownlinkAudio {
+            epoch,
             segment: 1,
             samples: vec![42; protocol::SAMPLES_PER_FRAME],
         };
@@ -270,12 +285,16 @@ mod tests {
             .unwrap();
         transport
             .write(DownlinkFrame::Control(VoiceEvent::SegmentEnd {
+                epoch,
                 segment: 1,
             }))
             .unwrap();
         assert!(transport.recv().now_or_never().is_none());
 
-        let button = DeviceEvent::ButtonDown;
+        let button = DeviceEvent::AcquireFloor {
+            epoch: TurnEpoch::FIRST_USER,
+            interrupted: None,
+        };
         peer.send(Message::Text(button.encode_text().unwrap().into()))
             .await
             .unwrap();
@@ -284,9 +303,7 @@ mod tests {
             Some(UplinkEvent::Frame(UplinkFrame::Control(button)))
         );
         transport.discard_queued_playback();
-        let interrupted = VoiceEvent::Interrupted {
-            unconfirmed: vec![1],
-        };
+        let interrupted = VoiceEvent::TurnEnded { epoch };
         transport
             .write(DownlinkFrame::Control(interrupted.clone()))
             .unwrap();
@@ -295,6 +312,7 @@ mod tests {
         assert_eq!(
             completion.unwrap(),
             Some(UplinkEvent::Written(PlaybackWrite::Audio {
+                epoch,
                 segment: 1,
                 samples: audio.samples.len()
             }))

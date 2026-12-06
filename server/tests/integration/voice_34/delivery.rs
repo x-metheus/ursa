@@ -166,11 +166,11 @@ async fn report_arriving_after_the_voice_turn_passes_through_is_still_delivered(
         let completed = system.finish(subagent, 1, ARCHIVED).await;
         let offered = system.offered_events.recv().await.unwrap();
         assert!(offered.contains("Offered") && offered.contains(&completed.report.id.0));
-        ack(&mut device, acceptance, true).await;
+        device.acknowledge(acceptance).await;
         let report = timeout(TIMEOUT / 2, system.spoken(&mut device, ARCHIVED))
             .await
             .expect("the Report offered after input understanding should reach playback");
-        ack(&mut device, report, true).await;
+        device.acknowledge(report).await;
         system.delivery_event(&completed, "Confirmed");
     })
     .await
@@ -206,26 +206,18 @@ async fn interrupting_the_first_related_segment_leaves_the_second_report_pending
         assert_eq!(audio.samples, [1, 2]);
         let first = audio.segment;
         assert_eq!(system.fixture.speech.recv().await.unwrap(), ARCHIVED);
-        ack(&mut device, first, false).await;
+        device.acknowledge(first).await;
         assert!(system.delivery_events.try_recv().is_err());
         end_first.notify_one();
-        assert_eq!(
-            device.receive().await,
-            json!({"type":"segment_end","segment":first})
-        );
-        device.send(json!({"type":"button_down"})).await;
-        assert_eq!(
-            device.receive().await,
-            json!({"type":"interrupted","unconfirmed":[first]})
-        );
-        assert_eq!(device.receive().await, json!({"type":"recording"}));
+        device.expect_segment_end(first).await;
+        device.press().await;
         let abandoned = system.delivery_events.try_recv().unwrap();
         assert!(
             abandoned.contains(&archive.report.id.0)
                 && abandoned.contains(&format!("segment={first}")),
             "{abandoned}"
         );
-        ack(&mut device, first, false).await;
+        device.acknowledge(first).await;
 
         device.record_sample(7).await;
         let classify = system.model().await;
@@ -239,15 +231,15 @@ async fn interrupting_the_first_related_segment_leaves_the_second_report_pending
         system.model().await.answer(text("Four."));
         system.hear(&mut device, "Four.").await;
         let second = system.spoken(&mut device, FORECASTED).await;
-        ack(&mut device, first, false).await;
-        ack(&mut device, second, true).await;
+        device.acknowledge(first).await;
+        device.acknowledge(second).await;
         let confirmed = system.delivery_events.try_recv().unwrap();
         assert!(
             confirmed.contains(&forecast.report.id.0)
                 && confirmed.contains(&format!("segment={second}")),
             "{confirmed}"
         );
-        ack(&mut device, second, false).await;
+        device.acknowledge(second).await;
         system.query(&mut device, &archive, ARCHIVED).await;
         system.query(&mut device, &forecast, FORECASTED).await;
     })
@@ -302,14 +294,14 @@ async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_
                 offered.contains("Offered") && offered.contains(&archive.report.id.0),
                 "{offered}"
             );
-            ack(&mut device, 90_000, false).await;
+            device.acknowledge(90_000).await;
             answer.send(transcript).unwrap();
+            resolution.await.unwrap();
             if failed {
-                assert_eq!(device.receive().await, json!({"type":"turn_failed"}));
+                let epoch = device.user_epoch();
+                assert_eq!(device.receive().await, VoiceEvent::TurnFailed { epoch });
             } else {
-                // Empty text has no terminal device event. The provider signals
-                // in the same poll that returns the transcript to the session.
-                resolution.await.unwrap();
+                device.expect_end().await;
             }
             assert!(
                 timeout(Duration::from_millis(50), device.receive())
@@ -324,7 +316,7 @@ async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_
             system.model().await.answer(text("Four."));
             system.hear(&mut device, "Four.").await;
             let result = system.spoken(&mut device, ARCHIVED).await;
-            ack(&mut device, result, true).await;
+            device.acknowledge(result).await;
             system.delivery_event(&archive, "Confirmed");
             system.query(&mut device, &archive, ARCHIVED).await;
         }

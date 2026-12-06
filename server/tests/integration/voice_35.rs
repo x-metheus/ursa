@@ -14,8 +14,7 @@ use axum::{
     routing::post,
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::{SinkExt, StreamExt, future::BoxFuture};
-use protocol::voice::DownlinkAudio;
+use futures::future::BoxFuture;
 use rig::{
     AgentBuilder,
     http_client::ReqwestClient,
@@ -30,10 +29,9 @@ use server::{
     voice_server::{self, OpenSynthesis, SynthesisInput, SynthesisSession, Transcribe},
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{mpsc, watch},
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 // Compile the same Voice Server adapter used by the voice binary so the test
@@ -52,7 +50,7 @@ const PRIVATE: &str = "五十秒后测试后台工具隔离";
 const FAIL: &str = "四十秒后执行会失败的记录";
 const FIRST_RESULTS: &str = "看看任务一最近的结果";
 
-type Device = WebSocketStream<MaybeTlsStream<TcpStream>>;
+use crate::support::fixture::Device;
 
 #[tokio::test]
 async fn voice_manages_three_rules_and_looks_up_effects_after_disconnection() {
@@ -101,7 +99,7 @@ async fn voice_manages_three_rules_and_looks_up_effects_after_disconnection() {
         assert!(speech.lock().unwrap().is_empty());
         assert_eq!(voice_ask(&mut device, &speech, 8).await[0]["task_id"], 1);
 
-        device.close(None).await.unwrap();
+        device.disconnect().await;
         voice.abort();
         assert!(voice.await.unwrap_err().is_cancelled());
         f.advance_to(20);
@@ -129,7 +127,7 @@ async fn voice_manages_three_rules_and_looks_up_effects_after_disconnection() {
             &["once", "interval", "edited", "daily"]
         );
         assert!(completed.try_recv().is_err());
-        device.close(None).await.unwrap();
+        device.disconnect().await;
         voice.abort();
     })
     .await
@@ -384,7 +382,7 @@ impl Fixture {
             transcribe,
             synthesize,
         ));
-        let (device, _) = connect_async(device_url).await.unwrap();
+        let device = Device::connect(&device_url).await;
         (device, utterances, task)
     }
 }
@@ -410,46 +408,11 @@ impl Tool for PrivateTool {
 }
 
 async fn voice_ask(device: &mut Device, speech: &Mutex<Vec<String>>, sample: i16) -> Value {
-    send(device, json!({"type":"button_down"})).await;
-    let mut event = receive(device).await;
-    // The next press can race the previous acknowledged turn closing its reply stream.
-    if event == json!({"type":"interrupted", "unconfirmed":[]}) {
-        event = receive(device).await;
-    }
-    assert_eq!(event, json!({"type":"recording"}));
-    device
-        .send(Message::Binary(sample.to_le_bytes().to_vec().into()))
-        .await
-        .unwrap();
-    send(device, json!({"type":"button_up"})).await;
-    let wire = device.next().await.unwrap().unwrap();
-    let Message::Binary(bytes) = wire else {
-        panic!("expected binary PCM for the Spoken segment, got {wire:?}");
-    };
-    let audio = DownlinkAudio::decode(&bytes).unwrap();
-    assert_eq!(audio.samples, [1, 2]);
-    let segment = audio.segment;
-    assert_eq!(
-        receive(device).await,
-        json!({"type":"segment_end", "segment":segment})
-    );
-    send(device, json!({"type":"playback_ack", "segment":segment})).await;
-    assert_eq!(
-        receive(device).await,
-        json!({"type":"playback_confirmed", "segment":segment})
-    );
+    device.press().await;
+    device.record(&sample.to_le_bytes()).await;
+    device.finish_segment().await;
+    device.expect_end().await;
     serde_json::from_str(&speech.lock().unwrap().pop().unwrap()).unwrap()
-}
-
-async fn send(device: &mut Device, event: Value) {
-    device
-        .send(Message::Text(event.to_string().into()))
-        .await
-        .unwrap();
-}
-
-async fn receive(device: &mut Device) -> Value {
-    serde_json::from_str(device.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
 }
 
 use crate::support::profile;
