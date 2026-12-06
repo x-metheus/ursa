@@ -44,7 +44,7 @@ pub(super) struct WebSocketTransport<Socket = TcpStream> {
     flush_deadline: Option<Instant>,
     writing: Option<PlaybackWrite>,
     queue: WriteQueue<Message>,
-    received: Option<Result<Message, WebSocketError>>,
+    received: Option<(Result<Message, WebSocketError>, Instant)>,
     write_error: Option<TransportError>,
 }
 
@@ -125,7 +125,7 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
     }
 
     fn poll_socket(&mut self, cx: &mut Context<'_>) -> Poll<Result<SocketEvent, TransportError>> {
-        if let Some(message) = self.received.take() {
+        if let Some((message, _)) = self.received.take() {
             return Poll::Ready(Ok(SocketEvent::Message(Some(message?))));
         }
         let initial_write = match self.poll_write(cx) {
@@ -134,6 +134,18 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
         };
 
         let message = Pin::new(&mut self.socket).poll_next(cx);
+        let received_at = Instant::now();
+        if let (
+            Poll::Pending,
+            Some(PlaybackWrite::SegmentEnd { epoch, segment }),
+            Poll::Ready(Some(Ok(message))),
+        ) = (&initial_write, self.writing, &message)
+            && playback_ack(message) == Some(DeviceEvent::PlaybackAck { epoch, segment })
+        {
+            // The matching end is still in flight. This ACK must reach the session
+            // before any completion discovered by retrying the flush below.
+            return Poll::Ready(Ok(SocketEvent::Message(Some(message.clone()))));
+        }
         // Tungstenite can also flush while reading. Preserve completed writes before
         // later reads, and let already received events settle before a failed flush.
         let write = match initial_write {
@@ -147,7 +159,7 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
             }
             (Poll::Ready(result), message) => {
                 if let Poll::Ready(Some(message)) = message {
-                    self.received = Some(message);
+                    self.received = Some((message, received_at));
                 }
                 Poll::Ready(result)
             }
@@ -155,6 +167,16 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin> WebSocketTransport<Socket> {
                 Poll::Ready(Ok(SocketEvent::Message(ready!(message).transpose()?)))
             }
         }
+    }
+}
+
+fn playback_ack(message: &Message) -> Option<DeviceEvent> {
+    let Message::Text(text) = message else {
+        return None;
+    };
+    match DeviceEvent::decode_text(text.as_bytes()).ok()? {
+        event @ DeviceEvent::PlaybackAck { .. } => Some(event),
+        _ => None,
     }
 }
 
@@ -225,6 +247,16 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocke
                 Message::Pong(_) | Message::Frame(_) => {}
             }
         }
+    }
+
+    fn take_buffered_ack(&mut self) -> Option<(DeviceEvent, Instant)> {
+        let (message, at) = self.received.as_ref()?;
+        let ack = playback_ack(message.as_ref().ok()?)?;
+        let at = *at;
+        self.received = None;
+        self.read_idle_at = at + READ_IDLE_TIMEOUT;
+        self.ping_at = at + KEEPALIVE_INTERVAL;
+        Some((ack, at))
     }
 
     fn write(&mut self, frame: DownlinkFrame) -> Result<(), TransportError> {

@@ -204,6 +204,111 @@ async fn an_ack_settles_before_a_later_transport_failure() {
     assert!(live.next_idle().is_none());
 }
 
+#[tokio::test]
+async fn an_ack_already_read_before_the_deadline_survives_a_late_session_wake() {
+    for buffered in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let (agent, _) = offer(directory.path(), mpsc::unbounded_channel().0);
+        let (transport, mut device) = pair(16, 16);
+        let transport = DeadlineWake {
+            inner: transport,
+            buffered,
+            read_ack: None,
+        };
+        let conversation = ConversationId::default();
+        let transcribe = reading_transcription();
+        let synthesis = reading_synthesis();
+        let run = session(transport, &agent, &conversation, &transcribe, &synthesis);
+        let exercise = async {
+            expect_control(&mut device, proactive(PROACTIVE)).await;
+            expect_audio(&mut device, PROACTIVE, 1, reading_frame()).await;
+            expect_control(
+                &mut device,
+                VoiceEvent::SegmentEnd {
+                    epoch: PROACTIVE,
+                    segment: 1,
+                },
+            )
+            .await;
+            time::pause();
+            if !buffered {
+                control(&device, DeviceEvent::CancelFloor { epoch: USER }).await;
+            }
+            send_ack(&device, PROACTIVE, 1).await;
+            let terminal = if buffered {
+                VoiceEvent::TurnEnded { epoch: PROACTIVE }
+            } else {
+                VoiceEvent::TurnFailed { epoch: PROACTIVE }
+            };
+            expect_control(&mut device, terminal).await;
+            time::resume();
+            if buffered {
+                wait_for_history(&agent, SPEECH).await;
+            } else {
+                assert_eq!(agent.history(&conversation).await.unwrap().len(), 1);
+            }
+            drop(device);
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(5), async {
+            tokio::join!(run, exercise)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+}
+
+struct DeadlineWake {
+    inner: MemoryTransport,
+    buffered: bool,
+    read_ack: Option<(DeviceEvent, time::Instant)>,
+}
+
+impl DeviceTransport for DeadlineWake {
+    fn correlation_id(&self) -> uuid::Uuid {
+        self.inner.correlation_id()
+    }
+
+    async fn recv(&mut self) -> Result<Option<UplinkEvent>, TransportError> {
+        let event = self.inner.recv().await?;
+        match event {
+            Some(UplinkEvent::Frame(UplinkFrame::Control(
+                ack @ DeviceEvent::PlaybackAck { .. },
+            ))) if self.buffered => {
+                self.read_ack = Some((ack, time::Instant::now()));
+            }
+            Some(UplinkEvent::Frame(UplinkFrame::Control(DeviceEvent::CancelFloor {
+                epoch: USER,
+            }))) if !self.buffered => {}
+            event => return Ok(event),
+        }
+        // Jump the clock before returning the write completion, in the same poll that read
+        // the uplink. Tokio advances time on the first poll, then yields to wake its timers.
+        let _ = time::advance(Duration::from_millis(2100)).now_or_never();
+        Ok(Some(UplinkEvent::Writable))
+    }
+
+    fn take_buffered_ack(&mut self) -> Option<(DeviceEvent, time::Instant)> {
+        self.read_ack.take()
+    }
+
+    fn write(&mut self, frame: DownlinkFrame) -> Result<(), TransportError> {
+        self.inner.write(frame)
+    }
+
+    fn playback_room(&self) -> bool {
+        self.inner.playback_room()
+    }
+
+    fn discard_queued_playback(&mut self, epoch: TurnEpoch) {
+        self.inner.discard_queued_playback(epoch);
+    }
+
+    async fn close(self) -> Result<(), TransportError> {
+        self.inner.close().await
+    }
+}
+
 struct FailAfterAck {
     inner: MemoryTransport,
     ack_received: bool,

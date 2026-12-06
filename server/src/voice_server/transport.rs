@@ -225,6 +225,12 @@ pub(super) trait DeviceTransport: Send {
     /// Cancellation preserves any partially received frame and queued writes.
     fn recv(&mut self) -> impl Future<Output = Result<Option<UplinkEvent>, TransportError>> + Send;
 
+    /// Take an ACK the adapter already read while reporting a write completion.
+    /// This cannot read the socket or advance its write queue.
+    fn take_buffered_ack(&mut self) -> Option<(DeviceEvent, Instant)> {
+        None
+    }
+
     /// Queue one frame without waiting. `Err(TransportError::Overflow)` means the
     /// device has not accepted enough frames to keep up with this turn.
     fn write(&mut self, frame: DownlinkFrame) -> Result<(), TransportError>;

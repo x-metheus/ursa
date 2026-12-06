@@ -1015,24 +1015,33 @@ async fn session(
     let mut timing: Option<TurnTiming> = None;
     loop {
         let ack_deadline = turns.ack_deadline();
+        // Only an ACK already read by the adapter can precede a ready deadline.
+        let buffered_ack = transport.take_buffered_ack();
+        let buffered_ack_at = buffered_ack.as_ref().map(|(_, at)| *at);
         let can_advance =
             !matches!(phase, Phase::Idle | Phase::Reply(_)) || transport.playback_room();
         tokio::select! {
             biased;
-            () = async { time::sleep_until(clock + ack_deadline.expect("ACK deadline")).await }, if ack_deadline.is_some() => {
+            () = async { time::sleep_until(clock + ack_deadline.expect("ACK deadline")).await }, if ack_deadline.is_some() && buffered_ack_at.is_none() => {
                 if let Decision::End { epoch, terminal } = turns.apply(Event::Tick, clock.elapsed()) {
                     let turn = timing.take().expect("timed-out turn has timing");
                     tracing::warn!(target: "ursa::voice", parent: &turn.span, "playback acknowledgment timed out");
                     finish_turn(&mut transport, &mut phase, epoch, terminal)?;
                 }
             }
-            uplink = transport.recv() => match uplink {
+            uplink = async {
+                match buffered_ack {
+                    Some((event, _)) => Ok(Some(UplinkEvent::Frame(UplinkFrame::Control(event)))),
+                    None => transport.recv().await,
+                }
+            } => match uplink {
                 Ok(Some(UplinkEvent::Frame(UplinkFrame::Control(event)))) => {
                     let ack = match event {
                         DeviceEvent::PlaybackAck { epoch, segment } => Some((epoch, segment)),
                         _ => None,
                     };
-                    let decision = turns.apply(Event::Control(event), clock.elapsed());
+                    let arrived = buffered_ack_at.map_or_else(|| clock.elapsed(), |at| at.saturating_duration_since(clock));
+                    let decision = turns.apply(Event::Control(event), arrived);
                     match decision {
                         Decision::StartRecording { epoch, preempted, interrupted } => {
                             let pressed_at = Instant::now();
