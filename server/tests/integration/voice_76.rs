@@ -131,7 +131,7 @@ async fn check_barge_in(synthesis: Synthesis, samples: u64, expected: Option<&st
     let correlation = Uuid::new_v4();
     let mut device = Device::connect_with_id(&address, correlation).await;
     let mut session = Session::new();
-    let connection = session.begin_connection(correlation, || {});
+    let connection = session.begin_connection(correlation, || 0);
     assert!(session.connected(connection));
     let previous = TurnEpoch::FIRST_USER;
     let next = previous.next().unwrap();
@@ -165,7 +165,7 @@ async fn check_barge_in(synthesis: Synthesis, samples: u64, expected: Option<&st
         connection,
         DownlinkMessage::Audio(audio),
         Instant::now(),
-        || {}
+        || 0
     ));
     if matches!(synthesis, Synthesis::Complete) {
         assert_eq!(
@@ -272,7 +272,7 @@ async fn receive_control(
         connection,
         DownlinkMessage::Control(event.clone()),
         Instant::now(),
-        || {},
+        || 0,
     );
     (event, accepted)
 }

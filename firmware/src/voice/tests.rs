@@ -49,10 +49,10 @@ impl PausedWire {
         let (sent, frames) = mpsc::channel();
         let mut first_write = Some((started, resumed));
         let send = move |uplink| {
-            if let Some((started, resumed)) = first_write.take() {
-                if started.send(()).is_err() || resumed.recv_timeout(WRITE_DEADLINE * 2).is_err() {
-                    return false;
-                }
+            if first_write.take().is_some_and(|(started, resumed)| {
+                started.send(()).is_err() || resumed.recv_timeout(WRITE_DEADLINE * 2).is_err()
+            }) {
+                return false;
             }
             sent.send(uplink).is_ok()
         };

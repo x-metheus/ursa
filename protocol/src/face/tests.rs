@@ -484,7 +484,9 @@ fn consecutive_seeds_vary_the_quiet_order_and_the_settle_lengths() {
                 .map(|(_, family, _)| *family)
                 .collect::<Vec<_>>(),
         );
-        settles.push(animation.pauses().to_vec());
+        let mut idle = FaceAnimation::new(BusinessState::Idle, seed);
+        replay(&mut idle, 60.);
+        settles.push(idle.pauses().to_vec());
     }
     assert_ne!(orders[0], orders[1], "a different seed changes the order");
     assert_ne!(orders[1], orders[2], "a different seed changes the order");
@@ -569,10 +571,12 @@ fn idle_rests_stretches_and_blinks() {
                 "seed {seed}: {length} s settle at {at}"
             );
         }
-        for index in 1..actions.len() {
+        // The first clip starts partway through its duration. Every later clip
+        // starts at zero and can include an entry bridge before its pause.
+        for index in 2..actions.len() {
             let settle = settle_before(actions, index);
             assert!(
-                (2.0 - 1e-6..=6.0 + 1e-6).contains(&settle),
+                (2.0 - 1e-6..=6.0 + 0.35 + 1e-6).contains(&settle),
                 "seed {seed}: action {index} settles for {settle} s"
             );
         }

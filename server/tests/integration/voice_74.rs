@@ -85,7 +85,7 @@ async fn reconnect_replaces_a_half_open_device_during_recording_and_playout() {
         assert_eq!(pcm, 11_i16.to_le_bytes());
 
         // Losing Wi-Fi drops the local session while the TCP peer stays half-open.
-        assert!(session.disconnect(recording.generation, || {}));
+        assert!(session.disconnect(recording.generation, || 0));
         let mut playing = Link::connect(&address, &mut session).await;
         assert_ne!(recording.id, playing.id);
         assert_eq!(session.capture_token(), None);
@@ -122,7 +122,7 @@ async fn reconnect_replaces_a_half_open_device_during_recording_and_playout() {
         let old_output_end = playing.start_playout(&mut session).await;
         assert_eq!(session.status(), BusinessState::Speaking);
         assert!(session.begin_send(playing.generation).is_none());
-        assert!(session.disconnect(playing.generation, || {}));
+        assert!(session.disconnect(playing.generation, || 0));
 
         let mut current = Link::connect(&address, &mut session).await;
         assert_ne!(current.id, playing.id);
@@ -201,7 +201,7 @@ struct Link {
 impl Link {
     async fn connect(address: &str, session: &mut Session) -> Self {
         let id = Uuid::new_v4();
-        let generation = session.begin_connection(id, || {});
+        let generation = session.begin_connection(id, || 0);
         let (socket, _) = timeout(
             Duration::from_secs(4),
             connect_async(upgrade_request(address, id)),
@@ -262,7 +262,7 @@ impl Link {
             .receive(opcode, true, 0, bytes.len(), bytes)
             .unwrap();
         assert_eq!(decoded, expected);
-        assert!(session.receive(self.generation, decoded, Instant::now(), || {}));
+        assert!(session.receive(self.generation, decoded, Instant::now(), || 0));
     }
 
     async fn start_playout(&mut self, session: &mut Session) -> u64 {

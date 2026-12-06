@@ -476,10 +476,6 @@ impl Device {
         self.last_user.expect("the device has pressed BOOT")
     }
 
-    pub async fn acquire(&mut self) -> TurnEpoch {
-        self.acquire_with_cursor(None).await
-    }
-
     async fn acquire_with_cursor(&mut self, interrupted: Option<PlayoutCursor>) -> TurnEpoch {
         let epoch = self
             .last_user

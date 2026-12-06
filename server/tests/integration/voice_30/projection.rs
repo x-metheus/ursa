@@ -42,6 +42,7 @@ async fn deleting_unanswered_request_does_not_restore_covered_originals() {
             .ask(SpokenTurn::delivering(results.clone(), HANDOFF, CancellationToken::new()))
             .await
             .unwrap();
+        assert!(matches!(handoff.recv().await, Some(Reply::Working)));
         assert!(matches!(handoff.recv().await, Some(Reply::Segment { .. })), "handoff must be acknowledged");
         assert!(matches!(handoff.recv().await, Some(Reply::SegmentEnd)));
         assert!(handoff.recv().await.is_none());

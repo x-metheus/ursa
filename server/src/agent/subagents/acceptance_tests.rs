@@ -1,5 +1,6 @@
 use std::{sync::Mutex, time::Duration};
 
+use protocol::voice::{TurnEpoch, TurnOrigin, VoiceEvent};
 use rig::completion::Message;
 use serde_json::json;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
@@ -160,6 +161,17 @@ async fn accepts_task_after(end_turn: EndTurn) {
     );
 
     let mut reconnected = Device::connect(&address).await;
+    assert_eq!(
+        reconnected.receive().await,
+        VoiceEvent::TurnStarted {
+            epoch: TurnEpoch::FIRST_PROACTIVE,
+            origin: TurnOrigin::Proactive,
+        }
+    );
+    assert_eq!(fixture.speech.recv().await.unwrap(), summary);
+    reconnected.finish_segment().await;
+    reconnected.expect_end().await;
+
     reconnected.ask(2).await;
     let lookup = fixture.models.recv().await.unwrap();
     assert!(lookup.body["messages"].to_string().contains(LOOKUP));

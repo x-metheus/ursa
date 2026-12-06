@@ -313,11 +313,11 @@ impl Session {
             let bytes =
                 UplinkAudio::encode_samples(epoch, samples).expect("captured PCM fits one batch");
             if self.queue.len() >= MAX_QUEUED_AUDIO {
-                if let Some(oldest) = self
+                let oldest_audio = self
                     .queue
                     .iter()
-                    .position(|item| matches!(item, Outgoing::Audio { .. }))
-                {
+                    .position(|item| matches!(item, Outgoing::Audio { .. }));
+                if let Some(oldest) = oldest_audio {
                     self.queue.remove(oldest);
                     self.rx_dropped += 1;
                 }
@@ -475,13 +475,11 @@ impl Session {
         self.reset_playback_milestones();
         let next_playback = self.playback.clear_serial();
         for item in &mut self.queue {
-            if let Outgoing::PlaybackAck {
-                playback, segment, ..
-            } = item
-            {
-                if *segment < failed_segment {
-                    *playback = next_playback;
-                }
+            match item {
+                Outgoing::PlaybackAck {
+                    playback, segment, ..
+                } if *segment < failed_segment => *playback = next_playback,
+                _ => {}
             }
         }
         self.queue
@@ -732,7 +730,8 @@ impl Session {
         self.button_held || self.committed || self.working || self.audible
     }
 
-    #[cfg(all(target_os = "espidf", feature = "face-debug"))]
+    #[cfg(target_os = "espidf")]
+    #[cfg(feature = "face-debug")]
     pub fn debug_facts(&self) -> (BusinessState, bool, bool, bool) {
         (
             self.status(),

@@ -40,7 +40,7 @@ impl Wire {
             connect_async(request)
         );
         let mut session = Session::new();
-        let connection = session.begin_connection(id, || {});
+        let connection = session.begin_connection(id, || 0);
         assert!(session.connected(connection));
         Self {
             peer,
@@ -62,7 +62,7 @@ impl Wire {
             .receive(opcode, true, 0, bytes.len(), bytes)
             .unwrap();
         self.session
-            .receive(self.connection, message, Instant::now(), || {})
+            .receive(self.connection, message, Instant::now(), || 0)
     }
 
     async fn control(&mut self, event: VoiceEvent) -> bool {
