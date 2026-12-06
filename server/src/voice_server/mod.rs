@@ -16,7 +16,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::{Stream, StreamExt, future::BoxFuture, stream};
+use futures::{
+    Stream, StreamExt,
+    future::BoxFuture,
+    stream::{self, FuturesUnordered},
+};
 use protocol::voice::{
     DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, TurnPhase, UplinkAudio, VoiceEvent,
 };
@@ -54,6 +58,9 @@ const SYNTHESIS_TEXT_QUEUE_INCREMENTS: usize = 256;
 /// Uplink PCM frames accepted from the device before transcription must catch
 /// up: 256 frames of `protocol::FRAME_MS` is 5.12 s of recorded audio.
 const RECORDING_QUEUE_FRAMES: usize = 256;
+
+/// Bound the sockets awaiting an HTTP Upgrade independently of the live device.
+const MAX_PENDING_UPGRADES: usize = 16;
 
 /// Ordered 16 kHz mono signed 16-bit little-endian PCM frames. Dropping the
 /// sender finishes the recording.
@@ -317,6 +324,10 @@ impl SynthesisSession {
 /// Open a single spoken segment with its synthesis context.
 pub type OpenSynthesis = Arc<dyn Fn(SynthesisContext) -> SynthesisSession + Send + Sync>;
 
+/// Serve one Conversation, replacing its live device after each validated Upgrade.
+///
+/// # Errors
+/// Returns an error if the TCP listener cannot accept a connection.
 pub async fn serve(
     listener: TcpListener,
     agent: Agent,
@@ -324,21 +335,39 @@ pub async fn serve(
     transcribe: Transcribe,
     open_synthesis: OpenSynthesis,
 ) -> std::io::Result<()> {
+    let mut upgrades = FuturesUnordered::new();
+    let mut active = None;
     loop {
-        let (tcp, _) = listener.accept().await?;
-        let Some(transport) = WebSocketTransport::accept(tcp).await else {
-            continue;
-        };
-        if let Err(error) = session(
-            transport,
-            &agent,
-            &conversation,
-            &transcribe,
-            &open_synthesis,
-        )
-        .await
-        {
-            tracing::debug!(%error, "voice device disconnected");
+        tokio::select! {
+            biased;
+            Some(upgrade) = upgrades.next(), if !upgrades.is_empty() => {
+                let Some(transport) = upgrade else { continue };
+                let connection = transport.correlation_id();
+                // Only this loop polls sessions. Dropping the previous session
+                // revokes its events and cancels its turn before the new session
+                // can run, without waiting for the old socket or a close handshake.
+                if let Some((previous, run)) = active.take() {
+                    drop(run);
+                    tracing::debug!(target: "ursa::voice", connection = %previous,
+                        replacement = %connection, "device connection replaced");
+                }
+                active = Some((connection, Box::pin(session(
+                    transport, &agent, &conversation, &transcribe, &open_synthesis,
+                ))));
+            }
+            Some((connection, result)) = async {
+                let (connection, run) = active.as_mut()?;
+                Some((*connection, run.await))
+            }, if active.is_some() => {
+                active = None;
+                if let Err(error) = result {
+                    tracing::debug!(target: "ursa::voice", %connection, %error, "device disconnected");
+                }
+            }
+            accepted = listener.accept(), if upgrades.len() < MAX_PENDING_UPGRADES => {
+                let (tcp, _) = accepted?;
+                upgrades.push(WebSocketTransport::accept(tcp));
+            }
         }
     }
 }
