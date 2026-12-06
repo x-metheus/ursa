@@ -27,7 +27,7 @@ use rig::{
 use rig_memory::{DirStore, Files, Store};
 use serde_json::{Value, json};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{Notify, mpsc},
     task::spawn_blocking,
     time,
@@ -587,11 +587,12 @@ async fn wait_for_prewarm(agent: &Agent, expected: u64) {
 }
 
 #[tokio::test]
-async fn production_upgrade_requires_a_connection_uuid() {
+async fn stalled_and_rejected_upgrades_do_not_interrupt_the_active_device() {
     let directory = tempfile::tempdir().unwrap();
     let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("ws://{}", listener.local_addr().unwrap());
+    let socket_address = listener.local_addr().unwrap();
+    let address = format!("ws://{socket_address}");
     let server = tokio::spawn(serve(
         listener,
         agent,
@@ -600,13 +601,33 @@ async fn production_upgrade_requires_a_connection_uuid() {
         no_synthesis(),
     ));
 
-    let outcome = time::timeout(Duration::from_secs(5), async {
-        for value in [None, Some("invalid-uuid")] {
+    let outcome = time::timeout(Duration::from_secs(4), async {
+        let (mut active, _) = connect_async(upgrade_request(&address)).await.unwrap();
+        let control = |event: DeviceEvent| Message::Text(event.encode_text().unwrap().into());
+        let read_control = |frame: Message| {
+            VoiceEvent::decode_text(frame.to_text().unwrap().as_bytes()).unwrap()
+        };
+        active.send(control(acquire(USER))).await.unwrap();
+        assert_eq!(
+            read_control(active.next().await.unwrap().unwrap()),
+            started(USER),
+        );
+
+        // This TCP client never starts its Upgrade. No subsequent client should
+        // have to wait for the five-second handshake timeout.
+        let _stalled = TcpStream::connect(socket_address).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        for values in [
+            vec![],
+            vec!["invalid-uuid"],
+            vec!["00000000-0000-0000-0000-000000000000"],
+            vec![id.as_str(), id.as_str()],
+        ] {
             let mut request = address.as_str().into_client_request().unwrap();
-            if let Some(value) = value {
+            for value in values {
                 request
                     .headers_mut()
-                    .insert(CONNECTION_ID_HEADER, value.parse().unwrap());
+                    .append(CONNECTION_ID_HEADER, value.parse().unwrap());
             }
             let error = connect_async(request).await.unwrap_err();
             let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
@@ -615,28 +636,34 @@ async fn production_upgrade_requires_a_connection_uuid() {
             assert_eq!(response.status().as_u16(), 400);
         }
 
-        let (mut device, _) = connect_async(upgrade_request(&address)).await.unwrap();
-        for event in [acquire(USER), DeviceEvent::CancelFloor { epoch: USER }] {
-            device
-                .send(Message::Text(event.encode_text().unwrap().into()))
-                .await
-                .unwrap();
-        }
-        for expected in [started(USER), VoiceEvent::TurnEnded { epoch: USER }] {
-            let frame = device.next().await.unwrap().unwrap();
-            assert_eq!(
-                VoiceEvent::decode_text(frame.to_text().unwrap().as_bytes()).unwrap(),
-                expected
-            );
-        }
+        active
+            .send(control(DeviceEvent::CancelFloor { epoch: USER }))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_control(active.next().await.unwrap().unwrap()),
+            VoiceEvent::TurnEnded { epoch: USER },
+        );
+        active.send(control(acquire(NEXT_USER))).await.unwrap();
+        assert_eq!(
+            read_control(active.next().await.unwrap().unwrap()),
+            started(NEXT_USER),
+        );
+
+        let (mut replacement, _) = connect_async(upgrade_request(&address)).await.unwrap();
+        replacement.send(control(acquire(USER))).await.unwrap();
+        assert_eq!(
+            read_control(replacement.next().await.unwrap().unwrap()),
+            started(USER),
+        );
     })
     .await;
     server.abort();
-    outcome.expect("the listener must still accept a valid device after rejected upgrades");
+    outcome.expect("a stalled or rejected upgrade must not block the active or replacement device");
 }
 
 #[tokio::test]
-async fn read_silent_websocket_releases_the_listener_for_the_next_device() {
+async fn read_silent_websocket_closes_after_its_idle_timeout() {
     let directory = tempfile::tempdir().unwrap();
     let agent = test_agent(directory.path(), mpsc::unbounded_channel().0);
     let transcribe: Transcribe = Arc::new(|_| Box::pin(pending()));
@@ -674,17 +701,18 @@ async fn read_silent_websocket_releases_the_listener_for_the_next_device() {
     time::pause();
     time::advance(Duration::from_secs(31)).await;
     time::resume();
-    let next = time::timeout(
-        Duration::from_secs(5),
-        connect_async(upgrade_request(&address)),
-    )
+    let closed = time::timeout(Duration::from_secs(5), async {
+        loop {
+            match silent.next().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Ping(_))) => {}
+                frame => panic!("unexpected frame on the silent connection: {frame:?}"),
+            }
+        }
+    })
     .await;
-    drop(silent);
     server.abort();
-    assert!(
-        next.expect("the idle peer must release the listener")
-            .is_ok()
-    );
+    closed.expect("the silent connection must close at the read timeout");
 }
 
 #[tokio::test]
