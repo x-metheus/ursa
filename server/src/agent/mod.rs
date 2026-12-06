@@ -46,7 +46,8 @@ mod turn_cache;
 mod turn_context;
 mod working_memory;
 
-pub use background_results::{BackgroundResult, BackgroundResultId, ResultDelivery, ResultSegment};
+pub(crate) use background_results::ResultPlayback;
+pub use background_results::{BackgroundResultId, PreparedResult, ResultDelivery, ResultSegment};
 pub use conversations::{ConversationId, Original, SourceRef};
 pub use history_writeback::{PlaybackSettlement, ReplySource};
 pub use observations::Observation;
@@ -114,8 +115,8 @@ pub enum Reply {
     SegmentEnd,
     /// The current model response requested a tool or delegation.
     Working,
-    /// A Report with its own Spoken segment and delivery claim.
-    Background(ResultSegment),
+    /// A background result prepared for its own Spoken segment.
+    Background(PreparedResult),
     Failed,
 }
 
@@ -171,6 +172,7 @@ pub struct Agent {
     recall: Recall,
     observer: RigAgent,
     schedules: Arc<ScheduleRuntime>,
+    writeback: HistoryWriteback,
     profile_maintenance: mpsc::Sender<ProfileRequest>,
 }
 
@@ -316,8 +318,13 @@ impl Agent {
         subagents.register_tools(&rig, observation_model.clone(), mcp.clone());
         let recall = Recall::new(sessions.clone(), embedding_model);
         let working_memory = WorkingMemory::new(data_dir, observation_model.clone());
-        let schedules =
-            ScheduleRuntime::start(data_dir, clock, observation_model.clone(), mcp.clone())?;
+        let schedules = ScheduleRuntime::start(
+            data_dir,
+            clock,
+            observation_model.clone(),
+            mcp.clone(),
+            subagents.outbox().clone(),
+        )?;
         let tools = rig.tool_server_handle();
         tools.add_tool(recall.clone());
         tools.add_tool(UpdateWorkingMemory);
@@ -333,7 +340,7 @@ impl Agent {
         let profile_maintenance = working_memory.start_background(sessions.clone());
         let profile_queue = profile_maintenance.clone();
         let (turns, mut receive) = mpsc::channel(8);
-        let writer = sessions.clone();
+        let turn_writeback = writeback.clone();
         let turn_subagents = subagents.clone();
         let cache = Arc::clone(&turn_cache);
         let turn_working_memory = working_memory.clone();
@@ -347,7 +354,7 @@ impl Agent {
                             match run_turn(
                                 &rig,
                                 &turn_observer,
-                                &writeback,
+                                &turn_writeback,
                                 &cache,
                                 &turn_working_memory,
                                 &turn_subagents,
@@ -376,36 +383,10 @@ impl Agent {
                         cancel,
                         reply,
                     } => {
-                        if !cancel.is_cancelled() {
-                            tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => continue,
-                                result = tokio::time::timeout(WAIT_BUDGET, writeback.drained(&results.conversation)) => {
-                                    if result.is_err() {
-                                        send_reply(&reply, &cancel, Reply::Failed).await;
-                                        continue;
-                                    }
-                                }
-                            }
-                            match TurnContext::prepare_background_segment(
-                                &writer,
-                                &results,
-                                segment.clone(),
-                            )
-                            .await
-                            {
-                                Ok(prepared) => {
-                                    for segment in prepared {
-                                        send_reply(&reply, &cancel, Reply::Background(segment))
-                                            .await;
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(%error, result = ?segment.id, "Could not save background result speech");
-                                    results.discard(&segment.id);
-                                    send_reply(&reply, &cancel, Reply::Failed).await;
-                                }
-                            }
+                        if !cancel.is_cancelled()
+                            && let Some(prepared) = results.prepare_segment(segment)
+                        {
+                            send_reply(&reply, &cancel, Reply::Background(prepared)).await;
                         }
                     }
                 }
@@ -420,6 +401,7 @@ impl Agent {
             recall,
             observer,
             schedules,
+            writeback,
             profile_maintenance,
         })
     }
@@ -498,41 +480,29 @@ impl Agent {
         ResultDelivery::new(
             conversation,
             connection,
-            self.subagents.connection_reports(connection),
+            self.subagents.outbox(),
+            self.writeback.clone(),
         )
     }
 
-    /// Wake the connection after it receives a saved Report or Scheduled Execution.
+    #[cfg(test)]
+    pub(crate) fn offer_result_for_test(
+        &self,
+        origin: SourceRef,
+        id: BackgroundResultId,
+        text: &str,
+    ) {
+        self.subagents.outbox().offer_for_test(origin, id, text);
+    }
+
+    /// Wake the connection when its Conversation receives a saved result.
     pub(crate) fn background_results(
         &self,
         results: &ResultDelivery,
     ) -> impl Stream<Item = ()> + use<> {
-        let reports = stream::unfold(results.clone(), |results| async move {
-            results.receive_report().await.map(|()| ((), results))
-        });
-        let scheduled_results = stream::unfold(
-            (self.subscribe_scheduled_executions(), results.clone()),
-            |(mut completions, results)| async move {
-                loop {
-                    match completions.recv().await {
-                        Ok(completion) => {
-                            if let Some(result) = BackgroundResult::from_scheduled(completion) {
-                                results.offer(result);
-                                return Some(((), (completions, results)));
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(count)) => {
-                            tracing::warn!(
-                                count,
-                                "Scheduled completion feed lagged; skipped results remain queryable"
-                            );
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    }
-                }
-            },
-        );
-        stream::select(reports, scheduled_results)
+        stream::unfold(results.subscribe(), |mut changes| async move {
+            changes.changed().await.ok().map(|()| ((), changes))
+        })
     }
 
     pub async fn announce_background_result(
@@ -705,15 +675,16 @@ async fn run_turn(
         tracing::debug!(target: "ursa::voice", elapsed_ms = related_started.elapsed().as_millis(),
             matched = segments.as_ref().map_or(0, Vec::len), ok = segments.is_ok(), "background results checked");
         match segments {
-            Ok(segments) if !segments.is_empty() => {
-                background_segments = context
-                    .prepare_background_segments(results, segments)
-                    .await?;
+            Ok(segments) => {
+                background_segments.extend(
+                    segments
+                        .into_iter()
+                        .filter_map(|segment| results.prepare_segment(segment)),
+                );
             }
             Err(error) => {
                 tracing::warn!(%error, conversation = %id, "Could not resolve background result relatedness")
             }
-            Ok(_) => (),
         }
     }
     let assembly_started = Instant::now();
@@ -742,11 +713,10 @@ async fn run_turn(
     let foreground_scope = active.clone().drop_guard();
     let (mut tool_context, profile_checked) =
         working_memory.foreground_context(&turn.request.input, active.clone());
-    if let Some(connection) = turn.request.connection {
+    if turn.request.connection.is_some() {
         tool_context = tool_context.with_scope(Arc::new(AnnouncementRequest {
             origin: AnnouncementOrigin {
                 turn: source.clone(),
-                connection,
             },
             input: turn.request.input.clone(),
             active,

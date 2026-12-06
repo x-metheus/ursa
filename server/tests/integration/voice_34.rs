@@ -3,7 +3,7 @@ mod history;
 mod relatedness;
 mod scheduled_execution;
 
-use crate::support::fixture::{self, Device, Fixture, Request, ask, segment, tool};
+use crate::support::fixture::{self, Device, Fixture, Request, segment, tool};
 use server::{
     config::{Endpoint, ProviderKind},
     providers::speech,
@@ -214,7 +214,7 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
         device.record_sample(7).await;
         let new = system.model().await;
         assert_eq!(new.body["stream"], true);
-        assert!(new.body.to_string().contains(ARCHIVED));
+        assert!(!new.body.to_string().contains(ARCHIVED));
         new.answer(handoff(FORECAST));
         let later = system.enter_subagent().await;
         system.hear(&mut device, "subagent-2").await;
@@ -242,51 +242,44 @@ async fn unrelated_reply_finishes_before_idle_delivery_and_interruption_is_termi
 }
 
 #[tokio::test]
-async fn offline_and_disconnected_results_remain_queryable_without_reconnect_replay() {
+async fn reconnect_delivers_unleased_and_offline_reports_in_the_same_conversation() {
     timeout(TIMEOUT, async {
         let mut system = System::start().await;
-        let mut standalone = ask(
-            &system.agent,
-            "Find the station history",
-            CancellationToken::new(),
-        )
-        .await;
-        system.model().await.answer(handoff(ARCHIVE));
-        assert!(segment(&mut standalone).await.contains("subagent-1"));
-        let offline = system.enter_subagent().await;
-        let offline = system
-            .finish(offline, 1, "The offline archive is available.")
-            .await;
-        assert!(offline.origin.connection.is_none());
-
         let mut device = system.connect().await;
-        let disconnected = system.handoff(&mut device, 1, 2, ARCHIVE).await;
+        let archive = system.handoff(&mut device, 1, 1, ARCHIVE).await;
+        begin(&mut device, 1).await;
+        system.classify(&[ARCHIVE], &["unrelated"]).await;
+        system.model().await.answer(handoff(FORECAST));
+        let forecast = system.enter_subagent().await;
+        system.hear(&mut device, "subagent-2").await;
+
+        device.press().await;
+        let archive = system.finish(archive, 1, ARCHIVED).await;
         device.disconnect_confirmed().await;
-        let disconnected = system.finish(disconnected, 2, ARCHIVED).await;
-        assert!(disconnected.origin.connection.is_some());
+        let forecast = system.finish(forecast, 2, FORECASTED).await;
 
         let mut reconnected = system.connect().await;
-        let pending = system.handoff(&mut reconnected, 1, 3, FORECAST).await;
-        system.finish(pending, 3, FORECASTED).await;
-        let lost = system.spoken(&mut reconnected, FORECASTED).await;
-        reconnected.disconnect_confirmed().await;
-
-        let mut reconnected = system.connect().await;
-        reconnected.acknowledge(lost).await;
+        for summary in [ARCHIVED, FORECASTED] {
+            assert!(matches!(
+                reconnected.receive().await,
+                VoiceEvent::TurnStarted {
+                    origin: TurnOrigin::Proactive,
+                    ..
+                }
+            ));
+            let segment = system.spoken(&mut reconnected, summary).await;
+            reconnected.acknowledge(segment).await;
+            reconnected.acknowledge(segment).await;
+            reconnected.expect_end().await;
+        }
+        let query = system.begin_query(&mut reconnected, &archive).await;
+        let prompt = query.body["messages"].to_string();
+        assert_eq!(prompt.matches(ARCHIVED).count(), 1, "{prompt}");
+        assert_eq!(prompt.matches(FORECASTED).count(), 1, "{prompt}");
         system
-            .query(
-                &mut reconnected,
-                &offline,
-                "The offline archive is available.",
-            )
+            .query_reply(&mut reconnected, &archive, ARCHIVED, query)
             .await;
-        system
-            .query(&mut reconnected, &disconnected, ARCHIVED)
-            .await;
-        let live = system.handoff(&mut reconnected, 1, 4, ARCHIVE).await;
-        let completion = system.finish(live, 4, "A new live result.").await;
-        assert_ne!(completion.origin.connection, disconnected.origin.connection);
-        system.hear(&mut reconnected, "A new live result.").await;
+        system.query(&mut reconnected, &forecast, FORECASTED).await;
     })
     .await
     .unwrap();

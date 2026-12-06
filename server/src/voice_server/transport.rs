@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, error::Error, fmt, io, time::Duration};
 
-use protocol::voice::{DeviceEvent, DownlinkAudio, TurnEpoch, VoiceEvent};
+use protocol::voice::{DeviceEvent, DownlinkAudio, PlayoutCursor, TurnEpoch, VoiceEvent};
 use tokio::time::Instant;
 
 /// Leave room in the device's jitter buffer for its prebuffer and network jitter.
@@ -56,6 +56,27 @@ pub(super) enum PlaybackWrite {
         epoch: TurnEpoch,
         segment: u64,
     },
+}
+
+/// A positive cursor cannot cover queued audio. One staged frame can already be on the peer
+/// before the local flush completes, so include it only for the matching epoch and segment.
+pub(super) fn confirmed_cursor_samples(
+    cursor: PlayoutCursor,
+    epoch: TurnEpoch,
+    segment: u64,
+    written: u64,
+    staged: Option<PlaybackWrite>,
+) -> Option<u64> {
+    let pending = match staged {
+        Some(PlaybackWrite::Audio {
+            epoch: writing_epoch,
+            segment: writing_segment,
+            samples,
+        }) if epoch == writing_epoch && segment == writing_segment => samples as u64,
+        _ => 0,
+    };
+    (cursor.segment == segment && (1..=written + pending).contains(&cursor.played_samples))
+        .then_some(cursor.played_samples)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -250,5 +271,61 @@ impl Error for TransportError {
 impl From<io::Error> for TransportError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_can_cover_only_written_pcm_and_the_matching_staged_write() {
+        let epoch = TurnEpoch::FIRST_USER;
+        let segment = 7;
+        let cursor = |played_samples| PlayoutCursor {
+            segment,
+            played_samples,
+        };
+        let staged = |epoch, segment| {
+            Some(PlaybackWrite::Audio {
+                epoch,
+                segment,
+                samples: 20,
+            })
+        };
+        assert_eq!(
+            confirmed_cursor_samples(cursor(0), epoch, segment, 10, None),
+            None
+        );
+        assert_eq!(
+            confirmed_cursor_samples(cursor(10), epoch, segment, 10, None),
+            Some(10)
+        );
+        assert_eq!(
+            confirmed_cursor_samples(cursor(11), epoch, segment, 10, None),
+            None
+        );
+        assert_eq!(
+            confirmed_cursor_samples(cursor(30), epoch, segment, 10, staged(epoch, segment)),
+            Some(30)
+        );
+        assert_eq!(
+            confirmed_cursor_samples(cursor(31), epoch, segment, 10, staged(epoch, segment)),
+            None
+        );
+        assert_eq!(
+            confirmed_cursor_samples(
+                cursor(30),
+                epoch,
+                segment,
+                10,
+                staged(epoch.next().unwrap(), segment)
+            ),
+            None
+        );
+        assert_eq!(
+            confirmed_cursor_samples(cursor(30), epoch, segment, 10, staged(epoch, segment + 1)),
+            None
+        );
     }
 }

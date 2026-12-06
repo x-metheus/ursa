@@ -1,23 +1,22 @@
-//! Connection-scoped eligibility for durable background results.
+//! Conversation-scoped delivery of newly committed background results.
 
 use std::{
-    collections::HashMap,
-    future::poll_fn,
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use rig::{Agent as RigAgent, completion::Message, message::UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AgentError, ConnectionId,
-    conversations::{ConversationId, ConversationWriter, SourceRef},
+    AgentError, ConnectionId, PlaybackSettlement,
+    conversations::{ConversationId, SourceRef},
+    history_writeback::HistoryWriteback,
     scheduled_tasks::{CompletedOccurrence, Outcome, TaskType},
-    subagents::{
-        ConnectionReports, SubagentCompletion, SubagentOutcome, SubagentReportId, Subagents,
-    },
+    subagents::{SubagentCompletion, SubagentOutcome, SubagentReportId, Subagents},
 };
 
 const CLASSIFY: &str = "Classify each background goal for automatic delivery after the current spoken request. \
@@ -34,16 +33,11 @@ pub enum BackgroundResultId {
     ScheduledExecution(i64),
 }
 
-/// A newly committed outcome selected by its producer for possible voice delivery.
-/// Producers supply the original connection and never resubmit stored outcomes on reconnect.
-#[derive(Debug)]
-pub struct BackgroundResult {
-    pub id: BackgroundResultId,
-    pub turn: SourceRef,
-    pub connection: ConnectionId,
-    pub goal: String,
-    pub speech: String,
-    history_saved: bool,
+struct BackgroundResult {
+    id: BackgroundResultId,
+    turn: SourceRef,
+    goal: String,
+    speech: String,
 }
 
 impl BackgroundResult {
@@ -55,7 +49,6 @@ impl BackgroundResult {
     }
 
     fn from_subagent(completion: SubagentCompletion) -> Option<Self> {
-        let connection = completion.origin.connection?;
         let summary = match completion.report.outcome {
             SubagentOutcome::Success { summary } => summary,
             SubagentOutcome::Failed { summary } => format!("The task failed. {summary}"),
@@ -71,14 +64,12 @@ impl BackgroundResult {
         Some(Self {
             id: BackgroundResultId::SubagentReport(completion.report.id),
             turn: completion.origin.turn,
-            connection,
             speech: summary,
             goal: completion.goal,
-            history_saved: false,
         })
     }
 
-    pub(super) fn from_scheduled(completion: CompletedOccurrence) -> Option<Self> {
+    fn from_scheduled(completion: CompletedOccurrence) -> Option<Self> {
         if completion.task_type != TaskType::Announce {
             return None;
         }
@@ -93,46 +84,74 @@ impl BackgroundResult {
         Some(Self {
             id: BackgroundResultId::ScheduledExecution(completion.id),
             turn: announcement.origin.turn,
-            connection: announcement.origin.connection,
             goal: announcement.goal,
             speech,
-            history_saved: false,
         })
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ResultSegment {
-    pub id: BackgroundResultId,
-    pub text: String,
-}
+/// The live producers share this outbox even when no Conversation has a device.
+#[derive(Clone, Default)]
+pub(super) struct ResultOutbox(Arc<Mutex<HashMap<ConversationId, Arc<ConversationOutbox>>>>);
 
-#[cfg(test)]
-impl ResultSegment {
-    pub(crate) fn for_test(id: BackgroundResultId, text: &str) -> Self {
-        Self {
-            id,
-            text: text.into(),
+impl ResultOutbox {
+    fn conversation(&self, id: &ConversationId) -> Arc<ConversationOutbox> {
+        Arc::clone(
+            self.0
+                .lock()
+                .expect("Conversation outboxes")
+                .entry(id.clone())
+                .or_default(),
+        )
+    }
+
+    pub(super) fn offer_report(&self, completion: SubagentCompletion) {
+        if let Some(result) = BackgroundResult::from_subagent(completion) {
+            self.offer(result);
+        }
+    }
+
+    pub(super) fn offer_execution(&self, completion: CompletedOccurrence) {
+        if let Some(result) = BackgroundResult::from_scheduled(completion) {
+            self.offer(result);
+        }
+    }
+
+    fn offer(&self, result: BackgroundResult) {
+        let outbox = self.conversation(&result.turn.conversation);
+        let mut state = outbox.state();
+        if state.seen.insert(result.id.clone())
+            && !state.obsolete(&result.id)
+            && !result.speech.trim().is_empty()
+        {
+            tracing::trace!(result = ?result.id, "Offered background result delivery");
+            state.pending.push(result);
+            outbox.changed.send_replace(());
         }
     }
 }
 
-/// Pending result delivery and relatedness policy for one live connection.
-/// The transport takes ownership of each result when its Spoken segment starts.
-#[derive(Clone)]
-pub struct ResultDelivery {
-    pub(super) conversation: ConversationId,
-    pub(super) connection: ConnectionId,
-    state: Arc<Mutex<State>>,
+#[derive(Default)]
+struct ConversationOutbox {
+    state: Mutex<State>,
+    changed: watch::Sender<()>,
 }
 
+impl ConversationOutbox {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("Conversation outbox")
+    }
+}
+
+#[derive(Default)]
 struct State {
+    owner: Option<Arc<()>>,
     input: u64,
-    understood: bool,
     turn: Option<SourceRef>,
     decisions: HashMap<BackgroundResultId, Relation>,
     pending: Vec<BackgroundResult>,
-    reports: ConnectionReports,
+    // Retain completion identities after retirement, claim, and writeback.
+    seen: HashSet<BackgroundResultId>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -143,72 +162,101 @@ enum Relation {
     Obsolete,
 }
 
+#[derive(Clone, Debug)]
+pub struct ResultSegment {
+    pub id: BackgroundResultId,
+    pub text: String,
+}
+
+/// A result prepared in reply order. It stays in the outbox until playback claims it.
+pub struct PreparedResult {
+    pub id: BackgroundResultId,
+    pub text: String,
+    owner: Arc<()>,
+    settlement: PlaybackSettlement,
+}
+
+/// Owns a claimed result and its place in Conversation history.
+pub(crate) struct ResultPlayback {
+    outbox: Arc<ConversationOutbox>,
+    owner: Arc<()>,
+    result: BackgroundResult,
+    settlement: PlaybackSettlement,
+}
+
+impl ResultPlayback {
+    pub(crate) fn id(&self) -> &BackgroundResultId {
+        &self.result.id
+    }
+
+    /// Fence acceptance with socket ownership. Writeback owns the confirmed evidence
+    /// from this point on, including when the connection is replaced during a retry.
+    pub(crate) fn accept(self, text: String) -> Option<BackgroundResultId> {
+        let state = self.outbox.state();
+        if !state.owned_by(&self.owner) {
+            return None;
+        }
+        self.settlement.accept(text);
+        Some(self.result.id)
+    }
+}
+
+/// The live socket's access to one Conversation's outbox.
+#[derive(Clone)]
+pub struct ResultDelivery {
+    pub(super) conversation: ConversationId,
+    pub(super) connection: ConnectionId,
+    outbox: Arc<ConversationOutbox>,
+    owner: Arc<()>,
+    writeback: HistoryWriteback,
+}
+
 impl ResultDelivery {
     pub(super) fn new(
         conversation: ConversationId,
         connection: ConnectionId,
-        reports: ConnectionReports,
+        outbox: &ResultOutbox,
+        writeback: HistoryWriteback,
     ) -> Self {
+        let outbox = outbox.conversation(&conversation);
+        let owner = Arc::new(());
+        {
+            let mut state = outbox.state();
+            state.owner = Some(owner.clone());
+            state.turn = None;
+        }
         Self {
             conversation,
             connection,
-            state: Arc::new(Mutex::new(State {
-                input: 0,
-                understood: true,
-                turn: None,
-                decisions: HashMap::new(),
-                pending: Vec::new(),
-                reports,
-            })),
+            outbox,
+            owner,
+            writeback,
         }
     }
 
-    pub(super) fn offer(&self, result: BackgroundResult) {
-        if self.matches_origin(&result) {
-            self.state.lock().expect("background results").offer(result);
+    pub(crate) fn close(&self) {
+        let mut state = self.outbox.state();
+        if state.owned_by(&self.owner) {
+            state.owner = None;
+            state.turn = None;
         }
     }
 
-    pub(super) async fn receive_report(&self) -> Option<()> {
-        poll_fn(|cx| {
-            let mut state = self.state.lock().expect("background results");
-            state.reports.receiver.poll_recv(cx).map(|completion| {
-                completion.map(|completion| self.offer_report(&mut state, completion))
-            })
-        })
-        .await
+    pub(super) fn subscribe(&self) -> watch::Receiver<()> {
+        self.outbox.changed.subscribe()
     }
 
-    fn matches_origin(&self, result: &BackgroundResult) -> bool {
-        result.turn.conversation == self.conversation && result.connection == self.connection
-    }
-
-    fn offer_report(&self, state: &mut State, completion: SubagentCompletion) {
-        let id = BackgroundResultId::SubagentReport(completion.report.id.clone());
-        match BackgroundResult::from_subagent(completion) {
-            Some(result) if self.matches_origin(&result) => state.offer(result),
-            _ => {
-                state.decisions.remove(&id);
-            }
-        }
-    }
-
-    fn drain_reports(&self, state: &mut State) {
-        while let Ok(completion) = state.reports.receiver.try_recv() {
-            self.offer_report(state, completion);
-        }
-    }
-
-    /// Suspend automatic delivery until the user's new request can be interpreted.
+    /// Invalidate relatedness from the previous User turn.
     pub fn await_input(&self) {
-        let mut state = self.state.lock().expect("background results");
-        state.input += 1;
-        state.understood = false;
-        state.turn = None;
+        let mut state = self.outbox.state();
+        if state.owned_by(&self.owner) {
+            state.input += 1;
+            state.turn = None;
+        }
     }
 
     pub(super) fn input_version(&self) -> u64 {
-        self.state.lock().expect("background results").input
+        self.outbox.state().input
     }
 
     pub fn next_related(&self) -> Option<ResultSegment> {
@@ -220,76 +268,58 @@ impl ResultDelivery {
     }
 
     fn next(&self, related_only: bool) -> Option<ResultSegment> {
-        self.state
-            .lock()
-            .expect("background results")
-            .eligible(related_only)
-            .next()
-    }
-
-    /// Transfer a prepared result to the Spoken segment that is starting.
-    pub fn take_for_segment(&self, id: &BackgroundResultId) -> Option<BackgroundResultId> {
-        let mut state = self.state.lock().expect("background results");
-        if !state.understood
-            || !state
-                .pending
-                .iter()
-                .any(|result| &result.id == id && result.history_saved)
-        {
+        let mut state = self.outbox.state();
+        if !state.owned_by(&self.owner) {
             return None;
         }
-        state.remove_pending(id).map(|result| result.id)
+        if !related_only {
+            state.turn = None;
+        }
+        state
+            .eligible(related_only)
+            .next()
+            .map(BackgroundResult::segment)
     }
 
-    /// Prepare generated speech before handing it to playback. A selected result
-    /// can remain pending after interruption or deletion of its Message History entry.
-    pub(super) fn prepare_segments(
-        &self,
-        history: &mut ConversationWriter,
-        selected: &[ResultSegment],
-    ) -> Result<Vec<ResultSegment>, AgentError> {
-        let prepared: Vec<_> = {
-            let state = self.state.lock().expect("background results");
-            if !state.understood {
-                return Ok(Vec::new());
-            }
-            selected
-                .iter()
-                .filter_map(|segment| {
-                    let result = state
-                        .pending
-                        .iter()
-                        .find(|result| result.id == segment.id)?;
-                    Some((result.segment(), result.history_saved))
-                })
-                .collect()
-        };
-        // The socket stays responsive while Message History is being written.
-        history.save_background(
-            prepared
-                .iter()
-                .filter_map(|(segment, saved)| (!saved).then_some(segment)),
-        )?;
-        let mut state = self.state.lock().expect("background results");
-        let understood = state.understood;
-        Ok(prepared
-            .into_iter()
-            .filter_map(|(segment, _)| {
-                let result = state
-                    .pending
-                    .iter_mut()
-                    .find(|result| result.id == segment.id)?;
-                result.history_saved = true;
-                understood.then_some(segment)
-            })
-            .collect())
+    pub(super) fn prepare_segment(&self, segment: ResultSegment) -> Option<PreparedResult> {
+        let state = self.outbox.state();
+        if !state.owned_by(&self.owner) {
+            return None;
+        }
+        let result = state
+            .pending
+            .iter()
+            .find(|result| result.id == segment.id)?;
+        Some(PreparedResult {
+            settlement: self
+                .writeback
+                .expect_background(result.turn.clone(), result.id.clone()),
+            id: segment.id,
+            text: result.speech.clone(),
+            owner: self.owner.clone(),
+        })
     }
 
-    pub(super) fn discard(&self, id: &BackgroundResultId) {
-        self.state
-            .lock()
-            .expect("background results")
-            .remove_pending(id);
+    /// Only the current owner can move a prepared result out of the pending queue.
+    pub(crate) fn claim(&self, prepared: PreparedResult) -> Option<(String, ResultPlayback)> {
+        let mut state = self.outbox.state();
+        if !state.owned_by(&self.owner) || !Arc::ptr_eq(&self.owner, &prepared.owner) {
+            return None;
+        }
+        let index = state
+            .pending
+            .iter()
+            .position(|result| result.id == prepared.id)?;
+        let result = state.pending.remove(index);
+        Some((
+            prepared.text,
+            ResultPlayback {
+                outbox: self.outbox.clone(),
+                owner: prepared.owner,
+                result,
+                settlement: prepared.settlement,
+            },
+        ))
     }
 
     pub(super) async fn for_reply(
@@ -301,8 +331,8 @@ impl ResultDelivery {
         observer: &RigAgent,
         cancel: &CancellationToken,
     ) -> Result<Vec<ResultSegment>, AgentError> {
-        if let Some(segments) = self.try_pass_through(input_version, &source, subagents, cancel) {
-            return Ok(segments);
+        if self.try_pass_through(input_version, &source, subagents, cancel) {
+            return Ok(Vec::new());
         }
 
         let earlier: Vec<_> = previous_messages
@@ -324,12 +354,11 @@ impl ResultDelivery {
         };
         let mut decisions = classify(self.candidates(active), input, &earlier, observer).await?;
         let late = {
-            let state = self.state.lock().expect("background results");
-            if state.input != input_version || cancel.is_cancelled() {
+            let state = self.outbox.state();
+            if !self.is_current(&state, input_version, cancel) {
                 return Ok(Vec::new());
             }
-            // Take one final snapshot under the same lock as offer(). Arrivals
-            // after this cutoff can wait for idle without delaying the reply.
+            // Arrivals after this cutoff can wait for idle without delaying the reply.
             state
                 .pending_goals()
                 .filter(|(id, _)| {
@@ -344,16 +373,21 @@ impl ResultDelivery {
         let Some(active) = self.active_goals(subagents, cancel).await? else {
             return Ok(Vec::new());
         };
-        let mut state = self.state.lock().expect("background results");
-        if state.input != input_version || cancel.is_cancelled() {
+        let mut state = self.outbox.state();
+        if !self.is_current(&state, input_version, cancel) {
             return Ok(Vec::new());
         }
         state.decisions.extend(decisions);
-        self.drain_reports(&mut state);
         state.retain_pending_decisions(&active);
         state.turn = Some(source);
-        state.understood = true;
-        Ok(state.eligible(true).collect())
+        Ok(state
+            .eligible(true)
+            .map(BackgroundResult::segment)
+            .collect())
+    }
+
+    fn is_current(&self, state: &State, input_version: u64, cancel: &CancellationToken) -> bool {
+        state.owned_by(&self.owner) && state.input == input_version && !cancel.is_cancelled()
     }
 
     fn try_pass_through(
@@ -362,27 +396,20 @@ impl ResultDelivery {
         source: &SourceRef,
         subagents: &Subagents,
         cancel: &CancellationToken,
-    ) -> Option<Vec<ResultSegment>> {
-        let mut state = self.state.lock().expect("background results");
-        // With Scheduled Execution offers serialized by this lock, the index read
-        // sets the cutoff. Reports from Subagents already removed from the index
-        // are in the inbox or have been offered to this state.
-        if subagents.has_active_for_connection(&self.conversation, self.connection) {
-            return None;
+    ) -> bool {
+        let mut state = self.outbox.state();
+        if !self.is_current(&state, input_version, cancel) {
+            return true;
         }
-        self.drain_reports(&mut state);
-        if state.input != input_version || cancel.is_cancelled() {
-            return Some(Vec::new());
-        }
-        if !state.pending.is_empty() {
-            return None;
+        // A Report reaches the outbox before its producer removes it from the active index.
+        if !state.pending.is_empty() || subagents.has_active_in(&self.conversation) {
+            return false;
         }
         state.turn = Some(source.clone());
-        state.understood = true;
         drop(state);
         tracing::debug!(target: "ursa::voice", classification_requests = 0, active_scans = 0,
             "Passed through background result classification");
-        Some(Vec::new())
+        true
     }
 
     async fn active_goals(
@@ -392,37 +419,30 @@ impl ResultDelivery {
     ) -> Result<Option<Vec<(SubagentReportId, String)>>, AgentError> {
         let subagents = subagents.clone();
         let conversation = self.conversation.clone();
-        let connection = self.connection;
-        // Acceptance can hold the store lock during disk I/O. Keep the delivery
-        // mutex available to the socket loop while a Voice turn waits for a snapshot.
+        // The store can be writing to disk while the socket needs its outbox.
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Ok(None),
             snapshot = async {
                 tracing::trace!("Scanning full Subagent records for active goals");
-                tokio::task::spawn_blocking(move || {
-                    subagents.active_goals_for_connection(&conversation, connection)
-                }).await
+                tokio::task::spawn_blocking(move || subagents.active_goals_in(&conversation)).await
             } => Ok(Some(snapshot?)),
         }
     }
 
     fn candidates(
         &self,
-        mut goals: Vec<(SubagentReportId, String)>,
+        goals: Vec<(SubagentReportId, String)>,
     ) -> Vec<(BackgroundResultId, String)> {
-        let mut state = self.state.lock().expect("background results");
-        // Earlier commits are already in the inbox or have been offered.
-        // The active snapshot accounts for Reports that finish after it was taken.
-        goals.retain(|(id, _)| !state.obsolete(&BackgroundResultId::SubagentReport(id.clone())));
-        self.drain_reports(&mut state);
+        let state = self.outbox.state();
         let mut candidates: Vec<_> = state
             .pending_goals()
             .map(|(id, goal)| (id.clone(), goal.to_owned()))
             .collect();
         for (id, goal) in goals {
             let id = BackgroundResultId::SubagentReport(id);
-            if !state.pending.iter().any(|result| result.id == id) {
+            // A completion can leave the active snapshot before this lock is taken.
+            if !state.seen.contains(&id) && !state.obsolete(&id) {
                 candidates.push((id, goal));
             }
         }
@@ -431,15 +451,13 @@ impl ResultDelivery {
 }
 
 #[cfg(test)]
-impl ResultDelivery {
-    pub(crate) fn offer_for_test(&self, segment: &ResultSegment) {
+impl ResultOutbox {
+    pub(super) fn offer_for_test(&self, turn: SourceRef, id: BackgroundResultId, text: &str) {
         self.offer(BackgroundResult {
-            id: segment.id.clone(),
-            turn: SourceRef::new(&self.conversation, rig::conversation::MessageId::default()),
-            connection: self.connection,
-            goal: segment.text.clone(),
-            speech: segment.text.clone(),
-            history_saved: true,
+            id,
+            turn,
+            goal: text.into(),
+            speech: text.into(),
         });
     }
 }
@@ -478,19 +496,10 @@ async fn classify(
 }
 
 impl State {
-    fn offer(&mut self, result: BackgroundResult) {
-        if self.obsolete(&result.id) || result.speech.trim().is_empty() {
-            self.decisions.remove(&result.id);
-        } else if !self.pending.iter().any(|pending| pending.id == result.id) {
-            tracing::trace!(result = ?result.id, "Offered background result delivery");
-            self.pending.push(result);
-        }
-    }
-
-    fn remove_pending(&mut self, id: &BackgroundResultId) -> Option<BackgroundResult> {
-        let index = self.pending.iter().position(|result| &result.id == id)?;
-        self.decisions.remove(id);
-        Some(self.pending.remove(index))
+    fn owned_by(&self, owner: &Arc<()>) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(live, owner))
     }
 
     fn retain_pending_decisions(&mut self, active: &[(SubagentReportId, String)]) {
@@ -513,20 +522,18 @@ impl State {
         self.decisions.get(id) == Some(&Relation::Obsolete)
     }
 
-    fn eligible(&self, related_only: bool) -> impl Iterator<Item = ResultSegment> + '_ {
-        self.pending
-            .iter()
-            .filter(move |result| {
-                if !self.understood {
-                    return false;
-                }
-                match self.decisions.get(&result.id) {
+    fn eligible(&self, related_only: bool) -> impl Iterator<Item = &BackgroundResult> {
+        self.pending.iter().filter(move |result| {
+            if !related_only {
+                return true;
+            }
+            self.turn
+                .as_ref()
+                .is_some_and(|turn| match self.decisions.get(&result.id) {
                     Some(Relation::Related) => true,
-                    Some(Relation::Obsolete) => false,
-                    Some(Relation::Unrelated) => !related_only,
-                    None => !related_only || self.turn.as_ref() == Some(&result.turn),
-                }
-            })
-            .map(BackgroundResult::segment)
+                    Some(Relation::Obsolete | Relation::Unrelated) => false,
+                    None => turn == &result.turn,
+                })
+        })
     }
 }

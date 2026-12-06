@@ -246,7 +246,7 @@ async fn interrupting_the_first_related_segment_leaves_the_second_report_pending
 }
 
 #[tokio::test]
-async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_is_understood() {
+async fn empty_or_failed_transcription_restores_idle_delivery() {
     timeout(TIMEOUT, async {
         for transcript in [
             Ok("  ".into()),
@@ -301,18 +301,13 @@ async fn empty_or_failed_transcription_keeps_the_report_pending_until_a_request_
             } else {
                 device.expect_end().await;
             }
-            assert!(
-                timeout(Duration::from_millis(50), device.receive())
-                    .await
-                    .is_err(),
-                "the device spoke without a usable transcript"
+            assert_eq!(
+                device.receive().await,
+                VoiceEvent::TurnStarted {
+                    epoch: TurnEpoch::FIRST_PROACTIVE,
+                    origin: TurnOrigin::Proactive,
+                }
             );
-            assert!(system.fixture.speech.try_recv().is_err());
-
-            begin(&mut device, 7).await;
-            system.classify(&[ARCHIVE], &["unrelated"]).await;
-            system.model().await.answer(text("Four."));
-            system.hear(&mut device, "Four.").await;
             let result = system.spoken(&mut device, ARCHIVED).await;
             device.acknowledge(result).await;
             system.delivery_event(&archive, "Confirmed");

@@ -105,10 +105,7 @@ async fn check_report_relatedness(fragments: &[&str], expected: &[&str]) {
             BackgroundResultId::SubagentReport(completion.report.id)
         );
         assert_eq!(report.text, ARCHIVED);
-        assert_eq!(
-            results.take_for_segment(&report.id),
-            Some(report.id.clone())
-        );
+        assert_eq!(results.next_related().unwrap().id, report.id);
 
         let foreground = fixture.models.recv().await.unwrap();
         assert!(foreground.body.to_string().contains(ARCHIVED));
@@ -120,41 +117,13 @@ async fn check_report_relatedness(fragments: &[&str], expected: &[&str]) {
         assert!(reply.recv().await.is_none());
 
         let conversation = ConversationId::default();
-        let entry = agent
-            .history(&conversation)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|original| original.background_result.as_ref() == Some(&report.id))
-            .unwrap();
-        loop {
-            match agent.delete_message(&entry.source).await {
-                Ok(deleted) => {
-                    assert!(deleted);
-                    break;
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
-                {
-                    tokio::task::yield_now().await
-                }
-                Err(error) => panic!("delete prepared Report: {error}"),
-            }
-        }
-        let mut stale = agent
-            .announce_background_result(&results, report, CancellationToken::new())
-            .await
-            .unwrap();
-        assert!(stale.recv().await.is_none());
         assert!(
             agent
                 .history(&conversation)
                 .await
                 .unwrap()
                 .iter()
-                .all(|original| original.background_result != entry.background_result)
+                .all(|original| original.background_result.as_ref() != Some(&report.id))
         );
     })
     .await

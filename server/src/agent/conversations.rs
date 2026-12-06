@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AgentError,
-    background_results::{BackgroundResultId, ResultSegment},
+    background_results::BackgroundResultId,
     history_writeback::SettlementId,
     message_history,
     observations::{self, Observation, Observations},
@@ -131,6 +131,20 @@ fn background_result_author(result: &BackgroundResultId) -> Author {
     Author {
         request: Some(RequestId(id)),
         ..Author::plugin(name)
+    }
+}
+
+fn settlement_author(id: &SettlementId) -> Author {
+    let key = match id {
+        SettlementId::Speech(source) => {
+            format!("{}:speech:{}", source.input.message_id, source.ordinal)
+        }
+        SettlementId::Tools { input, batch } => format!("{}:tools:{batch}", input.message_id),
+        SettlementId::Background { result, .. } => return background_result_author(result),
+    };
+    Author {
+        request: Some(RequestId(key)),
+        ..Author::plugin(SETTLEMENT_AUTHOR)
     }
 }
 
@@ -418,10 +432,7 @@ impl ConversationWriter {
         if self.history.index_of(id.input().message_id).is_none() {
             return Ok(false);
         }
-        let author = Author {
-            request: Some(RequestId(id.storage_key())),
-            ..Author::plugin(SETTLEMENT_AUTHOR)
-        };
+        let author = settlement_author(id);
         if self
             .history
             .entries()
@@ -438,31 +449,6 @@ impl ConversationWriter {
         message_history::validate(&self.history)?;
         self.save()?;
         Ok(true)
-    }
-
-    /// Store each generated result once per Conversation using its stable origin ID.
-    pub(super) fn save_background<'a>(
-        &mut self,
-        segments: impl IntoIterator<Item = &'a ResultSegment>,
-    ) -> Result<(), AgentError> {
-        let mut appended = false;
-        for segment in segments {
-            let author = background_result_author(&segment.id);
-            let already_saved = self.history.entries().any(|entry| {
-                entry.author.is_some_and(|saved| {
-                    saved.kind == author.kind && saved.request == author.request
-                })
-            });
-            if !already_saved {
-                self.history
-                    .push(Entry::new(Message::assistant(segment.text.clone())).by(author));
-                appended = true;
-            }
-        }
-        if appended {
-            self.save()?;
-        }
-        Ok(())
     }
 
     fn save(&mut self) -> Result<(), AgentError> {

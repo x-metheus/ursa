@@ -19,7 +19,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use super::{ConnectionId, conversations::SourceRef};
+use super::{background_results::ResultOutbox, conversations::SourceRef};
 
 mod execution;
 mod rule;
@@ -71,7 +71,6 @@ pub enum TaskType {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AnnouncementOrigin {
     pub turn: SourceRef,
-    pub connection: ConnectionId,
 }
 
 /// The delivery identity and goal captured when an occurrence is claimed.
@@ -90,8 +89,7 @@ pub enum Outcome {
 }
 
 /// Emitted once after the live occurrence's result has committed. Durable lookup
-/// remains available if a receiver is absent or falls behind. Recovery does not
-/// re-emit results. Delivery decisions belong to the subscriber.
+/// remains available if a receiver is absent or falls behind. Recovery does not re-emit results.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CompletedOccurrence {
     pub id: i64,
@@ -136,11 +134,12 @@ async fn access<T: Send + 'static>(
 }
 
 impl ScheduleRuntime {
-    pub(crate) fn start(
+    pub(super) fn start(
         data_dir: &Path,
         clock: Arc<dyn ScheduleClock>,
         model: DynModel<operation::Completion>,
         mcp: Option<McpConnection>,
+        outbox: ResultOutbox,
     ) -> io::Result<Arc<Self>> {
         fs::create_dir_all(data_dir)?;
         let data_dir = fs::canonicalize(data_dir)?;
@@ -166,6 +165,7 @@ impl ScheduleRuntime {
             clock,
             model,
             mcp,
+            outbox,
             completed.clone(),
         ));
         let owner = Arc::new(Self {
@@ -208,6 +208,7 @@ async fn run(
     clock: Arc<dyn ScheduleClock>,
     model: DynModel<operation::Completion>,
     mcp: Option<McpConnection>,
+    outbox: ResultOutbox,
     completed: broadcast::Sender<CompletedOccurrence>,
 ) {
     let mut running = JoinSet::new();
@@ -217,6 +218,7 @@ async fn run(
         if let Some((claim, outcome, finished)) = pending_result.take() {
             match persist_result(&database, &claim, &outcome, finished).await {
                 Ok(Some(event)) => {
+                    outbox.offer_execution(event.clone());
                     let _ = completed.send(event);
                 }
                 Ok(None) => {}
