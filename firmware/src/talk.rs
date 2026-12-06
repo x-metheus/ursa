@@ -246,19 +246,13 @@ fn link(device: Arc<Device>) {
                         wifi::station_ready()
                             && settings::server_url_snapshot().as_deref() == Some(url.as_ref())
                     },
-                    |frame| {
-                        let sent = socket.send(frame);
-                        if !sent {
-                            log::error!("语音上行发送失败");
-                        }
-                        sent
-                    },
+                    |frame| socket.send(frame),
                 );
                 device.update(|session, mute| session.disconnect(connection, mute));
             }
             Err(error) => {
                 device.update(|session, mute| session.disconnect(connection, mute));
-                log::error!("连接失败 {error}");
+                log::error!("连接失败 connection={correlation_id} {error}");
             }
         }
         retry_at = Instant::now() + RECONNECT_DELAY;

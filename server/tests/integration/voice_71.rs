@@ -59,14 +59,24 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
             device.expect_no_trailing_voice_frames().await;
         }
 
-        device.0.close(None).await.unwrap();
-        let mut abandoned = Device::connect(&server.url, Uuid::new_v4()).await;
+        // Leave both earlier peers open while their replacements Upgrade.
+        let abandoned_id = Uuid::new_v4();
+        let mut abandoned = timeout(
+            Duration::from_secs(4),
+            Device::connect(&server.url, abandoned_id),
+        )
+        .await
+        .expect("an idle device must not block the next Upgrade");
         abandoned.begin_recording().await;
         abandoned.send_audio(&PCM_MARKER).await;
-        abandoned.0.close(None).await.unwrap();
 
         let reconnected_id = Uuid::new_v4();
-        let mut reconnected = Device::connect(&server.url, reconnected_id).await;
+        let mut reconnected = timeout(
+            Duration::from_secs(4),
+            Device::connect(&server.url, reconnected_id),
+        )
+        .await
+        .expect("a recording device must not block the next Upgrade");
         reconnected.begin_recording().await;
         reconnected.record(&PCM_MARKER).await;
         assert_transcript(&fixture.models.recv().await.unwrap());
@@ -83,6 +93,19 @@ async fn two_turns_stream_binary_pcm_reuse_synthesis_and_tie_milestones() {
         for (turn, reused) in [(1, "false"), (3, "true")] {
             assert_completed_milestones(&lines, connection, turn, reused);
         }
+        let abandoned_id = abandoned_id.to_string();
+        let abandoned_lines: Vec<_> = lines
+            .iter()
+            .filter(|line| field(line, "connection") == Some(&abandoned_id))
+            .cloned()
+            .collect();
+        milestone(&abandoned_lines, &abandoned_id, 1, "button down", None, &[]);
+        assert!(
+            !abandoned_lines
+                .iter()
+                .any(|line| is_milestone(line, 1, "button up"))
+        );
+
         let reconnected_id = reconnected_id.to_string();
         let reconnected_lines: Vec<_> = lines
             .into_iter()

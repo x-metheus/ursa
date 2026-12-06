@@ -79,6 +79,12 @@ impl Device {
             drop(session);
             if let Some((frame, milestone)) = frame {
                 if !send(frame) {
+                    log::error!(
+                        "语音上行发送失败 connection={} epoch={} segment={}",
+                        milestone.connection,
+                        milestone.epoch,
+                        milestone.segment.unwrap_or(0),
+                    );
                     break;
                 }
                 let kind = match milestone.kind {
