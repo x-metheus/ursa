@@ -4,7 +4,7 @@ status: accepted
 
 # 复用火山双向 TTS 的 WebSocket 连接
 
-Voice Server 的火山双向 TTS 适配器为每个口播段启动一个独立的合成会话。只有收到当前会话的显式 `SessionFinished(152)`、音频输出仍开启且没有待读残余帧时，适配器才保留这条 WebSocket。后续会话使用新会话 ID 直接发送 `StartSession`，省去重复的建连握手。 [火山双向流式 WebSocket 协议](https://www.volcengine.com/docs/6561/1329505)
+Voice Server 的火山双向 TTS 适配器为每个播报段启动一个独立的合成会话。只有收到当前会话的显式 `SessionFinished(152)`、音频输出仍开启且没有待读残余帧时，适配器才保留这条 WebSocket。后续会话使用新会话 ID 直接发送 `StartSession`，省去重复的建连握手。 [火山双向流式 WebSocket 协议](https://www.volcengine.com/docs/6561/1329505)
 
 ## 后果
 

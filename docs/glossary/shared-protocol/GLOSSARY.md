@@ -1,13 +1,32 @@
 # Shared protocol
 
-The device and the voice server use this vocabulary to describe the audio and signals exchanged on a connection.
+The device and the voice server use this vocabulary for conversational floor control, spoken audio, and playout synchronization on a connection.
 
 ## Language
 
-**Spoken segment**
+**Floor**:
+Exclusive permission to speak on the voice channel, held by the user, held by the voice server, or free when idle.
+_Avoid_: speaking slot, channel lock
 
-A portion of a spoken response with its own end marker. A response can contain several segments.
+**Floor control**:
+The rules for acquiring, preempting and releasing the Floor.
 
-**Playback acknowledgment**
+**Turn epoch**:
+The connection-scoped identifier of a User turn or Proactive turn. Epochs increase independently for each initiator and associate events and audio with their turn.
+_Avoid_: press ordinal, turn generation, idle turn bit
 
-The device's confirmation that all audio preceding a particular end marker has finished playing.
+**Barge-in**:
+A user floor acquisition that immediately preempts active or pending system speech.
+_Avoid_: re-press, button interruption, 重按, 再次按下
+
+**Spoken segment**:
+A contiguous portion of a spoken response bounded by its own end marker. A turn can contain several segments.
+_Avoid_: 普通段, 片段
+
+**Playout cursor**:
+The position within a Spoken segment through which the device can confirm that its audio has physically finished playing.
+_Avoid_: socket write offset, delivery point, segment lifecycle point
+
+**Playback acknowledgment**:
+The device's confirmation that an entire spoken segment has finished playing through the speaker.
+_Avoid_: delivery confirmation

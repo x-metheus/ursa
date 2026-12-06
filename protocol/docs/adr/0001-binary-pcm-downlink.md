@@ -2,8 +2,8 @@
 status: accepted
 ---
 
-# 下行 Spoken segment 使用无压缩二进制 PCM
+# 上下行语音音频使用带纪元头的无压缩二进制 PCM
 
-Voice Server 用二进制 WebSocket 消息传送 16 kHz 单声道有符号 16 位小端 PCM，每条消息以 8 字节小端段号开头，控制事件和 Playback acknowledgment 继续使用 JSON 文本。无压缩 PCM 逐字节保留已生成的样本，设备可直接送入播放缓冲，代价是持续播放时约 32 kB/s 的 PCM 载荷。Opus 等有损编解码器可以节省带宽，但会改变样本，也需要额外的编解码处理。
+Device 与 Voice Server 在 WebSocket 二进制消息中传送 16 kHz 单声道有符号 16 位小端 PCM，控制事件与 Playback acknowledgment 使用 JSON 文本。上行录音二进制帧以 8 字节小端 Turn epoch 开头；下行 Spoken segment 二进制帧以 8 字节小端 Turn epoch 与 8 字节小端段号开头。无压缩 PCM 逐字节保留原始样本，设备可直接送入 Playout jitter buffer，代价是持续播放时约 32 kB/s 载荷。
 
-Voice Server、Device 与验收夹具同步切换到 Shared protocol 的单一线缆契约。保留旧版 JSON 音频会增加协议分支与双端测试负担。[父规格 #52](https://github.com/x-metheus/ursa/issues/52) · [实施 #53](https://github.com/x-metheus/ursa/issues/53)
+双向帧都以 Turn epoch 开头，接收方可检查帧是否属于当前话轮，并丢弃 Barge-in 或发言权切换前仍在途的 PCM。Voice Server、Device 与测试夹具同步切换到这一种线缆格式。 [发言权控制](0002-parity-turn-epoch-and-floor-control.md)

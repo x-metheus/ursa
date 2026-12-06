@@ -1,6 +1,6 @@
 # Voice Server 记忆流程
 
-本页记录 Ursa 在 #48–#50 后的请求组装，并对照 Mastra `@mastra/memory` **1.41.3**（`05cad114ab838c3248e21dd8673203c636611cb1`）。Ursa 的“会话轮次”在本页指从一条请求到下一条请求之前的历史消息组，按 Rig 的 `EntryRef::is_request()` 分组。一个会话轮次可包含多条消息和多个模型步骤。[Ursa 分组代码](../src/agent/observations.rs) · [Voice server glossary](../../docs/glossary/voice-server/GLOSSARY.md) · [Mastra 版本与来源](mastra-observational-memory-research.md)
+本页记录 Ursa 在 #48–#50 后的请求组装基线、发言权控制切换后的历史写入决策，并对照 Mastra `@mastra/memory` **1.41.3**（`05cad114ab838c3248e21dd8673203c636611cb1`）。Ursa 的“会话轮次”在本页指从一条请求到下一条请求之前的历史消息组，按 Rig 的 `EntryRef::is_request()` 分组。一个会话轮次可包含多条消息和多个模型步骤。[Ursa 分组代码](../src/agent/observations.rs) · [Voice server glossary](../../docs/glossary/voice-server/GLOSSARY.md) · [Mastra 版本与来源](mastra-observational-memory-research.md)
 
 ## Ursa 的数据从哪里来
 
@@ -13,14 +13,18 @@
 
 [Conversation 存储](../src/agent/conversations.rs) · [Observations](../src/agent/observations.rs#L114) · [Working Memory](../src/agent/working_memory.rs#L62) · [Recall](../src/agent/recall.rs#L45)
 
-## Ursa 每一轮怎样运行
+## #48–#50 请求组装基线
 
 1. **先保存本轮输入。** `run_turn` 通过 `TurnContext` 在阻塞任务中取得 Conversation 的写入所有权和可见性保护，记下写入前的 `previous_len`，保存本轮用户输入。保存失败时，本轮止于模型调用之前。该轮用户输入由 `.prompt(input)` 提供，`.history(context)` 只从前 `previous_len` 条历史记录选取消息。历史本身来自受容量上限约束的内存版本缓存：只有（存储根，Conversation）命中且 Rig 日志版本戳未变时复用已解析的 `Conversation`，因此连续轮次不再重复读盘解析，其他 Agent 实例或进程的写入仍会使缓存失效。设备按下按键时无锁、无写入地读取 Message History、Observational Memory 和 Working Memory 作为候选快照，提交后在该保护下重新校验版本，不再匹配的快照会被丢弃。[保存输入](../src/agent/turn_context.rs) · [历史版本校验](../src/agent/turn_cache.rs) · [Rig 调用](../src/agent/mod.rs)
 2. **组装第一步模型请求。** OM 按持久列表顺序选择已保存且来源有效的 observations。遇到来源重叠时优先保留靠前且符合工具配对约束的摘要。每个未被最终入选摘要覆盖的消息按历史顺序保留原文。若选择拆开了工具调用和结果，两条消息均保留原文，重新选择摘要直到配对完整。Message History 按调用位置配对，同一规则用于删除与 Recall 写回过滤。读取发现无归属的工具结果时会结束请求。入选摘要和 Working Memory、Persona、播放确认及适用的后台结果进入 preamble。后台结果相关性判断从同一快照读取此前最多四段用户文本，按从新到旧排列。[配对与校验](../src/agent/message_history.rs) · [筛选条件](../src/agent/observations.rs)
 3. **保持可缓存的前缀。** preamble 固定按「静态系统指令与工具说明 → Persona/Working Memory/Observational Memory → 本轮后台事实与播放确认」排列，易变内容只出现在末尾。同一 Conversation 在慢变内容未变时，模型请求因此逐字节共享同一前缀。OM 与用户级 Working Memory 各自持有独立内容版本，后台异步写入 Observation 或自动更新 Working Memory（不改 `explicit_revision`）都会分别使其缓存条目失效，并按轮统计存储读次数、来源哈希次数与逐出次数。[OM 版本校验](../src/agent/turn_cache.rs) · [Working Memory 版本](../src/agent/turn_cache.rs) · [计数与阶段耗时](../src/agent/turn_cache.rs)
-3. **在同一轮继续运行工具。** Rig 把本轮的调用和结果交给下一模型步骤。若调用 Recall，工具在数据目录下各可见 Conversation 中搜索，排除当前用户输入的 `SourceRef`，最多返回五个来源的摘录。现在 Recall 没有用请求已经携带的原文或摘要覆盖范围过滤结果，因此按需回查也能带回本轮上下文已有的来源。[Recall 检索](../src/agent/recall.rs#L51) · [工具输出](../src/agent/recall.rs#L216)
+4. **在同一轮继续运行工具。** Rig 把本轮的调用和结果交给下一模型步骤。若调用 Recall，工具在数据目录下各可见 Conversation 中搜索，排除当前用户输入的 `SourceRef`，最多返回五个来源的摘录。现在 Recall 没有用请求已经携带的原文或摘要覆盖范围过滤结果，因此按需回查也能带回本轮上下文已有的来源。[Recall 检索](../src/agent/recall.rs#L51) · [工具输出](../src/agent/recall.rs#L216)
 5. **写回本轮产生的记录。** 正常完成写回 Rig transcript 中的新助手消息及工具交换，跳过第 1 步已保存的输入。打断或模型失败时，写回已收集的部分文本和工具事实。Recall 调用及其结果在写回前移除，助手据此生成的回复文本照常保存。生成与播放确认分别处理。[写回](../src/agent/conversations.rs) · [Recall 写回过滤](../src/agent/message_history.rs) · [播放流程](issue-37-cutover.md#按键语音与打断)
 6. **后台更新观察。** 前台轮次返回成功后按 Conversation 提交维护请求。Observer 从最近四轮以外的待观察轮次取材，至少四轮或约 6,000 估算 token 时触发，每批至多四轮。记录达到四条时尝试反思最旧三条。下次前台请求只使用已经保存且与当前历史一致的结果，后台工作未完成或失败时仍可读取未覆盖的原文。删除改变历史谱系后，旧快照生成的结果会被丢弃。Working Memory 的自动维护走自己的队列。[调度](../src/agent/mod.rs) · [后台保存检查](../src/agent/observations.rs#L84) · [触发条件](../src/agent/observations.rs#L182) · [删除重建](../src/agent/conversations/deletion.rs#L87)
+
+## 发言权控制切换后的历史写入
+
+已采纳的目标架构将设备模式的助手文本提交推迟至播报结算。完整播放确认提交全文；Barge-in 根据硬件游标提交已播前缀；零样本或无游标的未确认段省略文本。已发生的工具交换先后顺序和配对继续保留。抢占时开始结算上一轮，在下一轮模型读取历史前复验预热快照；后台记忆与 Recall 依据最终提交的历史处理助手文本。模型 preamble 使用已提交的历史，无须补充播放状态说明。独立文本模式沿用完整提交。 [播报同步提交 ADR](adr/0004-full-streaming-single-spoken-segment.md)
 
 ## Mastra 1.41.3 的对应流程
 

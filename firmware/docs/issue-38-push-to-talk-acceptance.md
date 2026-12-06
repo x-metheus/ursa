@@ -2,13 +2,14 @@
 
 集成基线为 `99fa88dd57977930764c612ca04e3a5eb15c67b5`。本地软件验证通过。**实体 BOOT 键、麦克风、扬声器、播放确认时机和板上重连待集成人员验证。** 实现期间未操作 `/dev/ttyACM0`。
 
-设备里程碑日志字段（`connection`、`turn`、`segment`、`mute_us`、`rx_dropped`、`tx_underruns`）及采集方法见 [全链路分段计时与端到端验收](../../docs/voice-pipeline-acceptance.md)。
+本地证据记录 #38 集成基线。下列协议和实体设备通过条件用于发言权控制切换后的回归验收。跨端日志采用 `connection`、`epoch` 和 `segment` 关联。 [全链路分段计时与端到端验收](../../docs/voice-pipeline-acceptance.md)
 
 ## 协议和板级入口
 
-- [板级适配](../src/talk.rs) 以 5 ms 间隔读取 BOOT GPIO，边沿稳定 10 ms 后处理。按下时 [会话](../src/voice/mod.rs) 同步调用板级静音，撤销旧播放和未开始发送的 ACK，并排入 `ButtonDown`。采集直接取四路 PCM 中的麦克风槽 1，以 16 kHz、有符号 16 位小端单声道二进制上行。麦克风读取在后台持续清空 RX，跨采集代数的读块丢弃。松开排入 `ButtonUp`。
-- [WebSocket 适配](../src/talk/socket.rs) 为每次连接生成 UUID 并随 Upgrade 请求发送。适配器重组 JSON 和 PCM 消息，按 [`protocol::voice`](../../protocol/src/voice.rs) 解码。旧轮在途下行由 `Recording` 隔开。按键仍按住时屏蔽播报。断线撤销播放、上行和录音，重连时若按键仍按住，需要松开再按。连接代数隔离旧回调和旧发送。
-- [播放缓冲](../src/audio/jitter.rs) 把每个 `SegmentEnd` 对应到该段的输出样本位置。[板级 I2S 驱动](../components/panel/ursa_board.c) 在描述符 EOF 之后再等一次 EOF，覆盖 DMA 到 I2S 的 FIFO 尾部。固件等该位置排空才上行 `PlaybackAck`。重组后发现当前段 PCM 格式错误时，设备静音、清空该段并忽略其段尾。旧段带段号的错误 PCM 不影响当前段。完整消息缺少段号时，设备断开连接并撤销未确认播放。静音立即关闭功放 GPIO，丢弃软件 PCM，等待 DMA 环和 FIFO 排除旧 PCM 后才允许新音频打开功放。功放实际响应和单麦录音音质需板上验证。
+- [板级适配](../src/talk.rs)以 5 ms 间隔读取 BOOT GPIO，边沿稳定 10 ms 后处理。按下时锁存硬件可证实已经播出的样本下界、同步静音并清空旧播放，再排入带游标的 `AcquireFloor`。按住时上行当前纪元的单麦 PCM；松开时，有 PCM 发送 `CommitFloor`，零 PCM 发送 `CancelFloor`。
+- [WebSocket 适配](../src/talk/socket.rs)在 Upgrade 发送本次连接的 UUID。双向 PCM 与控制帧按纪元校验。断线撤销播放和采集，重连时仍按住 BOOT 的用户需要松开后重新申请发言权。当前纪元收到 `TurnFailed` 时立即终止录音，物理松开后才接受新的按下。 [共享协议](../../protocol/docs/adr/0002-parity-turn-epoch-and-floor-control.md)
+- [播放抖动缓冲](../src/audio/jitter.rs)把 `SegmentEnd` 对应到该段的输出位置。硬件播放游标以已经排空的有效段样本为依据，排除仍在 DMA、I2S FIFO 或软件队列中的样本，以及欠载产生的静音填充。段尾排空后只发一次 `PlaybackAck`。Barge-in 与可能在途的 ACK 以连接写入顺序结算。 [板级 I2S 驱动](../components/panel/ursa_board.c)
+- 界面在 `Idle` 使用平静待机动作，在实际采集的 `Listening` 使用专注动作，提交后显示 `Thinking`，等待段间工具执行时显示 `Working`，实际播放时显示 `Speaking`。按键边沿和当前纪元终态即时更新；`Speaking` 的短暂音频欠载可使用表现消抖。
 - 屏幕设置的 `BOOT 键` 行是操作提示。配网和服务端地址通过现有管理页配置。
 
 ## 本地复现命令
@@ -92,7 +93,7 @@ cargo test --locked --offline -p server --test integration \
      target/issue-38/artifacts/ursa-firmware.elf 2>&1 | tee target/issue-38/hardware/serial.log
    ```
 
-2. 在板子可达的局域网启动已配置听写、模型和合成的 Voice Server。通过设备 Wi-Fi 管理页设置服务端的 LAN 地址和端口，确认保存回显及串口的 `语音会话已连接`。屏幕设置中检查 `BOOT 键` 提示，轻触该行确认没有采集。确认 Wi-Fi 与时钟入口仍能操作。
+2. 在板子可达的局域网启动已配置流式 ASR、模型和合成的 Voice Server。通过设备 Wi-Fi 管理页设置服务端的 LAN 地址和端口，确认保存回显及串口的 `语音会话已连接`。屏幕设置中检查 `BOOT 键` 提示，轻触该行确认没有采集。确认 Wi-Fi 与时钟入口仍能操作。
 
    ```sh
    mkdir -p target/issue-38/hardware
@@ -106,9 +107,12 @@ cargo test --locked --offline -p server --test integration \
    | 场景 | 通过条件 |
    | --- | --- |
    | 空闲说话 | 3 秒窗口内没有设备控制消息或 PCM。 |
-   | 按住说话，松开提交 | `ButtonDown`、非零的 PCM、`ButtonUp` 依序出现。松开后没有上行 PCM。听到完整语音回复，每个播完的段只有一次播放确认。 |
-   | 正在发声时按下 | 旧声停止，未播完的段没有播放确认。继续说话、松开并收到新回复时，旧声没有恢复。 |
-   | 播放中断线 | 中断设备与服务端的连接。正在播放的语音切断，重连后没有旧声音或旧段的播放确认。 |
-   | 录音中断线并重连 | 保持按住 BOOT，断开并恢复连接。保持和松开期间没有旧 `ButtonUp` 或 PCM。重新按下并松开后收到新回复。 |
+   | 按住说话，松开提交 | `AcquireFloor`、同纪元 PCM、`CommitFloor` 依序出现。界面进入 `Listening`，松开进入 `Thinking`。每个完整播完的段只有一次 ACK，终态后回到 `Idle`。 |
+   | 短按或空转写 | 零 PCM 短按发送 `CancelFloor`，界面可立即待机。在当前奇数纪元终态到达前，在途偶数轮仍保持静音。ASR 空转写收到 `TurnEnded` 后立即结束等待。 |
+   | 正在发声时按下 | 功放立即静音。`AcquireFloor` 上报上一段已播样本的保守下界，未排空的段没有完整播放确认，旧纪元音频不再出声。连续输出时用外部音频核对，游标不得领先实际出声，目标最多低估 320 样本（20 ms）。功放已开启但首个排空进度未确认时可报告零。 |
+   | 段间工具期 | 在首段播完后阻塞工具或委派接纳，设备显示 `Working`；下一段播放时切回 `Speaking`。 |
+   | 录音超限或失败 | 当 BOOT 仍按住时发送当前纪元 `TurnFailed`，采集立即停止，界面显示 `Error`。 |
+   | 播放中断线并接管 | 新连接完成握手后立即可用。旧连接的音频和确认失效；同 Conversation 的待播主动结果按租约重新认领。 |
+   | 录音中断线并重连 | 持键断线后恢复连接，保持按住或首次松开期间不发送旧纪元控制帧或 PCM。下一次完整按键操作可以收到新回复。 |
 
 4. 将串口和服务端日志、语音清晰度、按键到静音的时间、播放确认、两种重连结果及录像与本次提交关联。自动化的三连接 WebSocket 验收见 `voice_71`。扬声器是否真正播完、何时静音以及声音是否重播，需要听音或板级观测。

@@ -11,7 +11,7 @@
 3. 构建：`cargo build`
 4. 运行服务端：`cargo run -p server`
 
-首次启动可以使用空数据目录。独立调试 Agent 用 `cargo run -p server -- --agent-only '请自我介绍'`，只需要文本模型配置。固件使用 BOOT 键录音，松开后提交，回复期间再按下即可打断。见 [服务端结构与验证](server/docs/issue-37-cutover.md)和[固件按键语音验收](firmware/docs/issue-38-push-to-talk-acceptance.md)。
+首次启动可以使用空数据目录。独立调试 Agent 用 `cargo run -p server -- --agent-only '请自我介绍'`，只需要文本模型配置。设备使用 BOOT 键执行按键通话。按住时录音，松开时提交；播放期间按下 BOOT 即可抢占发言权并打断播报。见 [服务端结构与验证](server/docs/issue-37-cutover.md)和[固件按键语音验收](firmware/docs/issue-38-push-to-talk-acceptance.md)。
 
 管理页依赖：`npm --prefix web ci`。
 
@@ -51,12 +51,10 @@
 
 | 主题 | 入口 |
 | --- | --- |
-| 文档索引 | [docs/README.md](docs/README.md) |
-| 术语 | [docs/glossary/](docs/glossary/README.md) |
-| 规格 | [docs/specs/](docs/specs/) |
-| 架构决策 | [docs/adr/](docs/adr/) |
-| 调研 | [docs/research/](docs/research/) |
-| 当前实施计划与任务 | [tasks/plan.md](tasks/plan.md)、[tasks/todo.md](tasks/todo.md) |
+| 术语和领域文档索引 | [术语索引](docs/glossary/README.md) |
+| 规格和实施任务 | [GitHub Issues](https://github.com/x-metheus/ursa/issues) |
+| 架构决策 | [共享协议 ADR](protocol/docs/adr/)、[服务端 ADR](server/docs/adr/) |
+| 按键语音验收 | [分段计时与端到端验收](docs/voice-pipeline-acceptance.md) |
 
 ## 参与开发
 

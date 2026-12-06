@@ -1,64 +1,59 @@
 # Voice server
 
-The voice server manages conversations, generates responses, and carries out work requested during a conversation.
+The voice server arbitrates conversational turns, generates spoken responses, maintains memory grounded in heard speech, and carries out delegated and scheduled work.
 
 ## Language
 
-**Voice turn**
+### Turn-taking and grounding
 
-One interaction from the start of speech or a button press through the device's acknowledgment that the response has finished playing. An interruption can end the turn early.
+**User turn**:
+A user-initiated conversational exchange that starts when the user acquires the floor and ends when the response finishes playing, is preempted by barge-in, or concludes without speech.
+_Avoid_: Voice turn, foreground turn, 前台轮次
 
-**Delivery fact**
+**Proactive turn**:
+A system-initiated conversational turn that speaks a completed Report or due Scheduled Execution when the floor is idle.
+_Avoid_: idle announcement, 空闲播报
 
-What one Spoken segment spoke, named by its source message or stable result ID, and how far it advanced toward device acknowledgment.
+**Playout truncation**:
+Recording only the prefix of a Spoken segment supported by the device's playout cursor, using available text-to-audio alignment to determine where that prefix ends.
+_Avoid_: delivery fact, segment lifecycle point, unconfirmed disclaimer
 
-**Segment lifecycle point**
+**Proactive turn outbox**:
+The Conversation’s pending Reports and Scheduled Executions eligible for spoken delivery on an idle floor or in a related User turn.
+_Avoid_: connection report queue
 
-One of four ordered points a Spoken segment advances through: text selected with its saved source, delivery claim taken, first PCM frame written, and playback acknowledged.
+**Turn coordinator**:
+The decision model that arbitrates floor transitions, spoken segment progression, and playout truncation for a voice session.
+_Avoid_: playback loop, session handler
 
-**Task request**
+### Background work and scheduling
 
-A request from the foreground agent for a subagent to carry out work. The work can outlive the Voice turn that initiated it.
+**Task request**:
+A request from a user turn for a subagent to carry out work that can outlive the turn.
 
-**Subagent**
-
+**Subagent**:
 An agent that carries out a delegated task.
 
-**Report**
-
+**Report**:
 The saved outcome of a task request, available by subagent ID.
 
-**Scheduled Task**
-
+**Scheduled Task**:
 Saved instructions paired with a rule that determines when they run.
 
-**Scheduled Execution**
-
+**Scheduled Execution**:
 One execution of a Scheduled Task for a particular due time.
 
-**Message History**
+### Memory
 
-The original messages recorded for a Conversation, including recorded tool exchanges.
+**Message History**:
+The user messages, assistant messages, and tool exchanges recorded for a Conversation. In device mode, recorded assistant speech reflects settled playout.
 
-**Observational Memory**
-
+**Observational Memory**:
 A Conversation's condensed account of earlier messages, used alongside recent messages to maintain continuity.
 _Avoid_: Observation Memory, OB Memory
 
-**Observation**
-
+**Observation**:
 A condensed note drawn from one or more original messages in a Conversation.
 
-**Working Memory**
-
+**Working Memory**:
 The current user profile shared across Conversations.
-
-**Turn Context Cache**
-
-The bounded in-memory copies of a Conversation's Message History, Observational Memory and Working Memory that a foreground turn reuses while each stored file keeps its version.
-_Avoid_: session cache, prompt cache
-
-**Recording Preheat**
-
-The read-only snapshot of a Conversation's Message History, Observational Memory and Working Memory that the Voice Server reads while the device holds the button, without the turn lock and without writing. A submitted turn reuses it only while every stored version still matches, so a discarded or late snapshot never reaches a model, a file or the Turn Context Cache.
-_Avoid_: warm-up cache, speculative cache

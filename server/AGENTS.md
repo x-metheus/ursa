@@ -24,7 +24,7 @@
 | `src/durable.rs` | 持久文件更新和所有权辅助 |
 | `../protocol/src/voice.rs` | 按键语音协议 |
 
-[结构走读](docs/issue-37-cutover.md) 标明事件入口、状态所有者和失败处理。生成文本、合成结束和 Playback acknowledgment 是三个独立事件。打断 Voice turn 后，subagent 继续执行已接纳的委派任务。持久化、恢复和删除的变更应覆盖写入失败和重启。真实模型样例使用隔离数据和合成输入，MCP 副作用测试使用本地测试服务。
+通过[结构走读](docs/issue-37-cutover.md)查找事件入口、状态所有者和失败处理。修改语音播放与记忆写入时，读取[播报同步提交 ADR](docs/adr/0004-full-streaming-single-spoken-segment.md)。Barge-in 后，Subagent 继续执行已接纳的委派任务。持久化、恢复和删除测试覆盖写入失败和重启。使用隔离数据和合成输入验证真实模型，用本地测试服务验证 MCP 副作用。
 
 ## 测试约定
 
