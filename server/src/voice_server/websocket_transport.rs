@@ -227,6 +227,10 @@ impl<Socket: AsyncRead + AsyncWrite + Unpin + Send> DeviceTransport for WebSocke
         self.queue.playback_room()
     }
 
+    fn in_flight_playback(&self) -> Option<PlaybackWrite> {
+        self.writing
+    }
+
     fn discard_queued_playback(&mut self, epoch: TurnEpoch) {
         self.queue.discard_playback(epoch);
     }
@@ -285,7 +289,14 @@ mod tests {
                 segment: 1,
             }))
             .unwrap();
+        assert!(transport.in_flight_playback().is_none());
         assert!(transport.recv().now_or_never().is_none());
+        let pending = PlaybackWrite::Audio {
+            epoch,
+            segment: 1,
+            samples: audio.samples.len(),
+        };
+        assert_eq!(transport.in_flight_playback(), Some(pending));
 
         let button = DeviceEvent::AcquireFloor {
             epoch: TurnEpoch::FIRST_USER,
@@ -305,14 +316,8 @@ mod tests {
             .unwrap();
 
         let (completion, message) = tokio::join!(transport.recv(), peer.next());
-        assert_eq!(
-            completion.unwrap(),
-            Some(UplinkEvent::Written(PlaybackWrite::Audio {
-                epoch,
-                segment: 1,
-                samples: audio.samples.len()
-            }))
-        );
+        assert_eq!(completion.unwrap(), Some(UplinkEvent::Written(pending)));
+        assert!(transport.in_flight_playback().is_none());
         let Message::Binary(pcm) = message.unwrap().unwrap() else {
             panic!("expected the in-flight audio")
         };

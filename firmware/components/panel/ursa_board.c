@@ -282,14 +282,24 @@ static DRAM_ATTR StaticSemaphore_t playback_event_storage;
 static DRAM_ATTR SemaphoreHandle_t playback_event;
 static DRAM_ATTR struct {
     int16_t pcm[URSA_PLAYBACK_BUF_SAMPLES];
+    uint8_t valid_pcm[URSA_PLAYBACK_BUF_SAMPLES];
     size_t head;
     size_t count;
     uint64_t written;
     uint64_t dequeued;
     uint64_t completed;
     uint64_t deferred;
+    /* Counts of valid PCM within this clear generation, excluding playback padding. */
+    uint64_t dequeued_pcm;
+    uint64_t completed_pcm;
+    uint64_t deferred_pcm;
     uint64_t generation;
-    struct { void *buffer; uint64_t endpoint; bool audible; } dma[URSA_AUDIO_DMA_DESCRIPTORS];
+    struct {
+        void *buffer;
+        uint64_t endpoint;
+        uint64_t pcm_end;
+        bool audible;
+    } dma[URSA_AUDIO_DMA_DESCRIPTORS];
     bool ready;
     bool fault;
     bool active;
@@ -339,16 +349,20 @@ static bool IRAM_ATTR ursa_audio_on_sent(i2s_chan_handle_t channel,
         output.active = active;
         if (output.deferred > output.completed) {
             output.completed = output.deferred;
+            output.completed_pcm = output.deferred_pcm;
             notify = true;
         }
         /* 此 EOF 可能早于串行输出结束，等下一个描述符的 EOF 再确认排空。 */
         output.deferred = output.dma[index].endpoint;
+        output.deferred_pcm = output.dma[index].pcm_end;
         size_t count = output.count < URSA_AUDIO_DMA_FRAMES
             ? output.count : URSA_AUDIO_DMA_FRAMES;
         unsigned char *dst = event->dma_buf;
         bool audible = false;
+        size_t valid_pcm = 0;
         for (size_t i = 0; i < count; i++) {
             uint16_t sample = (uint16_t) output.pcm[output.head];
+            valid_pcm += output.valid_pcm[output.head];
             audible |= sample != 0;
             for (int slot = 0; slot < URSA_AUDIO_DMA_SLOTS; slot++) {
                 unsigned char *at = dst + i * URSA_AUDIO_DMA_FRAME_BYTES + slot * URSA_AUDIO_DMA_SLOT_BYTES;
@@ -361,8 +375,10 @@ static bool IRAM_ATTR ursa_audio_on_sent(i2s_chan_handle_t channel,
         }
         output.count -= count;
         output.dequeued += count;
-        /* Silence, including a clear's discarded range, proves no new endpoint. */
+        output.dequeued_pcm += valid_pcm;
+        /* Auto-clear silence, including a clear's discarded range, proves no new endpoint. */
         output.dma[index].endpoint = count ? output.dequeued : 0;
+        output.dma[index].pcm_end = count ? output.dequeued_pcm : 0;
         output.dma[index].audible = audible;
         notify |= count != 0;
     }
@@ -417,17 +433,22 @@ uint64_t ursa_audio_generation(void)
     return generation;
 }
 
-void ursa_audio_clear(void)
+uint64_t ursa_audio_clear(void)
 {
     portENTER_CRITICAL(&output_lock);
+    uint64_t completed_pcm = output.completed_pcm;
     output.head = 0;
     output.count = 0;
     output.dequeued = output.written;
     output.generation++;
     output.active = false;
     output.deferred = 0;
+    output.dequeued_pcm = 0;
+    output.completed_pcm = 0;
+    output.deferred_pcm = 0;
     for (size_t i = 0; i < URSA_AUDIO_DMA_DESCRIPTORS; i++) {
         output.dma[i].endpoint = 0;
+        output.dma[i].pcm_end = 0;
         output.dma[i].audible = false;
     }
     if (output.ready) {
@@ -437,16 +458,17 @@ void ursa_audio_clear(void)
     }
     portEXIT_CRITICAL(&output_lock);
     ursa_audio_notify_playback();
+    return completed_pcm;
 }
 
-esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t generation,
-                                      ursa_audio_range_t *accepted)
+esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, int valid_pcm,
+                                      uint64_t generation, ursa_audio_range_t *accepted)
 {
     if (accepted == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     *accepted = (ursa_audio_range_t) { 0 };
-    if (mono == NULL || samples <= 0) {
+    if (mono == NULL || samples <= 0 || valid_pcm < 0 || valid_pcm > samples) {
         return ESP_ERR_INVALID_ARG;
     }
     TickType_t started = xTaskGetTickCount();
@@ -466,6 +488,14 @@ esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t
                 ? count : URSA_PLAYBACK_BUF_SAMPLES - tail;
             memcpy(output.pcm + tail, mono, first * sizeof(*mono));
             memcpy(output.pcm, mono + first, (count - first) * sizeof(*mono));
+            size_t valid = (size_t) valid_pcm < count ? (size_t) valid_pcm : count;
+            size_t first_valid = valid < first ? valid : first;
+            size_t second_valid = valid - first_valid;
+            memset(output.valid_pcm + tail, 1, first_valid);
+            memset(output.valid_pcm + tail + first_valid, 0, first - first_valid);
+            memset(output.valid_pcm, 1, second_valid);
+            memset(output.valid_pcm + second_valid, 0, count - first - second_valid);
+            valid_pcm -= (int) valid;
             if (!output.speaker_enabled) {
                 for (size_t i = 0; i < count; i++) {
                     if (mono[i] != 0) {
@@ -500,7 +530,7 @@ esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t
 
 esp_err_t ursa_audio_write(const int16_t *mono, int samples, ursa_audio_range_t *accepted)
 {
-    return ursa_audio_write_generation(mono, samples, ursa_audio_generation(), accepted);
+    return ursa_audio_write_generation(mono, samples, samples, ursa_audio_generation(), accepted);
 }
 
 #ifndef URSA_AUDIO_OUTPUT_SELF_TEST
@@ -743,7 +773,7 @@ static void test_clear_mutes_loaded_dma_and_rejects_stale_writes(void)
     assert(ursa_audio_wait_event(0) == ESP_OK);
     assert(!test_speaker_enabled);
     assert(!ursa_audio_output_active());
-    assert(ursa_audio_write_generation(pcm, 1, stale, &accepted) == ESP_ERR_INVALID_STATE);
+    assert(ursa_audio_write_generation(pcm, 1, 1, stale, &accepted) == ESP_ERR_INVALID_STATE);
     for (size_t i = 1; i <= URSA_AUDIO_DMA_DESCRIPTORS; i++) {
         test_eof(dma[i % URSA_AUDIO_DMA_DESCRIPTORS], sizeof(dma[0]));
         assert(ursa_audio_output_position() == 0);
@@ -787,6 +817,11 @@ static void test_write_reports_one_range_across_refills(void)
     memset(&output, 0, sizeof(output));
 }
 
+static void test_clear_during_write(void)
+{
+    assert(ursa_audio_clear() == 0);
+}
+
 static void test_write_reports_accepted_range(void)
 {
     int16_t pcm[URSA_PLAYBACK_BUF_SAMPLES + 1] = { 0x1234 };
@@ -794,22 +829,23 @@ static void test_write_reports_accepted_range(void)
     output.ready = true;
     uint64_t generation = ursa_audio_generation();
 
-    assert(ursa_audio_write_generation(pcm, 3, generation, &accepted) == ESP_OK);
+    int samples = sizeof(pcm) / sizeof(*pcm);
+    assert(ursa_audio_write_generation(pcm, 3, 3, generation, &accepted) == ESP_OK);
     assert(accepted.start == 0 && accepted.end == 3);
-    assert(ursa_audio_write_generation(pcm, sizeof(pcm) / sizeof(*pcm), generation, &accepted) == ESP_ERR_TIMEOUT);
+    assert(ursa_audio_write_generation(pcm, samples, samples, generation, &accepted) == ESP_ERR_TIMEOUT);
     assert(accepted.start == 3 && accepted.end == URSA_PLAYBACK_BUF_SAMPLES);
-    assert(ursa_audio_write_generation(pcm, 1, generation, &accepted) == ESP_ERR_TIMEOUT);
+    assert(ursa_audio_write_generation(pcm, 1, 1, generation, &accepted) == ESP_ERR_TIMEOUT);
     assert(accepted.start == 0 && accepted.end == 0);
 
     unsigned char dma[URSA_AUDIO_DMA_DESCRIPTORS][URSA_AUDIO_DMA_DESCRIPTOR_BYTES];
     test_eof(dma[0], sizeof(dma[0]));
-    test_wait_hook = ursa_audio_clear;
-    assert(ursa_audio_write_generation(pcm, sizeof(pcm) / sizeof(*pcm), generation, &accepted) == ESP_ERR_INVALID_STATE);
+    test_wait_hook = test_clear_during_write;
+    assert(ursa_audio_write_generation(pcm, samples, samples, generation, &accepted) == ESP_ERR_INVALID_STATE);
     assert(accepted.start == URSA_PLAYBACK_BUF_SAMPLES);
     assert(accepted.end == URSA_PLAYBACK_BUF_SAMPLES + URSA_AUDIO_DMA_FRAMES);
     uint64_t next_start = accepted.end;
     assert(!test_speaker_enabled);
-    assert(ursa_audio_write_generation(pcm, 1, generation, &accepted) == ESP_ERR_INVALID_STATE);
+    assert(ursa_audio_write_generation(pcm, 1, 1, generation, &accepted) == ESP_ERR_INVALID_STATE);
     assert(accepted.start == 0 && accepted.end == 0);
 
     for (size_t i = 1; i <= URSA_AUDIO_DMA_DESCRIPTORS + 1; i++) {
@@ -863,10 +899,43 @@ static void test_multiple_writes_require_each_drain(void)
     memset(&output, 0, sizeof(output));
 }
 
+static void test_mute_latches_only_pcm_past_fifo(void)
+{
+    unsigned char dma[URSA_AUDIO_DMA_DESCRIPTORS][URSA_AUDIO_DMA_DESCRIPTOR_BYTES];
+    int16_t frame[URSA_AUDIO_DMA_FRAMES] = { 1 };
+    ursa_audio_range_t accepted;
+    output.ready = true;
+    assert(ursa_audio_write(frame, 1, &accepted) == ESP_OK);
+    assert(test_speaker_enabled);
+    assert(ursa_audio_clear() == 0);
+    memset(&output, 0, sizeof(output));
+
+    output.ready = true;
+    uint64_t generation = ursa_audio_generation();
+    /* One descriptor mixes input PCM with synthetic fade. More PCM follows. */
+    assert(ursa_audio_write_generation(frame, URSA_AUDIO_DMA_FRAMES, 80, generation, &accepted) == ESP_OK);
+    assert(ursa_audio_write(frame, URSA_AUDIO_DMA_FRAMES, &accepted) == ESP_OK);
+    for (size_t i = 0; i < URSA_AUDIO_DMA_DESCRIPTORS; i++) {
+        test_eof(dma[i], sizeof(dma[i]));
+    }
+    test_eof(dma[0], sizeof(dma[0]));
+    test_eof(dma[1], sizeof(dma[1]));
+    assert(ursa_audio_write(frame, 1, &accepted) == ESP_OK);
+    /* Only the first descriptor is confirmed. The second is in the FIFO margin,
+       and the last write is still in the board's software queue. */
+    assert(ursa_audio_output_position() == URSA_AUDIO_DMA_FRAMES);
+    assert(ursa_audio_clear() == 80);
+    test_eof(dma[2], sizeof(dma[2]));
+    assert(ursa_audio_clear() == 0);
+    assert(ursa_audio_wait_event(0) == ESP_OK);
+    memset(&output, 0, sizeof(output));
+}
+
 int main(void)
 {
     playback_event = xSemaphoreCreateBinaryStatic(&playback_event_storage);
     test_final_fifo_drain_notifies_playback();
+    test_mute_latches_only_pcm_past_fifo();
     test_write_reports_one_range_across_refills();
     test_write_reports_accepted_range();
     test_clear_mutes_loaded_dma_and_rejects_stale_writes();

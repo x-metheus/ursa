@@ -12,8 +12,8 @@ use std::{
 
 use futures::{FutureExt, SinkExt, StreamExt, stream};
 use protocol::voice::{
-    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, UplinkAudio,
-    VoiceEvent,
+    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, PlayoutCursor, TurnEpoch, TurnOrigin,
+    UplinkAudio, VoiceEvent,
 };
 use rig::{
     AgentBuilder,
@@ -42,9 +42,9 @@ use tokio_util::sync::CancellationToken;
 mod playout;
 
 use super::{
-    OpenSynthesis, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES, SegmentAudio, SegmentSource,
-    SpeechError, SpeechErrorKind, SynthesisError, SynthesisErrorKind, SynthesisInput,
-    SynthesisSession, Transcribe, Work,
+    AlignmentBoundary, AlignmentKind, OpenSynthesis, Playback, SYNTHESIS_AUDIO_QUEUE_SAMPLES,
+    SegmentAudio, SegmentSource, SpeechError, SpeechErrorKind, SynthesisError, SynthesisErrorKind,
+    SynthesisEvent, SynthesisInput, SynthesisSession, Transcribe, Work,
     memory_transport::{MemoryDevice, pair},
     serve, session,
     transport::{
@@ -1073,10 +1073,16 @@ async fn provider_pcm_reserves_samples_before_queueing_a_large_block() {
 
     let mut chunks = samples.chunks(protocol::SAMPLES_PER_FRAME);
     let first = chunks.next().unwrap();
-    assert_eq!(audio.next().await, Some(Ok(first.to_vec())));
+    assert_eq!(
+        audio.next().await,
+        Some(Ok(SynthesisEvent::Pcm(first.to_vec())))
+    );
     assert_eq!(finished.recv().await, Some(()));
     for chunk in chunks {
-        assert_eq!(audio.next().await, Some(Ok(chunk.to_vec())));
+        assert_eq!(
+            audio.next().await,
+            Some(Ok(SynthesisEvent::Pcm(chunk.to_vec())))
+        );
     }
     assert_eq!(audio.next().await, None);
 }
@@ -1374,6 +1380,60 @@ async fn a_report_is_claimed_and_names_its_result_only_when_it_starts() {
         playback.active_segment(),
         Some((1, SegmentSource::Result(active))) if *active == id
     ));
+}
+
+#[tokio::test]
+async fn a_cursor_can_cover_the_staged_write_without_completing_an_open_segment() {
+    let mut playback = Playback::new(
+        mpsc::channel(1).1,
+        CancellationToken::new().drop_guard(),
+        String::new(),
+        tracing::Span::none(),
+    );
+    let mut next_segment = 1;
+    let mut audio = SegmentAudio::new(
+        &mut next_segment,
+        "One two".to_owned(),
+        SegmentSource::Result(BackgroundResultId::SubagentReport(SubagentReportId(
+            "report".into(),
+        ))),
+        "turn",
+        ConnectionId(uuid::Uuid::nil()),
+        USER,
+        &stub_open_synthesis(),
+    )
+    .unwrap();
+    audio.alignment.record(
+        &audio.text,
+        AlignmentBoundary {
+            kind: AlignmentKind::Word,
+            text_end: 3,
+            sample_end: 20,
+        },
+    );
+    playback.play(audio);
+
+    let cursor = |played_samples| PlayoutCursor {
+        segment: 1,
+        played_samples,
+    };
+    let staged = |epoch| {
+        Some(PlaybackWrite::Audio {
+            epoch,
+            segment: 1,
+            samples: 20,
+        })
+    };
+    assert!(playback.interrupt(cursor(20), None, USER).is_none());
+    assert!(playback.interrupt(cursor(21), staged(USER), USER).is_none());
+    assert!(
+        playback
+            .interrupt(cursor(20), staged(NEXT_USER), USER)
+            .is_none()
+    );
+    let (_, text) = playback.interrupt(cursor(20), staged(USER), USER).unwrap();
+    assert_eq!(text.as_deref(), Some("One…"));
+    assert!(playback.interrupt(cursor(20), staged(USER), USER).is_none());
 }
 
 #[tokio::test]

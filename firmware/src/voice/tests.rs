@@ -414,12 +414,12 @@ fn short_press_fences_proactive_audio_until_the_matching_terminal() {
     let second_id = Uuid::from_u128(2);
     let mut session = Session::new();
     let first = session.begin_connection(first_id, || {});
-    assert!(session.button(true, || {}));
+    assert!(session.button(true, || 0));
     assert!(session.connected(first));
-    assert!(session.button(false, || {}));
+    assert!(session.button(false, || 0));
     assert!(session.begin_send(first).is_none());
 
-    assert!(session.button(true, || {}));
+    assert!(session.button(true, || 0));
     // The writer has not taken AcquireFloor, but the physical down edge already fences PCM.
     assert!(!receive(&mut session, first, started(PROACTIVE)));
     assert!(!receive_audio(
@@ -429,7 +429,7 @@ fn short_press_fences_proactive_audio_until_the_matching_terminal() {
         7,
         vec![1234]
     ));
-    assert!(session.button(false, || {}));
+    assert!(session.button(false, || 0));
     assert_eq!(session.status(), BusinessState::Idle);
 
     let (frame, milestone) = session.begin_send_milestone(first).unwrap();
@@ -474,7 +474,7 @@ fn short_press_fences_proactive_audio_until_the_matching_terminal() {
     let second = session.begin_connection(second_id, || {});
     assert!(session.connected(second));
     assert!(!receive(&mut session, first, started(PROACTIVE)));
-    assert!(session.button(true, || {}));
+    assert!(session.button(true, || 0));
     let (frame, milestone) = session.begin_send_milestone(second).unwrap();
     assert_eq!(frame, acquire(USER));
     assert_eq!((milestone.connection, milestone.epoch), (second_id, 1));
@@ -771,12 +771,15 @@ fn old_terminal_and_pcm_cannot_reopen_the_floor_or_clear_a_newer_press() {
     segment(&mut session, connection, PROACTIVE, 7);
     let old_frame = session.playback_frame(Instant::now(), 0, false).unwrap();
     let mut muted = false;
-    assert!(session.button(true, || muted = true));
+    assert!(session.button(true, || {
+        muted = true;
+        0
+    }));
     assert!(muted);
     assert!(!session.frame_is_current(&old_frame));
     assert!(!session.output_written(old_frame, 0..320));
-    assert!(session.button(false, || {}));
-    assert!(session.button(true, || {}));
+    assert!(session.button(false, || 0));
+    assert!(session.button(true, || 0));
     let epoch = USER.next().unwrap();
 
     for event in [
@@ -797,9 +800,18 @@ fn old_terminal_and_pcm_cannot_reopen_the_floor_or_clear_a_newer_press() {
     ));
     assert_eq!(session.status(), BusinessState::Listening);
     assert!(session.push_capture(session.capture_token().unwrap(), &[42]));
-    assert!(session.button(false, || {}));
+    assert!(session.button(false, || 0));
     assert_eq!(session.status(), BusinessState::Thinking);
-    assert_eq!(session.begin_send(connection), Some(acquire(USER)));
+    assert_eq!(
+        session.begin_send(connection),
+        Some(uplink(DeviceEvent::AcquireFloor {
+            epoch: USER,
+            interrupted: Some(protocol::voice::PlayoutCursor {
+                segment: 7,
+                played_samples: 0
+            }),
+        }))
+    );
     assert_eq!(
         session.begin_send(connection),
         Some(uplink(DeviceEvent::CancelFloor { epoch: USER }))
@@ -839,10 +851,10 @@ fn working_is_visible_between_audible_segments_and_terminals_settle_immediately(
         let mut session = Session::new();
         let connection = session.begin_connection(Uuid::nil(), || {});
         assert!(session.connected(connection));
-        assert!(session.button(true, || {}));
+        assert!(session.button(true, || 0));
         assert_eq!(session.status(), BusinessState::Listening);
         assert!(session.push_capture(session.capture_token().unwrap(), &[42]));
-        assert!(session.button(false, || {}));
+        assert!(session.button(false, || 0));
         assert_eq!(session.status(), BusinessState::Thinking);
         for _ in 0..3 {
             assert!(session.begin_send(connection).is_some());
@@ -901,7 +913,7 @@ fn failure_while_held_stops_capture_until_a_fresh_press() {
     let mut session = Session::new();
     let connection = session.begin_connection(Uuid::nil(), || {});
     assert!(session.connected(connection));
-    assert!(session.button(true, || {}));
+    assert!(session.button(true, || 0));
     assert_eq!(session.begin_send(connection), Some(acquire(USER)));
     let token = session.capture_token().unwrap();
     assert!(session.push_capture(token, &[42]));
@@ -913,10 +925,10 @@ fn failure_while_held_stops_capture_until_a_fresh_press() {
     assert_eq!(session.status(), BusinessState::Error);
     assert_eq!(session.capture_token(), None);
     assert!(!session.push_capture(token, &[1]));
-    assert!(!session.button(true, || {}));
-    assert!(session.button(false, || {}));
+    assert!(!session.button(true, || 0));
+    assert!(session.button(false, || 0));
     assert!(session.begin_send(connection).is_none());
-    assert!(session.button(true, || {}));
+    assert!(session.button(true, || 0));
     assert_eq!(session.status(), BusinessState::Listening);
     assert_eq!(
         session.begin_send(connection),
@@ -934,7 +946,7 @@ fn disconnect_clears_output_and_requires_a_fresh_press_even_if_held() {
     drain(&mut session, 0..320);
     eof(&mut session, 320);
     assert_playback_ack(&mut session, first, PROACTIVE, 7);
-    session.button(true, || {});
+    session.button(true, || 0);
     let old_capture = session.capture_token().unwrap();
     assert_eq!(session.begin_send(first), Some(acquire(USER)));
     session.push_capture(old_capture, &[555]);
@@ -956,14 +968,14 @@ fn disconnect_clears_output_and_requires_a_fresh_press_even_if_held() {
         || panic!("late old downlink muted new socket")
     ));
     assert_eq!(session.status(), BusinessState::Idle);
-    session.button(false, || {});
+    session.button(false, || 0);
     assert!(session.begin_send(second).is_none());
-    session.button(true, || {});
+    session.button(true, || 0);
     session.push_capture(old_capture, &[444]);
     let capture = session.capture_token().unwrap();
     session.push_capture(capture, &[333]);
     assert_eq!(session.begin_send(first), None);
-    session.button(false, || {});
+    session.button(false, || 0);
     receive(&mut session, second, started(USER));
     assert_eq!(session.begin_send(second).unwrap(), acquire(USER));
     assert_eq!(
@@ -987,13 +999,13 @@ fn rapid_presses_discard_queued_audio_in_wire_order() {
     let connection = session.begin_connection(Uuid::nil(), || {});
     assert!(session.connected(connection));
     for _ in 0..3 {
-        assert!(session.button(true, || {}));
+        assert!(session.button(true, || 0));
         let token = session.capture_token().unwrap();
         session.push_capture(token, &[1; SAMPLES_PER_FRAME * 2]);
-        assert!(session.button(false, || {}));
+        assert!(session.button(false, || 0));
     }
-    assert!(session.button(true, || {}));
-    assert!(session.button(false, || {}));
+    assert!(session.button(true, || 0));
+    assert!(session.button(false, || 0));
 
     let mut epoch = USER;
     for index in 0..4 {
@@ -1028,7 +1040,7 @@ fn press_during_paused_write_keeps_the_in_flight_ack_first() {
         let (pressed, press_result) = mpsc::channel();
         let device = &device;
         scope.spawn(move || {
-            let changed = device.update(|session, mute| session.button(true, mute));
+            let changed = device.update(|session, _| session.button(true, || 0));
             pressed.send(changed).unwrap();
         });
         let changed = press_result.recv_timeout(WRITE_DEADLINE);
@@ -1036,12 +1048,12 @@ fn press_during_paused_write_keeps_the_in_flight_ack_first() {
             let old_token = device.with_session(|session| session.capture_token().unwrap());
             device
                 .update(|session, _| session.push_capture(old_token, &[1; SAMPLES_PER_FRAME * 2]));
-            device.update(|session, mute| session.button(false, mute));
-            device.update(|session, mute| session.button(true, mute));
+            device.update(|session, _| session.button(false, || 0));
+            device.update(|session, _| session.button(true, || 0));
             device.update(|session, _| session.push_capture(old_token, &[0x1234]));
             let token = device.with_session(|session| session.capture_token().unwrap());
             device.update(|session, _| session.push_capture(token, &[-2]));
-            device.update(|session, mute| session.button(false, mute));
+            device.update(|session, _| session.button(false, || 0));
         }
         wire.resume.send(()).unwrap();
         // 即使断言失败也先让写线程退出，避免把错误变成测试挂起。
@@ -1080,7 +1092,7 @@ fn callbacks_from_a_paused_socket_cannot_use_the_replacement_connection() {
     let device = Device::new(|| {});
     let old = device.begin_connection(Uuid::nil());
     assert!(device.update(|session, _| session.connected(old)));
-    assert!(device.update(|session, mute| session.button(true, mute)));
+    assert!(device.update(|session, _| session.button(true, || 0)));
 
     thread::scope(|scope| {
         let (wire, send) = PausedWire::new();
@@ -1089,8 +1101,8 @@ fn callbacks_from_a_paused_socket_cannot_use_the_replacement_connection() {
         assert!(device.update(|session, mute| session.disconnect(old, mute)));
         let connection = device.begin_connection(Uuid::nil());
         assert!(device.update(|session, _| session.connected(connection)));
-        assert!(device.update(|session, mute| session.button(false, mute)));
-        assert!(device.update(|session, mute| session.button(true, mute)));
+        assert!(device.update(|session, _| session.button(false, || 0)));
+        assert!(device.update(|session, _| session.button(true, || 0)));
         assert!(!device.update(|session, _| session.connected(old)));
         assert!(!device.update(|session, mute| session.disconnect(old, mute)));
         assert!(!device.update(|session, mute| {
@@ -1120,14 +1132,14 @@ fn microphone_read_crossing_release_and_press_is_discarded() {
     let mut session = Session::new();
     let connection = session.begin_connection(Uuid::nil(), || {});
     assert!(session.connected(connection));
-    assert!(session.button(true, || {}));
+    assert!(session.button(true, || 0));
     let old_token = session.capture_token().unwrap();
-    assert!(session.button(false, || {}));
-    assert!(session.button(true, || {}));
+    assert!(session.button(false, || 0));
+    assert!(session.button(true, || 0));
     let token = session.capture_token().unwrap();
     session.push_capture(old_token, &[0x1234]);
     session.push_capture(token, &[-2]);
-    assert!(session.button(false, || {}));
+    assert!(session.button(false, || 0));
 
     assert_eq!(
         std::iter::from_fn(|| session.begin_send(connection)).collect::<Vec<_>>(),
@@ -1150,15 +1162,15 @@ fn physical_edges_publish_immediate_listening_and_thinking() {
     let connection = session.begin_connection(Uuid::nil(), || {});
     assert!(session.connected(connection));
     assert_eq!(session.presentation_serial(), initial_serial);
-    assert!(session.button(true, || {}));
+    assert!(session.button(true, || 0));
     let pressed = session.presentation_serial();
     assert_ne!(pressed, initial_serial);
     assert_eq!(session.status(), BusinessState::Listening);
-    assert!(!session.button(true, || {}));
+    assert!(!session.button(true, || 0));
     assert_eq!(session.presentation_serial(), pressed);
     let token = session.capture_token().unwrap();
     session.push_capture(token, &[42]);
-    assert!(session.button(false, || {}));
+    assert!(session.button(false, || 0));
     assert_ne!(session.presentation_serial(), pressed);
     assert_eq!(session.status(), BusinessState::Thinking);
 }
@@ -1176,7 +1188,10 @@ fn only_physical_press_sends_little_endian_mono_between_down_and_up() {
     assert!(session.begin_send(connection).is_none());
 
     let mut muted = false;
-    assert!(session.button(true, || muted = true));
+    assert!(session.button(true, || {
+        muted = true;
+        0
+    }));
     assert!(muted);
     assert!(session.is_active());
     let token = session
@@ -1207,6 +1222,45 @@ fn only_physical_press_sends_little_endian_mono_between_down_and_up() {
         uplink(DeviceEvent::CommitFloor { epoch: USER }),
     );
     assert!(session.begin_send(connection).is_none());
+}
+
+#[test]
+fn barge_in_reports_only_current_segment_pcm_at_mute() {
+    for (completed, ack_queued, expected) in [(320, false, 0), (480, false, 160), (640, true, 320)]
+    {
+        let mut session = Session::new();
+        let connection = session.begin_connection(Uuid::nil(), || {});
+        assert!(session.connected(connection));
+        assert!(receive(&mut session, connection, started(PROACTIVE)));
+
+        // The first segment is already acknowledged. The board's PCM count keeps increasing.
+        segment(&mut session, connection, PROACTIVE, 7);
+        drain(&mut session, 0..320);
+        eof(&mut session, 320);
+        assert_playback_ack(&mut session, connection, PROACTIVE, 7);
+
+        segment(&mut session, connection, PROACTIVE, 8);
+        drain(&mut session, 320..640);
+        if ack_queued {
+            eof(&mut session, 640);
+        } else {
+            assert!(session.playback_frame(Instant::now(), 320, true).is_none());
+            assert_eq!(session.status(), BusinessState::Speaking);
+        }
+        assert!(session.button(true, || completed));
+        assert_eq!(session.status(), BusinessState::Listening);
+        assert_eq!(
+            session.begin_send(connection),
+            Some(uplink(DeviceEvent::AcquireFloor {
+                epoch: USER,
+                interrupted: Some(protocol::voice::PlayoutCursor {
+                    segment: 8,
+                    played_samples: expected,
+                }),
+            }))
+        );
+        assert!(session.begin_send(connection).is_none());
+    }
 }
 
 #[test]

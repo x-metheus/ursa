@@ -1,5 +1,6 @@
 //! Voice Server owns push-to-talk, speech I/O and playback acknowledgment.
 
+mod alignment;
 #[cfg(test)]
 mod memory_transport;
 #[cfg(test)]
@@ -22,7 +23,8 @@ use futures::{
     stream::{self, FuturesUnordered},
 };
 use protocol::voice::{
-    DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, TurnPhase, UplinkAudio, VoiceEvent,
+    DeviceEvent, DownlinkAudio, PlayoutCursor, TurnEpoch, TurnOrigin, TurnPhase, UplinkAudio,
+    VoiceEvent,
 };
 use tokio::{
     net::TcpListener,
@@ -37,7 +39,10 @@ use crate::agent::{
     ResultDelivery, ResultSegment, SpokenTurn,
 };
 
+pub use self::alignment::{AlignmentBoundary, AlignmentKind};
+
 use self::{
+    alignment::SegmentAlignment,
     transport::{
         DeviceTransport, DownlinkFrame, PlaybackWrite, TransportError, UplinkEvent, UplinkFrame,
     },
@@ -166,8 +171,18 @@ impl std::fmt::Display for SynthesisError {
 
 impl std::error::Error for SynthesisError {}
 
-/// Ordered 16 kHz mono PCM. Dropping the stream cancels synthesis.
-pub type SynthesisStream = Pin<Box<dyn Stream<Item = Result<Vec<i16>, SynthesisError>> + Send>>;
+/// An ordered stream of audio and optional alignment. Dropping it cancels synthesis.
+pub type SynthesisStream =
+    Pin<Box<dyn Stream<Item = Result<SynthesisEvent, SynthesisError>> + Send>>;
+
+/// Provider-independent output from one synthesis session.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SynthesisEvent {
+    /// Uncompressed 16 kHz mono PCM in segment order.
+    Pcm(Vec<i16>),
+    /// Optional finalized word or sentence boundary.
+    Alignment(AlignmentBoundary),
+}
 
 /// Text to speak or the explicit end of the segment's text input.
 #[derive(Debug)]
@@ -182,38 +197,54 @@ type PcmBlock = Result<Vec<i16>, SynthesisError>;
 /// count before enqueueing, and large blocks are sent in downlink-sized pieces.
 #[derive(Clone)]
 pub struct SynthesisOutput {
-    audio: mpsc::Sender<(PcmBlock, OwnedSemaphorePermit)>,
+    audio: mpsc::Sender<(Result<SynthesisEvent, SynthesisError>, OwnedSemaphorePermit)>,
     samples: Arc<Semaphore>,
 }
 
 impl SynthesisOutput {
-    pub async fn send(&self, block: PcmBlock) -> Result<(), mpsc::error::SendError<PcmBlock>> {
+    /// Publish PCM, splitting large blocks while preserving sample order.
+    pub async fn send(&self, block: PcmBlock) -> Result<(), mpsc::error::SendError<()>> {
         if let Ok(pcm) = &block
             && pcm.len() > protocol::SAMPLES_PER_FRAME
         {
             for samples in pcm.chunks(protocol::SAMPLES_PER_FRAME) {
-                if self.send_block(Ok(samples.to_vec())).await.is_err() {
-                    return Err(mpsc::error::SendError(block));
-                }
+                self.send_event(Ok(SynthesisEvent::Pcm(samples.to_vec())))
+                    .await?;
             }
             return Ok(());
         }
-        self.send_block(block).await
+        self.send_event(block.map(SynthesisEvent::Pcm)).await
     }
 
-    async fn send_block(&self, block: PcmBlock) -> Result<(), mpsc::error::SendError<PcmBlock>> {
-        let samples = block.as_ref().map_or(0, Vec::len) as u32;
+    /// Publish a boundary for text already submitted to synthesis. Boundaries of each kind
+    /// must advance in both text and PCM position. Providers may send them before the PCM.
+    pub async fn send_alignment(
+        &self,
+        boundary: AlignmentBoundary,
+    ) -> Result<(), mpsc::error::SendError<()>> {
+        self.send_event(Ok(SynthesisEvent::Alignment(boundary)))
+            .await
+    }
+
+    async fn send_event(
+        &self,
+        event: Result<SynthesisEvent, SynthesisError>,
+    ) -> Result<(), mpsc::error::SendError<()>> {
+        let samples = match &event {
+            Ok(SynthesisEvent::Pcm(pcm)) => pcm.len() as u32,
+            _ => 0,
+        };
         let permit = tokio::select! {
             biased;
-            () = self.audio.closed() => return Err(mpsc::error::SendError(block)),
+            () = self.audio.closed() => return Err(mpsc::error::SendError(())),
             permit = self.samples.clone().acquire_many_owned(samples) => {
                 permit.expect("synthesis sample budget remains open")
             }
         };
         self.audio
-            .send((block, permit))
+            .send((event, permit))
             .await
-            .map_err(|mpsc::error::SendError((block, _))| mpsc::error::SendError(block))
+            .map_err(|_| mpsc::error::SendError(()))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -483,6 +514,7 @@ struct SegmentAudio {
     id: u64,
     source: SegmentSource,
     text: String,
+    alignment: SegmentAlignment,
     input: Option<SynthesisText>,
     audio: stream::Peekable<SynthesisStream>,
     started_at: Instant,
@@ -518,6 +550,7 @@ impl SegmentAudio {
             id,
             source,
             text,
+            alignment: SegmentAlignment::default(),
             input: Some(input),
             audio: audio.peekable(),
             started_at,
@@ -532,7 +565,27 @@ impl SegmentAudio {
         if self.write_started.is_some() {
             return pending().await;
         }
-        self.audio.next().await
+        self.peek_pcm().await;
+        match self.audio.next().await {
+            Some(Ok(SynthesisEvent::Pcm(pcm))) => Some(Ok(pcm)),
+            Some(Err(error)) => Some(Err(error)),
+            None => None,
+            Some(Ok(SynthesisEvent::Alignment(_))) => unreachable!("alignment was consumed"),
+        }
+    }
+
+    /// Collect metadata without taking the first PCM or error from a prefetched segment.
+    async fn peek_pcm(&mut self) -> bool {
+        loop {
+            match Pin::new(&mut self.audio).peek().await {
+                Some(Ok(SynthesisEvent::Alignment(boundary))) => {
+                    self.alignment.record(&self.text, *boundary);
+                    let _ = self.audio.next().await;
+                }
+                Some(Ok(SynthesisEvent::Pcm(samples))) => return !samples.is_empty(),
+                _ => return false,
+            }
+        }
     }
 
     fn speak(&mut self, text: String) -> Result<(), SynthesisError> {
@@ -560,6 +613,7 @@ enum SegmentPlayback {
         segment: u64,
         source: SegmentSource,
         text: String,
+        alignment: SegmentAlignment,
         started_at: Instant,
         sent_at: Option<time::Instant>,
         audio_frames: u64,
@@ -740,6 +794,7 @@ impl Playback {
             segment: segment.id,
             source: segment.source,
             text: segment.text,
+            alignment: segment.alignment,
             started_at: segment.started_at,
             sent_at: None,
             audio_frames: segment.audio_frames,
@@ -751,10 +806,7 @@ impl Playback {
         if let Some(QueuedReply::Prepared(segment)) = queued
             && segment.prefetched_at.is_none()
         {
-            let ready = Pin::new(&mut segment.audio)
-                .peek()
-                .await
-                .is_some_and(|block| block.as_ref().is_ok_and(|pcm| !pcm.is_empty()));
+            let ready = segment.peek_pcm().await;
             let after = segment.started_at.elapsed();
             segment.prefetched_at = Some(after);
             return Work::Prefetched {
@@ -789,6 +841,62 @@ impl Playback {
             SegmentSource::Result(result) => Some(result),
         };
         Some((sent_at.elapsed(), audio_frames, result))
+    }
+
+    /// Take the source for a positive cursor supported by this segment's transport progress.
+    /// A missing prefix still carries positive playback evidence for a background result.
+    fn interrupt(
+        &mut self,
+        cursor: PlayoutCursor,
+        in_flight: Option<PlaybackWrite>,
+        epoch: TurnEpoch,
+    ) -> Option<(SegmentSource, Option<String>)> {
+        let (id, written, complete, text, alignment) = match &self.segment {
+            SegmentPlayback::Idle => return None,
+            SegmentPlayback::Streaming { segment } => (
+                segment.id,
+                segment.audio_samples,
+                None,
+                &segment.text,
+                &segment.alignment,
+            ),
+            SegmentPlayback::AwaitingAcknowledgment {
+                segment,
+                audio_samples,
+                text,
+                alignment,
+                ..
+            } => (
+                *segment,
+                *audio_samples,
+                Some(*audio_samples),
+                text,
+                alignment,
+            ),
+        };
+        // A peer can read the frame before the local flush reports completion.
+        // Only a frame already staged in the socket can participate in this race.
+        let pending_samples = match in_flight {
+            Some(PlaybackWrite::Audio {
+                epoch: writing_epoch,
+                segment,
+                samples,
+            }) if complete.is_none() && epoch == writing_epoch && id == segment => samples as u64,
+            _ => 0,
+        };
+        if cursor.segment != id
+            || cursor.played_samples == 0
+            || cursor.played_samples > written + pending_samples
+        {
+            return None;
+        }
+        let prefix = alignment.prefix(text, cursor.played_samples, complete);
+        let source = match std::mem::replace(&mut self.segment, SegmentPlayback::Idle) {
+            SegmentPlayback::Streaming { segment } => segment.source,
+            SegmentPlayback::AwaitingAcknowledgment { source, .. } => source,
+            SegmentPlayback::Idle => unreachable!("cursor matched the active segment"),
+        };
+        Some((source, prefix))
     }
 
     fn active_segment(&self) -> Option<(u64, &SegmentSource)> {
@@ -884,8 +992,19 @@ async fn session(
                                     Phase::Reply(_) | Phase::StartingReply { .. } => "playback interrupted",
                                     _ => "recording interrupted",
                                 };
-                                let segment = match &phase {
-                                    Phase::Reply(playback) => playback.active_segment().map(|(segment, _)| segment),
+                                let segment = match &mut phase {
+                                    Phase::Reply(playback) => {
+                                        let active = playback.active_segment();
+                                        let segment = active.map(|(segment, _)| segment);
+                                        if matches!(active, Some((_, SegmentSource::Reply(_))))
+                                            && let Some(cursor) = interrupted
+                                            && let Some((SegmentSource::Reply(settlement), Some(played_text))) =
+                                                playback.interrupt(cursor, transport.in_flight_playback(), previous)
+                                        {
+                                            settlement.accept(played_text);
+                                        }
+                                        segment
+                                    }
                                     _ => None,
                                 };
                                 let unconfirmed_count = usize::from(segment.is_some());

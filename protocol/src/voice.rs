@@ -92,10 +92,12 @@ pub enum TurnPhase {
     Working,
 }
 
+/// The device's hardware-confirmed lower bound on playout of a spoken segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlayoutCursor {
     pub segment: u64,
+    /// Segment PCM samples, excluding underrun padding and audio still waiting to play.
     pub played_samples: u64,
 }
 

@@ -50,6 +50,12 @@ impl PlaybackFrame {
     pub fn samples(&self) -> &[i16] {
         &self.samples[..self.len]
     }
+
+    /// Number of segment PCM samples at the start of this frame.
+    #[cfg(target_os = "espidf")]
+    pub fn pcm_samples(&self) -> usize {
+        self.pcm_samples
+    }
 }
 
 pub struct JitterBuffer {
@@ -143,6 +149,11 @@ impl JitterBuffer {
 
     pub fn frame_is_current(&self, frame: &PlaybackFrame) -> bool {
         self.clear_serial == frame.generation
+    }
+
+    /// Cumulative valid PCM received in the current clear generation.
+    pub fn received_samples(&self) -> u64 {
+        self.received_samples
     }
 
     pub fn mark_end(&mut self, id: u64) {

@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use protocol::voice::{
-    DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, TurnPhase, UplinkAudio, VoiceEvent,
+    DeviceEvent, DownlinkAudio, PlayoutCursor, TurnEpoch, TurnOrigin, TurnPhase, UplinkAudio,
+    VoiceEvent,
 };
 use protocol::{BusinessState, SAMPLES_PER_FRAME};
 use uuid::Uuid;
@@ -33,6 +34,7 @@ enum Outgoing {
         playback: u64,
         epoch: TurnEpoch,
         segment: u64,
+        played_samples: u64,
     },
 }
 
@@ -99,6 +101,7 @@ pub struct Session {
     latest_segment: Option<u64>,
     receiving_segment: Option<u64>,
     playback_segment: Option<u64>,
+    segment_pcm_start: u64,
     first_pcm_reported: bool,
     #[cfg(target_os = "espidf")]
     dma_written: bool,
@@ -132,6 +135,7 @@ impl Session {
             latest_segment: None,
             receiving_segment: None,
             playback_segment: None,
+            segment_pcm_start: 0,
             first_pcm_reported: false,
             #[cfg(target_os = "espidf")]
             dma_written: false,
@@ -181,7 +185,8 @@ impl Session {
             self.error_since = Some(Instant::now());
             self.input_serial = self.input_serial.wrapping_add(1);
         } else {
-            self.clear_playback(mute);
+            mute();
+            self.clear_playback();
         }
     }
 
@@ -200,10 +205,12 @@ impl Session {
         self.committed = false;
         self.working = false;
         self.error_since = None;
-        self.clear_playback(mute);
+        mute();
+        self.clear_playback();
     }
 
-    pub fn button(&mut self, held: bool, mute: impl FnOnce()) -> bool {
+    /// On press, mute and snapshot the board's confirmed PCM before invalidating the old turn.
+    pub fn button(&mut self, held: bool, mute: impl FnOnce() -> u64) -> bool {
         let pressed_at = Instant::now();
         if self.button_held == held {
             return false;
@@ -212,11 +219,13 @@ impl Session {
         self.input_serial = self.input_serial.wrapping_add(1);
         if held {
             let previous_epoch = self.epoch_number();
-            let interrupted_segment = self.playback_segment.unwrap_or(0);
-            let was_playing = self.audible || self.playback_segment.is_some();
-            self.advance_turn();
-            self.clear_playback(mute);
+            let completed_pcm = mute();
             let muted_after = pressed_at.elapsed();
+            let interrupted = self.interrupted_playout(completed_pcm);
+            let interrupted_segment = interrupted.map_or(0, |cursor| cursor.segment);
+            let was_playing = self.audible || interrupted.is_some();
+            self.advance_turn();
+            self.clear_playback();
             self.committed = false;
             self.working = false;
             self.error_since = None;
@@ -233,14 +242,15 @@ impl Session {
                     self.queue
                         .push_back(Outgoing::Control(DeviceEvent::AcquireFloor {
                             epoch,
-                            interrupted: None,
+                            interrupted,
                         }));
                 } else {
                     // A new connection starts a fresh epoch range. Playback is already muted.
                     self.reset_link(|| {});
                 }
             }
-            log::info!("BOOT 按键稳定沿按下 connection={} epoch={} previous_epoch={} interrupted_segment={} input_serial={} replay={} mute_us={} mute_ms={}",
+            let played_samples = interrupted.map(|cursor| cursor.played_samples);
+            log::info!("BOOT 按键稳定沿按下 connection={} epoch={} previous_epoch={} interrupted_segment={} played_samples={played_samples:?} input_serial={} replay={} mute_us={} mute_ms={}",
                 self.correlation_id, self.epoch_number(), previous_epoch, interrupted_segment, self.input_serial,
                 was_playing, muted_after.as_micros(), muted_after.as_millis());
         } else {
@@ -395,10 +405,34 @@ impl Session {
         None
     }
 
-    /// 静音并作废缓冲、在途的播放帧和待发送的 Playback acknowledgment。
+    fn interrupted_playout(&self, completed_pcm: u64) -> Option<PlayoutCursor> {
+        if let Some(segment) = self.playback_segment {
+            let played_samples = completed_pcm
+                .saturating_sub(self.segment_pcm_start)
+                .min(self.playback.received_samples() - self.segment_pcm_start);
+            return Some(PlayoutCursor {
+                segment,
+                played_samples,
+            });
+        }
+        // A drained segment can have a queued ACK that the press will invalidate.
+        // An ACK already taken by the sole socket writer precedes AcquireFloor on the wire.
+        self.queue.iter().rev().find_map(|item| match item {
+            Outgoing::PlaybackAck {
+                segment,
+                played_samples,
+                ..
+            } => Some(PlayoutCursor {
+                segment: *segment,
+                played_samples: *played_samples,
+            }),
+            _ => None,
+        })
+    }
+
+    /// 作废已静音的缓冲、在途的播放帧和待发送的 Playback acknowledgment。
     /// 保留最近的段号，使被清空的段不能继续接收音频或匹配段尾。
-    fn clear_playback(&mut self, mute: impl FnOnce()) {
-        mute();
+    fn clear_playback(&mut self) {
         self.audible = false;
         self.playback.clear();
         self.receiving_segment = None;
@@ -469,6 +503,7 @@ impl Session {
         self.latest_segment = Some(segment);
         self.receiving_segment = Some(segment);
         self.playback_segment = Some(segment);
+        self.segment_pcm_start = self.playback.received_samples();
         self.working = false;
         self.reset_playback_milestones();
         true
@@ -565,7 +600,8 @@ impl Session {
                 self.turn = None;
                 self.user_fence = None;
                 self.advance_turn();
-                self.clear_playback(mute);
+                mute();
+                self.clear_playback();
                 self.committed = false;
                 self.working = false;
                 self.error_since = matches!(event, VoiceEvent::TurnFailed { .. }).then_some(now);
@@ -608,6 +644,7 @@ impl Session {
                     .turn
                     .expect("drained segment belongs to an active turn"),
                 segment,
+                played_samples: self.playback.received_samples() - self.segment_pcm_start,
             });
         }
         self.playback.pull_frame(now)

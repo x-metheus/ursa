@@ -26,8 +26,8 @@ use crate::{
     config::{Endpoint, ProviderKind},
     providers::speech::synthesize_streaming,
     voice_server::{
-        OpenSynthesis, SynthesisContext, SynthesisError, SynthesisErrorKind, SynthesisSession,
-        SynthesisStream,
+        OpenSynthesis, SynthesisContext, SynthesisError, SynthesisErrorKind, SynthesisEvent,
+        SynthesisSession, SynthesisStream,
     },
 };
 
@@ -435,6 +435,14 @@ async fn receive(audio: &mut SynthesisStream) -> Option<Result<Vec<i16>, Synthes
     timeout(LIMIT, audio.next())
         .await
         .expect("synthesis did not progress")
+        .map(|event| {
+            event.map(|event| match event {
+                SynthesisEvent::Pcm(pcm) => pcm,
+                SynthesisEvent::Alignment(_) => {
+                    panic!("unexpected alignment from the PCM provider")
+                }
+            })
+        })
 }
 
 async fn assert_error(audio: &mut SynthesisStream, expected: SynthesisErrorKind) -> SynthesisError {

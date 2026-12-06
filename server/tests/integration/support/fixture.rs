@@ -16,8 +16,8 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use protocol::voice::{
-    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, TurnEpoch, TurnOrigin, UplinkAudio,
-    VoiceEvent,
+    CONNECTION_ID_HEADER, DeviceEvent, DownlinkAudio, PlayoutCursor, TurnEpoch, TurnOrigin,
+    UplinkAudio, VoiceEvent,
 };
 use rig::{
     AgentBuilder,
@@ -481,20 +481,25 @@ impl Device {
     }
 
     pub async fn acquire(&mut self) -> TurnEpoch {
+        self.acquire_with_cursor(None).await
+    }
+
+    async fn acquire_with_cursor(&mut self, interrupted: Option<PlayoutCursor>) -> TurnEpoch {
         let epoch = self
             .last_user
             .map_or(TurnEpoch::FIRST_USER, |epoch| epoch.next().unwrap());
         self.last_user = Some(epoch);
-        self.send_event(DeviceEvent::AcquireFloor {
-            epoch,
-            interrupted: None,
-        })
-        .await;
+        self.send_event(DeviceEvent::AcquireFloor { epoch, interrupted })
+            .await;
         epoch
     }
 
     pub async fn press(&mut self) {
-        let epoch = self.acquire().await;
+        self.press_with_cursor(None).await;
+    }
+
+    pub async fn press_with_cursor(&mut self, interrupted: Option<PlayoutCursor>) {
+        let epoch = self.acquire_with_cursor(interrupted).await;
         if let Some(previous) = self.active {
             assert_eq!(
                 self.receive().await,

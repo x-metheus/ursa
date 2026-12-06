@@ -91,7 +91,7 @@ async fn reconnect_replaces_a_half_open_device_during_recording_and_playout() {
         assert_eq!(session.capture_token(), None);
         assert!(!session.push_capture(stale_capture, &[12]));
         assert!(session.begin_send(playing.generation).is_none());
-        assert!(session.button(false, || {}));
+        assert!(session.button(false, || 0));
         assert!(
             session.begin_send(playing.generation).is_none(),
             "releasing the old press sent a frame"
@@ -218,7 +218,7 @@ impl Link {
     }
 
     async fn press(&mut self, session: &mut Session) {
-        assert!(session.button(true, || {}));
+        assert!(session.button(true, || 0));
         self.flush_uplink(session).await;
         self.expect(
             session,
@@ -232,7 +232,7 @@ impl Link {
 
     async fn release(&mut self, session: &mut Session, sample: i16) {
         assert!(session.push_capture(session.capture_token().unwrap(), &[sample]));
-        assert!(session.button(false, || {}));
+        assert!(session.button(false, || 0));
         self.flush_uplink(session).await;
     }
 

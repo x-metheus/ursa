@@ -113,12 +113,12 @@ async fn short_press_fences_in_flight_playback_and_the_next_ack_waits_for_board_
         let stale = TurnEpoch::FIRST_PROACTIVE;
         let next = stale.next().unwrap();
 
-        assert!(wire.session.button(true, || {}));
+        assert!(wire.session.button(true, || 0));
         // Leave AcquireFloor queued locally while the server attempts to start speaking.
         assert!(!wire.control(proactive(stale)).await);
         assert!(!wire.pcm(stale, 1).await);
         wire.assert_muted();
-        assert!(wire.session.button(false, || {}));
+        assert!(wire.session.button(false, || 0));
         assert_eq!(wire.session.status(), BusinessState::Idle);
         assert_eq!(
             wire.uplink_control().await,
@@ -182,7 +182,7 @@ async fn short_press_fences_in_flight_playback_and_the_next_ack_waits_for_board_
         );
         assert!(wire.session.begin_send(wire.connection).is_none());
 
-        assert!(wire.session.button(true, || {}));
+        assert!(wire.session.button(true, || 0));
         assert!(!wire.control(VoiceEvent::TurnEnded { epoch: user }).await);
         let later = next.next().unwrap();
         assert!(!wire.control(proactive(later)).await);

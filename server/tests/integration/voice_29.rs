@@ -8,7 +8,7 @@ use axum::{
     routing::post,
 };
 use futures::{SinkExt, StreamExt, stream};
-use protocol::voice::{DeviceEvent, TurnEpoch};
+use protocol::voice::{DeviceEvent, PlayoutCursor, TurnEpoch};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -144,16 +144,26 @@ async fn button_discards_synthesis_prepared_for_the_next_segment() {
         let mut device = Device::connect(&url).await;
         let (opening, prepared_session) = prepare_slow_station(&mut device, &mut fixture).await;
 
-        device.press().await;
+        device
+            .press_with_cursor(Some(PlayoutCursor {
+                segment: opening,
+                played_samples: 1,
+            }))
+            .await;
         fixture.gates.slow_reply.notify_one();
         device.acknowledge(opening).await;
         device.record_sample(22).await;
         assert_eq!(fixture.events.recv().await.unwrap(), json!({"asr":22}));
         let request = fixture.events.recv().await.unwrap();
         assert!(has_message(&request["model"], "user", FOLLOW_UP));
+        assert!(has_message(
+            &request["model"],
+            "assistant",
+            "I'll look up the…"
+        ));
         assert!(!has_message(&request["model"], "assistant", SLOW_OPENING));
         assert!(!has_message(&request["model"], "assistant", SLOW_REPLY));
-        assert!(has_message(&request["model"], "tool", RESULT));
+        assert_station_tool_exchange(&request["model"], "slow");
         let (follow_session, text) = fixture.synthesis.recv().await.unwrap();
         assert_ne!(follow_session, prepared_session);
         assert_eq!(text, FOLLOW_REPLY);
@@ -399,6 +409,10 @@ fn has_message(messages: &Value, role: &str, text: &str) -> bool {
 }
 
 fn assert_tool_exchange(messages: &Value) {
+    assert_station_tool_exchange(messages, "test");
+}
+
+fn assert_station_tool_exchange(messages: &Value, station: &str) {
     let messages = messages.as_array().unwrap();
     let call = messages
         .iter()
@@ -408,7 +422,7 @@ fn assert_tool_exchange(messages: &Value) {
     assert_eq!(call["function"]["name"], "station_reading");
     assert_eq!(
         serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
-        json!({"station":"test"})
+        json!({"station":station})
     );
     let result = messages
         .iter()

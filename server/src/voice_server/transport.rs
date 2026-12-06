@@ -203,6 +203,11 @@ pub(super) trait DeviceTransport: Send {
     /// Whether playback can advance while keeping capacity for floor and terminal signals.
     fn playback_room(&self) -> bool;
 
+    /// A playback frame staged in the socket that the peer may have read before we report `Written`.
+    fn in_flight_playback(&self) -> Option<PlaybackWrite> {
+        None
+    }
+
     /// Drop an epoch's queued audio, segment ends and progress. A frame already
     /// writing must finish in wire order. Floor and terminal signals stay queued.
     fn discard_queued_playback(&mut self, epoch: TurnEpoch);

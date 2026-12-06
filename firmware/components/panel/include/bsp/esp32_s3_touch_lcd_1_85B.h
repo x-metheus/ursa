@@ -190,13 +190,14 @@ esp_err_t ursa_audio_write(const int16_t *mono, int samples, ursa_audio_range_t 
 uint64_t ursa_audio_generation(void);
 
 /** 单个播放任务送入单声道 PCM，板级按双 32 位槽打包。
+ * valid_pcm 是帧首属于 Spoken segment 的样本数，剩余样本是填充。
  * accepted 必须非空，返回本次在给定代数下接收的绝对帧区间 [start, end)，计入显式写入的静音。
  * ESP_OK 表示全部接收。超时或清空取消时仍返回已经接收的前缀，无接收时返回 [0, 0)。
  * 接收只表示进入播放队列。清空可能丢弃这些样本；排空位置由 ursa_audio_output_position 报告。
  * 播放期间不得并行调用 esp_codec_dev_write。
  */
-esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, uint64_t generation,
-                                      ursa_audio_range_t *accepted);
+esp_err_t ursa_audio_write_generation(const int16_t *mono, int samples, int valid_pcm,
+                                      uint64_t generation, ursa_audio_range_t *accepted);
 
 /** Greatest endpoint proven past GDMA/I2S FIFOs by a subsequent descriptor EOF.
  * Never estimated from time or queue emptiness; adds at most one descriptor's latency.
@@ -211,8 +212,8 @@ uint64_t ursa_audio_output_position(void);
  */
 bool ursa_audio_output_active(void);
 
-/** Discard staged PCM immediately; already assigned DMA descriptors may still play. */
-void ursa_audio_clear(void);
+/** Mute and discard staged PCM, returning the valid PCM confirmed in the previous generation. */
+uint64_t ursa_audio_clear(void);
 
 /**
  * @brief Get codec I2S interface (initialized in bsp_audio_init)
