@@ -17,8 +17,8 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::{
     agent::ConnectionId,
     voice_server::{
-        SynthesisContext, SynthesisError, SynthesisErrorKind, SynthesisInput, SynthesisOutput,
-        SynthesisSession,
+        AlignmentBoundary, AlignmentKind, SynthesisContext, SynthesisError, SynthesisErrorKind,
+        SynthesisInput, SynthesisOutput, SynthesisSession,
     },
 };
 
@@ -304,6 +304,95 @@ enum SessionEnd {
     Cancelled,
 }
 
+#[derive(Default)]
+struct SentenceAlignment {
+    submitted: String,
+    text_end: usize,
+    sample_end: u64,
+    sentence_start: Option<u64>,
+}
+
+impl SentenceAlignment {
+    fn finish_sentence(&mut self, metadata: &Value) -> Option<Vec<AlignmentBoundary>> {
+        let sample_start = self.sentence_start.take()?;
+        let sentence = metadata.get("text")?.as_str()?;
+        if self.sample_end <= sample_start || !sentence.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        exact_prefix(&self.submitted[self.text_end..], sentence)?;
+        let mut boundaries = Vec::new();
+        if let Some(words) = metadata.get("words").and_then(Value::as_array) {
+            let mut word_text_end = 0;
+            let mut word_sample_end = sample_start;
+            for word in words {
+                let Some(boundary) = word_boundary(
+                    word,
+                    sentence,
+                    word_text_end,
+                    word_sample_end,
+                    self.sample_end,
+                ) else {
+                    break;
+                };
+                word_text_end = boundary.text_end;
+                word_sample_end = boundary.sample_end;
+                boundaries.push(AlignmentBoundary {
+                    text_end: self.text_end + boundary.text_end,
+                    ..boundary
+                });
+            }
+        }
+        self.text_end += sentence.len();
+        boundaries.push(AlignmentBoundary {
+            kind: AlignmentKind::Sentence,
+            text_end: self.text_end,
+            sample_end: self.sample_end,
+        });
+        Some(boundaries)
+    }
+}
+
+fn exact_prefix(source: &str, text: &str) -> Option<()> {
+    let rest = source.strip_prefix(text)?;
+    // A normalized token can coincide with the beginning of a longer source word.
+    let splits_ascii_word = text.ends_with(|ch: char| ch.is_ascii_alphanumeric())
+        && rest.starts_with(|ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '\'' | '’'));
+    (!splits_ascii_word).then_some(())
+}
+
+fn word_boundary(
+    metadata: &Value,
+    sentence: &str,
+    previous_text_end: usize,
+    previous_sample_end: u64,
+    sentence_sample_end: u64,
+) -> Option<AlignmentBoundary> {
+    let word = metadata.get("word")?.as_str()?;
+    if !word.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let remaining =
+        sentence[previous_text_end..].trim_start_matches(|ch: char| !ch.is_alphanumeric());
+    exact_prefix(remaining, word)?;
+    // The documented timestamps are seconds from the start of the session.
+    // https://www.volcengine.com/docs/6561/1329505
+    let start = timestamp_sample(metadata.get("startTime")?)?;
+    let end = timestamp_sample(metadata.get("endTime")?)?;
+    (previous_sample_end <= start && start < end && end <= sentence_sample_end).then_some(
+        AlignmentBoundary {
+            kind: AlignmentKind::Word,
+            text_end: sentence.len() - remaining.len() + word.len(),
+            sample_end: end,
+        },
+    )
+}
+
+fn timestamp_sample(value: &Value) -> Option<u64> {
+    let seconds = Duration::try_from_secs_f64(value.as_f64()?).ok()?;
+    let scaled = seconds.as_nanos() * u128::from(protocol::SAMPLE_RATE_HZ);
+    u64::try_from(scaled.div_ceil(1_000_000_000)).ok()
+}
+
 async fn stream_session(
     socket: &mut Socket,
     id: &str,
@@ -316,6 +405,7 @@ async fn stream_session(
     let mut input_finished = false;
     let mut heard_audio = false;
     let mut deadline = None;
+    let mut alignment = Some(SentenceAlignment::default());
     loop {
         tokio::select! {
             error = wait_for_deadline(deadline) => return Err(error),
@@ -324,6 +414,9 @@ async fn stream_session(
                     Some(SynthesisInput::Text(text)) => {
                         let write_deadline = deadline.unwrap_or_else(|| Deadline::new(SynthesisErrorKind::FirstAudio, timeouts.first_audio));
                         let event = TtsClientEvent::TaskRequest(id);
+                        if let Some(tracker) = &mut alignment {
+                            tracker.submitted.push_str(&text);
+                        }
                         write_deadline.run(send(socket, event, &synthesis_payload(event, voice, Some(text)))).await?;
                         if deadline.is_none() {
                             deadline = Some(write_deadline);
@@ -350,6 +443,13 @@ async fn stream_session(
                             epoch = timing.epoch.map(u64::from), segment = timing.segment,
                             ttfa_ms = timing.started.elapsed().as_millis(), "first TTS audio received");
                     }
+                    if let Some(tracker) = &mut alignment {
+                        if tracker.sentence_start.is_some() {
+                            tracker.sample_end += pcm.len() as u64;
+                        } else {
+                            alignment = None;
+                        }
+                    }
                     if audio.send(Ok(pcm)).await.is_err() {
                         return Ok(SessionEnd::Cancelled);
                     }
@@ -360,7 +460,27 @@ async fn stream_session(
                         Deadline::new(SynthesisErrorKind::Stall, timeouts.stall)
                     });
                 }
-                TtsServerEvent::SentenceBoundary => {}
+                TtsServerEvent::SentenceStarted => {
+                    if let Some(tracker) = &mut alignment
+                        && tracker.sentence_start.replace(tracker.sample_end).is_some()
+                    {
+                        alignment = None;
+                    }
+                }
+                TtsServerEvent::SentenceEnded(metadata) => {
+                    let boundaries = alignment.as_mut().zip(metadata.as_ref())
+                        .and_then(|(tracker, metadata)| tracker.finish_sentence(metadata));
+                    if let Some(boundaries) = boundaries {
+                        for boundary in boundaries {
+                            if audio.send_alignment(boundary).await.is_err() {
+                                return Ok(SessionEnd::Cancelled);
+                            }
+                        }
+                    } else {
+                        // Without a matched sentence, a later repeated phrase has no provable offset.
+                        alignment = None;
+                    }
+                }
                 TtsServerEvent::SessionFinished if input_finished => return Ok(SessionEnd::Finished),
                 _ => return Err(SynthesisError::new(SynthesisErrorKind::Protocol, "unexpected synthesis event before session completion")),
             }

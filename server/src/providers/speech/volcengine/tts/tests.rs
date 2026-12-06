@@ -26,8 +26,8 @@ use crate::{
     config::{Endpoint, ProviderKind},
     providers::speech::synthesize_streaming,
     voice_server::{
-        OpenSynthesis, SynthesisContext, SynthesisError, SynthesisErrorKind, SynthesisEvent,
-        SynthesisSession, SynthesisStream,
+        AlignmentBoundary, AlignmentKind, OpenSynthesis, SynthesisContext, SynthesisError,
+        SynthesisErrorKind, SynthesisEvent, SynthesisSession, SynthesisStream,
     },
 };
 
@@ -199,6 +199,59 @@ async fn assert_segment(open: &OpenSynthesis, text: &str, expected: &[&[i16]]) {
 
 fn open_loopback(endpoint: Endpoint) -> OpenSynthesis {
     synthesize_streaming(endpoint, Some("fixture-voice".into()))
+}
+
+#[tokio::test]
+async fn bidirectional_alignment_uses_exact_source_text_and_session_pcm_offsets() {
+    let (endpoint, server) = loopback(|mut peer| async move {
+        let id = start_session(&mut peer).await;
+        assert_task_request(&mut peer, &id, "Go ").await;
+        assert_task_request(&mut peer, &id, "now. 12 apples. Fine. Fine.").await;
+        finish_request(&mut peer, &id).await;
+        let alignments = [
+            br#"{"text":"Go now.","words":[{"word":"Go","startTime":0,"endTime":0.005},{"word":"now","startTime":0.005,"endTime":0.02}]}"#.as_slice(),
+            br#"{"text":" 12 apples.","words":[{"word":"\u5341\u4e8c","startTime":0.010,"endTime":0.014},{"word":"apples","startTime":0.014,"endTime":0.019}]}"#,
+            b"{",
+            br#"{"text":" Fine."}"#,
+        ];
+        for alignment in alignments {
+            event(&mut peer, 350, &id, b"{}").await;
+            event(&mut peer, 352, &id, &[0; 320]).await;
+            event(&mut peer, 351, &id, alignment).await;
+        }
+        event(&mut peer, 152, &id, b"{}").await;
+    }).await;
+    let session = start_segment(&open_loopback(endpoint), "Go ");
+    session.speak("now. 12 apples. Fine. Fine.").unwrap();
+    let events: Vec<_> = timeout(LIMIT, session.finish().try_collect())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        events,
+        [
+            SynthesisEvent::Pcm(vec![0; 160]),
+            SynthesisEvent::Alignment(AlignmentBoundary {
+                kind: AlignmentKind::Word,
+                text_end: 2,
+                sample_end: 80
+            }),
+            SynthesisEvent::Alignment(AlignmentBoundary {
+                kind: AlignmentKind::Sentence,
+                text_end: 7,
+                sample_end: 160
+            }),
+            SynthesisEvent::Pcm(vec![0; 160]),
+            SynthesisEvent::Alignment(AlignmentBoundary {
+                kind: AlignmentKind::Sentence,
+                text_end: 18,
+                sample_end: 320
+            }),
+            SynthesisEvent::Pcm(vec![0; 160]),
+            SynthesisEvent::Pcm(vec![0; 160]),
+        ]
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]

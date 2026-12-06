@@ -152,7 +152,8 @@ pub(super) enum TtsServerEvent {
     ConnectionFinished,
     SessionStarted,
     SessionFinished,
-    SentenceBoundary,
+    SentenceStarted,
+    SentenceEnded(Option<serde_json::Value>),
     Audio(Vec<i16>),
     Unknown(u32),
 }
@@ -228,8 +229,8 @@ pub(super) fn parse_tts_response(
             "unexpected ID for synthesis event {event}"
         )));
     }
-    let payload = take_tts_payload(&mut body)?;
     if event == 352 {
+        let payload = take_tts_payload(&mut body)?;
         if message_type != MSG_TYPE_AUDIO_SERVER_RESPONSE || encoding != 0 {
             return Err(tts_protocol_error(
                 "expected raw PCM in synthesis audio frame",
@@ -248,12 +249,21 @@ pub(super) fn parse_tts_response(
     if message_type != MSG_TYPE_FULL_SERVER_RESPONSE || encoding != 0x10 {
         return Err(tts_protocol_error("expected a JSON synthesis event"));
     }
+    if event == 350 {
+        return Ok(TtsServerEvent::SentenceStarted);
+    }
+    if event == 351 {
+        let metadata = take_tts_payload(&mut body)
+            .ok()
+            .and_then(|payload| serde_json::from_slice(payload).ok());
+        return Ok(TtsServerEvent::SentenceEnded(metadata));
+    }
+    let payload = take_tts_payload(&mut body)?;
     match event {
         50 => Ok(TtsServerEvent::ConnectionStarted),
         52 => Ok(TtsServerEvent::ConnectionFinished),
         150 => Ok(TtsServerEvent::SessionStarted),
         152 => Ok(TtsServerEvent::SessionFinished),
-        350 | 351 => Ok(TtsServerEvent::SentenceBoundary),
         _ => Err(SynthesisError::new(
             SynthesisErrorKind::Provider,
             format!(
