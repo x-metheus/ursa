@@ -421,6 +421,28 @@ async fn model(Json(body): Json<Value>) -> Response {
         return response;
     }
     let messages = body["messages"].as_array().unwrap();
+    let observation = messages.iter().any(|message| {
+        if message["role"] != "system" {
+            return false;
+        }
+        let content = message["content"].to_string();
+        content.contains("Observe older messages for conversation memory")
+            || content.contains("Compress earlier observations into concise conversation memory")
+    });
+    if observation {
+        return Json(json!({
+            "id": "observations",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "fixture",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "The user managed scheduled records."},
+                "finish_reason": "stop"
+            }]
+        }))
+        .into_response();
+    }
     let last = messages.last().unwrap();
     let text = last["content"].as_str().unwrap_or_default();
     let names: Vec<_> = body["tools"]

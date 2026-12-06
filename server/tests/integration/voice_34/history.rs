@@ -22,9 +22,15 @@ async fn confirmed_reports_with_identical_text_have_distinct_history_entries() {
         device.expect_end().await;
 
         let conversation = ConversationId::default();
+        let foreground_reply = Message::assistant("Four.");
+        // TurnEnded can arrive while the Conversation still has a pending writeback.
         let history = loop {
             let history = system.agent.history(&conversation).await.unwrap();
-            if report_entries(&history).len() == 2 {
+            if report_entries(&history).len() == 2
+                && history
+                    .iter()
+                    .any(|entry| entry.message == foreground_reply)
+            {
                 break history;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

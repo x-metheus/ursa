@@ -25,6 +25,8 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+use tracing::Level;
+use tracing_subscriber::{Layer as _, filter::filter_fn, layer::SubscriberExt as _};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 const ARCHIVE: &str = "Investigate the station history";
@@ -363,17 +365,23 @@ impl System {
         let (delivery, delivery_events) = mpsc::unbounded_channel();
         let (offered, offered_events) = mpsc::unbounded_channel();
         let (classification, classification_events) = mpsc::unbounded_channel();
-        let subscriber = tracing_subscriber::fmt()
+        // Capture the delivery events without storing spans across fixture lifetimes.
+        let events = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .without_time()
-            .with_env_filter("server::agent::background_results=trace,ursa::voice=debug")
             .with_writer(move || TraceWriter {
                 output: Vec::new(),
                 delivery: delivery.clone(),
                 offered_events: offered.clone(),
                 classification: classification.clone(),
             })
-            .finish();
+            .with_filter(filter_fn(|metadata| {
+                metadata.is_event()
+                    && (metadata.target() == "server::agent::background_results"
+                        || (metadata.target() == "ursa::voice"
+                            && *metadata.level() <= Level::DEBUG))
+            }));
+        let subscriber = tracing_subscriber::registry().with(events);
         let tracing = tracing::subscriber::set_default(subscriber);
         let fixture = Fixture::start_with_speech_gate(speech_gate).await;
         let agent = fixture.start_agent(clock).await;
