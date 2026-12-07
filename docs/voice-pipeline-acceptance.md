@@ -37,6 +37,8 @@ Barge-in 的 `mute_us` 从设备处理稳定按下到完成同步静音计时，
 
 ## 软件自动化验收清单
 
+实现和评审完成后，从仓库根目录运行 `bash scripts/validate.sh`，或在 GitHub Actions 手动触发 `Final software validation`。两者调用同一入口，按提交保留日志和各项退出码。配齐 ESP 工具链的主机可用 `bash scripts/validate.sh --esp` 加跑交叉编译。 [最终验证入口](../scripts/validate.sh)
+
 #71 的 16 项软件门禁曾在 `t3/voice-llm-pipeline-optimization` 通过，包括工作区和固件格式检查、编译、严格 Clippy、测试、独立 C DMA 测试及 ESP32-S3 构建。历史语音集成覆盖二进制 PCM、分片、TTS 冷暖复用、录音断线重连及跨端日志关联。固件主机测试 80 项通过，设备设置独立测试 148 项通过。以下为当前命令入口，新协议落地后重跑。
 
 | 检查 | 命令 |
@@ -63,7 +65,7 @@ I2S 使用 4 个 DMA 描述符，每个 160 帧，在 16 kHz 下对应 4 × 10 m
 
 ## 维护者实体 ESP32-S3 上板实测清单
 
-按 #38 的步骤烧录并设置设备。记录提交、板型和固件版本，采集串口与 Voice Server 日志。用录像或外部音频记录物理按键和喇叭，保留可对齐的时间标记。每格至少采集 20 次，包含完整播放和按键抢占。 [实体设备验收](../firmware/docs/issue-38-push-to-talk-acceptance.md#实体设备验收待集成人员执行)
+在验收票中记录板卡与采集设备、现场操作负责人、证据位置和合并所需的指标。按 #38 的步骤烧录并设置设备，记录提交、板型和固件版本。使用板级验收工具采集串口与 Voice Server 日志，用录像或外部音频记录物理按键和扬声器。先对齐一次按键抢占和首音样本，确认同一时间线能定位按键边沿与出声，再采集完整矩阵。每格至少采集 20 次，包含完整播放和按键抢占。 [板级验收工具](../scripts/voice-board-acceptance/README.md) [实体设备验收](../firmware/docs/issue-38-push-to-talk-acceptance.md#实体设备验收待集成人员执行)
 
 | TTS 连接复用 | 后台负载 | Wi-Fi | 目标样本数 | 实得样本数 |
 | --- | --- | --- | --- | --- |

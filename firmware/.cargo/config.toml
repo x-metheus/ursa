@@ -10,6 +10,8 @@ rustflags = ["--cfg", "espidf_time64"]
 build-std = ["std", "panic_abort"]
 
 [env]
+# esp-idf-sys resolves component metadata here even with an external target directory.
+CARGO_WORKSPACE_DIR = { value = "", relative = true }
 MCU = "esp32s3"
 ESP_IDF_VERSION = "v5.5.3"
 ESP_IDF_TOOLS_INSTALL_DIR = "global"

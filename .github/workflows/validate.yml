@@ -1,0 +1,32 @@
+name: Final software validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  URSA_HOST_RUST_TOOLCHAIN: 1.97.1
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install host Rust toolchain
+        run: rustup toolchain install "$URSA_HOST_RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - name: Run final host and Web gates
+        run: bash scripts/validate.sh
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-${{ github.sha }}
+          path: |
+            target/validation/${{ github.sha }}/run.*/*.log
+            target/validation/${{ github.sha }}/run.*/source.txt
+            target/validation/${{ github.sha }}/run.*/results.tsv

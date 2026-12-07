@@ -81,6 +81,8 @@ cargo test --locked --offline -p server --test integration \
 
 ## 实体设备验收，待集成人员执行
 
+使用[板级验收工具](../../scripts/voice-board-acceptance/README.md)启动生产 Voice Server 与本地语音夹具，核对短按抢占、正常录音和音频播报，并保存串口和服务端日志。按下面的步骤烧录和采集实体板证据。
+
 1. 用本次 ELF 给集成人员保留的 ESP32-S3 板烧录并保存串口日志。记录板型、提交、ELF SHA-256、固件版本和验收人。确保按键处于松开状态再启动，GPIO0 同时是板子的 BOOT 脚。以下命令仅由集成人员在板子可用时运行。
 
    ```sh

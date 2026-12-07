@@ -68,4 +68,4 @@
 - 修改界面后，从仓库根目录运行 `cargo +stable test --manifest-path firmware/Cargo.toml --bin ursa-firmware` 验证 Slint 界面，再构建 ESP32-S3 固件。
 - 仅在 `#[cfg(target_os = "espidf")]` 下编译的文件（如 `src/settings/nvs.rs`、`src/wifi.rs`）不会被主机测试覆盖；改动这些文件时须执行 ESP32-S3 交叉检查，或逐行核对导入、trait 签名与未用符号。
 - 管理页变化先通过类型检查和前端构建，再构建固件。
-- 编译成功不能代替板上测试。涉及采集、播放、回声、认证模式、屏幕或触摸时，分别报告构建结果与实际板级验证。
+- 涉及采集、播放、回声、认证模式、屏幕或触摸时，分别报告构建结果与实际板级验证。按键语音使用 [#38 实体设备验收](docs/issue-38-push-to-talk-acceptance.md#实体设备验收待集成人员执行)。
